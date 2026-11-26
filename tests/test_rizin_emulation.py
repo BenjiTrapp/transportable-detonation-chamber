@@ -275,7 +275,7 @@ def test_patch_rows_mark_only_what_this_session_wrote():
         (0x1000, "9090", True),         # this session's patch
         (0x1000, "cc", True),           # and a write of this session over it
         (0x1001, "4142", False)]        # reaches past what this session wrote
-    assert all(set(r) == {"addr", "size", "before", "after", "mine", "over_run"} for r in marked)
+    assert all(set(r) == {"addr", "size", "before", "after", "mine", "over_run", "before_run"} for r in marked)
     assert kept == mine
     assert [r["mine"] for r in rizin_emulation.patch_rows(rows, [])[0]] == [False] * 4
     assert [r["over_run"] for r in rizin_emulation.patch_rows(rows, [])[0]] == [False] * 4, \
@@ -311,6 +311,40 @@ def test_patch_rows_mark_a_patch_set_over_bytes_a_run_wrote():
     marked, _ = rizin_emulation.patch_rows(rows, [rizin_emulation.cache_entry(0x1000, bytes.fromhex("41424344")),
                                                  rizin_emulation.cache_entry(0x1001, b"\x90")])
     assert [(r["mine"], r["over_run"]) for r in marked] == [(True, False), (True, False)]
+
+
+def test_patch_rows_do_not_blame_a_run_for_bytes_an_earlier_patch_of_mine_wrote():
+    """Measured on the VM (docs/superpowers/plans/2026-11-26-rizin-vm-walkthrough.md): a run wrote four
+    bytes at 0x14002f054, a hand patch put 90 there, and a second hand patch put cc over that 90. Both
+    rows carried ``over_run``, so the pane's ⚠ and the waiting entry said "the bytes on the left are the
+    run's" of a row whose ``before`` is 90 -- the first patch's own byte.
+
+    The two questions are separated, because they have different answers and different jobs:
+    ``over_run`` stays true for both rows (the file's bytes there are the encrypted ones whoever wrote
+    over them since, and it decides the holding back), while ``before_run`` says whose bytes this row
+    overwrote -- false for the second patch. A row that reaches past the first patch still sits on the
+    run's bytes and keeps both; a run that writes there again puts them back."""
+    rows = [_row(0x1000, 4, "41424344"), _row(0x1000, 1, "90"), _row(0x1000, 1, "cc")]
+    mine = [rizin_emulation.cache_entry(0x1000, b"\x90"), rizin_emulation.cache_entry(0x1000, b"\xcc")]
+    marked, _ = rizin_emulation.patch_rows(rows, mine)
+    assert [(r["after"], r["mine"], r["over_run"], r["before_run"]) for r in marked] == [
+        ("41424344", False, False, False),     # the run
+        ("90", True, True, True),              # over the run's bytes
+        ("cc", True, True, False)]             # over the first patch's byte, not the run's
+    # the second patch reaches past the first: 0x1001 is still what the run left there
+    rows = [_row(0x1000, 4, "41424344"), _row(0x1000, 1, "90"), _row(0x1000, 2, "cccc")]
+    mine = [rizin_emulation.cache_entry(0x1000, b"\x90"), rizin_emulation.cache_entry(0x1000, b"\xcc\xcc")]
+    marked, _ = rizin_emulation.patch_rows(rows, mine)
+    assert [(r["over_run"], r["before_run"]) for r in marked] == [(False, False), (True, True), (True, True)]
+    # and a run that writes again after both patches puts its bytes back under a third one
+    rows = [_row(0x1000, 4, "41424344"), _row(0x1000, 1, "90"), _row(0x1000, 1, "cc"),
+            _row(0x1000, 2, "4747"), _row(0x1000, 1, "ee")]
+    mine = [rizin_emulation.cache_entry(0x1000, b"\x90"), rizin_emulation.cache_entry(0x1000, b"\xcc"),
+            rizin_emulation.cache_entry(0x1000, b"\xee")]
+    marked, _ = rizin_emulation.patch_rows(rows, mine)
+    assert [(r["mine"], r["over_run"], r["before_run"]) for r in marked] == [
+        (False, False, False), (True, True, True), (True, True, False),
+        (False, False, False), (True, True, True)]
 
 
 def test_rows_gone_names_what_a_take_back_removed():

@@ -29,8 +29,8 @@ Die Emulation startet auf `0x1400016b0`; fünf Schritte weiter schreibt
 | Register-Raster bei 1020 px, Cyberpunk | zwei Spalten? | **zwei Spalten** (3 bei 1280, 4 bei 1920; in Telemetry gleich) |
 | Randspalte mit offenem GRAPH | 4,5ch/Zeile | Zelle **24,44 px** = 2ch + 10 px − 10 px → **14 px netto**, 190 Zellen, bei jeder Breite gleich |
 | Export → Submit im echten Browser | DataTransfer/File | **funktioniert**, braucht aber einen **zweiten** Klick |
-| Warnzeichen in der Bytes-Zelle | neu, ungeprüft | **erscheint** mit vollem Titel |
-| Screenshot für Spec 11 | auf der VM aufnehmen | aufgenommen, **aber unbrauchbar** (siehe unten) |
+| Warnzeichen in der Bytes-Zelle | neu, ungeprüft | **erscheint** — und nannte in einem Fall die falsche Ursache (behoben, siehe unten) |
+| Screenshot für Spec 11 | auf der VM aufnehmen | **ersetzt** |
 
 ### Die Lauf-Zeile
 
@@ -84,21 +84,40 @@ in PATCHES die Zeile `1 B · ⚠00 → 90`, Titel: „written over bytes a run w
 the bytes on the left are the run's, which need not be the file's, and the
 export's note says what the file holds". Genau die gemeinte Warnung.
 
+Ein **zweiter** Hand-Patch auf dieselbe Adresse trug denselben Satz, obwohl das
+Byte links (`90`) vom ersten Hand-Patch kam — das war der geparkte Rest (a).
+
+## Was daraus folgte
+
+1. **Der Screenshot für Spec 11 ist ersetzt.** `static/rizin_emulation.png` zeigt jetzt eine Aufnahme
+   von der VM (1920×960, Cyberpunk): wiedergeöffnete Sitzung, `Restore the run` aktiv, die Begründung
+   vollständig lesbar („Held back, not applied: 1 saved patch over bytes an emulation run wrote
+   (0x14002f054). The file's own bytes there are still encrypted, and a patch written into them would
+   be decrypted over by the next run."), und alle drei PATCHES-Gruppen im Bild, WAITING · 1 mit
+   seiner Erklärung und seinem ✕. Dafür wurde das Dock auf 535 px gezogen; der Code-Bereich ist
+   darum knapper als in der alten, lokal aufgenommenen Fassung.
+2. **Der geparkte Rest (a) war echt und ist behoben.** Gemessen: ein zweiter Hand-Patch auf dieselbe
+   Adresse trug dasselbe ⚠ und denselben Satz „written over bytes a run wrote: the bytes on the left
+   are the run's" — obwohl das überschriebene Byte (`90`) vom **ersten Hand-Patch** stammte. Das
+   stand so in der Zeile und im WAITING-Eintrag.
+
+   Der Fehler lag nicht im Wortlaut allein: `over_run` beantwortete zwei verschiedene Fragen. Es
+   entscheidet, ob ein Patch beim nächsten Öffnen zurückgehalten wird — und das muss es weiter tun,
+   denn die Datei-Bytes dort sind die verschlüsselten, wer auch immer seither darüber geschrieben
+   hat. Es sollte aber auch sagen, wessen Bytes links stehen, und das ist eine andere Frage. Darum
+   trägt eine Zeile jetzt zwei Flaggen: `over_run` wie bisher (Reichweite eines fremden Schreibens,
+   entscheidet das Zurückhalten) und `before_run` (wer die überschriebenen Bytes **zuletzt**
+   geschrieben hat, benennt die Ursache). Die Zeile nennt bei `before_run: false` einen früheren
+   eigenen Patch als Ursache, das ⚠ bleibt.
+
+   Ruling 73: wer zuletzt schrieb, entscheidet den Wortlaut; die Reichweite entscheidet das
+   Verhalten. Eine Flagge für beides war der Fehler.
+
 ## Was offen bleibt
 
-1. **Der Screenshot für Spec 11.** Es gibt jetzt eine Aufnahme von der VM
-   (1920×960, Cyberpunk): wiedergeöffnete Sitzung, `Restore the run` aktiv, die
-   Begründung vollständig lesbar („Held back, not applied: 1 saved patch over
-   bytes an emulation run wrote (0x14002f054). The file's own bytes there are
-   still encrypted, and a patch written into them would be decrypted over by the
-   next run."). Unbrauchbar als Ersatz für `static/rizin_emulation.png` ist sie,
-   weil die WAITING-Gruppe unter dem Falz liegt. Neu aufnehmen mit höherem
-   Fenster oder gescrolltem Dock.
-2. **Der geparkte Rest (a).** Die Export-Notiz in den zwei engen Fällen wurde
-   nicht geprüft: der Fall braucht einen Hand-Patch über einem **früheren
-   Hand-Patch**, nicht über Lauf-Bytes. Rezept: ab `0x1400016b0` fünf Schritte,
-   Hand-Patch auf `0x14002f054`, exportieren, dieselbe Adresse ein zweites Mal
-   von Hand patchen, Notiz lesen.
+Nichts aus Task 15. Der WAITING-Eintrag nennt als Grund weiter einen Lauf („set over bytes an
+emulation run wrote") — das ist dort richtig, weil es die Begründung des Zurückhaltens ist und nicht
+die Herkunft der Bytes links.
 
 ## Was der Durchgang nebenbei zeigte
 

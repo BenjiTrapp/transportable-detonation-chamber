@@ -2637,7 +2637,7 @@ class RizinSession:
         """What rizin's write cache holds (``wcj``) and what waits: {"patches": [...], "waiting": [...]}.
 
         ``patches`` is the cache lowest address first: [{"addr", "size", "before", "after", "mine",
-        "over_run"}].
+        "over_run", "before_run"}].
 
         One row per write operation, not per byte: a two-byte ``wx`` is one row of size 2, and a second
         write over the same address is another row whose ``before`` is what the first one wrote
@@ -2753,7 +2753,7 @@ class RizinSession:
 
     def patches_made(self, wait=2.0):
         """``patches()`` in the order the writes were made, not by address: [{"addr", "size", "before",
-        "after", "mine", "over_run"}]. Where two rows overlap the later one wins, which a list by
+        "after", "mine", "over_run", "before_run"}]. Where two rows overlap the later one wins, which a list by
         address cannot say (a one-byte patch made after a longer one that starts a byte later is listed
         first, measured), so whoever applies the patches to a file needs this order."""
         return self._call("emulation", wait, lambda pipe: self._patch_list(pipe, ordered=True))
