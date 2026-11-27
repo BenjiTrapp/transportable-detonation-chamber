@@ -246,9 +246,10 @@ class SessionRunner:
         try:
             self._begin()
         except BaseException as exc:
+            kept = self._discard_empty_folder()
             with self._lock:
                 self._last_start_error = _error_text(exc)
-                self._last_start_dir = self._dir
+                self._last_start_dir = self._dir if kept else None
                 self._phase = IDLE
                 self._info = None
                 self._reset()
@@ -797,13 +798,41 @@ class SessionRunner:
         with open(os.path.join(self._dir, "report.json"), "w", encoding="utf-8") as f:
             json.dump(report, f, default=str)
 
+    def _discard_empty_folder(self):
+        """After a failed start: remove the folder of the start when it holds nothing but ``session.log`` and an empty
+        ``files`` folder, and say its log lines in the web UI's log (stdout) first, so that the reason is not lost
+        with it; ``last_start_error`` carries it as well. A folder that holds anything else (a capture that was begun)
+        stays, and ``_prune`` never counts it. Returns True when the folder was kept (or never existed to remove)."""
+        directory = self._dir
+        if directory is None or not os.path.isdir(directory):
+            return directory is not None
+        try:
+            names = os.listdir(directory)
+            files = os.path.join(directory, "files")
+            if not set(names) <= {"session.log", "files"} or (os.path.isdir(files) and os.listdir(files)):
+                return True
+            lines = []
+            log = os.path.join(directory, "session.log")
+            if os.path.isfile(log):
+                with open(log, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            for line in lines:
+                print("[network] session start failed: " + line)
+            shutil.rmtree(directory)
+        except OSError:
+            return True
+        return False
+
     def _prune(self):
-        """Keep the newest ``keep`` session folders (the pattern of ``_exit_capture_prune``); the current one and
-        anything that is not a session folder are never touched."""
+        """Keep the newest ``keep`` session folders (the pattern of ``_exit_capture_prune``). Only a folder that holds
+        a ``report.json`` is a finished session's and is counted or deleted: one without it may be a session under
+        way, or a failed start that kept what it had begun. The current one and anything that is not a session folder
+        are never touched."""
         if not os.path.isdir(self.artifact_root):
             return
         folders = [os.path.join(self.artifact_root, f) for f in os.listdir(self.artifact_root) if _FOLDER.fullmatch(f)]
-        folders = sorted((f for f in folders if os.path.isdir(f) and f != self._dir),
+        folders = sorted((f for f in folders if os.path.isdir(f) and f != self._dir
+                          and os.path.isfile(os.path.join(f, "report.json"))),
                          key=os.path.getmtime, reverse=True)
         for old in folders[max(0, self.keep - 1):]:
             shutil.rmtree(old, ignore_errors=True)

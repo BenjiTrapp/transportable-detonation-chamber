@@ -1165,9 +1165,22 @@ def test_a_body_that_is_no_json_object_is_a_400(client, machine, raw):
     assert r.status_code == 400 and "JSON object" in r.get_json()["error"]
 
 
-def test_a_start_without_a_mode_is_isolated(client, machine):
-    r = client.post(SESSION, json={})
-    assert r.status_code == 200 and r.get_json()["mode"] == "isolated"
+@pytest.mark.parametrize("raw", [b"", b"{}", b'{"seconds": NaN}', b'{"process": "x.exe", "sha256": ""}',
+                                 b'{"mode": null}'])
+def test_a_start_without_a_mode_is_a_400_and_touches_nothing(client, machine, raw):
+    """Regressions covered (review I1): an empty body, or one meant for another route, started a session with its
+    firewall rule and CA install: the mode is chosen explicitly."""
+    r = client.post(SESSION, data=raw, content_type="application/json")
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "mode is required: one of isolated, isolated+passthrough"
+    assert machine.ops_.calls == [] and machine.ops_.rules == {} and machine.ops_.cas == {}
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    assert not os.path.exists(machine.artifact_root)
+
+
+def test_a_start_with_no_body_at_all_is_a_400_too(client, machine):
+    assert client.post(SESSION).status_code == 400
+    assert machine.ops_.calls == []
 
 
 def test_the_sample_hash_may_be_written_in_capitals(client, machine):

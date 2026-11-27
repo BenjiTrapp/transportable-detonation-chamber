@@ -200,7 +200,7 @@ def test_stopping_without_a_session_says_so(tmp_path):
 
 # --- the start: what fails is said as it is, and what was done is taken back (R102) ----------------------------------
 
-def test_a_system_ops_error_of_the_ca_install_is_shown_unchanged_in_the_error_and_the_log(tmp_path):
+def test_a_system_ops_error_of_the_ca_install_is_shown_unchanged_in_the_error_and_the_log(tmp_path, capsys):
     text = ("certutil -addstore failed (5): Access is denied. Run 'certutil -store Root' and remove "
             "'TDC fake internet, session CA'.")
     ops = net_system.FakeSystemOps(fail={"install_ca": net_system.SystemOpsError(text)})
@@ -210,8 +210,9 @@ def test_a_system_ops_error_of_the_ca_install_is_shown_unchanged_in_the_error_an
     assert str(e.value) == text
     status = r.status()
     assert status["last_start_error"] == text and status["running"] is False
-    with open(os.path.join(status["last_start_dir"], "session.log"), encoding="utf-8") as f:
-        assert text in f.read()
+    assert status["last_start_dir"] is None                 # the folder held only the log: it is in the web UI's
+    assert text in capsys.readouterr().out                  # log (stdout), and nothing is left on disk
+    assert not os.path.exists(str(tmp_path / "network")) or os.listdir(str(tmp_path / "network")) == []
     assert _calls(ops, "set_static") == [] and ops.rules == {}
 
 
@@ -609,6 +610,7 @@ def test_old_session_folders_are_pruned_and_nothing_else_is(tmp_path, monkeypatc
     for i in range(5):
         old = root / ("20260101T00000%dZ_%s" % (i, "cd" * 6))
         old.mkdir()
+        (old / "report.json").write_text("{}")
         os.utime(str(old), (1000 + i, 1000 + i))
     (root / "not-a-session").mkdir()
     os.utime(str(root / "not-a-session"), (1, 1))
@@ -619,6 +621,82 @@ def test_old_session_folders_are_pruned_and_nothing_else_is(tmp_path, monkeypatc
     assert os.path.basename(out["dir"]) in left and "not-a-session" in left
     assert len(left) == 4
     assert "20260101T000004Z_" + "cd" * 6 in left and "20260101T000000Z_" + "cd" * 6 not in left
+
+
+def _a_real_session(r, **kw):
+    _start(r, **kw)
+    return r.stop()
+
+
+def _failing_start(r, ops):
+    ops.fail["install_ca"] = net_system.SystemOpsError("Access is denied")
+    with pytest.raises(net_system.SystemOpsError):
+        _start(r)
+    del ops.fail["install_ca"]
+
+
+def test_failed_starts_do_not_push_a_real_sessions_evidence_out(tmp_path, capsys):
+    """Regressions covered (Ruling 159): a failed start left a folder that ``_prune`` counted, and eight of them
+    with keep=5 deleted the capture, events and report of a real session."""
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops, keep=5)
+    first = _a_real_session(r)
+    for _ in range(8):
+        _failing_start(r, ops)
+    second = _a_real_session(r)
+    for name in ("capture.pcap", "events.json", "report.json"):
+        assert os.path.isfile(os.path.join(first["dir"], name)), name
+    assert os.path.isdir(second["dir"])
+    assert sorted(os.listdir(str(tmp_path / "network"))) == sorted(os.path.basename(d) for d in (first["dir"], second["dir"]))
+
+
+def test_a_failed_start_leaves_no_folder_and_says_why_in_the_web_ui_log(tmp_path, capsys):
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops)
+    _failing_start(r, ops)
+    assert os.listdir(str(tmp_path / "network")) == []
+    out = capsys.readouterr().out
+    assert "[network] session start failed:" in out and "start failed: Access is denied" in out
+    assert r.status()["last_start_error"] == "Access is denied" and r.status()["last_start_dir"] is None
+
+
+def test_a_failed_start_after_the_capture_began_keeps_what_it_wrote(tmp_path):
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops)
+
+    def broken(runner):
+        raise RuntimeError("sockets refused")
+    r.network = broken
+    with pytest.raises(RuntimeError):
+        _start(r)
+    [folder] = os.listdir(str(tmp_path / "network"))
+    directory = tmp_path / "network" / folder
+    assert (directory / "capture.pcap").exists() and "sockets refused" in (directory / "session.log").read_text()
+    assert r.status()["last_start_dir"] == str(directory)
+    r.network = None
+    for _ in range(3):                                      # a folder without a report is never counted or pruned
+        _a_real_session(r)
+    assert (directory / "capture.pcap").exists()
+
+
+def test_a_folder_without_a_report_is_not_pruned_nor_counted(tmp_path):
+    root = tmp_path / "network"
+    for i in range(3):
+        d = root / ("20260101T00000%dZ_%s" % (i, "cd" * 6))
+        d.mkdir(parents=True)
+        (d / "report.json").write_text("{}")
+        os.utime(str(d), (1000 + i, 1000 + i))
+    running = root / ("20260101T000009Z_" + "ef" * 6)
+    running.mkdir()
+    (running / "capture.pcap").write_bytes(b"x")
+    os.utime(str(running), (1, 1))
+    r = _runner(tmp_path, keep=2)
+    _start(r)
+    r.stop()
+    left = sorted(os.listdir(str(root)))
+    assert running.name in left
+    assert "20260101T000000Z_" + "cd" * 6 not in left and "20260101T000001Z_" + "cd" * 6 not in left
+    assert len(left) == 3
 
 
 def test_the_status_says_what_runs_how_long_it_has_left_and_what_ran_last(tmp_path):

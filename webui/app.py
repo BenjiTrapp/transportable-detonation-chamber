@@ -8687,7 +8687,9 @@ def _net_session_object():
 
 def _net_session_params(data):
     """(mode, process, sha256, passthrough) of a start request, or (None, error text)."""
-    mode = data.get("mode", "isolated")
+    mode = data.get("mode")
+    if mode is None:
+        return None, "mode is required: one of %s" % ", ".join(_NET_SESSION_MODES)
     if not isinstance(mode, str):
         return None, "mode must be one of %s" % ", ".join(_NET_SESSION_MODES)
     mode = mode.strip().lower()
@@ -8742,7 +8744,7 @@ def _net_session_busy(exc, runner):
 
 @app.route("/api/network/session", methods=["POST"])
 def api_network_session_start():
-    """Start a fake-internet session. JSON body: `mode` (isolated|isolated+passthrough, default isolated), `process`,
+    """Start a fake-internet session. JSON body: `mode` (required: isolated|isolated+passthrough), `process`,
     `sha256` (the detonated sample, 64 hex digits or empty), `passthrough` (names, only with isolated+passthrough)"""
     unavailable = _net_session_unavailable()
     if unavailable:
