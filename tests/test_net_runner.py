@@ -15,6 +15,7 @@ import types
 
 import pytest
 
+import memory_evidence
 import net_analyze
 import net_runner
 import net_servers
@@ -32,6 +33,22 @@ DHCP = {"index": 7, "dhcp": True,
 LEFT_STATIC = {"index": 7, "dhcp": False,
                "addresses": [{"address": GUEST, "mask": "255.255.255.0", "skip_as_source": False}],
                "gateway": "192.168.64.1", "dns": ["127.0.0.1"], "dns_static": ["127.0.0.1"]}
+
+
+SAMPLE_PID, SVCHOST_PID, AGENT_PID = 4242, 900, 3100
+
+
+class _SampleOwns(net_system.FakeSystemOps):
+    """A machine whose TCP table names the sample, x.exe, as the owner of every connection a test makes without
+    naming one: its events are the sample's and are scored (Task 16)."""
+
+    def __init__(self, **kw):
+        kw.setdefault("images", {SAMPLE_PID: r"C:\Users\Public\x.exe"})
+        super().__init__(**kw)
+
+    def tcp_owner(self, owner_ip, owner_port, peer_ip, peer_port):
+        found = super().tcp_owner(owner_ip, owner_port, peer_ip, peer_port)
+        return SAMPLE_PID if found is None else found
 
 
 def _start(r, mode="isolated", passthrough=(), sha256=SHA, process="x.exe"):
@@ -367,12 +384,12 @@ def _kinds(report):
 
 
 def test_a_decrypted_https_request_reaches_the_events_the_rules_and_the_evidence_as_a_captured_one(tmp_path):
-    tls = _runner(tmp_path / "tls")
+    tls = _runner(tmp_path / "tls", ops=_SampleOwns())
     _start(tls)
     for i, (name, request) in enumerate(_requests()):
         _https(tls, name, request, 49300 + i)
     a = tls.stop()["report"]
-    plain = _runner(tmp_path / "plain")
+    plain = _runner(tmp_path / "plain", ops=_SampleOwns())
     _start(plain)
     for i, (name, request) in enumerate(_requests()):
         plain.servers["http"].handle(request, (plain.address_for(name), 80), (GUEST, 49400 + i))
@@ -486,7 +503,7 @@ def test_passthrough_names_are_said_to_have_got_no_answer_and_nothing_was_forwar
 
 
 def test_the_guests_own_address_is_not_an_indicator(tmp_path):
-    r = _runner(tmp_path)
+    r = _runner(tmp_path, ops=_SampleOwns())
     _start(r)
     guest = r.diverter.state()["address"]
     ftp = r.servers["ftp"]
@@ -812,12 +829,12 @@ def _summary(report):
 
 
 def test_many_https_connections_are_decoded_counted_and_complete_as_the_same_requests_in_plaintext(tmp_path):
-    plain = _runner(tmp_path / "plain")
+    plain = _runner(tmp_path / "plain", ops=_SampleOwns())
     _start(plain)
     for i in range(60):
         plain.servers["http"].handle(_encoded_request(i), (plain.address_for("c2.evil"), 80), (GUEST, 40000 + i))
     a = plain.stop()["report"]
-    tls = _runner(tmp_path / "tls")
+    tls = _runner(tmp_path / "tls", ops=_SampleOwns())
     _start(tls)
     for i in range(60):
         _https(tls, "c2.evil", _encoded_request(i), 40000 + i)
@@ -828,11 +845,11 @@ def test_many_https_connections_are_decoded_counted_and_complete_as_the_same_req
 def test_one_https_connection_is_held_to_the_events_of_one_flow_as_a_plaintext_one(tmp_path, monkeypatch):
     monkeypatch.setattr(net_analyze, "MAX_EVENTS_PER_FLOW", 5)
     requests = b"".join(_get("c2.evil", "/t%d" % i) for i in range(8))
-    plain = _runner(tmp_path / "plain")
+    plain = _runner(tmp_path / "plain", ops=_SampleOwns())
     _start(plain)
     plain.servers["http"].handle(requests, (plain.address_for("c2.evil"), 80), (GUEST, 40100))
     a = plain.stop()["report"]
-    tls = _runner(tmp_path / "tls")
+    tls = _runner(tmp_path / "tls", ops=_SampleOwns())
     _start(tls)
     _https(tls, "c2.evil", requests, 40100)
     b = tls.stop()["report"]
@@ -975,3 +992,126 @@ def test_the_programs_own_connections_in_sysmon_are_never_an_owner(tmp_path):
     r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49560))
     [http] = [e for e in r.stop()["report"]["events"] if e["type"] == "http"]
     assert http["pid"] is None and http["attribution"] == "none"
+
+
+# --- whose traffic it is (Task 16, Ruling 165) -----------------------------------------------------------------------
+
+def _tree_provider(asked, *members):
+    def provide(process, sha256, start_ts, end_ts):
+        asked.append((process, sha256, start_ts, end_ts))
+        return {"members": [dict(zip(("pid", "process", "why"), m)) for m in members]}
+    return provide
+
+
+def _mixed_session(tmp_path, asked=None, recon=False):
+    """A sample's beacon, Windows' connectivity check and the agent's own request in one session; with ``recon`` the
+    sample looks up its own address too, at another service than the agent's."""
+    ops = net_system.FakeSystemOps(listeners=[("0.0.0.0", 8080, AGENT_PID)],
+                                   images={SAMPLE_PID: r"C:\Users\Public\x.exe",
+                                           SVCHOST_PID: r"C:\Windows\System32\svchost.exe",
+                                           AGENT_PID: r"C:\DetonatorAgent\DetonatorAgent.exe"})
+    r = _runner(tmp_path, ops=ops, tree_provider=_tree_provider(asked if asked is not None else [],
+                                                                (SAMPLE_PID, "x.exe", "sample")))
+    _start(r)
+    for sport, name, pid, request in (
+            (49600, "c2.evil", SAMPLE_PID, _get("c2.evil", "/gate.php", "POST", b"id=42&st=ok")),
+            (49601, "www.msftconnecttest.com", SVCHOST_PID, _get("www.msftconnecttest.com", "/connecttest.txt")),
+            (49602, "api.ipify.org", AGENT_PID, _get("api.ipify.org", "/?format=json"))) + (
+            ((49603, "ipinfo.io", SAMPLE_PID, _get("ipinfo.io", "/json")),) if recon else ()):
+        address = r.address_for(name)
+        ops.tcp_owners[(GUEST, sport, address, 80)] = pid
+        r.servers["http"].handle(request, (address, 80), (GUEST, sport))
+    return r
+
+
+def test_the_report_scores_only_the_samples_events_and_events_json_keeps_them_all(tmp_path):
+    r = _mixed_session(tmp_path)
+    out = r.stop()
+    report = out["report"]
+    origins = {e["dest"]: e["origin"] for e in report["events"] if e["type"] == "http"}
+    assert origins == {"c2.evil": "sample", "www.msftconnecttest.com": "housekeeping", "api.ipify.org": "own"}
+    assert "net.gate_post" in _rule_ids(report) and "net.ip_lookup" not in _rule_ids(report)
+    assert "recon_service" not in _kinds(report)
+    values = {i["value"] for i in report["iocs"]}
+    assert not any("ipify" in v or "msftconnecttest" in v for v in values)
+    with open(os.path.join(out["dir"], "events.json")) as f:
+        written = json.load(f)
+    assert {e["dest"] for e in written if e["type"] == "http"} == set(origins)
+    traffic = report["session"]["traffic"]
+    assert traffic["set_aside"]["own"] == 2 and traffic["set_aside"]["housekeeping"] == 2    # conn + http each
+    assert traffic["scored"] == sum(1 for e in report["events"] if e.get("origin") == "sample")
+    assert "events" not in traffic
+    assert {s["pid"] for s in traffic["own"]["services"] if s["port"] == 8080} == {AGENT_PID}
+    assert "not scored" in report["note"]
+    assert "traffic:" in _log(out)
+
+
+def test_the_verdict_path_never_sees_the_evidence_of_what_is_not_the_samples(tmp_path):
+    report = _mixed_session(tmp_path, recon=True).stop()["report"]
+    findings = memory_evidence.collect({"network": report}, process="x.exe")
+    assert any("ipinfo" in str(f.get("dest")) for f in findings)
+    assert not any("ipify" in str(f.get("dest")) or "msftconnecttest" in str(f.get("dest")) for f in findings)
+
+
+def test_the_tree_is_asked_at_the_stop_for_the_sample_and_the_sessions_span(tmp_path):
+    asked = []
+    r = _mixed_session(tmp_path, asked)
+    started = r.status()["started"]
+    report = r.stop()["report"]
+    [(process, sha256, start_ts, end_ts)] = asked
+    assert (process, sha256) == ("x.exe", SHA) and start_ts <= started <= end_ts
+    assert report["session"]["traffic"]["tree"]["members"] == [{"pid": SAMPLE_PID, "process": "x.exe",
+                                                                "why": "sample"}]
+
+
+def test_events_that_could_not_be_attributed_are_not_scored_and_the_report_says_so_plainly(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    address = r.address_for("c2.evil")
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49610))
+    out = r.stop()
+    report = out["report"]
+    assert report["rule_hits"] == [] and report["evidence_findings"] == []
+    traffic = report["session"]["traffic"]
+    assert traffic["scored"] == 0 and traffic["set_aside"]["unattributed"] == 2
+    assert traffic["unattributed"]["without_process"] == 2
+    assert "Sysmon" in traffic["unattributed"]["reasons"][0]["reason"]
+    assert any("2 event(s)" in reason and "not scored" in reason for reason in report["incomplete"])
+    assert "2 event(s)" in report["note"] and "without a process" in report["note"]
+    assert "incomplete: 2 event(s)" in _log(out)
+
+
+def test_a_tree_provider_that_fails_is_said_and_the_sample_is_known_by_its_name(tmp_path):
+    def failing(*args):
+        raise RuntimeError("Sysmon is not running")
+
+    ops = net_system.FakeSystemOps(images={SAMPLE_PID: r"C:\Users\Public\x.exe"})
+    r = _runner(tmp_path, ops=ops, tree_provider=failing)
+    _start(r)
+    address = r.address_for("c2.evil")
+    ops.tcp_owners[(GUEST, 49620, address, 80)] = SAMPLE_PID
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49620))
+    out = r.stop()
+    report = out["report"]
+    assert "net.gate_post" in _rule_ids(report)
+    tree = report["session"]["traffic"]["tree"]
+    assert "Sysmon is not running" in tree["error"] and "x.exe" in tree["note"]
+    assert "Sysmon is not running" in _log(out)
+
+
+def test_a_classification_that_fails_scores_every_event_and_the_report_says_none_was_classified(tmp_path, monkeypatch):
+    def broken(self, events, ends):
+        raise RuntimeError("tree in pieces")
+
+    monkeypatch.setattr(net_session.Traffic, "classify_events", broken)
+    r = _runner(tmp_path)
+    _start(r)
+    address = r.address_for("c2.evil")
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49630))
+    report = r.stop()["report"]
+    assert "net.gate_post" in _rule_ids(report)
+    assert any("classification" in e and "tree in pieces" in e for e in report["errors"])
+    traffic = report["session"]["traffic"]
+    assert traffic["scored"] == len(report["events"]) and traffic["unclassified"] == len(report["events"])
+    assert sum(traffic["set_aside"].values()) == 0
+    assert "not classified" in report["note"]

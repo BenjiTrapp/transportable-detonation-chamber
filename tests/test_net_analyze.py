@@ -1553,3 +1553,51 @@ def test_a_dns_lookup_is_not_correlated_to_the_dns_client_and_its_evidence_stays
     [dga] = [f for f in report["evidence_findings"] if f["kind"] == "dga_pattern"]
     assert dga["process"] == "x.exe"
     assert attribution.summary()["sysmon"]["read"] is False      # nothing needed Sysmon
+
+
+# --- whose traffic it is (Task 16): only the sample's events are scored ----------------------------------------------
+
+def _origin_all(origin):
+    def classify(events, ends):
+        for event in events:
+            event["origin"], event["origin_reason"] = origin, "the test says so"
+    return classify
+
+
+def test_events_classified_as_not_the_samples_stay_in_the_report_but_make_no_rule_hit_evidence_or_indicator(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    scored = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("sample"))
+    aside = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("own"))
+    assert scored["rule_hits"] and scored["evidence_findings"] and scored["iocs"]
+    assert aside["rule_hits"] == [] and aside["evidence_findings"] == [] and aside["iocs"] == []
+    assert aside["behavior"] == []
+    assert len(aside["events"]) == len(scored["events"]) - len(scored["behavior"])
+    assert {e["origin"] for e in aside["events"]} == {"own"}
+    assert {e["origin"] for e in scored["events"]} == {"sample"}
+
+
+def test_without_a_classifier_every_event_is_scored_and_carries_no_origin(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    plain = net_analyze.analyze_pcap(path, mode="isolated")
+    classified = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("sample"))
+    assert all("origin" not in e for e in plain["events"])
+    assert sorted(h["rule_id"] for h in plain["rule_hits"]) == sorted(h["rule_id"] for h in classified["rule_hits"])
+    assert _kinds(plain) == _kinds(classified)
+
+
+def test_a_decoded_value_takes_the_origin_of_the_request_it_came_from(tmp_path):
+    event = _extra("c2.top", 50000, 10.0, method="POST", path="/gate.php",
+                   body_text="data=" + __import__("base64").b64encode(b"hostname=WIN-1;user=admin;os=10").decode())
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[event], classify=_origin_all("housekeeping"))
+    decoded = [e for e in r["events"] if e["type"] == "decoded"]
+    assert decoded and {e["origin"] for e in decoded} == {"housekeeping"}
+
+
+def test_a_classifier_that_raises_is_an_error_and_scores_everything_as_before(tmp_path):
+    def broken(events, ends):
+        raise RuntimeError("no tree")
+
+    path = _pcap_with_http_c2(tmp_path)
+    r = net_analyze.analyze_pcap(path, mode="isolated", classify=broken)
+    assert any("classification" in e and "no tree" in e for e in r["errors"])
+    assert r["rule_hits"]

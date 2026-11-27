@@ -269,6 +269,14 @@ def safe_text(text):
     return "".join(out)
 
 
+SCORED_ORIGIN = "sample"        # the origin of an event that is scored (net_session.Traffic); no origin is scored too
+
+
+def _scored(event):
+    """True for an event the rules, the evidence and the indicators see: the sample's, or one never classified."""
+    return event.get("origin") in (None, SCORED_ORIGIN)
+
+
 def _failure(where, exc):
     return safe_text("%s: %s: %s" % (where, type(exc).__name__, exc))
 
@@ -898,7 +906,8 @@ def _remap(hits, positions):
     return out
 
 
-def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None, attribute=None):
+def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None, attribute=None,
+                 classify=None):
     """The network report of a capture (see the module docstring).
 
     ``rules`` is None (``rules/network/default.yaml``), a list of rule files or
@@ -923,6 +932,15 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     connection, ``(proto, (src, sport), (dst, dport))``, where the guest's
     address is None on an extra event; None for an event of no connection. A
     hook that raises is a line in ``errors``.
+
+    ``classify(events, ends)`` (a session's ``net_session.Session.classify_events``)
+    is called right after ``attribute``, with the same arguments, and puts an
+    ``origin`` on every event: ``"sample"`` or a class set aside (TDC's own,
+    Windows' housekeeping, unattributed). Every event stays in the report, a
+    decoded value with the origin of the request it came from; only the
+    sample's go on to the behaviour, the rules, the evidence and the
+    indicators. A classifier that raises is a line in ``errors``, and then
+    every event is scored, as without one.
     """
     if mode not in MODES:
         raise ValueError("mode must be one of %s, not %r" % (", ".join(MODES), mode))
@@ -940,8 +958,21 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
             attribute(base, lambda event: limits.ends_of.get(id(event)))
         except Exception as exc:
             errors.append(_failure("attribution", exc))
+    if classify is not None:
+        try:
+            classify(base, lambda event: limits.ends_of.get(id(event)))
+        except Exception as exc:
+            errors.append(_failure("classification", exc))
+            for event in base:
+                event.pop("origin", None)
+                event.pop("origin_reason", None)
+            classify = None
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
+    if classify is not None:
+        for d in decoded:
+            source = source_of.get(id(d)) or {}
+            d["origin"], d["origin_reason"] = source.get("origin"), source.get("origin_reason")
     # With a baseline, only the answers of the resolvers it learned on the clean machine count
     # (net_dns.trusted_lookups); without one, the capture's own share rule decides.
     learned = None
@@ -952,10 +983,13 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
             errors.append(_failure("net_baseline", exc))
 
     try:
-        behavior = list(net_behavior.analyze(base + decoded, resolvers=learned))
+        behavior = list(net_behavior.analyze([e for e in base + decoded if _scored(e)], resolvers=learned))
     except Exception as exc:
         errors.append(_failure("net_behavior", exc))
         behavior = []
+    if classify is not None:
+        for b in behavior:
+            b["origin"], b["origin_reason"] = SCORED_ORIGIN, "seen in the sample's events"
     events = net_events.sort_events(base + decoded + behavior)
 
     known = [False] * len(events)
@@ -968,11 +1002,11 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
             except Exception as exc:
                 errors.append(_failure("net_baseline", exc))
                 break
-    positions = [i for i, k in enumerate(known) if not k]
+    positions = [i for i, k in enumerate(known) if not k and _scored(events[i])]
     active = [events[i] for i in positions]
     # Known lookups still tie a name to its addresses for the findings; appended
     # after the active events, so the rule hits' positions stay valid.
-    answers = [e for e, k in zip(events, known) if k and e["type"] == "dns"]
+    answers = [e for e, k in zip(events, known) if k and e["type"] == "dns" and _scored(e)]
 
     try:
         hits = ruleset.evaluate(active)
@@ -996,7 +1030,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
                               and known_good.hides(event))
         if is_known:
             copy["baseline"] = "known"
-    iocs, iocs_capped = _iocs(copies, known_good,
+    iocs, iocs_capped = _iocs([c for c, e in zip(copies, events) if _scored(e)], known_good,
                               _quiet_addresses(events, claimed, known_good, learned))
 
     note = result.note

@@ -6,12 +6,14 @@ Everything runs on an injected clock; nothing here sleeps, opens a socket or sta
 test that calls a single ``Session`` from several threads at once.
 """
 
+import os
 import threading
 
 import pytest
 
 import net_pcap
 import net_session
+import net_system
 
 
 class Clock:
@@ -22,9 +24,19 @@ class Clock:
         return self.now
 
 
-def _session(now=0.0):
+def _own_pid():
+    return os.getpid()
+
+
+def _session(now=0.0, sample="", tree=None, ops=None, name_for=None):
+    """A session on an injected clock. ``sample`` is the sample's process name; ``tree`` its process tree as a provider
+    gives it at the stop, or a set of names (members known only by name). TDC's own processes are found as at a start,
+    on a fake machine (``ops``) whose table names no listener unless it is given one."""
     clock = Clock(now)
-    s = net_session.Session(net_pcap.SessionContext(), clock=clock)
+    own = net_session.own_processes(ops if ops is not None else net_system.FakeSystemOps())
+    s = net_session.Session(net_pcap.SessionContext(), clock=clock, sample=sample, own=own, name_for=name_for)
+    if tree is not None:
+        s.set_tree(tree if isinstance(tree, dict) else {"members": [{"process": name} for name in sorted(tree)]})
     s.clock = clock
     return s
 
@@ -635,6 +647,153 @@ def test_the_operator_can_reach_a_beacon_beyond_the_automatic_limit():
     assert s.should_end(now=381.0) == (False, None)
     s.note_event(481.0)
     assert s.should_end(now=481.0) == (False, None)
+
+
+# --- whose traffic it is (Task 16, Ruling 165) ---------------------------------------------------------------------
+
+def test_the_web_ui_talking_to_itself_is_classified_as_own():
+    s = _session()
+    assert s.classify({"process": "python.exe", "pid": _own_pid(), "dest": "127.0.0.1"}) == "own"
+
+
+def test_the_connectivity_check_of_windows_is_housekeeping():
+    s = _session()
+    assert s.classify({"dest": "www.msftconnecttest.com", "process": "svchost.exe"}) == "housekeeping"
+
+
+def test_the_sample_and_a_process_it_injected_are_both_the_sample():
+    s = _session(sample="x.exe", tree={"x.exe", "explorer.exe"})
+    assert s.classify({"process": "explorer.exe"}) == "sample"
+
+
+def test_an_event_without_a_process_is_unattributed_not_the_sample():
+    assert _session().classify({"dest": "c2.evil"}) == "unattributed"
+
+
+def test_only_sample_events_are_scored_and_the_rest_stay_in_the_report():
+    s = _session(sample="x.exe", tree={"x.exe"})
+    report = s.summarise([{"process": "x.exe", "dest": "c2.evil", "type": "http"},
+                          {"process": "svchost.exe", "dest": "www.msftconnecttest.com", "type": "http"}])
+    assert report["scored"] == 1
+    assert report["set_aside"]["housekeeping"] == 1
+    assert len(report["events"]) == 2
+
+
+def _tree(*members):
+    return {"members": [dict(zip(("pid", "process", "why"), m)) for m in members]}
+
+
+def test_own_is_decided_by_the_pid_never_by_the_name_so_a_sample_named_python_stays_the_sample():
+    s = _session(sample="python.exe", tree=_tree((4242, "python.exe", "sample")))
+    assert s.classify({"pid": 4242, "process": "python.exe", "dest": "c2.evil"}) == "sample"
+    assert s.classify({"pid": _own_pid(), "process": "python.exe", "dest": "127.0.0.1"}) == "own"
+    other = _session()
+    assert other.classify({"pid": 4243, "process": "python.exe", "dest": "c2.evil"}) == "unattributed"
+
+
+def test_a_host_process_the_sample_injected_is_the_sample_by_its_pid_and_not_every_process_of_its_name():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample"), (900, "explorer.exe", "injected")))
+    assert s.classify({"pid": 900, "process": "explorer.exe", "dest": "c2.evil"}) == "sample"
+    assert s.classify({"pid": 901, "process": "explorer.exe", "dest": "c2.evil"}) == "unattributed"
+
+
+def test_a_copy_of_the_sample_under_its_own_name_is_the_sample():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    assert s.classify({"pid": 777, "process": "X.EXE", "dest": "c2.evil"}) == "sample"
+
+
+def test_a_housekeeping_destination_asked_by_the_sample_is_the_sample():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    assert s.classify({"pid": 500, "process": "x.exe", "dest": "www.msftconnecttest.com"}) == "sample"
+
+
+def test_housekeeping_is_matched_on_label_boundaries_not_on_a_substring():
+    s = _session()
+    assert s.classify({"pid": 900, "process": "svchost.exe", "dest": "evilmsftconnecttest.com"}) == "unattributed"
+    assert s.classify({"pid": 900, "process": "svchost.exe", "dest": "c2.evil",
+                       "sni": "settings-win.data.microsoft.com"}) == "housekeeping"
+
+
+def test_a_housekeeping_destination_without_a_process_is_unattributed():
+    assert _session().classify({"dest": "www.msftconnecttest.com", "type": "http"}) == "unattributed"
+
+
+def test_tdcs_own_services_are_found_by_the_owners_of_their_listening_ports():
+    ops = net_system.FakeSystemOps(listeners=[("0.0.0.0", 8080, 3100), ("0.0.0.0", 1337, 3200),
+                                                  ("0.0.0.0", 445, 4), ("0.0.0.0", 8000, None)])
+    own = net_session.own_processes(ops)
+    assert set(own["pids"]) == {os.getpid(), 3100, 3200}
+    by_port = {entry["port"]: entry for entry in own["services"]}
+    assert by_port[8080]["pid"] == 3100 and by_port[8080]["role"]
+    assert by_port[8000]["pid"] is None and "no owner" in by_port[8000]["found"]
+    assert by_port[9000]["pid"] is None and "not listening" in by_port[9000]["found"]
+    assert {entry["port"] for entry in net_session.OWN_SERVICES} >= {9000, 8000, 8080, 1337}
+    s = _session(ops=ops)
+    assert s.classify({"pid": 3100, "process": "DetonatorAgent.exe", "dest": "c2.evil"}) == "own"
+    assert s.classify({"pid": 4, "process": "System", "dest": "c2.evil"}) == "unattributed"
+
+
+def test_a_table_that_cannot_be_read_at_the_start_still_knows_this_program_and_says_what_it_missed():
+    ops = net_system.FakeSystemOps(fail={"tcp_listeners": net_system.SystemOpsError("table gone")})
+    own = net_session.own_processes(ops)
+    assert own["pids"] == [os.getpid()]
+    assert "table gone" in own["error"]
+
+
+def test_the_events_of_one_connection_share_a_housekeeping_name_and_a_conn_to_its_address_is_housekeeping():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    ends = ("tcp", ("192.168.64.4", 49300), ("198.18.0.9", 80))
+    conn = {"type": "conn", "dest": "198.18.0.9", "pid": 900, "process": "svchost.exe"}
+    http = {"type": "http", "dest": "www.msftconnecttest.com", "pid": 900, "process": "svchost.exe"}
+    other = {"type": "conn", "dest": "198.18.0.10", "pid": 900, "process": "svchost.exe"}
+    events = [conn, http, other]
+    where = {id(conn): ends, id(http): ends, id(other): ("tcp", ("192.168.64.4", 49301), ("198.18.0.10", 80))}
+    s.classify_events(events, lambda e: where.get(id(e)))
+    assert [e["origin"] for e in events] == ["housekeeping", "housekeeping", "unattributed"]
+    assert "svchost.exe" in other["origin_reason"] and "tree" in other["origin_reason"]
+
+
+def test_an_address_of_a_housekeeping_name_is_housekeeping_by_the_diverters_name_for_it():
+    names = {"198.18.0.9": "time.windows.com"}
+    s = _session(name_for=names.get)
+    assert s.classify({"type": "conn", "dest": "198.18.0.9", "pid": 900, "process": "svchost.exe"}) == "housekeeping"
+
+
+def test_a_lookup_through_the_dns_client_counts_for_the_sample_unless_it_is_housekeeping():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    lookup = {"type": "dns", "dest": "kq3x9.evil", "pid": None, "process": "", "attribution": "none",
+              "attribution_reason": net_session.DNS_CLIENT}
+    assert s.classify(lookup) == "sample"
+    assert s.classify(dict(lookup, dest="www.msftconnecttest.com")) == "housekeeping"
+
+
+def test_the_summary_says_how_many_were_not_scored_and_why():
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    report = s.summarise([
+        {"type": "http", "dest": "c2.evil", "pid": 500, "process": "x.exe"},
+        {"type": "http", "dest": "c2.evil", "pid": None, "process": "", "attribution": "none",
+         "attribution_reason": "the TCP table had no row; Sysmon logged no connection"},
+        {"type": "conn", "dest": "198.18.0.4", "pid": 950, "process": "brave.exe"},
+        {"type": "http", "dest": "127.0.0.1", "pid": _own_pid(), "process": "python.exe"},
+    ])
+    assert report["scored"] == 1
+    assert report["set_aside"] == {"own": 1, "housekeeping": 0, "unattributed": 2}
+    unattributed = report["unattributed"]
+    assert unattributed["without_process"] == 1 and unattributed["outside_tree"] == 1
+    assert unattributed["reasons"][0]["events"] == 1 and "no row" in unattributed["reasons"][0]["reason"]
+    assert unattributed["processes"] == [{"pid": 950, "process": "brave.exe", "events": 1}]
+    assert "3 event(s)" in report["note"] and "not scored" in report["note"]
+    assert "1 without a process" in report["note"]
+    assert [e["origin"] for e in report["events"]] == ["sample", "unattributed", "unattributed", "own"]
+
+
+def test_a_tree_that_could_not_be_read_leaves_the_sample_known_by_its_name_and_says_so():
+    s = _session(sample="x.exe")
+    s.set_tree(None, error="Sysmon is not running")
+    assert s.classify({"pid": 500, "process": "x.exe", "dest": "c2.evil"}) == "sample"
+    tree = s.summarise([])["tree"]
+    assert tree["error"] == "Sysmon is not running" and tree["members"] == []
+    assert "x.exe" in tree["note"]
 
 
 # --- the runner: a session wired end to end (webui/net_runner.py, re-exported here) ----------------------------------

@@ -181,7 +181,12 @@ class SessionRunner:
     -> bool``, used only without a ``network``, opens a TCP listener. ``keep`` is how many session folders are kept.
     ``sysmon_reader(start_ts, end_ts) -> [record]`` gives the Sysmon NetworkConnect records the stop correlates the
     connections with whose owner the TCP table did not name (``net_session.Attribution``; ``webui/app.py``'s
-    ``_net_sysmon_connections``); None correlates nothing, and the events say so.
+    ``_net_sysmon_connections``); None correlates nothing, and the events say so. ``tree_provider(process, sha256,
+    start_ts, end_ts) -> {"members": [{"pid", "process", "why"}], "note", "error"}`` gives the sample's process tree
+    at the stop (``webui/app.py``'s ``_net_sample_tree``; ``net_session.Traffic.set_tree``); None, or one that raises,
+    leaves the sample known by its process name alone, and the report says so. Only the events of that tree are
+    scored; TDC's own (``net_session.own_processes``, found at the start), Windows' housekeeping and the unattributed
+    are kept in the report and in ``events.json`` and counted in ``report["session"]["traffic"]``.
 
     While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
     ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
@@ -190,7 +195,7 @@ class SessionRunner:
 
     def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
                  clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP,
-                 network=_sockets, sysmon_reader=None):
+                 network=_sockets, sysmon_reader=None, tree_provider=None):
         self.ops = ops
         self.index = index
         self.artifact_root = artifact_root
@@ -204,6 +209,7 @@ class SessionRunner:
         self.keep = keep
         self.network = network
         self.sysmon_reader = sysmon_reader
+        self.tree_provider = tree_provider
         self._lock = threading.Lock()
         self._phase = IDLE
         self._info = None
@@ -464,7 +470,11 @@ class SessionRunner:
         # was blocked like any other, and it is the attempt the operator allowlisted it to see.
         self.syn_watch = net_catchall.SynSentWatch(self.ops, self.ports, diverter=self.diverter, guest_ips=[guest_ip],
                                                    own_pids=[os.getpid()])
-        self.session = net_session.Session(ctx, clock=self.clock)
+        own = net_session.own_processes(self.ops)
+        if own["error"]:
+            self._log("own services: %s" % own["error"])
+        self.session = net_session.Session(ctx, clock=self.clock, sample=info["process"], own=own,
+                                           name_for=self.diverter.name_for)
         self.attribution = net_session.Attribution(self.ops, own_pids=[os.getpid()], guest_ip=guest_ip,
                                                    reader=self.sysmon_reader, log=self._log)
 
@@ -714,6 +724,13 @@ class SessionRunner:
         report["iocs"] = [i for i in report.get("iocs") or []
                           if not (i.get("type") == "ip" and i.get("value") == guest_ip)]
         report["session"] = self._section(info, reason, cleanup, isolation)
+        traffic = self.session.summarise(report.get("events") or [], classify_missing=False)
+        traffic.pop("events")
+        report["session"]["traffic"] = traffic
+        unattributed = net_session.unattributed_incomplete(traffic)
+        if unattributed:
+            report["session"]["incomplete"].append(unattributed)
+        report["note"] = "%s; %s" % (report["note"], traffic["note"]) if report.get("note") else traffic["note"]
         report["incomplete"] = memory_evidence.network_incomplete(report)
         self._log_summary(report["session"])
         attempt("artifacts", lambda: self._write_artifacts(report))
@@ -733,9 +750,27 @@ class SessionRunner:
     def _analyze(self):
         with self._recorder_lock:
             recorded = list(self.recorded)
+        self._find_tree()
         return net_analyze.analyze_pcap(os.path.join(self._dir, "capture.pcap"), rules=self.rules,
                                         baseline=self.baseline, process=self._info["process"], mode=ANALYSIS_MODE,
-                                        extra_events=recorded, attribute=self.attribution.apply)
+                                        extra_events=recorded, attribute=self.attribution.apply,
+                                        classify=self.session.classify_events)
+
+    def _find_tree(self):
+        """The sample's process tree, asked for once at the stop: the processes it started and injected into have
+        run by now. A provider that fails leaves the sample known by its name, and the log and the report say why."""
+        info = self._info
+        if self.tree_provider is None:
+            self.session.set_tree(None)
+            return
+        try:
+            tree = self.tree_provider(info["process"], info["sha256"], info["started"], float(self.clock()))
+        except Exception as exc:        # noqa: BLE001 - Sysmon, the alert store: a reader that may fail in many ways
+            error = "the sample's process tree could not be read: %s" % _error_text(exc)
+            self._log(error)
+            self.session.set_tree(None, error=error)
+            return
+        self.session.set_tree(tree)
 
     def _failed_report(self, error):
         return {"events": [], "event_summary": {}, "behavior": [], "rule_hits": [], "evidence_findings": [],
@@ -821,6 +856,11 @@ class SessionRunner:
                      sysmon["error"] or ("%d record(s) read" % sysmon["records"] if sysmon["read"] else
                                          "not read" if sysmon["reader"] else "no reader"),
                      outcome["observed"], outcome["correlated"], outcome["ambiguous"], outcome["none"]))
+        traffic = section.get("traffic")
+        if traffic is not None:
+            self._log("traffic: %s; tree of %d process(es)%s"
+                      % (traffic["note"], len(traffic["tree"]["members"]),
+                         ", %s" % traffic["tree"]["note"] if traffic["tree"]["note"] else ""))
         for entry in section["extensions"]:
             self._log("extension: %s +%g s, deadline %s%s%s"
                       % (entry["reason"], entry["seconds"], entry["deadline"], ", capped" if entry["capped"] else "",
