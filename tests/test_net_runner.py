@@ -620,3 +620,66 @@ def test_the_status_says_what_runs_how_long_it_has_left_and_what_ran_last(tmp_pa
     status = r.status()
     assert status["running"] is False and status["last"]["report_id"] == out["report_id"]
     assert status["last"]["dir"] == out["dir"] and status["last"]["failed"] == []
+
+
+# --- the recorder's events are budgeted per connection, as a capture's flows are (fix round 1) -----------------------
+
+def _encoded_request(i, values=20):
+    import base64
+    query = "&".join("v%d=%s" % (j, base64.b64encode(('{"host":"c2-%d-%d.evil","cmd":"run beacon now"}'
+                                                       % (i, j)).encode()).decode()) for j in range(values))
+    return _get("c2.evil", "/t?" + query)
+
+
+def _summary(report):
+    return (report["event_summary"].get("http"), report["event_summary"].get("decoded"), report["decoded_capped"],
+            report["flows_capped"], report["events_capped"], report["incomplete"])
+
+
+def test_many_https_connections_are_decoded_counted_and_complete_as_the_same_requests_in_plaintext(tmp_path):
+    plain = _runner(tmp_path / "plain")
+    _start(plain)
+    for i in range(60):
+        plain.servers["http"].handle(_encoded_request(i), (plain.address_for("c2.evil"), 80), (GUEST, 40000 + i))
+    a = plain.stop()["report"]
+    tls = _runner(tmp_path / "tls")
+    _start(tls)
+    for i in range(60):
+        _https(tls, "c2.evil", _encoded_request(i), 40000 + i)
+    b = tls.stop()["report"]
+    assert _summary(a) == _summary(b) == (60, 1200, False, 0, False, [])
+
+
+def test_one_https_connection_is_held_to_the_events_of_one_flow_as_a_plaintext_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "MAX_EVENTS_PER_FLOW", 5)
+    requests = b"".join(_get("c2.evil", "/t%d" % i) for i in range(8))
+    plain = _runner(tmp_path / "plain")
+    _start(plain)
+    plain.servers["http"].handle(requests, (plain.address_for("c2.evil"), 80), (GUEST, 40100))
+    a = plain.stop()["report"]
+    tls = _runner(tmp_path / "tls")
+    _start(tls)
+    _https(tls, "c2.evil", requests, 40100)
+    b = tls.stop()["report"]
+    assert a["event_summary"]["http"] == b["event_summary"]["http"] == 5
+    assert a["flows_capped"] == b["flows_capped"] == 1
+    assert a["incomplete"] == b["incomplete"] and a["incomplete"]
+
+
+def test_an_attempt_to_a_passthrough_address_is_a_blocked_attempt_marked_as_on_the_allowlist(tmp_path):
+    """Ruling 153: nothing is forwarded in Phase 2, so a connection to an allowlisted address was blocked like any
+    other and is listed, with why it is there; the explanation of a passthrough name (DNS) is not its explanation."""
+    r = _runner(tmp_path)
+    _start(r, mode="isolated+passthrough", passthrough=["203.0.113.50", "teamserver.example"])
+    guest = r.diverter.state()["address"]
+    r.ops.syn_sent_rows = [(guest, 50010, "203.0.113.50", 443, 4242), (guest, 50011, "203.0.113.9", 443, 4242)]
+    assert r.poll_syn_sent()["blocked"] == 2
+    session = r.stop()["report"]["session"]
+    listed, other = session["blocked"]["attempts"]
+    assert (listed["dest"], listed["port"], listed["passthrough"]) == ("203.0.113.50", 443, True)
+    assert listed["note"] == net_runner.PASSTHROUGH_ADDRESS_NOTE != net_runner.PASSTHROUGH_NOTE
+    assert "allowlist" in listed["note"] and "not forwarded" in listed["note"]
+    assert "DNS" not in listed["note"] and "lookup" not in listed["note"]
+    assert other["passthrough"] is False and "note" not in other
+    assert session["passthrough"]["addresses"] == ["203.0.113.50"]
+    assert session["passthrough"]["address_note"] == net_runner.PASSTHROUGH_ADDRESS_NOTE

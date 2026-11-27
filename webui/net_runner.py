@@ -79,6 +79,8 @@ _DEFAULT_PEER_PORT = 49152
 PASSTHROUGH_NOTE = ("A passthrough name is not forwarded in this phase: the DNS server gave it no answer, the lookup "
                     "on the guest timed out, and the isolation rule blocked every other way out. Nothing of it "
                     "reached the real internet.")
+PASSTHROUGH_ADDRESS_NOTE = ("This address was on the passthrough allowlist, but it is not forwarded in this phase: "
+                            "the isolation rule blocked the connection like any other, and nothing answered it.")
 SYN_SENT_SOURCE = ("the SYN-SENT rows of the machine's TCP table, read during the session: a connection the "
                    "isolation refused is listed when its SYN was still waiting at a read")
 BLOCKED_SOURCE = "Seen through " + SYN_SENT_SOURCE + "."
@@ -123,6 +125,22 @@ def _write_json(path, data):
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def _passthrough_addresses(entries):
+    """The IP literals among the passthrough entries (``host:port`` and ``[v6]`` counted by their address), canonical."""
+    found = set()
+    for entry in entries:
+        text = entry.strip()
+        if text.startswith("["):
+            text = text[1:].split("]", 1)[0]
+        elif text.count(":") == 1:
+            text = text.split(":", 1)[0]
+        try:
+            found.add(str(ipaddress.ip_address(text)))
+        except ValueError:
+            pass                        # a name: its address is not known in this phase, nothing is resolved
+    return found
 
 
 def _error_text(exc):
@@ -391,14 +409,10 @@ class SessionRunner:
                 self._track(server, ports[0] if ports else 80)
         self.ports = net_catchall.OnDemandPorts(prebound=net_servers.PREBOUND_TCP, bind=self._bind_on_demand,
                                                 clock=self.clock)
-        exempt = []
-        for name in info["passthrough"]:
-            try:
-                exempt.append(str(ipaddress.ip_address(name.strip("[]"))))
-            except ValueError:
-                pass                    # a name: its address is not known in this phase, nothing is resolved
+        # No passthrough address is exempt (Ruling 153): nothing is forwarded in this phase, so a connection to one
+        # was blocked like any other, and it is the attempt the operator allowlisted it to see.
         self.syn_watch = net_catchall.SynSentWatch(self.ops, self.ports, diverter=self.diverter, guest_ips=[guest_ip],
-                                                   exempt=exempt, own_pids=[os.getpid()])
+                                                   own_pids=[os.getpid()])
         self.session = net_session.Session(ctx, clock=self.clock)
 
     def _catchall(self, port):
@@ -683,13 +697,19 @@ class SessionRunner:
         if recorder["dropped"]:
             incomplete.append("the recorder dropped %d decrypted event(s) past its cap of %d"
                               % (recorder["dropped"], recorder["cap"]))
+        addresses = _passthrough_addresses(info["passthrough"])
         attempts = self.diverter.blocked_attempts()
+        for attempt in attempts:
+            attempt["passthrough"] = attempt["dest"] in addresses
+            if attempt["passthrough"]:
+                attempt["note"] = PASSTHROUGH_ADDRESS_NOTE
         with self._open_lock:
             errors = [dict(e) for e in self._conn_errors]
             errors_count = len(errors) + self._conn_errors_more
             opened = self._opened
         passthrough = {"configured": list(info["passthrough"]), "declined": list(dns["passthrough"]),
-                       "note": PASSTHROUGH_NOTE if info["mode"] == "isolated+passthrough" else None}
+                       "note": PASSTHROUGH_NOTE if info["mode"] == "isolated+passthrough" else None,
+                       "addresses": sorted(addresses), "address_note": PASSTHROUGH_ADDRESS_NOTE if addresses else None}
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
