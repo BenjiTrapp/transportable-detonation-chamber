@@ -20,9 +20,13 @@ What is answered, and why it is this much and no more:
     accept an answer only if the case came back unchanged; the diverter is given the normalised name, so ``C2.eViL``
     and ``c2.evil`` are one name with one address. A question that does not survive being written out again as it
     came in (a label that holds a dot, a byte that is not text) cannot be echoed, and is treated as unreadable.
-  * A name on the session's passthrough list is **not** faked and gets no answer from here: the real resolver, when
-    there is one, is the answer. The match is exact (after lower case and without the root dot; ``host:port`` counts as
-    ``host``), subdomains are not included: allowing ``mine.example`` must not allow ``anything.mine.example``.
+  * A name on the session's passthrough list is **not** faked, and in Phase 2 it gets **no answer at all**: ``answer``
+    returns None and nothing is forwarded, because the guest's only DNS server is this one and the isolation rule blocks
+    any other. The guest's DNS client retries for a few seconds and the lookup then fails, so such a name does not
+    resolve. Only the query is in the capture, and the name is listed in ``summary()["passthrough"]``. Resolving it
+    for real (forwarding to an upstream resolver) is Phase 3. The match is exact (after lower case and without the
+    root dot; ``host:port`` counts as ``host``), subdomains are not included: allowing ``mine.example`` must not allow
+    ``anything.mine.example``.
   * A name the diverter could neither give an address of its own nor a working shared one (``unaddressed_names`` of
     its state, Ruling 93) is still answered with the shared address, so that the sample tries and the attempt is
     seen. The server notices and lists it in ``summary()``: the report must not say a name was served that nothing
@@ -162,9 +166,10 @@ class DnsServer:
     def summary(self):
         """What the capture cannot carry, as copies, for the report:
 
-        ``housekeeping`` the names a clean Windows asks for that were answered, ``passthrough`` the names that were
-        declined, ``unaddressed`` the names answered with the shared address although nothing could be reached
-        through it (``[{"name", "reason"}]``, Ruling 93), ``housekeeping_more`` and ``unaddressed_more`` names left out
+        ``housekeeping`` the names a clean Windows asks for that were answered, ``passthrough`` the names on the
+        allowlist that were left unanswered (the lookup times out on the guest; nothing is forwarded before Phase 3),
+        ``unaddressed`` the names answered with the shared address although nothing could be reached through it
+        (``[{"name", "reason"}]``, Ruling 93), ``housekeeping_more`` and ``unaddressed_more`` names left out
         of those lists once they held ``MAX_LISTED``; ``queries`` how many standard queries there were per type
         (``{"A": n, ...}``); ``malformed`` datagrams that were not a readable query, ``unsupported`` readable ones
         that are not a standard query in class IN, ``failed`` queries the diverter could not give an address for
