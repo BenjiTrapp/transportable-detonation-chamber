@@ -70,6 +70,120 @@ def test_api_page_documents_each_network_route_exactly_once():
     assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 7
 
 
+def _h2_section(text, title):
+    """A section of a page up to the next `## ` heading: its own `###` headings and the `#` comments of its code
+    blocks are part of it."""
+    start = text.index(title)
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else len(text)]
+
+
+def _session_routes():
+    """(method, path) of every session route of webui/app.py, read from its decorators."""
+    found = []
+    for path, methods in re.findall(r'@app\.route\("(/api/network/session[^"]*)", methods=\[([^\]]*)\]', APP):
+        found += [(m, path) for m in re.findall(r'"(\w+)"', methods)]
+    return found
+
+
+def test_the_api_page_documents_each_session_route_exactly_once():
+    """Task 17: the four session routes (start, status, stop, extend) are each on one row of docs/api.md, and the row
+    says what a client needs: the body it sends, what it gets back and which status codes mean what."""
+    routes = _session_routes()
+    assert sorted(routes) == [("DELETE", "/api/network/session"), ("GET", "/api/network/session"),
+                              ("POST", "/api/network/session"), ("POST", "/api/network/session/extend")], routes
+    rows = [line for line in _doc("api.md").splitlines()
+            if re.match(r"\|\s*[A-Z /]+\s*\|\s*`/api/network/session(/extend)?`", line)]
+    by_method = {}
+    for line in rows:
+        cells = [c.strip() for c in line.split("|")]
+        for method in re.findall(r"[A-Z]+", cells[1]):
+            by_method.setdefault((method, cells[2].strip("`")), []).append(line)
+    for route in routes:
+        assert len(by_method.get(route, [])) == 1, (route, by_method.get(route))
+    assert len(rows) == 2, rows
+    session = next(r for r in rows if "`/api/network/session`" in r)
+    extend = next(r for r in rows if "`/api/network/session/extend`" in r)
+    # start: the body, and every status
+    for part in ("`mode`", "`process`", "`sha256`", "`passthrough`", "isolated+passthrough", "400", "409", "500", "503"):
+        assert part in session, part
+    # status: the fields of the phases and of the session that ended
+    for part in ("`phase`", "`remaining`", "`deadline`", "`hard_cap_at`", "`log`", "`last`", "`last_start_error`"):
+        assert part in session, part
+    # stop: what it answers, and the 404 of a stop without a session
+    for part in ("`report_id`", "`session_id`", "`dir`", "`stored`", "`cleanup`", "`failed`", "404"):
+        assert part in session, part
+    # extend: the body and the answers, the cap included
+    for part in ("`seconds`", "`granted`", "`requested`", "`capped`", "`cap_remaining`", "`hard_cap_at`", "409", "404",
+                 "400", "stopped"):
+        assert part in extend, part
+
+
+def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
+    """Task 17: the modes, the session control and what a session does not do are in docs/web-ui.md, with the numbers
+    of the code, so that a page that says 300 s cannot outlive a change of START_BUDGET_S."""
+    import net_session
+    import net_servers
+    page = _doc("web-ui.md")
+    section = " ".join(_h2_section(page, "## Network analysis").split())     # a line break is not a gap in a phrase
+    for part in ("`online`", "`isolated`", "`isolated+passthrough`", "One session at a time", "NETWORK tab",
+                 "STOP", "EXTEND", "udp", "198.18.0.0/15", r"C:\dumps\network", "capture.pcap", "events.json",
+                 "report.json", "session.log", "SYN_SENT", "not verified", "hard-coded", "incomplete", "Session CA"):
+        assert part in section, part
+    # the numbers are the code's
+    assert (net_session.START_BUDGET_S, net_session.QUIET_S, net_session.QUIET_EARLIEST_S,
+            net_session.HARD_CAP_S) == (300, 60, 90, 1800)
+    for part in ("300 s", "60 s", "90 s", "30 min"):
+        assert part in section, part
+    # the UDP gap: the ports bound in advance are the code's list, and the gap is named as one
+    assert "53" in section and all(str(p) in section for p in net_servers.PREBOUND_UDP), net_servers.PREBOUND_UDP
+    assert "not answered" in section and "gap" in section
+
+
+def test_troubleshooting_says_what_a_session_changes_on_the_adapter():
+    """Task 17: the two things that bite. The adapter is static for the length of a session (DHCP off, the real
+    address set by hand) and put back at its end; and a sample with admin rights can remove the isolation rule."""
+    import net_divert
+    page = _doc("troubleshooting.md")
+    section = " ".join(_h2_section(page, "## A network session left the machine changed").split())
+    for part in ("DHCP", "statically", "put back", "next start", "TDC-NET-ISOLATE", "198.18.0.0/15", "certutil",
+                 "-delstore", "netsh", "session_adapter.json", "session_ca.json", "admin", "incomplete",
+                 "Remove-NetFirewallRule", "set address", "source=dhcp"):
+        assert part in section, part
+    assert net_divert.ISOLATION_RULE == "TDC-NET-ISOLATE"
+    # the file tree names the files a session keeps beside the web UI, and they are the ones that are ignored
+    gitignore = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read()
+    for name in ("session_adapter.json", "session_ca.json"):
+        assert "webui/" + name in gitignore, name
+
+
+def test_every_deploy_path_uploads_the_new_network_modules():
+    """Task 17: every webui/net_*.py on disk, not a list that was true on the day it was written, is in the UTM
+    deploy, in `deploy` and `deploy-app` of the Makefile and in `deploy` and `deploy-app` of make.ps1."""
+    on_disk = sorted(n for n in os.listdir(os.path.join(ROOT, "webui")) if re.match(r"net_\w+\.py$", n))
+    assert len(on_disk) >= 25, on_disk
+    utm = open(os.path.join(ROOT, "scripts", "deploy-utm.py"), encoding="utf-8").read()
+    make = open(os.path.join(ROOT, "Makefile"), encoding="utf-8").read()
+    ps1 = open(os.path.join(ROOT, "make.ps1"), encoding="utf-8").read()
+    places = {
+        "Makefile deploy": make[make.index("\ndeploy:"):make.index("\n.PHONY: deploy-app")],
+        "Makefile deploy-app": make[make.index("\ndeploy-app:"):make.index("\n.PHONY: restart")],
+        "make.ps1 deploy": ps1[ps1.index("'deploy' {"):ps1.index("'deploy-app' {")],
+        "make.ps1 deploy-app": ps1[ps1.index("'deploy-app' {"):ps1.index("'restart' {")],
+    }
+    missing = []
+    for name in on_disk:
+        win = name
+        if '"webui/%s": r"C:\\DetonationChamberUI\\%s"' % (name, win) not in utm:
+            missing.append(("scripts/deploy-utm.py", name))
+        for where, text in places.items():
+            wanted = ("vagrant upload webui/%s C:\\\\DetonationChamberUI\\\\%s" % (name, win) if where.startswith("Makefile")
+                      else "'webui\\%s' -Destination 'C:\\DetonationChamberUI\\%s'" % (name, win))
+            if wanted not in text:
+                missing.append((where, name))
+    assert missing == [], missing
+
+
 def test_the_submit_row_names_the_network_mode_in_the_reference_and_in_the_help():
     """Task 13: /api/submit takes `netmode` and `passthrough`; both places that list its parameters say so, with
     the default (online) and the three values, so that a client written from either does not guess."""

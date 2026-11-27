@@ -150,6 +150,59 @@ make uninstall  # or: .\make.ps1 uninstall
 make install    # or: .\make.ps1 install
 ```
 
+## A network session left the machine changed
+
+While an isolated [network session](web-ui.md#fake-internet-the-isolated-session)
+runs, the VM is changed on purpose, and put back at its end (STOP, the quiet end
+or the 30 min cap):
+
+- **The adapter is configured statically for the duration of a session.** Adding
+  an address to a DHCP adapter switches DHCP off and the leased address goes with
+  it (measured), so a session reads the adapter first, sets the same address
+  statically, and only then adds anything. The adapter's DNS points at TDC's own
+  server on the loopback. At the end the original addressing is restored (DHCP
+  switched on again and the lease renewed, or the static address and DNS it had).
+  The original is written down in `C:\DetonationChamberUI\session_adapter.json`
+  before anything is changed.
+- **198.18.0.0/15 addresses** (one per faked name, `skipassource`) on the
+  adapter, and **one firewall rule**, `TDC-NET-ISOLATE`, that blocks outbound
+  traffic to everything else. A WinRM or web UI session that was open before the
+  rule stays up; a new connection out of the VM does not work.
+- **The session CA** in the machine's *Root* store, noted by thumbprint in
+  `C:\DetonationChamberUI\session_ca.json` before it goes in.
+
+**A session that was aborted** (the web UI was killed, the VM rebooted, a stop that
+reported `failed` steps) can leave any of these. The next start cleans up
+first: it removes the rule and the leftover addresses, takes the original
+addressing from the note, and removes the CA the note names. So the simplest fix
+is to start a session and stop it. `GET /api/network/session` says in `last`
+what the end of the last one could not do (`failed`). By hand, in an elevated
+PowerShell on the VM:
+
+```powershell
+Remove-NetFirewallRule -Name TDC-NET-ISOLATE                    # the isolation rule
+Get-NetIPAddress -InterfaceIndex <if> | ? IPAddress -like '198.18.*' | Remove-NetIPAddress -Confirm:$false
+netsh interface ipv4 set address name=<if> source=dhcp          # the adapter was on DHCP before
+netsh interface ipv4 set dnsservers name=<if> source=dhcp       # and its DNS came from DHCP
+ipconfig /renew
+Get-ChildItem Cert:\LocalMachine\Root | ? Subject -like '*TDC fake internet*'   # the session CA, with its thumbprint
+certutil -delstore Root <thumbprint>
+```
+
+An adapter that had a static address before has it in `session_adapter.json`:
+set it back with `netsh interface ipv4 set address name=<if> source=static
+address=<ip> mask=<mask> gateway=<gw>` and its DNS with `set dnsservers`. If the
+VM has no network at all, do that from the console (RDP and WinRM need the
+address).
+
+**The isolation can be removed by the sample.** The rule is the guest's own
+firewall, and a sample with administrator rights can delete it (or switch the
+firewall profile off). That is an accepted weakness, not a fault: the run goes on
+with the real internet in reach, the session sees at the end that the rule is
+gone, and the report is marked `incomplete` with the reason. Treat what it
+holds after that point as a lower bound. For a hard isolation use the
+hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at boot.
+
 ## File Structure
 
 ```text
@@ -301,6 +354,7 @@ C:\tools\Aether\                        Memory forensics scanner + rules\
 C:\tools\ProcessDump\                   pd64.exe + clean-hash database
 C:\tools\zig\                           Zig 0.16 (only when Aether was built in the VM)
 C:\dumps\                               Process Dump output; exit\ holds exit-time dumps
+C:\dumps\network\                       One folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
 C:\tools\theZoo-WebUI\                  theZoo malware sample browser (:8888)
 C:\tools\detection-rules\               Sigma + YARA + IOC rules
 C:\ProgramData\chocolatey\lib\die\      Detect It Easy (DiE 3.21)

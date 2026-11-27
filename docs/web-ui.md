@@ -201,6 +201,82 @@ such report as `network` and score its findings in the verdict.
 The Submit tab draws a Network panel from the report a run's results carry. The
 routes are under [Network](api.md#network).
 
+### Fake internet: the isolated session
+
+The Submit tab's **Network** field says who answers the sample's network:
+
+| Mode | What happens |
+|------|--------------|
+| `online` (default) | Nothing changes: the VM talks to the real internet, no session starts. |
+| `isolated` | TDC answers every outgoing connection itself (DNS, HTTP, HTTPS, SMTP, FTP, IMAP, POP3, a catch-all for the rest), so an upload or a login is an attempt and not a success. |
+| `isolated+passthrough` | As `isolated`, with a free field of names (`host` or `ip:port`, separated by commas, spaces or new lines). In this phase the names are recorded in the report and nothing is forwarded: the lookup gets no answer and the isolation blocks every other way out. The report says so. |
+
+Every name the sample looks up gets an address of its own from `198.18.0.0/15`
+(registered on the VM's adapter when it is first asked for), so the server knows
+which name was meant. While a session runs the VM is cut off from the real
+network: a firewall rule (`TDC-NET-ISOLATE`) blocks everything but that range
+and the loopback.
+
+**One session at a time.** A second start (a submission in an isolated mode
+included) is refused with 409 while one runs, starts or stops. A submission in an
+isolated mode starts its session before the agent is called.
+
+**How long a session lasts** (the NETWORK tab's **SESSION** panel shows the time
+left, the events and every extension with its reason):
+
+- It starts with a budget of 300 s.
+- It ends by itself when the sample goes quiet: 60 s without a network event,
+  never before 90 s. After a first contact the deadline is at least that contact
+  plus 360 s, and a periodic pattern (a beacon) extends it to four intervals
+  from the first contact, so that a beacon with 300 s sleep is measured and not
+  cut after one check-in.
+- The hard cap is 30 min after the start; nothing extends past it.
+- **STOP** ends the session at once and takes everything back; **EXTEND**
+  (by 60 s, 300 s or 600 s) adds time, up to the cap, and holds the quiet end
+  off until the new deadline.
+
+**Session CA.** For HTTPS the session makes a certificate authority and puts it
+into the machine's trusted roots *only while the session runs*; it is removed at
+the stop and, if one was left, at the next start. The store is the machine's:
+Windows' own clients accept it too during that time.
+
+**What it keeps.** Under `C:\dumps\network\<time>_<sha256-prefix>\`: `capture.pcap`
+(written by TDC: what the sample sent, as a real network would show it),
+`events.json` (every event with all its fields), `report.json`, `files\*.bin`
+(what went over the wire; never opened or run) and `session.log`. The newest 20
+folders are kept. The report is also stored and opens in the NETWORK tab like an
+imported one.
+
+**What is scored.** Everything is recorded, but only the events of the sample's
+process tree count in the verdict. TDC's own services, Windows' housekeeping
+(connectivity check, update, time) and traffic no process could be named for are
+kept in the report and `events.json`, counted and explained, and not scored. A
+report is marked **incomplete** (and the verdict says so) when it could not be
+the whole story: the isolation rule was removed during the run, events had no
+process, events of processes outside a tree that is not known in full were set
+aside, the capture or the recorder dropped something, or the capture was cut.
+
+**What it does not see (accepted gaps).**
+
+- **UDP is a gap.** Only ports bound in advance are served: 53, 69, 123, 137,
+  161, 443, 500, 1194, 1900, 4500, 5353 and 51820. DNS (53) and NTP (123) are
+  answered; the datagrams on the others are logged as `udp` events and not
+  answered. UDP to any other port is dropped by Windows before a server sees it
+  and is not in the capture. A datagram that is not DNS is received on a
+  socket bound to every address, so in the capture its destination is the shared
+  address, not the one the sample sent it to (a named gap).
+- **A hard-coded IP address** (no DNS, no proxy) is seen and blocked, never
+  answered. The address, port and process come from the SYN_SENT rows of the TCP
+  table, read during the session; whether Windows shows a connection the firewall
+  blocks as SYN_SENT is not verified, so an empty list says "none seen" and not
+  "none made". IPv6 attempts are blocked and not seen.
+- **A sample with administrator rights** can remove the isolation rule: the
+  isolation is the guest's own firewall, not the hypervisor's, and the sample can
+  also see the fake servers. The report is then `incomplete`. A hard isolation
+  is the hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at
+  boot and not per detonation. See
+  [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
+
 ## ETW Browser
 
 The ETW tab provides a multi-channel Windows Event Log viewer with automatic threat classification:
