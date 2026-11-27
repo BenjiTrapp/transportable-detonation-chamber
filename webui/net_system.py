@@ -44,6 +44,7 @@ import ssl
 import struct
 import sys
 import tempfile
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from firewall_rules import run_powershell
@@ -73,6 +74,14 @@ MIB_TCP_STATE_LISTEN = 2
 MIB_TCP_STATE_SYN_SENT = 3     # tcpmib.h, MIB_TCP_STATE: CLOSED 1, LISTEN 2, SYN_SENT 3, SYN_RCVD 4, ESTAB 5, ...
 
 IDLE_PID = 0
+
+# Who may own and write the notes of the fake internet (``note_untrusted``): the web UI runs as SYSTEM (the scheduled
+# task of scripts/configure-services.ps1), and an administrator may look after them. Anyone else - a sample above all,
+# which ProgramData lets create files - is not to be believed.
+SID_SYSTEM = "S-1-5-18"
+SID_ADMINISTRATORS = "S-1-5-32-544"
+TRUSTED_SIDS = (SID_SYSTEM, SID_ADMINISTRATORS)
+NOTE_DIRS = ("TDC", "network")      # the folder of the notes is <somewhere>\TDC\network
 
 
 class SystemOpsError(Exception):
@@ -180,6 +189,26 @@ class SystemOps:
         ``SystemOpsError``, never "none". The session's adapter is the one with the lowest ``metric``."""
         raise NotImplementedError
 
+    def path_security(self, paths):
+        """Who owns each of ``paths`` (absolute) and who may write it, read at once and changing nothing:
+        ``[{"path", "exists", "owner" (a SID, None when absent), "writers" (the SIDs an Allow entry gives any right
+        to write, delete, change the permissions or take the ownership)}]``, in the order asked. The notes of the fake
+        internet are trusted only when SYSTEM or Administrators own them and no one else may write them
+        (``note_untrusted``). An answer that cannot be read is a ``SystemOpsError``, never "secure"."""
+        raise NotImplementedError
+
+    def secure_dirs(self, paths):
+        """Make each of ``paths`` (a ``TDC`` or ``TDC\\network`` folder, in order) a folder only SYSTEM and
+        Administrators may write: created when absent, its access list replaced by theirs (Full Control, inherited by
+        what is in it) and protected from inheriting anything else. A folder someone else owns is not taken: it is a
+        ``SystemOpsError`` that names the owner (a sample may have made it first)."""
+        raise NotImplementedError
+
+    def ca_subject(self, thumbprint):
+        """The subject of the certificate with that thumbprint in the machine's trusted roots, as Windows writes it
+        (``CN="TDC fake internet, session CA 1a2b3c4d", O=Detonation Chamber``), or None when there is none."""
+        raise NotImplementedError
+
 
 # --------------------------------------------------------------------------------------------------
 # In-memory fake
@@ -229,8 +258,13 @@ class FakeSystemOps(SystemOps):
                  syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None,
                  listeners: Optional[List[Tuple[str, int, Optional[int]]]] = None,
                  images: Optional[Dict[int, str]] = None,
-                 default_routes: Optional[List[Dict[str, Any]]] = None):
+                 default_routes: Optional[List[Dict[str, Any]]] = None,
+                 security: Optional[Dict[str, Dict[str, Any]]] = None,
+                 roots: Optional[Dict[str, str]] = None):
         self.calls: List[tuple] = []
+        self.security = {k: dict(v) for k, v in (security or {}).items()}
+        self.roots = {_thumbprint(k): v for k, v in (roots or {}).items()}
+        self.secured: List[List[str]] = []
         self.default_routes_rows = [dict(r) for r in (_FAKE_ROUTES if default_routes is None else default_routes)]
         self.tcp_owners = dict(tcp_owners or {})
         self.images = dict(images or {})
@@ -325,7 +359,48 @@ class FakeSystemOps(SystemOps):
 
     def remove_ca(self, thumbprint):
         self._did("remove_ca", thumbprint)
-        return self.cas.pop(_thumbprint(thumbprint), None) is not None
+        thumbprint = _thumbprint(thumbprint)
+        return (self.cas.pop(thumbprint, None) is not None) | (self.roots.pop(thumbprint, None) is not None)
+
+    def ca_subject(self, thumbprint):
+        # Not recorded: a read. What install_ca put in is named as Windows names it; ``roots`` are the others.
+        failure = self.fail.get("ca_subject")
+        if failure is not None:
+            raise failure
+        thumbprint = _thumbprint(thumbprint)
+        if thumbprint in self.cas:
+            return _windows_subject(self.cas[thumbprint])
+        return self.roots.get(thumbprint)
+
+    def path_security(self, paths):
+        # Not recorded, like the other reads of TDC's own files: they are not what was done to the machine's network.
+        failure = self.fail.get("path_security")
+        if failure is not None:
+            raise failure
+        out = []
+        for path in _abs_paths(paths):
+            if not os.path.exists(path):
+                out.append({"path": path, "exists": False, "owner": None, "writers": []})
+                continue
+            entry = self.security.get(path) or {"owner": SID_SYSTEM, "writers": [SID_SYSTEM, SID_ADMINISTRATORS]}
+            out.append({"path": path, "exists": True, "owner": entry["owner"], "writers": list(entry["writers"])})
+        return out
+
+    def secure_dirs(self, paths):
+        # Kept in ``secured``, not in ``calls`` (see path_security). A folder someone else owns is refused as Windows
+        # refuses it, before anything is made.
+        failure = self.fail.get("secure_dirs")
+        if failure is not None:
+            raise failure
+        paths = _note_dirs(paths)
+        for path in paths:
+            owner = (self.security.get(path) or {}).get("owner")
+            if os.path.exists(path) and owner is not None and owner not in TRUSTED_SIDS:
+                raise SystemOpsError("%s is owned by %s, not by SYSTEM or Administrators" % (path, owner))
+            os.makedirs(path, exist_ok=True)
+            self.security[path] = {"owner": owner if owner in TRUSTED_SIDS else SID_SYSTEM,
+                                   "writers": [SID_SYSTEM, SID_ADMINISTRATORS]}
+        self.secured.append(list(paths))
 
     def tcp_owner(self, owner_ip, owner_port, peer_ip, peer_port):
         # Not recorded (see the class), but a failure that was asked for is raised: it is the path on which a caller
@@ -460,6 +535,142 @@ def note_path(name: str, beside: str, windows: Optional[bool] = None) -> str:
     if windows:
         return ntpath.join(os.environ.get("ProgramData") or "C:\\ProgramData", "TDC", "network", name)
     return os.path.join(os.path.dirname(os.path.abspath(beside)), name)
+
+
+def _parts(path: str) -> List[str]:
+    return [p for p in re.split(r"[\\/]+", path) if p]
+
+
+def _abs_paths(value: Any) -> List[str]:
+    """1 to 8 absolute paths, Windows' or the host's (the tests'), without a NUL."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError("not a list of 1 to 8 paths: %r" % (str(value)[:60],))
+    for path in value:
+        if not isinstance(path, str) or not path or "\0" in path or len(path) > 1000 \
+                or not (ntpath.isabs(path) or os.path.isabs(path)):
+            raise ValueError("not an absolute path: %r" % (str(path)[:60],))
+    return list(value)
+
+
+def _note_dirs(value: Any) -> List[str]:
+    """Absolute paths of a ``TDC`` folder or of its ``network`` folder, and nothing else: an access list replaced on
+    another folder (a drive, ProgramData, Windows) would take it from everyone who needs it."""
+    paths = _abs_paths(value)
+    for path in paths:
+        tail = [p.lower() for p in _parts(path)][-2:]
+        if not (tail[-1:] == ["tdc"] or tail == ["tdc", "network"]):
+            raise ValueError("not a folder of the notes (...\\TDC or ...\\TDC\\network): %r" % (path[:60],))
+    return paths
+
+
+def _windows_subject(pem: Any) -> str:
+    """A certificate's subject as Windows writes it (most specific first, a value with a comma in quotes); "" for
+    what is not a certificate. For the fake: the real store's answer is Windows' own."""
+    try:
+        from cryptography import x509
+        names = x509.load_pem_x509_certificate(pem.encode("ascii")).subject.rdns
+    except Exception:       # noqa: BLE001 - the fake holds what a test put in
+        return ""
+    keys = {"commonName": "CN", "organizationName": "O", "organizationalUnitName": "OU", "countryName": "C",
+            "localityName": "L", "stateOrProvinceName": "S"}
+    out = []
+    for rdn in reversed(list(names)):
+        for attribute in rdn:
+            value = str(attribute.value)
+            if re.search(r'[,+="<>#;]', value):
+                value = '"%s"' % value.replace('"', '""')
+            out.append("%s=%s" % (keys.get(attribute.oid._name, attribute.oid.dotted_string), value))
+    return ", ".join(out)
+
+
+def _untrusted(entry: Dict[str, Any], what: str) -> Optional[str]:
+    if entry["owner"] not in TRUSTED_SIDS:
+        return "%s %s is owned by %s, not by SYSTEM or Administrators" % (what, entry["path"], entry["owner"])
+    others = [w for w in entry["writers"] if w not in TRUSTED_SIDS]
+    if others:
+        return "%s %s may be written by %s, not only by SYSTEM and Administrators" % (what, entry["path"],
+                                                                                    ", ".join(others))
+    return None
+
+
+def _in_note_layout(folder: str) -> bool:
+    return [p.lower() for p in _parts(folder)][-2:] == [d.lower() for d in NOTE_DIRS]
+
+
+_trusted_notes: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
+_secured_dirs: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
+
+
+def note_untrusted(ops: Any, path: str) -> Optional[str]:
+    """Why the note at ``path`` must not be believed, or None (no note, or one that may be). A note is read only when
+    it, its folder and the folder above are owned by SYSTEM or Administrators and no one else may write them: a sample
+    that plants an adapter note gets its addressing (its DNS) restored, and one that plants a CA note gets a trusted
+    root of its choosing deleted. A folder of the notes (``...\\TDC\\network`` or the ``TDC`` above it) that is ours
+    but lets others write was made with a wrong access list, and is repaired (``secure_dirs``) instead of being refused
+    for ever; the note itself is then still checked. A note found trusted is not asked about again until it changes
+    (the read costs a PowerShell run). An error of the read is raised."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None                     # absent, or unreadable: the read of the note says so
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    known = _trusted_notes.setdefault(ops, {})
+    if known.get(path) == key:
+        return None
+    folder = os.path.dirname(path)
+    parent = os.path.dirname(folder)
+    above, own, note = ops.path_security([parent, folder, path])
+    repair = []
+    for entry, what in ((above, "the folder"), (own, "the folder")):
+        if not entry["exists"]:
+            continue
+        if entry["owner"] not in TRUSTED_SIDS:
+            return _untrusted(entry, what)
+        if _untrusted(entry, what) is not None:
+            if not _in_note_layout(own["path"]):
+                return _untrusted(entry, what)
+            repair.append(entry["path"])
+    if not note["exists"]:
+        return None
+    why = _untrusted(note, "the note")
+    if why is not None:
+        return why
+    if repair:
+        ops.secure_dirs(repair)
+        try:
+            print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
+                  % " and ".join(repair))
+        except Exception:               # noqa: BLE001 - a log line must not fail the read
+            pass
+    known[path] = key
+    return None
+
+
+def secure_note_dir(ops: Any, path: str) -> None:
+    """Before a note is first written: make its folder and the one above (``...\\TDC\\network`` and ``...\\TDC``)
+    folders only SYSTEM and Administrators may write (``secure_dirs``). A note outside that layout (a test's own
+    path) is written where it is, as before. Once per folder and machine."""
+    folder = os.path.dirname(path)
+    if not _in_note_layout(folder):
+        return
+    done = _secured_dirs.setdefault(ops, set())
+    if folder in done:
+        return
+    parent = os.path.dirname(folder)
+    ops.secure_dirs([parent, folder])
+    done.add(folder)
+
+
+def note_written(ops: Any, path: str) -> None:
+    """The note at ``path`` was just written by TDC into a folder ``secure_note_dir`` secured: it is trusted as it is
+    now, without asking again."""
+    if os.path.dirname(path) not in _secured_dirs.get(ops, ()):
+        return
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    _trusted_notes.setdefault(ops, {})[path] = (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def _mask(value: Any) -> str:
@@ -816,16 +1027,76 @@ try {
             ConvertTo-Json -Compress -InputObject ([ordered]@{ removed = $found.Count })
         }
         'default_routes' {
-            $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore `
-                    -ErrorAction SilentlyContinue | ForEach-Object {
-                $ipif = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-                if ($ipif) {
-                    [ordered]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias
-                                next_hop = [string]$_.NextHop; route_metric = [int]$_.RouteMetric
-                                interface_metric = [int]$ipif.InterfaceMetric }
-                }
+            # No default route is the one error let through ("No matching MSFT_NetRoute objects"); any other failure of
+            # the read, and a route whose interface cannot be read, fail the read instead of passing for "no route".
+            $found = @()
+            try {
+                $found = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore `
+                    -ErrorAction Stop)
+            } catch {
+                if (-not ([string]$_.CategoryInfo.Category -eq 'ObjectNotFound' -or
+                          [string]$_.Exception.Message -match 'No matching MSFT_NetRoute')) { throw }
+            }
+            $routes = @($found | ForEach-Object {
+                $ipif = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop
+                [ordered]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias
+                            next_hop = [string]$_.NextHop; route_metric = [int]$_.RouteMetric
+                            interface_metric = [int]$ipif.InterfaceMetric }
             })
             ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ routes = $routes })
+        }
+        'path_security' {
+            # The owner and every SID an Allow entry gives a right to write data, append, write attributes, delete
+            # (the object or what is in it), change the permissions or take the ownership, generic rights included:
+            # 0x500D0156. Inherited entries count as much as explicit ones.
+            $sid = [System.Security.Principal.SecurityIdentifier]
+            $out = @(foreach ($path in @($p.paths)) {
+                $path = [string]$path
+                if (-not (Test-Path -LiteralPath $path)) {
+                    [ordered]@{ path = $path; exists = $false; owner = $null; writers = @() }
+                } else {
+                    $acl = Get-Acl -LiteralPath $path
+                    $writers = @($acl.GetAccessRules($true, $true, $sid) | Where-Object {
+                            [string]$_.AccessControlType -eq 'Allow' -and
+                            (([int64][int]$_.FileSystemRights) -band 0x500D0156) -ne 0 } |
+                        ForEach-Object { [string]$_.IdentityReference.Value } | Sort-Object -Unique)
+                    [ordered]@{ path = $path; exists = $true; owner = [string]$acl.GetOwner($sid).Value
+                                writers = $writers }
+                }
+            })
+            ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ paths = $out })
+        }
+        'secure_dirs' {
+            # A folder someone else owns is not taken: a sample may have made it first, with a note inside. The access
+            # list is a new one, protected (nothing inherited), of SYSTEM and Administrators with Full Control that
+            # what is in the folder inherits; SetAccessControl writes only the access list, not the owner.
+            $sid = [System.Security.Principal.SecurityIdentifier]
+            $trusted = @('S-1-5-18', 'S-1-5-32-544')
+            foreach ($path in @($p.paths)) {
+                $path = [string]$path
+                if (-not (Test-Path -LiteralPath $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
+                $item = Get-Item -LiteralPath $path -Force
+                if (-not $item.PSIsContainer) { throw "$path is not a folder" }
+                $owner = [string](Get-Acl -LiteralPath $path).GetOwner($sid).Value
+                if ($trusted -notcontains $owner) {
+                    throw "$path is owned by $owner, not by SYSTEM or Administrators: TDC did not make it; delete the folder in an elevated PowerShell and start again"
+                }
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                foreach ($t in $trusted) {
+                    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                        (New-Object System.Security.Principal.SecurityIdentifier($t)), 'FullControl',
+                        'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+                }
+                $item.SetAccessControl($acl)
+            }
+            ConvertTo-Json -Compress -InputObject ([ordered]@{ secured = @($p.paths).Count })
+        }
+        'ca_subject' {
+            $path = 'Cert:\LocalMachine\Root\' + [string]$p.thumbprint
+            $present = $false; $subject = $null
+            if (Test-Path -LiteralPath $path) { $present = $true; $subject = [string](Get-Item -LiteralPath $path).Subject }
+            ConvertTo-Json -Compress -InputObject ([ordered]@{ present = $present; subject = $subject })
         }
         default { throw "unknown operation: $($p.op)" }
     }
@@ -1166,6 +1437,39 @@ class WindowsSystemOps(SystemOps):
             return [_default_route(row) for row in raw]
         except ValueError as e:
             raise SystemOpsError(f"cannot read the answer for reading the default routes: {e}") from e
+
+    def path_security(self, paths):
+        paths = _abs_paths(paths)
+        what = "reading who owns and may write " + ", ".join(paths)
+        answer = self._powershell({"op": "path_security", "paths": paths}, what)
+        raw = answer.get("paths")
+        raw = [raw] if isinstance(raw, dict) else raw
+        if not isinstance(raw, list) or len(raw) != len(paths):
+            raise SystemOpsError(f"cannot read the answer for {what}: not one entry per path")
+        out = []
+        for path, entry in zip(paths, raw):
+            exists = entry.get("exists") if isinstance(entry, dict) else None
+            owner, writers = (entry.get("owner"), entry.get("writers")) if isinstance(entry, dict) else (None, None)
+            writers = [] if writers is None else ([writers] if isinstance(writers, str) else writers)
+            if not isinstance(exists, bool) or (exists and not (isinstance(owner, str) and owner)) \
+                    or not isinstance(writers, list) or not all(isinstance(w, str) and w for w in writers):
+                raise SystemOpsError(f"cannot read the answer for {what}: no owner, presence or writers of {path}")
+            out.append({"path": path, "exists": exists, "owner": owner if exists else None,
+                        "writers": list(writers) if exists else []})
+        return out
+
+    def secure_dirs(self, paths):
+        paths = _note_dirs(paths)
+        self._powershell({"op": "secure_dirs", "paths": paths}, "securing " + ", ".join(paths))
+
+    def ca_subject(self, thumbprint):
+        thumbprint = _thumbprint(thumbprint)
+        what = f"reading the subject of {thumbprint} in the trusted roots"
+        answer = self._powershell({"op": "ca_subject", "thumbprint": thumbprint}, what)
+        present, subject = answer.get("present"), answer.get("subject")
+        if not isinstance(present, bool) or (present and not isinstance(subject, str)):
+            raise SystemOpsError(f"cannot read the answer for {what}: no presence or subject")
+        return subject if present else None
 
     # -- the certificate --
 

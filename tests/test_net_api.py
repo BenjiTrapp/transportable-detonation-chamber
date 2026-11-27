@@ -1114,6 +1114,7 @@ def test_the_status_shows_what_the_recovery_at_the_start_of_tdc_took_back_and_wh
                                                        "remote_address": ["8.8.8.8"]})
     with open(machine.ca_state_path, "w") as f:
         json.dump({"thumbprints": ["AB" * 20]}, f)
+    machine.ops_.roots["AB" * 20] = 'CN="TDC fake internet, session CA 0a1b2c3d", O=Detonation Chamber'
     machine.ops_.fail["remove_ca"] = net_system.SystemOpsError("certutil: access denied")
     assert tdc._start_net_recovery(windows=False) is None         # off Windows nothing is recovered
     assert client.get(SESSION).get_json()["recovery"]["ran"] is False

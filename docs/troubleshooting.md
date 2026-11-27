@@ -182,7 +182,17 @@ from the note, and the CA the note names is removed. `GET /api/network/session`
 says in `recovery` what the start of the web UI took back and which step failed,
 and in `last` what the end of the last session could not do (`failed`). A note
 that cannot be read leaves the adapter as it is (it is named in
-`recovery.failed`, and a session start refuses until it is fixed). So the
+`recovery.failed`, and a session start refuses until it is fixed). So does a
+note that someone other than SYSTEM or Administrators owns or may write, or one
+in a folder (`C:\ProgramData\TDC\network` or `C:\ProgramData\TDC`) someone
+else owns: ProgramData lets any user create files, and a planted note would have
+its own DNS restored or a trusted root of its choosing deleted. Both folders are
+made with an access list of SYSTEM and Administrators only (by the deploy and
+before the first note is written); a folder of TDC's own whose list lets others
+write is set back, a folder someone else made first is refused — delete it in an
+elevated PowerShell and redeploy. A noted thumbprint whose certificate is not a
+TDC session CA is never removed from the store; it is named and dropped from the
+note. So the
 simplest fix is to restart the web UI, or to start a session and stop it. A
 redeploy (`scripts/install-webui.ps1`) asks the running session to stop before
 it stops the web UI. By

@@ -77,6 +77,9 @@ CALLS = [
     ("tcp_listeners", ()),
     ("process_image", (4242,)),
     ("default_routes", ()),
+    ("path_security", (["C:\\ProgramData\\TDC"],)),
+    ("secure_dirs", (["C:\\ProgramData\\TDC"],)),
+    ("ca_subject", ("A" * 40,)),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -123,6 +126,17 @@ REFUSED = [
     ("process_image", ("4242",)),
     ("process_image", (True,)),
     ("process_image", (2 ** 32,)),
+    ("path_security", ([],)),
+    ("path_security", ("C:\\ProgramData\\TDC",)),
+    ("path_security", (["relative\\TDC"],)),
+    ("path_security", (["C:\\x\0y"],)),
+    ("secure_dirs", ([],)),
+    ("secure_dirs", (["C:\\"],)),
+    ("secure_dirs", (["C:\\Windows"],)),
+    ("secure_dirs", (["C:\\ProgramData"],)),
+    ("secure_dirs", (["relative\\TDC\\network"],)),
+    ("ca_subject", ("AB",)),
+    ("ca_subject", ("G" * 40,)),
 ]
 
 
@@ -142,7 +156,8 @@ def test_the_fake_refuses_what_the_windows_ops_refuse(method, args):
     assert ops.rules == {} and ops.cas == {}
 
 
-@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state", "process_image")],
+@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state", "process_image",
+                                                                      "path_security", "secure_dirs", "ca_subject")],
                          ids=lambda v: v if isinstance(v, str) else "")
 def test_a_call_the_fake_refuses_is_recorded_first_so_a_test_can_see_what_was_attempted(method, args):
     ops = net_system.FakeSystemOps()
@@ -1100,3 +1115,116 @@ def test_the_notes_live_under_programdata_on_windows_and_beside_the_module_elsew
         r"D:\Data\TDC\network\session_ca.json"
     assert net_system.note_path("session_ca.json", "/x/webui/net_ca.py", windows=False) == \
         os.path.join(os.path.dirname(os.path.abspath("/x/webui/net_ca.py")), "session_ca.json")
+
+
+
+# --------------------------------------------------------------------------------------------------
+# the notes' folder and who may write it, and the subject of a root (Task 19 fix 2, Ruling 176)
+# --------------------------------------------------------------------------------------------------
+
+SYSTEM, ADMINS, USERS, SAMPLE_USER = "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-21-1-2-3-1001"
+NOTES = "C:\\ProgramData\\TDC\\network"
+
+
+def test_the_security_of_the_paths_is_read_in_one_call_with_its_owner_and_everyone_who_may_write(win):
+    answer = {"paths": [
+        {"path": "C:\\ProgramData\\TDC", "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
+        {"path": NOTES, "exists": True, "owner": ADMINS, "writers": USERS},
+        {"path": NOTES + "\\session_ca.json", "exists": False, "owner": None, "writers": None}]}
+    ops, run = _ops({"powershell.exe": [(0, json.dumps(answer), "")]})
+    got = ops.path_security(["C:\\ProgramData\\TDC", NOTES, NOTES + "\\session_ca.json"])
+    assert got == [
+        {"path": "C:\\ProgramData\\TDC", "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
+        {"path": NOTES, "exists": True, "owner": ADMINS, "writers": [USERS]},
+        {"path": NOTES + "\\session_ca.json", "exists": False, "owner": None, "writers": []}]
+    assert len(run.calls) == 1
+    assert _payload_of(run.calls[0]) == {"op": "path_security",
+                                         "paths": ["C:\\ProgramData\\TDC", NOTES, NOTES + "\\session_ca.json"]}
+    script = _script_of(run.calls[0])
+    assert "'path_security'" in script and "Get-Acl -LiteralPath" in script and "GetOwner" in script
+    assert "GetAccessRules($true, $true" in script and "0x500D0156" in script
+
+
+@pytest.mark.parametrize("out", [
+    "{}", json.dumps({"paths": [{"path": NOTES, "exists": True, "owner": None, "writers": []}]}),
+    json.dumps({"paths": [{"path": NOTES, "exists": "yes", "owner": SYSTEM, "writers": []}]}),
+    json.dumps({"paths": [{"path": NOTES, "exists": True, "owner": SYSTEM, "writers": [3]}]}),
+    json.dumps({"paths": []}),
+])
+def test_an_answer_about_the_security_that_cannot_be_read_is_an_error_and_never_secure(win, out):
+    ops, _run = _ops({"powershell.exe": [(0, out, "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.path_security([NOTES])
+
+
+def test_the_folders_are_made_with_a_protected_acl_of_system_and_administrators_and_not_taken_from_others(win):
+    ops, run = _ops({"powershell.exe": [(0, json.dumps({"secured": 2}), "")]})
+    ops.secure_dirs(["C:\\ProgramData\\TDC", NOTES])
+    assert _payload_of(run.calls[0]) == {"op": "secure_dirs", "paths": ["C:\\ProgramData\\TDC", NOTES]}
+    script = _script_of(run.calls[0])
+    assert "'secure_dirs'" in script and "SetAccessRuleProtection($true, $false)" in script
+    assert "'S-1-5-18'" in script and "'S-1-5-32-544'" in script and "owned by" in script
+    assert "SetAccessControl" in script and "New-Item -ItemType Directory" in script
+
+
+@pytest.mark.parametrize("answer,subject", [
+    ({"present": True, "subject": 'CN="TDC fake internet, session CA 1a2b3c4d", O=Detonation Chamber'},
+     'CN="TDC fake internet, session CA 1a2b3c4d", O=Detonation Chamber'),
+    ({"present": False, "subject": None}, None),
+])
+def test_the_subject_of_a_root_is_read_from_the_machine_store(win, answer, subject):
+    ops, run = _ops({"powershell.exe": [(0, json.dumps(answer), "")]})
+    assert ops.ca_subject("ab" * 20) == subject
+    assert _payload_of(run.calls[0]) == {"op": "ca_subject", "thumbprint": "AB" * 20}
+    assert "Cert:\\LocalMachine\\Root\\" in _script_of(run.calls[0])
+
+
+@pytest.mark.parametrize("out", ["{}", json.dumps({"present": True, "subject": None}),
+                                 json.dumps({"present": "no", "subject": None})])
+def test_an_answer_about_a_root_that_cannot_be_read_is_an_error(win, out):
+    ops, _run = _ops({"powershell.exe": [(0, out, "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.ca_subject("AB" * 20)
+
+
+def test_the_fake_models_owners_and_writers_secure_by_default_and_insecure_on_demand(tmp_path):
+    folder = str(tmp_path / "TDC" / "network")
+    ops = net_system.FakeSystemOps(security={folder: {"owner": SYSTEM, "writers": [SYSTEM, USERS]}})
+    parent, note = str(tmp_path / "TDC"), os.path.join(folder, "n.json")
+    assert ops.path_security([parent])[0] == {"path": parent, "exists": False, "owner": None, "writers": []}
+    os.makedirs(folder)
+    got = ops.path_security([parent, folder, note])
+    assert got[0] == {"path": parent, "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]}
+    assert got[1]["writers"] == [SYSTEM, USERS] and got[2]["exists"] is False
+    ops.secure_dirs([parent, folder])
+    assert os.path.isdir(folder) and ops.secured == [[parent, folder]]
+    assert ops.path_security([folder])[0] == {"path": folder, "exists": True, "owner": SYSTEM,
+                                              "writers": [SYSTEM, ADMINS]}
+    assert ops.calls == []                                  # TDC's own files: not what was done to the network
+    taken = net_system.FakeSystemOps(security={parent: {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]}})
+    with pytest.raises(net_system.SystemOpsError, match="owned by"):
+        taken.secure_dirs([parent, folder])
+    taken.fail["path_security"] = net_system.SystemOpsError("Get-Acl failed")
+    with pytest.raises(net_system.SystemOpsError):
+        taken.path_security([parent])
+
+
+def test_the_fake_says_the_subject_of_what_is_in_its_store_as_windows_writes_it():
+    import net_ca
+    ops = net_system.FakeSystemOps(roots={"CD" * 20: "CN=Microsoft Root Certificate Authority 2011, O=Microsoft"})
+    ca = net_ca.SessionCA(ops, state_path=os.devnull + "-unused")
+    thumbprint = ops.install_ca(ca.pem)
+    subject = ops.ca_subject(thumbprint.lower())
+    assert subject.startswith('CN="TDC fake internet, session CA ') and subject.endswith('", O=Detonation Chamber')
+    assert net_ca.is_session_ca(subject) and not net_ca.is_session_ca(ops.ca_subject("CD" * 20))
+    assert ops.ca_subject("EF" * 20) is None
+    assert ops.remove_ca("CD" * 20) is True and ops.ca_subject("CD" * 20) is None
+
+
+def test_no_default_route_is_the_one_error_the_route_read_lets_through_and_a_missing_metric_is_an_error():
+    script = net_system._SCRIPT
+    block = script[script.index("'default_routes' {"):]
+    block = block[:block.index("default {")]
+    assert "SilentlyContinue" not in block
+    assert "No matching MSFT_NetRoute" in block and "ObjectNotFound" in block and "throw" in block
+    assert "Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop" in block

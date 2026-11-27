@@ -37,6 +37,28 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyC
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 2
 
+# The notes of the fake internet (session_adapter.json, session_ca.json) live in
+# %ProgramData%\TDC\network, outside the folder deleted below. The web UI believes
+# them only when SYSTEM or Administrators own them and no one else may write them:
+# ProgramData lets any user create folders, so a sample could plant a note that
+# restores its own DNS or deletes a trusted root. A folder someone else owns was
+# not made by TDC and is removed; then both folders get an access list of SYSTEM
+# and Administrators only, inherited by nothing above.
+$tdcDir = Join-Path $env:ProgramData 'TDC'
+$notesDir = Join-Path $tdcDir 'network'
+foreach ($dir in @($tdcDir, $notesDir)) {
+    if (Test-Path -LiteralPath $dir) {
+        $owner = (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner) {
+            Write-Host "[!] $dir is owned by $owner, not by SYSTEM or Administrators: removed" -ForegroundColor Yellow
+            Remove-Item -LiteralPath $dir -Recurse -Force
+        }
+    }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    & icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "[!] icacls could not secure $dir" -ForegroundColor Red }
+}
+
 # Copy web UI files
 if (Test-Path $sourceDir) {
     Write-Host "[*] Copying web UI from synced folder..." -ForegroundColor Yellow

@@ -64,6 +64,9 @@ BACKDATE = datetime.timedelta(hours=1)
 MAX_CERTS = 2048
 
 _THUMBPRINT = re.compile(r"[0-9A-Fa-f]{40}")
+# The subject of every session CA, and the only one a note may get removed from the trusted roots (is_session_ca).
+SESSION_CA_ORGANIZATION = "Detonation Chamber"
+SESSION_CA_NAME = "TDC fake internet, session CA "      # and 8 hex digits
 _LABEL = re.compile(r"[a-z0-9_-]{1,63}")
 _MAX_NAME = 253
 _MAX_CN = 64              # an X.509 common name is at most 64 characters; the SAN is what clients read anyway
@@ -152,8 +155,8 @@ class SessionCA:
         self._not_before = now - BACKDATE
         self._not_after = now + CA_VALIDITY
         name = x509.Name([
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Detonation Chamber"),
-            x509.NameAttribute(NameOID.COMMON_NAME, "TDC fake internet, session CA " + secrets.token_hex(4)),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, SESSION_CA_ORGANIZATION),
+            x509.NameAttribute(NameOID.COMMON_NAME, SESSION_CA_NAME + secrets.token_hex(4)),
         ])
         self._ca_name = name
         ca_public = self._ca_key.public_key()
@@ -271,38 +274,69 @@ class SessionCA:
     # -- the note of what may be in the store --
 
     def _read_note(self) -> List[str]:
-        return _read_note(self._state_path)
+        return _read_note(self._state_path, self._ops)
 
     def _note(self, add: Optional[str] = None, drop: Optional[str] = None) -> None:
-        _update_note(self._state_path, add=add, drop=drop)
+        _update_note(self._state_path, self._ops, add=add, drop=drop)
         if add:
             self._noted = True
         if drop == self.thumbprint:
             self._noted = False
 
 
+def is_session_ca(subject: Any) -> bool:
+    """Whether ``subject``, as Windows writes a subject (``CN="TDC fake internet, session CA 1a2b3c4d", O=Detonation
+    Chamber``), is that of a session CA: the only certificates a note may get taken out of the trusted roots."""
+    if not isinstance(subject, str):
+        return False
+    name = re.search(r'(?:^|,\s*)CN=("?)%s[0-9a-f]{8}\1\s*(?:,|$)' % re.escape(SESSION_CA_NAME), subject)
+    organization = re.search(r'(?:^|,\s*)O=("?)%s\1\s*(?:,|$)' % re.escape(SESSION_CA_ORGANIZATION), subject)
+    return bool(name and organization)
+
+
 def clear_leftovers(ops, state_path: Optional[str] = None, keep: Optional[str] = None) -> List[str]:
     """Take out of the machine store every CA the note at ``state_path`` (``net_system.note_path``'s
-    ``session_ca.json`` when None) lists, but ``keep``, and drop each from the note once it is out: what ``install()`` does first, and what the
-    web UI does at its start for a session that died (``net_runner.SessionRunner.recover``). Returns the thumbprints
-    taken out (an absent one counts: it is not in the store any more). No note is nothing to do and reads only the
-    file. A note that cannot be read, or a removal that fails, is raised; the note keeps what is still to go."""
+    ``session_ca.json`` when None) lists, but ``keep``, and drop each from the note once it is out: what ``install()``
+    does first, and what the web UI does at its start for a session that died (``net_runner.SessionRunner.recover``).
+    Returns the thumbprints taken out. A thumbprint that is not in the store any more is dropped without asking
+    certutil. **Only a session CA is taken out** (``is_session_ca`` of its subject in the store): a thumbprint of any
+    other root - a note someone planted - is left in the store, dropped from the note, and named in the
+    ``SystemOpsError`` raised once all are dealt with. No note is nothing to do and reads only the file. A note that
+    cannot be read or must not be believed (``net_system.note_untrusted``), or a removal that fails, is raised; the
+    note keeps what is still to go."""
     state_path = state_path or _default_state_path()
-    cleared = []
-    for thumbprint in _read_note(state_path):
+    cleared, foreign = [], []
+    for thumbprint in _read_note(state_path, ops):
         if thumbprint == keep:
             continue
-        ops.remove_ca(thumbprint)                   # an absent one answers False; a failure propagates, note kept
-        _update_note(state_path, drop=thumbprint)
-        cleared.append(thumbprint)
+        subject = ops.ca_subject(thumbprint)
+        if subject is not None and not is_session_ca(subject):
+            foreign.append("%s (%s)" % (thumbprint, subject or "no subject"))
+        elif subject is not None:
+            ops.remove_ca(thumbprint)               # a failure propagates, and the note keeps it
+            cleared.append(thumbprint)
+        _update_note(state_path, ops, drop=thumbprint)
+    if foreign:
+        raise SystemOpsError(
+            f"the note of the session CA ({state_path}) named {', '.join(foreign)}: not a TDC session CA, so it was "
+            f"not taken out of the machine's trusted roots, only dropped from the note. Nothing but TDC writes that "
+            f"note; find out what did.")
     return cleared
 
 
-def _read_note(state_path: str) -> List[str]:
+def _read_note(state_path: str, ops: Any = None) -> List[str]:
     """The thumbprints that may be in the store. No file is "none". A file that is there and cannot be read as
     a note is an error: it may be the note of a session that died, and reading it as empty would have the next
     write replace it, leaving a CA in the machine store that nothing names any more. A zero-length file is what
-    a hard kill of the VM can leave behind, so that case is not rare."""
+    a hard kill of the VM can leave behind, so that case is not rare. With ``ops``, a note that someone other than
+    SYSTEM or Administrators owns or may write is refused the same way (``net_system.note_untrusted``)."""
+    if ops is not None:
+        try:
+            why = net_system.note_untrusted(ops, state_path)
+        except SystemOpsError as e:
+            raise _unreadable(state_path, f"who owns and may write it cannot be read ({e})") from e
+        if why is not None:
+            raise _unreadable(state_path, why)
     try:
         with open(state_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -324,16 +358,18 @@ def _unreadable(state_path: str, why: str) -> SystemOpsError:
         f"Nothing was installed.")
 
 
-def _update_note(state_path: str, add: Optional[str] = None, drop: Optional[str] = None) -> None:
-    current = _read_note(state_path)
+def _update_note(state_path: str, ops: Any, add: Optional[str] = None, drop: Optional[str] = None) -> None:
+    current = _read_note(state_path, ops)
     wanted = [t for t in current if t != drop]
     if add and add not in wanted:
         wanted.append(add)
     if wanted != current or (add and not os.path.exists(state_path)):
         if wanted:
             try:
+                net_system.secure_note_dir(ops, state_path)
                 _write_note(state_path, wanted)
-            except OSError as e:
+                net_system.note_written(ops, state_path)
+            except (OSError, SystemOpsError) as e:
                 raise SystemOpsError(f"cannot write the note of the session CA ({state_path}): "
                                      f"{type(e).__name__}: {e}") from e
         else:

@@ -411,3 +411,56 @@ def test_the_temporary_of_the_note_is_ignored_by_git():
     with open(os.path.join(root, ".gitignore")) as f:
         lines = [line.strip() for line in f]
     assert "webui/session_ca.json" in lines and "webui/session_ca.json.tmp" in lines
+
+
+# --- a note is trusted only from TDC's own folder, and only a session CA is removed (Task 19 fix 2) --------------------
+
+SAMPLE_USER, USERS = "S-1-5-21-1-2-3-1001", "S-1-5-32-545"
+MICROSOFT = "CN=Microsoft Root Certificate Authority 2011, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+
+
+def test_a_noted_thumbprint_of_a_root_that_is_no_session_ca_is_not_removed_and_is_named(state):
+    ops = net_system.FakeSystemOps(roots={"CD" * 20: MICROSOFT})
+    with open(state, "w") as f:
+        json.dump({"thumbprints": ["CD" * 20]}, f)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        net_ca.SessionCA(ops, state_path=state).install()
+    assert "CD" * 20 in str(e.value) and "not a TDC session CA" in str(e.value)
+    assert ("remove_ca", "CD" * 20) not in ops.calls and "CD" * 20 in ops.roots
+    assert not os.path.exists(state)                        # dropped: the next start is not refused for ever
+    net_ca.SessionCA(ops, state_path=state).install()
+    assert "CD" * 20 in ops.roots
+
+
+def test_a_noted_thumbprint_that_is_not_in_the_store_is_dropped_without_asking_certutil(state):
+    ops = net_system.FakeSystemOps()
+    with open(state, "w") as f:
+        json.dump({"thumbprints": ["EF" * 20]}, f)
+    assert net_ca.clear_leftovers(ops, state) == []
+    assert ops.calls == [] and not os.path.exists(state)
+
+
+@pytest.mark.parametrize("security", [
+    {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]},
+    {"owner": "S-1-5-18", "writers": ["S-1-5-18", USERS]},
+])
+def test_a_ca_note_someone_else_owns_or_may_write_is_refused_like_an_unreadable_one(state, security):
+    ops = net_system.FakeSystemOps(security={state: security})
+    earlier = net_ca.SessionCA(net_system.FakeSystemOps(), state_path=state)
+    ops.install_ca(earlier.pem)
+    with open(state, "w") as f:
+        json.dump({"thumbprints": [earlier.thumbprint]}, f)
+    ops.calls.clear()
+    with pytest.raises(net_system.SystemOpsError, match="cannot be read"):
+        net_ca.SessionCA(ops, state_path=state).install()
+    with pytest.raises(net_system.SystemOpsError, match="cannot be read"):
+        net_ca.clear_leftovers(ops, state)
+    assert ops.calls == [] and earlier.thumbprint in ops.cas
+
+
+def test_the_folder_of_the_ca_note_is_secured_before_the_note_is_first_written(tmp_path):
+    state = str(tmp_path / "TDC" / "network" / "session_ca.json")
+    ops = net_system.FakeSystemOps()
+    net_ca.SessionCA(ops, state_path=state).install()
+    assert ops.secured == [[str(tmp_path / "TDC"), str(tmp_path / "TDC" / "network")]]
+    assert os.path.exists(state)

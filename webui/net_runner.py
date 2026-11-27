@@ -7,9 +7,10 @@ goes wrong is the order between them and what is left behind when one of them fa
   * **The adapter's original addressing is written down before it is changed** (``state_path``, by default
     ``session_adapter.json`` in ``%ProgramData%\\TDC\\network`` on Windows, outside the web UI's folder that a
     redeploy deletes, and beside this module elsewhere, git-ignored; ``net_system.note_path``), by the same pattern as
-    ``session_ca.json``: written
-    before acting, atomically and on disk, read at the next start, and an unreadable note refuses the start loudly
-    instead of being read as "nothing". A session that dies on a static adapter leaves it static with our DNS; the
+    ``session_ca.json``: written before acting, atomically and on disk, read at the next start, and an unreadable note
+    (or one someone other than SYSTEM or Administrators owns or may write, ``net_system.note_untrusted``) refuses the
+    start loudly instead of being read as "nothing". A session that dies on a static adapter leaves it static with
+    our DNS; the
     next start would read that as the adapter's configuration and give it back at its end, and the machine would
     never have its lease again (this cost the test VM its network once). So a note that is not marked cleaned is
     the record of a session that died, and what it holds is the original the next session restores, not what the
@@ -781,7 +782,15 @@ class SessionRunner:
 
     def _load_note(self):
         """The note as it is on disk, checked, or None when there is none. A file that cannot be read as a note is an
-        error: read as "nothing", the next write would replace the only record of the lease the adapter had."""
+        error: read as "nothing", the next write would replace the only record of the lease the adapter had. So is a
+        note someone other than SYSTEM or Administrators owns or may write (``net_system.note_untrusted``): a planted
+        one would have its addressing, its DNS, restored."""
+        try:
+            why = net_system.note_untrusted(self.ops, self.state_path)
+        except SystemOpsError as exc:
+            raise self._unreadable("who owns and may write it cannot be read (%s)" % _error_text(exc)) from exc
+        if why is not None:
+            raise self._unreadable(why)
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -821,11 +830,13 @@ class SessionRunner:
 
     def _write_note(self, addressing):
         try:
+            net_system.secure_note_dir(self.ops, self.state_path)
             _write_json(self.state_path, {"index": self.index, "addressing": addressing, "cleaned": False,
                                           "written": float(self.clock()), "session": self._info["id"]})
-        except OSError as exc:
+        except (OSError, SystemOpsError) as exc:
             raise SystemOpsError("cannot write the note of the adapter's addressing (%s): %s: %s; nothing of the "
                                  "adapter was changed" % (self.state_path, exc.__class__.__name__, exc)) from exc
+        net_system.note_written(self.ops, self.state_path)
         self._note_written = True
 
     def _clean_note(self):
@@ -836,6 +847,7 @@ class SessionRunner:
             return
         data["cleaned"] = True
         _write_json(self.state_path, data)
+        net_system.note_written(self.ops, self.state_path)
 
     # --- taking back, for the stop and for a start that failed ------------------------------------------------------
 

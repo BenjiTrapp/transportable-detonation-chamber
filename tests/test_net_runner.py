@@ -1422,3 +1422,78 @@ def test_an_unknown_tree_while_events_of_other_processes_were_set_aside_makes_th
     [reason] = [x for x in report["incomplete"] if "tree" in x]
     assert "2 event(s)" in reason and "no process of the sample (x.exe)" in reason
     assert "incomplete: " in _log(out)
+
+
+# --- a note is trusted only from TDC's own folder (Task 19 fix 2, Ruling 176) -----------------------------------------
+
+SYSTEM, ADMINS, USERS, SAMPLE_USER = "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-21-1-2-3-1001"
+FORGED = {"index": 7, "cleaned": False,
+          "addressing": dict(DHCP, dhcp=False, dns=["203.0.113.53"], dns_static=["203.0.113.53"])}
+
+
+def _notes(tmp_path):
+    folder = tmp_path / "TDC" / "network"
+    folder.mkdir(parents=True, exist_ok=True)
+    return str(tmp_path / "TDC"), str(folder), str(folder / "session_adapter.json"), str(folder / "session_ca.json")
+
+
+@pytest.mark.parametrize("where,security", [
+    ("note", {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]}),
+    ("note", {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}),
+    ("folder", {"owner": SAMPLE_USER, "writers": [SAMPLE_USER, SYSTEM]}),
+    ("parent", {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]}),
+])
+def test_a_planted_adapter_note_is_refused_like_an_unreadable_one_by_the_start_and_the_recovery(
+        tmp_path, capsys, where, security):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    with open(adapter, "w") as f:
+        json.dump(FORGED, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP,
+                                   security={{"note": adapter, "folder": folder, "parent": parent}[where]: security})
+    r = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    text = str(e.value)
+    assert adapter in text and "Nothing was changed" in text and ("owned by" in text or "may be written" in text)
+    assert ops.calls == []
+    recovery = r.recover()
+    assert [f["step"] for f in recovery["failed"]] == ["adapter"]
+    assert _calls(ops, "restore_addressing") == [] and "WARNING" in capsys.readouterr().out
+    with open(adapter) as f:
+        assert json.load(f) == FORGED                       # left as it is, for whoever looks into it
+
+
+def test_a_folder_tdc_made_with_a_wrong_acl_is_repaired_and_its_own_note_is_trusted(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    with open(adapter, "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False}, f)
+    ops = net_system.FakeSystemOps(addressing=LEFT_STATIC,
+                                   security={folder: {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}})
+    recovery = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca).recover()
+    assert recovery["failed"] == [] and [c[1:] for c in _calls(ops, "restore_addressing")] == [(7, DHCP)]
+    assert [folder] in ops.secured
+    assert ops.path_security([folder])[0]["writers"] == [SYSTEM, ADMINS]
+
+
+def test_the_folders_of_the_notes_are_secured_before_a_note_is_first_written(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def set_static(self, *args):
+            seen.append(list(self.secured))
+            super().set_static(*args)
+
+    r = _runner(tmp_path, ops=Ops(addressing=DHCP), state_path=adapter, ca_state_path=ca)
+    _start(r)
+    assert seen and [parent, folder] in seen[0] and os.path.exists(adapter)
+
+
+def test_a_folder_someone_else_made_first_is_not_taken_over_and_the_start_says_so(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    ops = net_system.FakeSystemOps(addressing=DHCP, security={parent: {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]}})
+    r = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert "owned by" in str(e.value) and SAMPLE_USER in str(e.value)
+    assert _calls(ops, "set_static") == [] and ops.cas == {}

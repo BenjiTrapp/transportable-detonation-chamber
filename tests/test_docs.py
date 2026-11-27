@@ -1878,3 +1878,14 @@ def test_a_redeploy_stops_the_network_session_before_it_kills_the_web_ui():
     assert "DELETE" in line and "-TimeoutSec" in line and "127.0.0.1" in line
     assert "try {" in script[stop - 200:stop] and "catch" in script[stop:stop + 300]     # best effort
     assert stop < script.index("Stop-ScheduledTask") and stop < script.index("Stop-Process")
+
+
+def test_a_deploy_makes_the_folder_of_the_notes_with_an_acl_only_system_and_administrators_may_write():
+    """Task 19 fix 2 (Ruling 176): the notes in %ProgramData%\\TDC\\network are trusted only when no one else may
+    write them; a folder a sample made first is not TDC's and is removed before it is made again."""
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    at = script.index("TDC\\network")
+    part = script[at - 600:at + 1400]
+    assert "/inheritance:r" in part and "*S-1-5-18:(OI)(CI)F" in part and "*S-1-5-32-544:(OI)(CI)F" in part
+    assert "GetOwner" in part and "Remove-Item" in part and "New-Item -ItemType Directory" in part
+    assert at < script.index("Copy-Item $sourceDir")
