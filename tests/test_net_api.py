@@ -1126,6 +1126,28 @@ def test_the_status_shows_what_the_recovery_at_the_start_of_tdc_took_back_and_wh
     assert machine.ops_.rules == {}
 
 
+def test_a_start_on_a_machine_without_a_default_route_is_a_500_that_names_it(client, tdc, tmp_path, monkeypatch):
+    ops = net_system.FakeSystemOps(default_routes=[])
+    runner = net_runner.SessionRunner(
+        ops=ops, artifact_root=str(tmp_path / "network"), state_path=str(tmp_path / "session_adapter.json"),
+        ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    r = _start(client)
+    assert r.status_code == 500 and "default route" in r.get_json()["error"]
+    assert ops.cas == {} and ops.rules == {}
+
+
+def test_the_recovery_at_the_start_makes_the_runner_itself_and_says_what_failed(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    thread = tdc._start_net_recovery(windows=True)
+    thread.join(20)
+    runner = tdc._net_runner
+    assert isinstance(runner, net_runner.SessionRunner)
+    recovery = client.get(SESSION).get_json()["recovery"]
+    assert recovery["ran"] is True                          # off Windows the machine cannot be reached: said so
+    assert recovery["failed"] and "Windows" in recovery["failed"][0]["error"]
+
+
 def test_a_start_while_the_recovery_runs_answers_409_naming_it(client, machine):
     release = threading.Event()
     reading = threading.Event()

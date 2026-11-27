@@ -8913,35 +8913,53 @@ _net_runner = None
 _net_runner_lock = threading.Lock()
 
 
+def _net_new_runner():
+    return net_runner.SessionRunner(store=lambda report: _net_store_report(report),
+                                    rules=_net_rules_file(), baseline=_net_baseline,
+                                    sysmon_reader=_net_sysmon_connections,
+                                    tree_provider=_net_sample_tree,
+                                    own_hosts=net_runner.net_session.hosts_of(
+                                        tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
+                                        tool_updates.SYSMON_CONFIG_URL))
+
+
 def _net_session_runner():
-    """The module's SessionRunner, made when first asked for. Its reports are kept as an import's are."""
+    """The module's SessionRunner, made when first asked for. Its reports are kept as an import's are. Making it
+    finds the adapter of the default route (a read of the machine, on Windows only)."""
     global _net_runner
     with _net_runner_lock:
         if _net_runner is None:
-            _net_runner = net_runner.SessionRunner(store=lambda report: _net_store_report(report),
-                                                   rules=_net_rules_file(), baseline=_net_baseline,
-                                                   sysmon_reader=_net_sysmon_connections,
-                                                   tree_provider=_net_sample_tree,
-                                                   own_hosts=net_runner.net_session.hosts_of(
-                                                       tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
-                                                       tool_updates.SYSMON_CONFIG_URL))
+            _net_runner = _net_new_runner()
         return _net_runner
 
 
 def _start_net_recovery(windows=None):
     """At the start of the web UI: take back what a session of a killed web UI left on the guest (the adapter static
     with our DNS, the isolation rule, the fake internet's addresses, the session CA), in a background thread so that
-    the UI is up at once; a session start meanwhile is a 409 naming the recovery. Only on Windows (``windows``: None
-    asks ``os.name``), where the machine is; returns the thread, or None when nothing was started."""
+    the UI is up at once. The thread makes the runner (which finds the adapter) and claims the recovery under the
+    runner's lock, so no request can get the runner before the recovery is claimed: a session start meanwhile is a
+    409 naming it. Only on Windows (``windows``: None asks ``os.name``), where the machine is; returns the thread, or
+    None when nothing was started."""
     if windows is None:
         windows = os.name == "nt"
     if net_runner is None or not windows:
         return None
-    try:
-        return _net_session_runner().recover(background=True)
-    except Exception as e:
-        print(f"[network] the recovery of what a session left could not be started: {type(e).__name__}: {e}")
-        return None
+
+    def run():
+        global _net_runner
+        try:
+            with _net_runner_lock:
+                if _net_runner is None:
+                    _net_runner = _net_new_runner()
+                runner = _net_runner
+                runner.claim_recovery()
+            runner.recover_claimed()
+        except Exception as e:
+            print(f"[network] the recovery of what a session left could not run: {type(e).__name__}: {e}")
+
+    thread = threading.Thread(target=run, name="net-recovery", daemon=True)
+    thread.start()
+    return thread
 
 
 def _net_session_unavailable():

@@ -148,10 +148,12 @@ def test_troubleshooting_says_what_a_session_changes_on_the_adapter():
     section = " ".join(_h2_section(page, "## A network session left the machine changed").split())
     for part in ("DHCP", "statically", "put back", "next start", "TDC-NET-ISOLATE", "198.18.0.0/15", "certutil",
                  "-delstore", "netsh", "session_adapter.json", "session_ca.json", "admin", "incomplete",
-                 "Remove-NetFirewallRule", "set address", "source=dhcp"):
+                 "Remove-NetFirewallRule", "set address", "source=dhcp", "C:\\ProgramData\\TDC\\network",
+                 "recovery"):
         assert part in section, part
+    assert "C:\\DetonationChamberUI\\session_" not in section     # a redeploy deletes that folder (Ruling 176)
     assert net_divert.ISOLATION_RULE == "TDC-NET-ISOLATE"
-    # the file tree names the files a session keeps beside the web UI, and they are the ones that are ignored
+    # off Windows (a run on the host) the notes are beside the web UI, and they are the ones that are ignored
     gitignore = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read()
     for name in ("session_adapter.json", "session_ca.json"):
         assert "webui/" + name in gitignore, name
@@ -1865,3 +1867,14 @@ def test_the_api_page_names_only_methods_the_code_has():
     assert names, "the page names no method of the session any more: this test has nothing to hold"
     for name in names:
         assert hasattr(rizin_sessions.RizinSession, name), "the API reference names RizinSession.%s, which is not there" % name
+
+
+def test_a_redeploy_stops_the_network_session_before_it_kills_the_web_ui():
+    """Task 19 fix (Ruling 176): install-webui.ps1 kills the web UI and deletes its folder. A session it kills has no
+    `finally`, so the script asks for the stop first, best effort and with a short timeout."""
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    stop = script.index("/api/network/session")
+    line = script[script.rfind("\n", 0, stop):script.index("\n", stop)]
+    assert "DELETE" in line and "-TimeoutSec" in line and "127.0.0.1" in line
+    assert "try {" in script[stop - 200:stop] and "catch" in script[stop:stop + 300]     # best effort
+    assert stop < script.index("Stop-ScheduledTask") and stop < script.index("Stop-Process")

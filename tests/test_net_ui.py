@@ -1888,3 +1888,41 @@ def test_the_imap_and_pop3_rows_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=169"' not in html, "app.js changed, its version did not"
+
+
+# --- the recovery at the start of the web UI (Task 19 fix, Ruling 176) ------------------------------------------------
+
+RECOVERING = dict(IDLE, phase="recovering", busy=True, message=None,
+                  recovery={"ran": False, "at": None, "taken_back": [], "failed": []})
+
+
+@needs_node
+def test_the_recovery_is_shown_as_what_it_is_and_not_as_a_session_card():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RECOVERING))
+    text = _tags_removed(html)
+    assert "taking back what a killed session left" in text.lower()
+    assert "REMAINING" not in text and "EXTENSIONS" not in text and "STOP" not in text
+    assert not re.search(r"undefined|NaN|null", text)
+
+
+@needs_node
+def test_what_the_recovery_could_not_take_back_is_shown_in_the_idle_view_as_text():
+    idle = dict(IDLE, recovery={"ran": True, "at": 5.0, "taken_back": [{"step": "rule", "what": "rule removed"}],
+                                "failed": [{"step": "adapter", "error": "the note cannot be read"},
+                                           {"step": HOSTILE, "error": HOSTILE}]})
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(idle))
+    text = _tags_removed(html)
+    assert "adapter: the note cannot be read" in text
+    seen = _Elements()
+    seen.feed(html)
+    assert "img" not in seen.tags and "&lt;img src=x onerror=alert(1)&gt;" in html
+    clean = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(
+        dict(IDLE, recovery={"ran": True, "at": 5.0, "taken_back": [], "failed": []})))
+    assert "net-session-recovery" not in clean
+
+
+def test_the_recovery_view_raised_the_asset_version():
+    """Task 19 fix changed app.js (the recovering phase and what the recovery could not take back)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=170"' not in html, "app.js changed, its version did not"

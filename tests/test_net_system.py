@@ -76,6 +76,7 @@ CALLS = [
     ("firewall_rule_state", ("TDC-NET-ISOLATE", 7)),
     ("tcp_listeners", ()),
     ("process_image", (4242,)),
+    ("default_routes", ()),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -1033,3 +1034,69 @@ def test_reading_an_image_off_windows_is_an_error_not_an_empty_answer():
         pytest.skip("off Windows only")
     with pytest.raises(net_system.SystemOpsError):
         net_system.read_process_image(4242)
+
+
+# --------------------------------------------------------------------------------------------------
+# the adapter of the default route (Task 19, Ruling 176)
+# --------------------------------------------------------------------------------------------------
+
+ROUTES = [{"index": 12, "alias": "Ethernet 2", "next_hop": "10.0.3.1", "route_metric": 0, "interface_metric": 35},
+          {"index": 7, "alias": "Ethernet", "next_hop": "192.168.64.1", "route_metric": 0, "interface_metric": 25}]
+
+
+def test_the_default_routes_and_their_interface_metric_come_from_one_call(win):
+    ops, run = _ops({"powershell.exe": [(0, json.dumps({"routes": ROUTES}), "")]})
+    assert ops.default_routes() == [dict(r, metric=r["route_metric"] + r["interface_metric"]) for r in ROUTES]
+    assert len(run.calls) == 1 and _payload_of(run.calls[0]) == {"op": "default_routes"}
+    script = _script_of(run.calls[0])
+    assert "'default_routes'" in script and "-DestinationPrefix '0.0.0.0/0'" in script
+    assert "Get-NetIPInterface" in script and "InterfaceMetric" in script and "RouteMetric" in script
+
+
+@pytest.mark.parametrize("routes,expected", [
+    (None, []), ([], []), (ROUTES[1], [dict(ROUTES[1], metric=25)]),
+    ([dict(ROUTES[1], next_hop="0.0.0.0", alias=None)], [dict(ROUTES[1], next_hop="0.0.0.0", alias="", metric=25)]),
+])
+def test_no_default_route_is_an_empty_list_and_a_single_one_is_a_list_too(win, routes, expected):
+    ops, _run = _ops({"powershell.exe": [(0, json.dumps({"routes": routes}), "")]})
+    assert ops.default_routes() == expected
+
+
+@pytest.mark.parametrize("out", [
+    "{}", "[]", "not json", json.dumps({"routes": "Ethernet"}),
+    json.dumps({"routes": [dict(ROUTES[0], index=0)]}), json.dumps({"routes": [dict(ROUTES[0], index="12")]}),
+    json.dumps({"routes": [dict(ROUTES[0], route_metric=-1)]}),
+    json.dumps({"routes": [dict(ROUTES[0], interface_metric=True)]}),
+    json.dumps({"routes": [dict(ROUTES[0], next_hop="gateway")]}),
+    json.dumps({"routes": [{"index": 12}]}),
+])
+def test_an_answer_about_the_routes_that_cannot_be_read_is_an_error_and_not_no_route(win, out):
+    ops, _run = _ops({"powershell.exe": [(0, out, "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.default_routes()
+
+
+def test_the_fake_answers_its_routes_records_the_read_refuses_what_windows_cannot_have_and_fails_on_demand():
+    ops = net_system.FakeSystemOps()
+    assert [r["index"] for r in ops.default_routes()] == [7]        # the adapter every test of a session uses
+    assert ops.calls == [("default_routes",)]
+    ops = net_system.FakeSystemOps(default_routes=ROUTES)
+    assert ops.default_routes() == [dict(r, metric=r["route_metric"] + r["interface_metric"]) for r in ROUTES]
+    assert net_system.FakeSystemOps(default_routes=[]).default_routes() == []
+    for bad in (dict(ROUTES[0], index=0), dict(ROUTES[0], route_metric="0"), dict(ROUTES[0], next_hop="::1")):
+        with pytest.raises(ValueError):
+            net_system.FakeSystemOps(default_routes=[bad]).default_routes()
+    ops.fail["default_routes"] = net_system.SystemOpsError("Get-NetRoute failed")
+    with pytest.raises(net_system.SystemOpsError):
+        ops.default_routes()
+
+
+def test_the_notes_live_under_programdata_on_windows_and_beside_the_module_elsewhere(monkeypatch):
+    monkeypatch.delenv("ProgramData", raising=False)
+    assert net_system.note_path("session_adapter.json", "/x/webui/net_runner.py", windows=True) == \
+        r"C:\ProgramData\TDC\network\session_adapter.json"
+    monkeypatch.setenv("ProgramData", r"D:\Data")
+    assert net_system.note_path("session_ca.json", "/x/webui/net_ca.py", windows=True) == \
+        r"D:\Data\TDC\network\session_ca.json"
+    assert net_system.note_path("session_ca.json", "/x/webui/net_ca.py", windows=False) == \
+        os.path.join(os.path.dirname(os.path.abspath("/x/webui/net_ca.py")), "session_ca.json")

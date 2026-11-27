@@ -48,6 +48,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+import net_system
 from net_system import SystemOpsError, thumbprint_of
 
 KEY_BITS = 2048
@@ -118,14 +119,16 @@ def _pem_key(key: rsa.RSAPrivateKey) -> str:
 
 
 def _default_state_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_ca.json")
+    return net_system.note_path("session_ca.json", __file__)
 
 
 class SessionCA:
     """A CA for one session, in the machine store between ``install()`` and ``remove()``.
 
     ``ops`` is a ``net_system.SystemOps``. ``state_path`` is where the thumbprint is noted while the CA is (or may be)
-    in the store: by default ``session_ca.json`` beside this module (git-ignored). A test passes its own.
+    in the store: by default ``session_ca.json`` in ``%ProgramData%\\TDC\\network`` on Windows, outside the web UI's
+    folder that a redeploy deletes, and beside this module elsewhere (git-ignored; ``net_system.note_path``). A test
+    passes its own.
 
     ``pem`` is the CA certificate and ``thumbprint`` its SHA-1 as Windows shows it, both available at once.
     ``cert_for(name)`` is the certificate for one name as ``(cert_pem, key_pem)``, both text, issued by the first call
@@ -279,8 +282,8 @@ class SessionCA:
 
 
 def clear_leftovers(ops, state_path: Optional[str] = None, keep: Optional[str] = None) -> List[str]:
-    """Take out of the machine store every CA the note at ``state_path`` (``session_ca.json`` beside this module when
-    None) lists, but ``keep``, and drop each from the note once it is out: what ``install()`` does first, and what the
+    """Take out of the machine store every CA the note at ``state_path`` (``net_system.note_path``'s
+    ``session_ca.json`` when None) lists, but ``keep``, and drop each from the note once it is out: what ``install()`` does first, and what the
     web UI does at its start for a session that died (``net_runner.SessionRunner.recover``). Returns the thumbprints
     taken out (an absent one counts: it is not in the store any more). No note is nothing to do and reads only the
     file. A note that cannot be read, or a removal that fails, is raised; the note keeps what is still to go."""

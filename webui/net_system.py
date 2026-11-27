@@ -173,6 +173,13 @@ class SystemOps:
         loop, so it changes nothing on the machine."""
         raise NotImplementedError
 
+    def default_routes(self):
+        """The IPv4 default routes (``0.0.0.0/0``) of this machine, read at once and changing nothing: ``[{"index",
+        "alias", "next_hop", "route_metric", "interface_metric", "metric"}]``, ``metric`` the sum Windows ranks them
+        by (route metric plus interface metric). An empty list is no default route; an answer that cannot be read is a
+        ``SystemOpsError``, never "none". The session's adapter is the one with the lowest ``metric``."""
+        raise NotImplementedError
+
 
 # --------------------------------------------------------------------------------------------------
 # In-memory fake
@@ -185,6 +192,8 @@ _DEFAULT_ADDRESSING = {
     "dns": ["10.0.0.1"],
     "dns_static": ["10.0.0.1"],
 }
+# The adapter every test of a session uses (index 7), with the gateway of the default addressing.
+_FAKE_ROUTES = [{"index": 7, "alias": "Ethernet", "next_hop": "10.0.0.1", "route_metric": 0, "interface_metric": 25}]
 
 
 class FakeSystemOps(SystemOps):
@@ -202,7 +211,8 @@ class FakeSystemOps(SystemOps):
     before it has any effect (``tcp_owner`` and ``syn_sent``, which are not recorded, raise it too). ``syn_sent`` is
     the table of SYN-SENT rows ``syn_sent()`` answers, kept as ``syn_sent_rows`` for a test to change between polls;
     a pid of 0 is answered as None, as the Windows class does. ``profiles_off`` is what
-    ``add_firewall_rule`` reports and ``profile`` what ``network_profile`` answers. ``rules`` (name to spec) and ``cas`` (thumbprint to pem) hold what was written and
+    ``add_firewall_rule`` reports and ``profile`` what ``network_profile`` answers. ``default_routes`` is the table
+    ``default_routes()`` answers (by default one route on adapter 7), kept as ``default_routes_rows``. ``rules`` (name to spec) and ``cas`` (thumbprint to pem) hold what was written and
     not yet removed.
 
     **It refuses what ``WindowsSystemOps`` refuses**, with the same ``ValueError`` and by the same functions: an
@@ -218,8 +228,10 @@ class FakeSystemOps(SystemOps):
                  profiles_off: Optional[List[str]] = None, profile: Optional[str] = "Private",
                  syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None,
                  listeners: Optional[List[Tuple[str, int, Optional[int]]]] = None,
-                 images: Optional[Dict[int, str]] = None):
+                 images: Optional[Dict[int, str]] = None,
+                 default_routes: Optional[List[Dict[str, Any]]] = None):
         self.calls: List[tuple] = []
+        self.default_routes_rows = [dict(r) for r in (_FAKE_ROUTES if default_routes is None else default_routes)]
         self.tcp_owners = dict(tcp_owners or {})
         self.images = dict(images or {})
         self.syn_sent_rows = list(syn_sent or [])
@@ -339,6 +351,12 @@ class FakeSystemOps(SystemOps):
             raise failure
         return [_syn_sent_row(*row) for row in self.syn_sent_rows]
 
+    def default_routes(self):
+        # Recorded, like read_addressing: it is read once per runner, not polled. A row Windows could not have is
+        # refused (ValueError), so a test cannot feed the caller what the real answer never holds.
+        self._did("default_routes")
+        return [_default_route(row) for row in self.default_routes_rows]
+
 
 # --------------------------------------------------------------------------------------------------
 # What may be handed to the system
@@ -410,6 +428,38 @@ def _listener_row(local_ip: Any, local_port: Any, pid: Any) -> Tuple[str, int, O
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or not 0 <= pid <= 0xFFFFFFFF):
         raise ValueError(f"not a pid: {str(pid)[:20]!r}")
     return (local_ip, local_port, None if pid == IDLE_PID else pid)
+
+
+def _metric(value: Any, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"not a {what}: {str(value)[:20]!r}")
+    return value
+
+
+def _default_route(row: Any) -> Dict[str, Any]:
+    """One default route as ``default_routes`` answers it, checked: what Windows cannot report is a ``ValueError``."""
+    if not isinstance(row, dict):
+        raise ValueError("not a route: %r" % (str(row)[:40],))
+    alias = row.get("alias")
+    if alias is not None and not isinstance(alias, str):
+        raise ValueError("not an interface alias: %r" % (str(alias)[:40],))
+    route_metric = _metric(row.get("route_metric"), "route metric")
+    interface_metric = _metric(row.get("interface_metric"), "interface metric")
+    return {"index": _index(row.get("index")), "alias": alias or "", "next_hop": _ipv4(row.get("next_hop"), "next hop"),
+            "route_metric": route_metric, "interface_metric": interface_metric,
+            "metric": route_metric + interface_metric}
+
+
+def note_path(name: str, beside: str, windows: Optional[bool] = None) -> str:
+    """Where a note of the fake internet (``session_adapter.json``, ``session_ca.json``) is kept by default. On Windows
+    ``%ProgramData%\\TDC\\network\\<name>``, outside the web UI's folder: a redeploy kills the web UI and deletes that
+    folder, and with it the only record of what a session it killed changed. Elsewhere (the host, the tests) beside
+    the module ``beside``, where .gitignore keeps it out of the repository. ``windows`` None asks the machine."""
+    if windows is None:
+        windows = _is_windows()
+    if windows:
+        return ntpath.join(os.environ.get("ProgramData") or "C:\\ProgramData", "TDC", "network", name)
+    return os.path.join(os.path.dirname(os.path.abspath(beside)), name)
 
 
 def _mask(value: Any) -> str:
@@ -765,6 +815,18 @@ try {
             if ($found.Count -gt 0) { $found | Remove-NetFirewallRule }
             ConvertTo-Json -Compress -InputObject ([ordered]@{ removed = $found.Count })
         }
+        'default_routes' {
+            $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore `
+                    -ErrorAction SilentlyContinue | ForEach-Object {
+                $ipif = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+                if ($ipif) {
+                    [ordered]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias
+                                next_hop = [string]$_.NextHop; route_metric = [int]$_.RouteMetric
+                                interface_metric = [int]$ipif.InterfaceMetric }
+                }
+            })
+            ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ routes = $routes })
+        }
         default { throw "unknown operation: $($p.op)" }
     }
 } catch {
@@ -1085,6 +1147,25 @@ class WindowsSystemOps(SystemOps):
         return [_listener_row(laddr, lport, pid)
                 for state, laddr, lport, _raddr, _rport, pid in parse_tcp_table(self._read_table())
                 if state == MIB_TCP_STATE_LISTEN]
+
+    def default_routes(self):
+        # Get-NetRoute of 0.0.0.0/0 in the active store, each joined with Get-NetIPInterface for the interface metric:
+        # Windows ranks default routes by the sum. "routes" is absent only when the answer is not ours; null (no
+        # route), one object or a list are what ConvertTo-Json makes of none, one or several.
+        answer = self._powershell({"op": "default_routes"}, "reading the default routes")
+        if "routes" not in answer:
+            raise SystemOpsError("cannot read the answer for reading the default routes: no routes")
+        raw = answer["routes"]
+        if raw is None:
+            return []
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise SystemOpsError("cannot read the answer for reading the default routes: not a list")
+        try:
+            return [_default_route(row) for row in raw]
+        except ValueError as e:
+            raise SystemOpsError(f"cannot read the answer for reading the default routes: {e}") from e
 
     # -- the certificate --
 

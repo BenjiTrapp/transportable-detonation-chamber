@@ -283,6 +283,129 @@ def test_a_static_adapter_without_a_note_is_not_touched_by_the_recovery(tmp_path
     assert [c for c in ops.calls if c[0] not in _READING] == [] and recovery["failed"] == []
 
 
+# --- the adapter of the default route, and the recovery without an index (Task 19 fix, Ruling 176) -----------------
+
+ROUTE_7 = {"index": 7, "alias": "Ethernet", "next_hop": "192.168.64.1", "route_metric": 0, "interface_metric": 25}
+ROUTE_12 = {"index": 12, "alias": "Ethernet 2", "next_hop": "10.0.3.1", "route_metric": 0, "interface_metric": 35}
+
+
+def test_a_runner_without_an_index_takes_the_adapter_of_the_default_route_with_the_lowest_metric(tmp_path, capsys):
+    ops = net_system.FakeSystemOps(addressing=DHCP, default_routes=[ROUTE_12, dict(ROUTE_7, route_metric=5)])
+    r = net_session.SessionRunner(ops=ops, artifact_root=str(tmp_path / "network"),
+                                  state_path=str(tmp_path / "session_adapter.json"),
+                                  ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    _RUNNERS.append(r)
+    assert r.index == 7                                     # 0 + 25 + 5 = 30 against 0 + 35
+    out = capsys.readouterr().out
+    assert "adapter 7" in out and "12" in out and "Ethernet 2" in out   # the log names every one
+    assert ops.calls == [("default_routes",)]               # found at construction, a read and nothing else
+    _start(r)
+    assert _calls(ops, "set_static")[-1][1] == 7
+
+
+def test_without_a_default_route_a_start_fails_naming_it_and_changes_nothing(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, default_routes=[])
+    r = net_session.SessionRunner(ops=ops, artifact_root=str(tmp_path / "network"),
+                                  state_path=str(tmp_path / "session_adapter.json"),
+                                  ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    _RUNNERS.append(r)
+    assert r.index is None
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert "default route" in str(e.value) and "0.0.0.0/0" in str(e.value) and "Nothing was changed" in str(e.value)
+    assert [c[0] for c in ops.calls] == ["default_routes", "default_routes"]    # tried again at the start
+    assert ops.cas == {} and r.status()["last_start_error"] == str(e.value)
+
+
+def test_a_failed_read_of_the_routes_at_construction_is_tried_again_at_the_start(tmp_path, capsys):
+    ops = net_system.FakeSystemOps(addressing=DHCP, default_routes=[ROUTE_7],
+                                   fail={"default_routes": net_system.SystemOpsError("Get-NetRoute: not ready")})
+    r = net_session.SessionRunner(ops=ops, artifact_root=str(tmp_path / "network"),
+                                  state_path=str(tmp_path / "session_adapter.json"),
+                                  ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    _RUNNERS.append(r)
+    assert r.index is None and "Get-NetRoute: not ready" in capsys.readouterr().out
+    del ops.fail["default_routes"]
+    _start(r)
+    assert r.index == 7 and r.status()["running"] is True
+
+
+def test_without_an_index_the_recovery_uses_the_notes_and_removes_the_rule_unread(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    ops.default_routes_rows = []                            # the adapter lost its route: static with our DNS
+    before = len(ops.calls)
+    r = net_session.SessionRunner(ops=ops, artifact_root=str(tmp_path / "network"),
+                                  state_path=str(tmp_path / "session_adapter.json"),
+                                  ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    _RUNNERS.append(r)
+    assert r.index is None
+    recovery = r.recover()
+    assert recovery["failed"] == [] and ops.rules == {} and ops.cas == {}
+    assert [c[1:] for c in ops.calls[before:] if c[0] == "restore_addressing"] == [(7, DHCP)]
+    assert {c[2] for c in ops.calls[before:] if c[0] == "remove_address"} >= {"198.18.0.1"}
+
+
+def test_with_no_index_and_nothing_left_the_recovery_only_removes_a_rule_that_is_not_there(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, default_routes=[])
+    r = net_session.SessionRunner(ops=ops, artifact_root=str(tmp_path / "network"),
+                                  state_path=str(tmp_path / "session_adapter.json"),
+                                  ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    _RUNNERS.append(r)
+    recovery = r.recover()
+    # no index: the rule's state cannot be read, and removing a rule that is not there is harmless
+    assert [c for c in ops.calls if c[0] not in _READING + ("default_routes",)] == [
+        ("remove_firewall_rules", "TDC-NET-ISOLATE")]
+    assert recovery["taken_back"] == [] and recovery["failed"] == []
+    ops.add_firewall_rule("TDC-NET-ISOLATE", {"direction": "out", "action": "block", "remote_address": ["8.8.8.8"]})
+    assert [t["step"] for t in r.recover()["taken_back"]] == ["rule"] and ops.rules == {}
+
+
+def test_a_stop_while_the_recovery_runs_says_there_is_no_session_and_why(tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def read_addressing(self, index):
+            try:
+                r.stop()
+            except (net_session.NoSession, net_session.SessionBusy) as e:
+                seen.append(e)
+            return super().read_addressing(index)
+
+    r = _runner(tmp_path, ops=Ops(addressing=DHCP))
+    r.recover()
+    assert isinstance(seen[0], net_session.NoSession) and "recover" in str(seen[0])
+
+
+def test_a_note_of_another_adapter_is_named_as_such_by_the_recovery(tmp_path):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 3, "addressing": dict(DHCP, index=3), "cleaned": False}, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    recovery = _runner(tmp_path, ops=ops).recover()
+    [failure] = recovery["failed"]
+    assert failure["step"] == "adapter" and "adapter 3" in failure["error"]
+    assert "the default route is on adapter 7" in failure["error"] and "this session" not in failure["error"]
+    assert _calls(ops, "restore_addressing") == []
+
+
+def test_the_recovery_says_why_it_leaves_the_addresses_when_the_adapter_lives_in_the_range(tmp_path, capsys):
+    own = dict(DHCP, addresses=[{"address": "198.18.5.5", "mask": "255.254.0.0", "skip_as_source": False},
+                                {"address": "198.18.1.1", "mask": "255.255.0.0", "skip_as_source": True}])
+    ops = net_system.FakeSystemOps(addressing=own)
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert _calls(ops, "remove_address") == [] and recovery["failed"] == []
+    assert "198.18.5.5" in capsys.readouterr().out
+
+
+def test_the_notes_are_kept_outside_the_web_ui_folder_on_windows(tmp_path, monkeypatch):
+    import net_ca
+    monkeypatch.delenv("ProgramData", raising=False)
+    monkeypatch.setattr(net_system, "_is_windows", lambda: True)
+    r = net_session.SessionRunner(ops=net_system.FakeSystemOps(), index=7, network=None)
+    assert r.state_path == r"C:\ProgramData\TDC\network\session_adapter.json"
+    assert net_ca._default_state_path() == r"C:\ProgramData\TDC\network\session_ca.json"
+
+
 # --- one session (R99) ----------------------------------------------------------------------------------------------
 
 def test_two_threads_starting_at_once_make_one_session_and_one_session_busy(tmp_path):

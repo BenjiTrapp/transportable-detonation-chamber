@@ -16157,11 +16157,18 @@ function networkSessionLiveHtml(status, view) {
     }
     if (!st) {
         if (!view.error) html += '<div class="net-empty">Looking for a network session&hellip;</div>';
+    } else if (st.phase === 'recovering') {
+        html += '<div class="net-empty net-session-recovering" role="status">Taking back what a killed session left (the adapter, the isolation rule, the fake internet&rsquo;s addresses, the session CA)&hellip; A session can be started once this is done.</div>';
     } else if (!st.busy) {
         html += '<div class="net-empty net-session-none">No network session is running.</div>';
         html += networkSessionLastHtml(st.last);
         if (st.last_start_error) {
             html += `<div class="net-session-note net-session-note-error">The last start failed: ${escapeHtml(networkText(st.last_start_error))}</div>`;
+        }
+        const recovery = st.recovery && typeof st.recovery === 'object' ? st.recovery : null;
+        const recoveryFailed = recovery && Array.isArray(recovery.failed) ? recovery.failed : [];
+        if (recoveryFailed.length) {
+            html += `<div class="net-session-note net-session-note-error net-session-recovery">At the start of the web UI, taking back what a killed session left did not work for: ${escapeHtml(recoveryFailed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; '))}</div>`;
         }
     } else {
         const phase = networkText(st.phase) || 'running';

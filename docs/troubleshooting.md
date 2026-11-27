@@ -162,14 +162,16 @@ or the 30 min cap):
   statically, and only then adds anything. The adapter's DNS points at TDC's own
   server on the loopback. At the end the original addressing is restored (DHCP
   switched on again and the lease renewed, or the static address and DNS it had).
-  The original is written down in `C:\DetonationChamberUI\session_adapter.json`
-  before anything is changed.
+  The original is written down in `C:\ProgramData\TDC\network\session_adapter.json`
+  before anything is changed (outside the web UI's folder, which a redeploy
+  deletes). The adapter is the one of the IPv4 default route (`0.0.0.0/0`) with
+  the lowest metric; without a default route a start is refused and says so.
 - **198.18.0.0/15 addresses** (one per faked name, `skipassource`) on the
   adapter, and **one firewall rule**, `TDC-NET-ISOLATE`, that blocks outbound
   traffic to everything else. A WinRM or web UI session that was open before the
   rule stays up; a new connection out of the VM does not work.
 - **The session CA** in the machine's *Root* store, noted by thumbprint in
-  `C:\DetonationChamberUI\session_ca.json` before it goes in.
+  `C:\ProgramData\TDC\network\session_ca.json` before it goes in.
 
 **A session that was aborted** (the web UI was killed, the VM rebooted, a stop that
 reported `failed` steps) can leave any of these. The web UI takes them back
@@ -181,7 +183,9 @@ says in `recovery` what the start of the web UI took back and which step failed,
 and in `last` what the end of the last session could not do (`failed`). A note
 that cannot be read leaves the adapter as it is (it is named in
 `recovery.failed`, and a session start refuses until it is fixed). So the
-simplest fix is to restart the web UI, or to start a session and stop it. By
+simplest fix is to restart the web UI, or to start a session and stop it. A
+redeploy (`scripts/install-webui.ps1`) asks the running session to stop before
+it stops the web UI. By
 hand, in an elevated PowerShell on the VM:
 
 ```powershell

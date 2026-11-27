@@ -23,6 +23,14 @@ $sourceDir = "C:\vagrant\webui"  # Synced from host via Vagrant
 # A running Flask process locks venv\Scripts\python.exe: Remove-Item then fails
 # to clear the tree but still deletes unlocked site-packages, leaving a gutted
 # venv, and the subsequent Copy-Item nests the new files under $webuiDir\webui.
+# A network session it would kill has no `finally`: the adapter would stay static
+# with TDC's DNS, outbound blocked and the session CA trusted until the web UI is
+# back. So ask it to stop first, best effort (404 when none runs, nothing at all
+# when the web UI is down); the web UI's start takes back whatever is still left.
+try {
+    Invoke-RestMethod -Method DELETE -Uri "http://127.0.0.1:9000/api/network/session" -TimeoutSec 30 -ErrorAction Stop | Out-Null
+    Write-Host "[*] Stopped the running network session" -ForegroundColor Gray
+} catch { }
 Stop-ScheduledTask -TaskName "DetonationChamberUI" -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'DetonationChamberUI' } |

@@ -5,7 +5,9 @@ The pieces exist (the diverter, the CA, the capture, the DNS and the other serve
 goes wrong is the order between them and what is left behind when one of them fails, and that is this module:
 
   * **The adapter's original addressing is written down before it is changed** (``state_path``, by default
-    ``session_adapter.json`` beside this module, git-ignored), by the same pattern as ``session_ca.json``: written
+    ``session_adapter.json`` in ``%ProgramData%\\TDC\\network`` on Windows, outside the web UI's folder that a
+    redeploy deletes, and beside this module elsewhere, git-ignored; ``net_system.note_path``), by the same pattern as
+    ``session_ca.json``: written
     before acting, atomically and on disk, read at the next start, and an unreadable note refuses the start loudly
     instead of being read as "nothing". A session that dies on a static adapter leaves it static with our DNS; the
     next start would read that as the adapter's configuration and give it back at its end, and the machine would
@@ -74,7 +76,7 @@ ARTIFACT_ROOT = r"C:\dumps\network"
 NETWORK_KEEP = 20                       # session folders kept, newest first; a capture can be large
 MAX_RECORDED_EVENTS = 10000             # recorder events kept per session; a TLS stream of pipelined requests is many
 MAX_LISTED = 1000                       # connection errors listed in the report; the rest are counted
-DEFAULT_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_adapter.json")
+DEFAULT_STATE_PATH = net_system.note_path("session_adapter.json", __file__)
 
 MODES = ("isolated", "isolated+passthrough")
 ANALYSIS_MODE = "isolated"              # what the analysis is told: our servers answered, nothing went out
@@ -176,7 +178,8 @@ class SessionRunner:
     """Runs one session at a time (see the module).
 
     ``ops`` is the machine's ``net_system.SystemOps`` (``WindowsSystemOps`` when None, made at the first start),
-    ``index`` the adapter's interface index. ``artifact_root`` holds a folder per session; ``state_path`` is the note of
+    ``index`` the adapter's interface index (None: the adapter of the IPv4 default route with the lowest metric,
+    found when the runner is made and asked again at a start that has none, ``_find_adapter``). ``artifact_root`` holds a folder per session; ``state_path`` is the note of
     the adapter's addressing and ``ca_state_path`` the CA's (``SessionCA``'s default when None). ``clock`` is the
     session's clock. ``store(report)`` keeps the report (``webui/app.py``'s ``_net_store_report``, as an import keeps
     one); None keeps it only on disk. ``rules`` and ``baseline`` are handed to ``net_analyze.analyze_pcap``.
@@ -206,7 +209,7 @@ class SessionRunner:
         self.ops = ops
         self.index = index
         self.artifact_root = artifact_root
-        self.state_path = state_path or DEFAULT_STATE_PATH
+        self.state_path = state_path or net_system.note_path("session_adapter.json", __file__)
         self.ca_state_path = ca_state_path
         self.clock = clock
         self.store = store
@@ -225,7 +228,10 @@ class SessionRunner:
         self._last_start_error = None
         self._last_start_dir = None
         self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
+        self._adapter_error = None
         self._reset()
+        if self.index is None:
+            self._find_adapter()
 
     def _reset(self):
         self.ctx = self.session = self.diverter = self.ca = self.writer = self.ports = self.syn_watch = None
@@ -309,6 +315,9 @@ class SessionRunner:
         with self._lock:
             if self._phase == IDLE:
                 raise NoSession("no network session is running")
+            if self._phase == RECOVERING:
+                raise NoSession("no network session is running: the web UI is still taking back what a killed "
+                                "session left (the recovery at its start)")
             if self._phase != RUNNING:
                 raise self._busy("stopped")
             self._phase = STOPPING
@@ -409,6 +418,44 @@ class SessionRunner:
             return False, None
         return session.should_end(now)
 
+    # --- the adapter --------------------------------------------------------------------------------------------------
+
+    def _find_adapter(self):
+        """Take the adapter of the IPv4 default route with the lowest metric (route metric plus interface metric) as
+        the session's, and say in the web UI's log which it is and every default route there was. Made when the
+        runner is, so that the recovery at the start of the web UI sees the same adapter as a session; when there is
+        no route, or it cannot be read, ``index`` stays None and a start asks again."""
+        if self.ops is None:
+            try:
+                self.ops = net_system.WindowsSystemOps()
+            except Exception as exc:    # off Windows: nothing to find, and a start says so as it always did
+                self._adapter_error = _error_text(exc)
+                return
+        try:
+            routes = self.ops.default_routes()
+        except Exception as exc:        # noqa: BLE001 - tried again at the start of a session
+            self._adapter_error = "the default routes could not be read: %s" % _error_text(exc)
+            _say("[network] %s; asked again at the start of a session" % self._adapter_error)
+            return
+        if not routes:
+            self._adapter_error = "no adapter carries an IPv4 default route (0.0.0.0/0)"
+            _say("[network] %s; asked again at the start of a session" % self._adapter_error)
+            return
+        ranked = sorted(routes, key=lambda r: (r["metric"], r["index"]))
+        self.index = ranked[0]["index"]
+        self._adapter_error = None
+        _say("[network] the session's adapter is adapter %s, the one of the default route with the lowest metric; "
+             "default routes: %s" % (self.index, "; ".join(
+                 "adapter %s (%s) via %s, metric %s = route %s + interface %s"
+                 % (r["index"], r["alias"] or "no alias", r["next_hop"], r["metric"], r["route_metric"],
+                    r["interface_metric"]) for r in ranked)))
+
+    def _no_adapter(self):
+        return ("the session has no adapter to take over: %s. The adapter of the IPv4 default route (0.0.0.0/0) with "
+                "the lowest metric is the one a session makes static; look at 'Get-NetRoute -DestinationPrefix "
+                "0.0.0.0/0' and connect the VM's network before starting again. Nothing was changed."
+                % (self._adapter_error or "no adapter carries an IPv4 default route (0.0.0.0/0)"))
+
     # --- what a session that died left, taken back when the web UI starts --------------------------------------------
 
     def recover(self, background=False):
@@ -426,15 +473,24 @@ class SessionRunner:
         Without an adapter index (the runner's or the note's) no session can have changed an adapter, so none is
         read. The phase is ``recovering`` from before this returns to its end, and a start meanwhile is
         ``SessionBusy``. ``background``: run in a daemon thread, which is returned; else the recovery is."""
-        with self._lock:
-            if self._phase != IDLE:
-                raise self._busy("recovered")
-            self._phase = RECOVERING
+        self.claim_recovery()
         if not background:
             return self._recover_then_idle()
         thread = threading.Thread(target=self._recover_then_idle, name="net-recovery", daemon=True)
         thread.start()
         return thread
+
+    def claim_recovery(self):
+        """Take the ``recovering`` phase now and run nothing: ``recover_claimed()`` runs the recovery later, so that a
+        caller can claim it under its own lock (the web UI's, while it makes the runner) and run it outside."""
+        with self._lock:
+            if self._phase != IDLE:
+                raise self._busy("recovered")
+            self._phase = RECOVERING
+
+    def recover_claimed(self):
+        """The recovery after ``claim_recovery()``, in this thread; returns what ``recover()`` returns."""
+        return self._recover_then_idle()
 
     def _recover_then_idle(self):
         interrupt = None
@@ -473,6 +529,8 @@ class SessionRunner:
         if self.ops is None:
             self.ops = net_system.WindowsSystemOps()
         ops = self.ops
+        if self.index is None:
+            self._find_adapter()        # it may not have been readable when the runner was made
         try:
             note, unreadable = self._load_note(), None
         except SystemOpsError as exc:
@@ -484,8 +542,10 @@ class SessionRunner:
             entries = list(ops.read_addressing(index).get("addresses") or [])
             try:
                 net_divert.own_address_inside(index, entries)
-            except SystemOpsError:
-                return              # the machine uses the range itself: a start refuses, so nothing there is ours
+            except SystemOpsError as exc:
+                # the machine uses the range itself: a start refuses, so nothing there is ours
+                _say("[network] recovery: %s; its addresses of that range are left as they are" % _error_text(exc))
+                return
             removed, refused = net_divert.remove_leftovers(ops, index, entries)
             for address in removed:
                 took("addresses", "address %s of the fake internet removed from adapter %s" % (address, index))
@@ -495,6 +555,11 @@ class SessionRunner:
                                      % (len(refused), index, "; ".join("%s (%s)" % kv for kv in first)))
 
         def rule():
+            if index is None:
+                # no adapter to read the rule's state on; removing a rule that is not there is harmless
+                if ops.remove_firewall_rules(net_divert.ISOLATION_RULE):
+                    took("rule", "isolation rule %s removed" % net_divert.ISOLATION_RULE)
+                return
             try:
                 present = ops.firewall_rule_state(net_divert.ISOLATION_RULE, index).get("present")
             except Exception:       # noqa: BLE001 - unread is not absent: removing a rule that is not there is harmless
@@ -509,7 +574,7 @@ class SessionRunner:
             if note is None or note["cleaned"]:
                 return              # no note: a static adapter is not known to be ours, and is not touched
             if note["index"] != index:
-                raise self._other_adapter(note)
+                raise self._other_adapter(note, recovering=True)
             ops.restore_addressing(index, note["addressing"])
             self._clean_note()
             took("adapter", "adapter %s given back the addressing its note recorded before the session changed it"
@@ -521,7 +586,7 @@ class SessionRunner:
 
         if index is not None:
             attempt("addresses", addresses)
-            attempt("rule", rule)
+        attempt("rule", rule)
         attempt("adapter", adapter)
         attempt("ca", ca)
         if failed:
@@ -543,6 +608,10 @@ class SessionRunner:
         try:
             if self.ops is None:
                 self.ops = net_system.WindowsSystemOps()
+            if self.index is None:
+                self._find_adapter()
+            if self.index is None:
+                raise SystemOpsError(self._no_adapter())
             original = self._read_note()
             self.ca = SessionCA(self.ops, state_path=self.ca_state_path)
             self.ca.install()
@@ -731,11 +800,12 @@ class SessionRunner:
             raise self._unreadable("its addressing is not one the adapter can be given back (%s)" % exc) from exc
         return data
 
-    def _other_adapter(self, data):
+    def _other_adapter(self, data, recovering=False):
+        here = ("the default route is on adapter %s" if recovering else "this session is for adapter %s") % self.index
         return SystemOpsError(
-            "the note %s says a session that died left adapter %s changed, and this session is for adapter %s: "
-            "give adapter %s back its addressing by hand (it is in the note), then delete the note. Nothing was "
-            "changed." % (self.state_path, data["index"], self.index, data["index"]))
+            "the note %s says a session that died left adapter %s changed, and %s: give adapter %s back its "
+            "addressing by hand (it is in the note), then delete the note. Nothing was changed."
+            % (self.state_path, data["index"], here, data["index"]))
 
     def _read_note(self):
         """The original addressing a session that died recorded, or None. No file, or a file marked cleaned, is
