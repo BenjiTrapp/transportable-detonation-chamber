@@ -91,6 +91,7 @@ MAX_DESTINATIONS = 1024                 # destinations whose contacts are measur
 MAX_CONTACTS = 64                       # contacts kept per destination (periodicity measures the first 50 intervals)
 MAX_LOGGED_ERRORS = 20                  # per kind; the rest are counted
 BACKLOG = 64
+DONE_DRAIN_S = 1.5                      # after the server ended a connection: how long the guest has to read and close
 RETRY_BIND_S = 5.0                      # a prebound port nobody listens on, but still closing, is tried again this often
 # Listeners on single 198.18 addresses, for prebound ports a service of the machine holds on every address (Ruling
 # 154). Python's select() on Windows takes at most 512 sockets; this leaves room for the prebound, on-demand and
@@ -150,6 +151,9 @@ def _shutdown(sock):
 
 class _Stopping(Exception):
     """The session stops, or the connection was idle too long: it is given up and closed abortively."""
+
+
+_LINGER_SET = "linger set"              # _finish: a reset close whose SO_LINGER is set already
 
 
 def _in_use(exc):
@@ -279,7 +283,7 @@ class Network:
                  passive_wait_s=PASSIVE_WAIT_S, idle_timeout=IDLE_TIMEOUT_S, recv_size=RECV_SIZE, tick=TICK_S,
                  dial_timeout=DIAL_TIMEOUT_S, syn_poll_s=SYN_POLL_S, rule_poll_s=RULE_POLL_S, reaper_s=REAPER_S,
                  join_s=JOIN_S, contact_window=CONTACT_WINDOW_S, background=None, reserved=RESERVED_PORTS,
-                 retry_s=RETRY_BIND_S, max_specific=MAX_SPECIFIC):
+                 retry_s=RETRY_BIND_S, max_specific=MAX_SPECIFIC, done_drain_s=DONE_DRAIN_S):
         self._runner = runner
         # What belongs to this session is taken now: the runner's attributes are the next session's after a stop.
         self._session = runner.session
@@ -310,6 +314,7 @@ class Network:
         self.reaper_s = reaper_s
         self.join_s = join_s
         self.retry_s = retry_s
+        self.done_drain_s = done_drain_s
         self.max_specific = max_specific
         self.webui_port = _webui_port()
         self.reserved = frozenset(reserved) | {self.webui_port}
@@ -740,7 +745,9 @@ class Network:
                 return
             self._count("served")
             self.contacts.note(conn.name or local[0], self._clock())
-            self._serve(sock, conn, conn.greeting)
+            if self._serve(sock, conn, conn.greeting):
+                self._end_done(sock)
+                abort = _LINGER_SET             # ended by the server: drained, then reset
         except _Stopping:
             abort = True
         except Exception as exc:            # noqa: BLE001 - one connection, not the session
@@ -758,10 +765,11 @@ class Network:
             with self._lock:
                 self._clients.discard(sock)
             if abort:
-                try:
-                    self._abort(sock)
-                except OSError:
-                    pass
+                if abort is not _LINGER_SET:
+                    try:
+                        self._abort(sock)
+                    except OSError:
+                        pass
             else:
                 _shutdown(sock)
             _quiet_close(sock)
@@ -800,14 +808,43 @@ class Network:
                     raise _Stopping()
                 continue
             except OSError:
-                return
+                return False
             if not data:
-                return                          # the guest closed
+                return False                    # the guest closed
             idle_since = time.monotonic()
             out = conn.feed(data)
             self._dial_active(conn)             # PORT/EPRT: the guest listens already
             self._send(sock, out)
             self._send(sock, conn.drain())
+        return True                             # the server is done
+
+    def _end_done(self, sock):
+        """A connection the server ended (``done``): our FIN goes out behind what is still in the send buffer
+        (shutdown SD_SEND), and the guest has ``done_drain_s`` to read it and close; then the socket is reset (I1).
+        A guest that reads gets every byte and a clean end. One that never reads would keep the connection active
+        behind a zero window, and on Windows the port bound with SO_EXCLUSIVEADDRUSE could not be bound again by
+        the next session until it died. The stop does not wait for this: it resets at once.
+
+        SO_LINGER (1, 0) is set first: it changes only what close() does, not the FIN of the shutdown, and macOS
+        refuses the option once both directions have ended."""
+        try:
+            self._abort(sock)
+        except OSError:
+            pass
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        sock.settimeout(self.tick)
+        end = time.monotonic() + self.done_drain_s
+        while time.monotonic() < end and not self._stopping.is_set():
+            try:
+                if not sock.recv(self.recv_size):
+                    return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
 
     def _send(self, sock, data):
         view = memoryview(data)
@@ -863,7 +900,9 @@ class Network:
             if conn is None:
                 return
             self._count("dials_made")
-            self._serve(sock, conn, b"")
+            if self._serve(sock, conn, b""):
+                self._end_done(sock)
+                abort = _LINGER_SET
         except _Stopping:
             abort = True
         except OSError as exc:

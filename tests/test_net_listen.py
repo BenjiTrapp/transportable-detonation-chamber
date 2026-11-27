@@ -685,3 +685,62 @@ def test_the_udp_destination_gap_is_named_in_the_report_and_the_log(tmp_path):
     assert "not the address the sample sent it to" in net_listen.UDP_ADDRESS_NOTE
     with open(os.path.join(out["dir"], "session.log"), encoding="utf-8") as f:
         assert net_listen.UDP_ADDRESS_NOTE in f.read()
+
+
+# --- fix round 2: a connection the server ends (residual of I1) -----------------------------------------------------
+
+_PIPELINE = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n" * 999 + b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+
+
+def test_a_connection_the_server_ends_to_a_client_that_never_reads_is_reset_within_the_bound(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts, done_drain_s=0.3)
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    c.settimeout(3)
+    try:
+        c.connect(("127.0.0.1", r.net.port_of(80)))
+        c.sendall(_PIPELINE)                    # 1000 answers, the last one ends the connection; nothing is read
+        sent = time.monotonic()
+        assert _wait(lambda: _Aborts.aborted == [(1, 0)], limit=3)
+        assert time.monotonic() - sent < 0.3 + 1.0
+        assert _wait(lambda: r.net.summary()["connections"]["active"] == 0)
+    finally:
+        c.close()
+    assert r.net.summary()["connections"]["idle_closed"] == 0     # it was the server's end, not the idle timeout
+
+
+def test_a_client_that_reads_gets_every_byte_and_a_clean_end_when_the_server_ends(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts)
+    c = _connect(r, 80)
+    data = b""
+    try:
+        c.sendall(_PIPELINE)
+        while True:
+            chunk = c.recv(65536)               # a reset here would raise: the end must be a FIN
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        c.close()
+    assert data.count(b"HTTP/1.1 200 OK") == 1000
+    assert _wait(lambda: _Aborts.aborted == [(1, 0)])           # reset only after the guest closed: no TIME_WAIT
+
+
+def test_a_stop_during_the_wait_after_the_servers_end_resets_at_once(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts, done_drain_s=30)
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    c.settimeout(3)
+    try:
+        c.connect(("127.0.0.1", r.net.port_of(80)))
+        c.sendall(_PIPELINE)
+        time.sleep(0.2)                         # the server has ended and waits for the guest to read
+        started = time.monotonic()
+        out = r.stop()
+        assert time.monotonic() - started < 2
+    finally:
+        c.close()
+    assert _Aborts.aborted == [(1, 0)] and out["cleanup"]["threads_left"] == 0
