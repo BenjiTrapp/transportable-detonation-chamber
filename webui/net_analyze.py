@@ -846,7 +846,7 @@ def _remap(hits, positions):
     return out
 
 
-def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
+def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None):
     """The network report of a capture (see the module docstring).
 
     ``rules`` is None (``rules/network/default.yaml``), a list of rule files or
@@ -856,6 +856,13 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
     internet answered: what was sent was received) or ``"isolated"`` (our
     server answered: an upload or a login is an attempt). Nothing in the
     capture raises out of here; every failure is a line in ``errors``.
+
+    ``extra_events`` are parser events that came from somewhere else than the
+    capture: what the fake servers decrypted (``net_servers``' recorder), whose
+    wire form in the capture is TLS. They are taken over (their names rendered
+    in place) and go through every step a parser event of the capture goes
+    through, from the rendering to the masking, so that one name has one
+    spelling and an event counts the same wherever it was read.
     """
     if mode not in MODES:
         raise ValueError("mode must be one of %s, not %r" % (", ".join(MODES), mode))
@@ -866,6 +873,12 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
     limits = _Limits()
     base, parse_errors, result, claimed = _collect(path, limits)
     errors += parse_errors
+    if extra_events:
+        extra = [_render_names(e) for e in extra_events]
+        for e in extra:
+            if e.get("type") == "dns":
+                _charge_answers(e, limits)
+        base = net_events.sort_events(base + extra)
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
     # With a baseline, only the answers of the resolvers it learned on the clean machine count

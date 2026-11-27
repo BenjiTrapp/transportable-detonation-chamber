@@ -1449,3 +1449,37 @@ def test_a_baseline_with_fields_of_the_wrong_type_is_stale(tmp_path, field, valu
     assert _uploads(r) == [(640, None)]
     again.add(r["events"])                      # replaced on the next capture
     assert again.learned_resolvers() == frozenset((RESOLVER,))
+
+
+# --- events that reached the analysis beside the capture (the fake servers' recorder) ---------------------------------
+
+def _parser_events(path):
+    """The http events of a capture as the parser makes them, before net_analyze renders a name: what the fake
+    servers' recorder hands on for what it decrypted."""
+    import net_flows
+    import net_http
+    return [e for flow in net_flows.read_pcap(path).flows for e in net_http.events_from_flow(flow)
+            if e["type"] == "http"]
+
+
+def _kinds(report):
+    return sorted(f.get("kind") for f in report["evidence_findings"])
+
+
+def test_extra_events_reach_the_rules_and_the_evidence_as_the_captures_own_do(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    plain = net_analyze.analyze_pcap(path, mode="isolated")
+    extra = net_analyze.analyze_pcap(_empty_pcap(tmp_path), mode="isolated", extra_events=_parser_events(path))
+    assert extra["event_summary"].get("http") == plain["event_summary"]["http"] == 8
+    assert sorted(h["rule_id"] for h in extra["rule_hits"]) == sorted(h["rule_id"] for h in plain["rule_hits"])
+    assert "net.gate_post" in [h["rule_id"] for h in extra["rule_hits"]]
+    assert _kinds(extra) == _kinds(plain) and _kinds(extra)
+    assert extra["observed"] is True and extra["errors"] == []
+
+
+def test_an_extra_event_is_rendered_as_a_name_of_the_capture_is(tmp_path):
+    [event] = _parser_events(_pcap_with_http_c2(tmp_path))[:1]
+    event["dest"] = "c2\x07evil.top"
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[event])
+    [http] = [e for e in r["events"] if e["type"] == "http"]
+    assert http["dest"] == net_analyze.render_name("c2\x07evil.top") == "c2\\007evil.top"

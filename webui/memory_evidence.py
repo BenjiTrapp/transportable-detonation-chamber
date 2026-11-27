@@ -1582,6 +1582,11 @@ def network_incomplete(report):
                    % _count(report["rule_unevaluated"]))
     if report.get("errors"):
         out.append("%d analysis step(s) failed" % _count(report["errors"]))
+    # A session of the fake internet adds what it knows and the capture cannot say (isolation lost, a capture or a
+    # recorder that dropped what it was given): net_runner writes those reasons there.
+    session = report.get("session")
+    if isinstance(session, dict) and isinstance(session.get("incomplete"), list):
+        out += [str(reason) for reason in session["incomplete"]]
     return out
 
 
