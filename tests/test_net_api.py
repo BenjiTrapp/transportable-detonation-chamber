@@ -1335,3 +1335,51 @@ def test_the_sysmon_reader_says_when_sysmon_is_not_running(tdc, monkeypatch):
 def test_the_module_runner_is_given_the_sysmon_reader(client, tdc, monkeypatch):
     monkeypatch.setattr(tdc, "_net_runner", None)
     assert tdc._net_session_runner().sysmon_reader is tdc._net_sysmon_connections
+
+
+# --- the sample's process tree for a session (Task 16) -------------------------------------------------------------
+
+def _iso(ts):
+    import datetime
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+
+def _tree_events(start):
+    from test_process_instances import _sysmon_create
+    return [
+        _sysmon_create(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", 1),
+        _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\DetonatorAgent\DetonatorAgent.exe"),
+        _sysmon_create(4100, _iso(start + 7), r"C:\Windows\System32\rundll32.exe", 4072, r"C:\Users\Public\x.exe"),
+        _sysmon_create(5000, _iso(start - 7200), r"C:\Windows\explorer.exe", 1),
+        _sysmon_create(6000, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", 1),
+        _sysmon_create(4072, _iso(start - 9000), r"C:\Windows\System32\notepad.exe", 1),   # an earlier holder of 4072
+        {"event_id": 8, "pid": "4100", "source_pid": "4100", "target_pid": "5000", "timestamp": _iso(start + 9),
+         "target_image": r"C:\Windows\explorer.exe"},
+        _sysmon_create(5100, _iso(start + 12), r"C:\Windows\System32\cmd.exe", 5000, r"C:\Windows\explorer.exe"),
+        {"event_id": 8, "pid": "6000", "source_pid": "6000", "target_pid": "4072", "timestamp": _iso(start + 10),
+         "target_image": r"C:\Users\Public\x.exe"},
+    ]
+
+
+def test_the_samples_tree_for_a_session_holds_its_children_and_the_processes_it_injected(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60)
+    members = {m["pid"]: (m["process"], m["why"]) for m in tree["members"]}
+    assert members == {4072: ("x.exe", "sample"), 4100: ("rundll32.exe", "child"),
+                       5000: ("explorer.exe", "injected"), 5100: ("cmd.exe", "child")}
+    assert tree["error"] is None
+
+
+def test_a_sample_whose_start_is_not_in_the_map_gives_an_empty_tree_that_says_so(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("y.exe", "", start, start + 60)
+    assert tree["members"] == [] and "y.exe" in tree["note"]
+
+
+def test_the_module_runner_is_given_the_tree_of_the_sample(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert tdc._net_session_runner().tree_provider is tdc._net_sample_tree

@@ -4685,6 +4685,69 @@ def _net_sysmon_connections(start_ts, end_ts):
     return records
 
 
+def _net_sample_tree(process, sha256, start_ts, end_ts):
+    """The process tree of a network session's sample, for its runner at the stop (``net_session.Traffic.set_tree``,
+    which owns the contract): ``{"members": [{"pid", "process", "why"}], "note", "error"}``.
+
+    Built from what the process graph is built from (``_build_full_process_map``: Sysmon's ProcessCreate records and
+    the alert tree), the way ``_pipe_activity_for`` scopes a sample to its subtree. The roots are the processes that
+    started within 60 s of the session's span and run the sample: its image is named `process`, or its hashes hold
+    `sha256`, or a submission marked it the agent's detonation. Then their descendants (``why`` "child"), and every
+    process Sysmon saw one of them inject into (CreateRemoteThread, EID 8, ``why`` "injected") with that process's
+    own descendants, until nothing more is added. No root found is an empty tree whose note says so.
+    """
+    proc_map, sysmon_events = _build_full_process_map()
+    instances = _PidInstances(proc_map)
+    name = _basename(str(process or "")).lower()
+    sha = str(sha256 or "").upper()
+    since, until = float(start_ts) - 60, float(end_ts) + 60
+    roots = []
+    for key, node in proc_map.items():
+        began = _to_epoch(node.get("started") or node.get("first_seen"))
+        if began is None or not since <= began <= until:
+            continue
+        image = _basename(node.get("image") or "").lower() or (node.get("name") or "").lower()
+        if ((name and image == name) or (sha and "SHA256=" + sha in str(node.get("hashes") or "").upper())
+                or "agent" in (node.get("detonation_sources") or [])):
+            roots.append(key)
+    if not roots:
+        return {"members": [], "error": None,
+                "note": "no process of the sample (%s) started between %s and %s in Sysmon or the alerts"
+                        % (process or sha256 or "unnamed",
+                           datetime.datetime.fromtimestamp(since, datetime.timezone.utc).isoformat(),
+                           datetime.datetime.fromtimestamp(until, datetime.timezone.utc).isoformat())}
+    why = {key: "sample" for key in roots}
+    keys = _subtree_keys(proc_map, roots)
+    injections = [ev for ev in sysmon_events if ev.get("event_id") == 8]
+    grown = True
+    while grown:
+        grown = False
+        for ev in injections:
+            ts = ev.get("timestamp", "")
+            source = ev.get("source_pid") if ev.get("source_pid") is not None else ev.get("pid")
+            if instances.resolve(str(source), ts) not in keys:
+                continue
+            target = instances.resolve(str(ev.get("target_pid")), ts) if ev.get("target_pid") is not None else None
+            if target is None or target in keys:
+                continue
+            why.setdefault(target, "injected")
+            keys |= _subtree_keys(proc_map, [target])
+            grown = True
+    members = []
+    def began(key):
+        return _to_epoch(proc_map[key].get("started") or proc_map[key].get("first_seen")) or 0
+
+    for key in sorted(keys, key=began):
+        node = proc_map[key]
+        try:
+            pid = int(node.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        members.append({"pid": pid, "process": _basename(node.get("image") or "") or node.get("name") or "",
+                        "why": why.get(key, "child")})
+    return {"members": members, "error": None, "note": None}
+
+
 def _network_beaconing_for_pid(pid):
     """Score a process's outbound connections for check-in periodicity.
 
@@ -4751,6 +4814,18 @@ def _pipe_submission_start(pid, sha256=None, at=None):
     return max(starts)
 
 
+def _subtree_keys(proc_map, roots):
+    """The instance keys of `roots` and of every descendant of them in `proc_map` (its `children` links)."""
+    keys, todo = set(), list(roots)
+    while todo:
+        key = todo.pop()
+        if key in keys:
+            continue
+        keys.add(key)
+        todo.extend((proc_map.get(key) or {}).get("children") or [])
+    return keys
+
+
 def _pipe_activity_for(pid, sha256=None, at=None):
     """Named pipes a detonated sample and its descendants created or connected to.
 
@@ -4814,13 +4889,7 @@ def _pipe_activity_for(pid, sha256=None, at=None):
                 return sentinel
             return key or str(p)
     else:
-        sample_keys, todo = set(), [sample_key]
-        while todo:
-            key = todo.pop()
-            if key in sample_keys:
-                continue
-            sample_keys.add(key)
-            todo.extend((proc_map.get(key) or {}).get("children") or [])
+        sample_keys = _subtree_keys(proc_map, [sample_key])
         nodes = [proc_map[k] for k in sample_keys if k in proc_map]
         # Once the whole subtree has exited, nothing later belongs to it.
         _, life_until = _instance_window(nodes)
@@ -8804,7 +8873,8 @@ def _net_session_runner():
         if _net_runner is None:
             _net_runner = net_runner.SessionRunner(store=lambda report: _net_store_report(report),
                                                    rules=_net_rules_file(), baseline=_net_baseline,
-                                                   sysmon_reader=_net_sysmon_connections)
+                                                   sysmon_reader=_net_sysmon_connections,
+                                                   tree_provider=_net_sample_tree)
         return _net_runner
 
 
