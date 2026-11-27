@@ -53,6 +53,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 
 import net_resolve
 
@@ -89,13 +90,14 @@ class Session:
 
     Whose each event is (``classify``, ``classify_events``, ``summarise``, ``set_tree``) is its ``traffic``, a
     ``Traffic`` of the sample's process name ``sample``, TDC's own processes ``own`` (``own_processes``, found at the
-    start) and the diverter's ``name_for(address)``.
+    start), the diverter's ``name_for(address)`` and the names TDC itself contacts, ``own_hosts`` (``hosts_of``).
     """
 
-    def __init__(self, ctx, clock=time.time, sample="", own=None, name_for=None):
+    def __init__(self, ctx, clock=time.time, sample="", own=None, name_for=None, own_hosts=()):
         self.ctx = ctx
         self._clock = clock
-        self.traffic = Traffic(sample=sample, own=own, guest_ip=getattr(ctx, "guest_ip", None), name_for=name_for)
+        self.traffic = Traffic(sample=sample, own=own, guest_ip=getattr(ctx, "guest_ip", None), name_for=name_for,
+                               own_hosts=own_hosts)
         self._lock = threading.RLock()
         self._started = float(clock())
         self._deadline = self._started + START_BUDGET_S
@@ -323,8 +325,8 @@ NOT_ASKED_UDP = "the TCP table knows no UDP"
 NOT_ASKED = "no connection of the fake internet was accepted for it, so the TCP table was not asked"
 DNS_CLIENT = ("a lookup goes through the DNS Client service, so the process that asked is not in the packet and "
               "Sysmon would name the service; not correlated (Ruling 164)")
-OWN_PID_NOTE = ("the TCP table named this program's own pid for a guest's end: it was asked from the wrong end "
-                "(Ruling 88), and those connections were not attributed by the table")
+OWN_PID_NOTE = ("the TCP table named this program's own pid for a guest's end, which is asked first (Ruling 88): "
+                "those connections are TDC's own, and their events are classified as its own")
 
 
 def _utc(ts):
@@ -335,9 +337,9 @@ class Attribution:
     """Who opened each connection of a session, and so which process every event of it belongs to.
 
     **At the accept** (``ask``, in the connection's thread, once): the TCP table is asked for the owner of the guest's
-    end (``net_servers.Connection.ask_owner``, Ruling 88). A pid that is this program's (``own_pids``) is not an owner
-    but a defect, counted as ``own_pid``; a table that cannot be read is counted as ``failed`` with its reason. Nothing
-    raises into the connection. The pid and the process name go on the connection and on its recorder events.
+    end (``net_servers.Connection.ask_owner``, Ruling 88). A pid that is this program's (``own_pids``) is TDC's own
+    connection: it is the owner, and counted as ``own_pid`` too; a table that cannot be read is counted as
+    ``failed`` with its reason. Nothing raises into the connection. The pid and the process name go on the connection and on its recorder events.
 
     **At the stop** (``apply``, ``net_analyze.analyze_pcap``'s ``attribute``): every event of the capture and of the
     recorder is matched to its connection by its four numbers, the guest's port and our address and port (the
@@ -347,7 +349,8 @@ next one's. An event of a connection the
     table answered gets that owner (``attribution: "observed"``). The others are correlated against Sysmon
     NetworkConnect records (EID 3), read once through ``reader(start_ts, end_ts) -> [record]`` around the connections
     that need it: a record of the same protocol, source port, destination port and destination (its address, or its
-    host name against the event's names), from a process that is not this program, initiated by it, within
+    host name against the event's names), from any process, this program's too (its events are then TDC's own),
+    initiated by it, within
     ``window`` seconds of the connection's first event. One process among those records is the owner
     (``attribution: "correlated"``); two or more are ambiguous and attribute nothing; none, or no ``reader``, leaves
     the event without a process (``attribution: "none"``). Every event that is not observed says why in
@@ -565,7 +568,7 @@ next one's. An event of a connection the
                  if r["src_port"] == sport and r["dest_port"] == port
                  and (not r["protocol"] or r["protocol"] == proto)
                  and (r["dest_ip"] == address or (r["dest_hostname"] and r["dest_hostname"] in names))
-                 and r["initiated"] is not False and r["pid"] not in self.own_pids
+                 and r["initiated"] is not False
                  and abs(r["ts"] - start) <= self.window]
         pids = sorted({r["pid"] for r in found})
         if len(pids) == 1:
@@ -605,6 +608,8 @@ UNATTRIBUTED_TRAFFIC = "unattributed"   # no process could be named, or one outs
 SET_ASIDE = (OWN, HOUSEKEEPING, UNATTRIBUTED_TRAFFIC)
 MAX_LISTED_REASONS = 10         # reasons and processes of the unattributed events listed in the summary
 
+AGENT_PORT = 8080               # the agent's: the process that starts the sample, and so the parent of its root
+
 # TDC's own services on this machine, each found at the start by the owner of its listening port. The name is what
 # the process is usually called, for the reader; it decides nothing (Ruling 165): python.exe is also the interpreter
 # of a sample. The tool-update check is a thread of the web UI, so it is this program's pid; what it starts (git,
@@ -613,7 +618,7 @@ OWN_SERVICES = (
     {"port": 9000, "name": "python.exe", "role": "the web UI, with the fake internet's servers and the tool-update "
                                                  "check in its process"},
     {"port": 8000, "name": "python.exe", "role": "the Detonator API"},
-    {"port": 8080, "name": "DetonatorAgent.exe", "role": "the agent that starts the sample"},
+    {"port": AGENT_PORT, "name": "DetonatorAgent.exe", "role": "the agent that starts the sample"},
     {"port": 1337, "name": "python.exe", "role": "LitterBox"},
     {"port": 8888, "name": "php.exe", "role": "theZoo WebUI"},
 )
@@ -621,6 +626,23 @@ OWN_SERVICES = (
 NO_TREE = "no tree of the sample's processes was given to the session"
 DNS_FALLBACK = ("a lookup through the DNS Client service: the process that asked is not known, so it counts for the "
                 "sample (Ruling 164)")
+
+
+def hosts_of(*urls):
+    """The host names of ``urls`` (``tool_updates``' URLs: the names TDC itself contacts), lower case, in order,
+    each once."""
+    hosts = []
+    for url in urls:
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").rstrip(".").lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    return tuple(hosts)
+
+
+def agent_pids(own):
+    """The pids of the agent (the owners of ``AGENT_PORT`` in ``own_processes``' services)."""
+    return sorted({s["pid"] for s in (own or {}).get("services") or ()
+                   if s.get("port") == AGENT_PORT and s.get("pid") is not None})
 
 
 def own_processes(ops, self_pid=None):
@@ -686,42 +708,51 @@ class Traffic:
     and kept in ``events.json`` and the report; only the sample's events reach the rules, the evidence and the
     indicators. An event is, in this order:
 
-      * ``"sample"`` when its pid is one of the sample's tree (``set_tree``: the sample, its children, the processes
-        it injected into and theirs, as TDC's Sysmon and alert map knows them);
+      * ``"sample"`` when its pid is one of the sample's tree (``set_tree``: the sample and its copies, found by their
+        hash, its children, the processes it injected into and theirs, as TDC's Sysmon and alert map knows them);
       * ``"own"`` when its pid is one of TDC's own (``own_processes``) - by the pid only, never by a name;
-      * ``"sample"`` when its process carries the sample's name (a copy of it run again) or the name of a member of
-        the tree whose pid is not known;
-      * ``"housekeeping"`` when it has a process (outside the tree) and one of its names, or a name of its connection,
-        is a housekeeping one (``net_resolve.is_housekeeping``, on label boundaries);
-      * for a lookup through the DNS Client service (``DNS_CLIENT``, Ruling 164): ``"housekeeping"`` for a
-        housekeeping name, else ``"sample"``: the process that asked cannot be known, and a sample's DGA lookups must
-        not vanish;
+      * ``"sample"`` when its process carries the name of a member of the tree whose pid is not known, or, when the
+        tree knows no pid at all, the sample's name: a last resort, which the tree's note says (Ruling 168). A
+        process of the sample's name is no member of a tree that is known: a copy is the provider's to find by its
+        hash;
+      * ``"housekeeping"`` when one of its names, or a name of its connection, is a housekeeping one
+        (``net_resolve.is_housekeeping``, on label boundaries) or one TDC itself contacts (``own_hosts``, the
+        tool-update check's), with a process outside the tree or with none (Ruling 167: NCSI has no owner either);
+      * for a lookup through the DNS Client service (``DNS_CLIENT``, Ruling 164) to any other name, ``"sample"``: the
+        process that asked cannot be known, and a sample's DGA lookups must not vanish (Ruling 166);
       * ``"unattributed"`` otherwise: no process could be named for it, or a process outside the tree reached a name
         that is not housekeeping. Unattributed events are not scored; the summary counts them and says why.
 
     The tree is found after the fact, so code injected into a process the tree does not know (an injection Sysmon did
-    not log) is unattributed rather than the sample's; the report says how many such events there were.
+    not log) is unattributed rather than the sample's; the report says how many such events there were, and a tree
+    that is not ``complete`` (none found, found by the name, or read from a Sysmon read that was cut) makes those
+    events a reason the report is incomplete (``traffic_incomplete``).
     """
 
-    def __init__(self, sample="", own=None, guest_ip=None, name_for=None):
+    def __init__(self, sample="", own=None, guest_ip=None, name_for=None, own_hosts=()):
         self.sample = _lower(sample)
         own = own if own is not None else own_processes(_NoTable())
         self.own = own
         self.own_pids = frozenset(own.get("pids") or ())
         self.guest_ip = guest_ip
         self.name_for = name_for
+        self.own_hosts = tuple(h.rstrip(".").lower() for h in own_hosts or () if isinstance(h, str) and h)
         self._lock = threading.Lock()
-        self._tree = {"members": [], "error": None, "note": NO_TREE}
+        self._tree = {"members": [], "error": None, "note": NO_TREE, "complete": False}
         self._tree_pids = {}
         self._tree_names = {self.sample} if self.sample else set()
 
     def set_tree(self, tree, error=None):
-        """The sample's tree as a provider gives it: ``{"members": [{"pid", "process", "why"}], "note"}``, a member
-        without a pid known by its name only. None, or ``error``, leaves the sample known by its name alone."""
-        members, note = [], None
+        """The sample's tree as a provider gives it: ``{"members": [{"pid", "process", "why"}], "note", "error",
+        "complete"}``, a member without a pid known by its name only. ``complete`` (default: True when a member has a
+        pid) is False when the provider could not see all of it. None, or ``error``, leaves the sample known by its
+        name alone, a tree that is not complete."""
+        members, note, complete = [], None, None
         if isinstance(tree, dict):
             note = tree.get("note")
             error = error or tree.get("error")
+            if tree.get("complete") is not None:
+                complete = bool(tree.get("complete"))
             for member in tree.get("members") or ():
                 if not isinstance(member, dict):
                     continue
@@ -729,15 +760,19 @@ class Traffic:
                 pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
                 members.append({"pid": pid, "process": str(member.get("process") or ""),
                                 "why": str(member.get("why") or "")})
-        if not members:
-            known = ("only processes named %s are the sample's" % self.sample) if self.sample else \
-                "no process is the sample's"
+        pids = {m["pid"]: m for m in members if m["pid"] is not None}
+        if not pids:
+            known = ("only processes named %s are the sample's, as a last resort" % self.sample) if self.sample \
+                else "no process is the sample's"
             note = "%s; %s" % (note or error or NO_TREE, known)
+        complete = bool((True if complete is None else complete) and pids and not error)
+        names = {_lower(m["process"]) for m in members if m["pid"] is None and m["process"]}
+        if not pids and self.sample:
+            names.add(self.sample)
         with self._lock:
-            self._tree = {"members": members, "error": error, "note": note}
-            self._tree_pids = {m["pid"]: m for m in members if m["pid"] is not None}
-            self._tree_names = ({self.sample} if self.sample else set()) | {
-                _lower(m["process"]) for m in members if m["pid"] is None and m["process"]}
+            self._tree = {"members": members, "error": error, "note": note, "complete": complete}
+            self._tree_pids = pids
+            self._tree_names = names
 
     def _names(self, event):
         names = []
@@ -759,8 +794,22 @@ class Traffic:
                     names.append(name)
         return names
 
+    def _own_host(self, name):
+        name = _lower(name).rstrip(".")
+        return any(name == host or name.endswith("." + host) for host in self.own_hosts)
+
+    def _set_aside_name(self, name):
+        """True for a name of Windows' housekeeping, or one TDC itself contacts, on label boundaries."""
+        return net_resolve.is_housekeeping(name) or self._own_host(name)
+
     def _housekeeping(self, event, names):
-        return any(net_resolve.is_housekeeping(n) for n in list(self._names(event)) + list(names or ()))
+        """None, or why the event's names make it housekeeping: one of Windows' errands, or a name TDC contacts."""
+        every = list(self._names(event)) + list(names or ())
+        if any(net_resolve.is_housekeeping(n) for n in every):
+            return "a housekeeping destination"
+        if any(self._own_host(n) for n in every):
+            return "a name TDC itself contacts (the tool-update check)"
+        return None
 
     def _decide(self, event, names=()):
         pid = event.get("pid")
@@ -774,16 +823,16 @@ class Traffic:
         if pid is not None and pid in self.own_pids:
             return OWN, "pid %d is one of TDC's own processes" % pid
         if process and process in tree_names:
-            return SAMPLE, "the process is named %s, as the sample or a member of its tree" % process
+            return SAMPLE, "the process is named %s, a member of the sample's tree known by its name only" % process
         housekeeping = self._housekeeping(event, names)
         if pid is not None or process:
             if housekeeping:
-                return HOUSEKEEPING, "a housekeeping destination from %s, outside the sample's tree" % \
-                    _who(pid, process)
+                return HOUSEKEEPING, "%s from %s, outside the sample's tree" % (housekeeping, _who(pid, process))
             return UNATTRIBUTED_TRAFFIC, "%s is outside the sample's process tree" % _who(pid, process)
+        if housekeeping:
+            return HOUSEKEEPING, "%s, without a process (%s)" % (
+                housekeeping, event.get("attribution_reason") or "the event names no process")
         if event.get("attribution_reason") == DNS_CLIENT:
-            if housekeeping:
-                return HOUSEKEEPING, "a housekeeping name looked up through the DNS Client service"
             return SAMPLE, DNS_FALLBACK
         return UNATTRIBUTED_TRAFFIC, "no process: %s" % (event.get("attribution_reason") or
                                                          "the event names no process")
@@ -804,7 +853,7 @@ class Traffic:
         shared = {}
         for group, members in groups.items():
             names = [n for e in members for n in self._names(e)]
-            shared[group] = [n for n in names if net_resolve.is_housekeeping(n)]
+            shared[group] = [n for n in names if self._set_aside_name(n)]
         for event in events:
             key = _connection_key(ends(event), self.guest_ip)
             names = shared.get((key, event.get("pid")), ()) if key is not None else ()
@@ -843,7 +892,7 @@ class Traffic:
                 processes[(pid, str(event.get("process") or ""))] += 1
         with self._lock:
             tree = {"members": [dict(m) for m in self._tree["members"]], "error": self._tree["error"],
-                    "note": self._tree["note"]}
+                    "note": self._tree["note"], "complete": self._tree["complete"]}
         return {
             "scored": scored, "set_aside": set_aside, "events": events,
             "unattributed": {
@@ -866,6 +915,23 @@ def unattributed_incomplete(summary):
         return None
     return ("%d event(s) could not be attributed to any process and were not scored: they may be the sample's "
             "(see session.traffic.unattributed.reasons)" % without)
+
+
+def traffic_incomplete(summary):
+    """Every reason a report is incomplete for whose its events are (``Traffic.summarise``), in order: the events
+    without a process (``unattributed_incomplete``), and, when the sample's tree is not ``complete``, the events of
+    processes outside it, which were set aside and could be the sample's children or the processes it injected."""
+    reasons = []
+    unattributed = unattributed_incomplete(summary)
+    if unattributed:
+        reasons.append(unattributed)
+    tree = summary.get("tree") or {}
+    outside = summary["unattributed"]["outside_tree"]
+    if outside and not tree.get("complete"):
+        reasons.append("%d event(s) of processes outside the sample's tree were set aside and not scored, but the "
+                       "tree is not known in full (%s): they may be the sample's"
+                       % (outside, tree.get("note") or tree.get("error") or NO_TREE))
+    return reasons
 
 
 def _who(pid, process):

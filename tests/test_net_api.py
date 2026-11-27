@@ -1363,13 +1363,79 @@ def _tree_events(start):
 
 def test_the_samples_tree_for_a_session_holds_its_children_and_the_processes_it_injected(tdc, monkeypatch):
     start = 1795773600.0
+    asked = []
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
-    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
-    tree = tdc._net_sample_tree("x.exe", "", start, start + 60)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: asked.append(kw) or _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
     members = {m["pid"]: (m["process"], m["why"]) for m in tree["members"]}
     assert members == {4072: ("x.exe", "sample"), 4100: ("rundll32.exe", "child"),
                        5000: ("explorer.exe", "injected"), 5100: ("cmd.exe", "child")}
-    assert tree["error"] is None
+    assert tree["error"] is None and tree["complete"] is True
+
+
+def test_the_tree_reads_process_creation_and_injection_only_within_the_session_oldest_first(tdc, monkeypatch):
+    # C1: the newest events of the whole log could have pushed the sample's own ProcessCreate out
+    start = 1795773600.0
+    asked = []
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: asked.append(kw) or _tree_events(start))
+    monkeypatch.setattr(tdc, "_build_full_process_map", lambda: pytest.fail("the unbounded map was read"))
+    tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
+    [kw] = asked
+    assert sorted(kw["event_ids"]) == [1, 8] and kw["newest_first"] is False
+    assert tdc._to_epoch(kw["since"]) == start - 60 and tdc._to_epoch(kw["until"]) == start + 120
+    query = tdc._sysmon_xpath(kw["event_ids"], since=kw["since"], until=kw["until"])
+    assert "2026-11-27T09:59:00.000Z" in query and "2026-11-27T10:02:00.000Z" in query
+
+
+def test_a_tree_read_that_reaches_its_cap_names_the_cap_and_is_not_complete(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_NET_TREE_MAX", len(_tree_events(start)))
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
+    assert tree["complete"] is False and "cut at %d" % len(_tree_events(start)) in tree["note"]
+    assert 4072 in {m["pid"] for m in tree["members"]}
+
+
+def test_a_copy_of_the_sample_is_found_by_its_hash_under_any_name_and_a_namesake_is_not(tdc, monkeypatch):
+    # Ruling 168: by the hash Sysmon logged, matched exactly; never by the name
+    from test_process_instances import _sysmon_create
+    start = 1795773600.0
+    sha = "ab" * 32
+    sample = _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\svchost.exe", 2964, r"C:\A\DetonatorAgent.exe")
+    sample["hashes"] = "SHA1=00,MD5=11,SHA256=%s,IMPHASH=22" % sha.upper()
+    copy = _sysmon_create(4300, _iso(start + 20), r"C:\ProgramData\upd.exe", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe")
+    copy["hashes"] = "SHA256=%s" % sha.upper()
+    namesake = _sysmon_create(4400, _iso(start + 21), r"C:\Windows\System32\svchost.exe", 700, r"C:\W\services.exe")
+    namesake["hashes"] = "SHA256=%s" % ("cd" * 32)
+    longer = _sysmon_create(4500, _iso(start + 22), r"C:\x\y.exe", 700, r"C:\W\services.exe")
+    longer["hashes"] = "SHA256=%s00" % sha.upper()              # holds the sample's hash as a substring
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [sample, copy, namesake, longer])
+    tree = tdc._net_sample_tree("svchost.exe", sha, start, start + 60)
+    assert {m["pid"]: m["why"] for m in tree["members"]} == {4072: "sample", 4300: "sample"}
+    assert tree["complete"] is True
+
+
+def test_without_a_hash_the_root_is_the_agents_child_and_not_a_process_of_the_samples_name(tdc, monkeypatch):
+    from test_process_instances import _sysmon_create
+    start = 1795773600.0
+    events = [_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\A\DetonatorAgent.exe"),
+              _sysmon_create(4300, _iso(start + 6), r"C:\Other\x.exe", 800, r"C:\Windows\explorer.exe")]
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
+    tree = tdc._net_sample_tree("x.exe", "ab" * 32, start, start + 60, agent_pids=[2964])
+    assert [m["pid"] for m in tree["members"]] == [4072]
+
+
+def test_the_samples_name_is_a_last_resort_only_when_nothing_else_finds_it_and_the_note_says_so(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "ab" * 32, start, start + 60, agent_pids=[])
+    assert 4072 in {m["pid"] for m in tree["members"]}
+    assert "last resort" in tree["note"] and "x.exe" in tree["note"] and tree["complete"] is False
 
 
 def test_a_sample_whose_start_is_not_in_the_map_gives_an_empty_tree_that_says_so(tdc, monkeypatch):
@@ -1378,6 +1444,27 @@ def test_a_sample_whose_start_is_not_in_the_map_gives_an_empty_tree_that_says_so
     monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
     tree = tdc._net_sample_tree("y.exe", "", start, start + 60)
     assert tree["members"] == [] and "y.exe" in tree["note"]
+
+
+def test_a_tree_without_sysmon_says_sysmon_is_not_running(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: False)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: pytest.fail("Sysmon is not running"))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60)
+    assert "Sysmon is not running" in tree["note"] and tree["complete"] is False
+
+
+def test_a_tree_whose_sysmon_read_fails_raises_with_the_reason(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [{"error": "Sysmon event query timed out"}])
+    with pytest.raises(RuntimeError, match="timed out"):
+        tdc._net_sample_tree("x.exe", "", 0.0, 60.0)
+
+
+def test_the_module_runner_knows_the_hosts_tdcs_own_update_check_contacts(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    hosts = tdc._net_session_runner().own_hosts
+    assert {"api.github.com", "raw.githubusercontent.com", "download.sysinternals.com"} <= set(hosts)
 
 
 def test_the_module_runner_is_given_the_tree_of_the_sample(client, tdc, monkeypatch):

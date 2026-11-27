@@ -182,11 +182,14 @@ class SessionRunner:
     ``sysmon_reader(start_ts, end_ts) -> [record]`` gives the Sysmon NetworkConnect records the stop correlates the
     connections with whose owner the TCP table did not name (``net_session.Attribution``; ``webui/app.py``'s
     ``_net_sysmon_connections``); None correlates nothing, and the events say so. ``tree_provider(process, sha256,
-    start_ts, end_ts) -> {"members": [{"pid", "process", "why"}], "note", "error"}`` gives the sample's process tree
-    at the stop (``webui/app.py``'s ``_net_sample_tree``; ``net_session.Traffic.set_tree``); None, or one that raises,
+    start_ts, end_ts, agent_pids=()) -> {"members": [{"pid", "process", "why"}], "note", "error", "complete"}`` gives
+    the sample's process tree at the stop, ``agent_pids`` the agent's (the owners of its port at the start), whose
+    child is the sample's root when no hash finds it (``webui/app.py``'s ``_net_sample_tree``; ``net_session.Traffic.set_tree``); None, or one that raises,
     leaves the sample known by its process name alone, and the report says so. Only the events of that tree are
     scored; TDC's own (``net_session.own_processes``, found at the start), Windows' housekeeping and the unattributed
-    are kept in the report and in ``events.json`` and counted in ``report["session"]["traffic"]``.
+    are kept in the report and in ``events.json`` and counted in ``report["session"]["traffic"]``. ``own_hosts`` are
+    the names TDC itself contacts (``net_session.hosts_of`` of ``tool_updates``' URLs): an event to one of them
+    without a process is set aside as housekeeping, not counted for the sample.
 
     While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
     ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
@@ -195,7 +198,7 @@ class SessionRunner:
 
     def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
                  clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP,
-                 network=_sockets, sysmon_reader=None, tree_provider=None):
+                 network=_sockets, sysmon_reader=None, tree_provider=None, own_hosts=()):
         self.ops = ops
         self.index = index
         self.artifact_root = artifact_root
@@ -210,6 +213,7 @@ class SessionRunner:
         self.network = network
         self.sysmon_reader = sysmon_reader
         self.tree_provider = tree_provider
+        self.own_hosts = tuple(own_hosts or ())
         self._lock = threading.Lock()
         self._phase = IDLE
         self._info = None
@@ -474,7 +478,7 @@ class SessionRunner:
         if own["error"]:
             self._log("own services: %s" % own["error"])
         self.session = net_session.Session(ctx, clock=self.clock, sample=info["process"], own=own,
-                                           name_for=self.diverter.name_for)
+                                           name_for=self.diverter.name_for, own_hosts=self.own_hosts)
         self.attribution = net_session.Attribution(self.ops, own_pids=[os.getpid()], guest_ip=guest_ip,
                                                    reader=self.sysmon_reader, log=self._log)
 
@@ -727,9 +731,7 @@ class SessionRunner:
         traffic = self.session.summarise(report.get("events") or [], classify_missing=False)
         traffic.pop("events")
         report["session"]["traffic"] = traffic
-        unattributed = net_session.unattributed_incomplete(traffic)
-        if unattributed:
-            report["session"]["incomplete"].append(unattributed)
+        report["session"]["incomplete"].extend(net_session.traffic_incomplete(traffic))
         report["note"] = "%s; %s" % (report["note"], traffic["note"]) if report.get("note") else traffic["note"]
         report["incomplete"] = memory_evidence.network_incomplete(report)
         self._log_summary(report["session"])
@@ -764,7 +766,8 @@ class SessionRunner:
             self.session.set_tree(None)
             return
         try:
-            tree = self.tree_provider(info["process"], info["sha256"], info["started"], float(self.clock()))
+            tree = self.tree_provider(info["process"], info["sha256"], info["started"], float(self.clock()),
+                                      agent_pids=net_session.agent_pids(self.session.traffic.own))
         except Exception as exc:        # noqa: BLE001 - Sysmon, the alert store: a reader that may fail in many ways
             error = "the sample's process tree could not be read: %s" % _error_text(exc)
             self._log(error)

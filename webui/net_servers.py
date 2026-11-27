@@ -92,7 +92,7 @@ MAX_CHUNKED = 16 * 1024 * 1024  # a chunked body is held whole until its end; pa
 # What the TCP table said of a connection's owner when it was asked (``Connection.ask_owner``).
 OWNER_OBSERVED = "observed"     # a pid that is not this program's
 OWNER_NO_ROW = "no_row"         # no row for the guest's end: the connection had ended, or was not listed yet
-OWNER_OWN_PID = "own_pid"       # this program's own pid: the table was asked from the wrong end, a defect
+OWNER_OWN_PID = "own_pid"       # this program's own pid for the guest's end: TDC's own connection, its owner
 OWNER_FAILED = "failed"         # the table could not be read
 
 # The password the leaf key is encrypted with while it is a file. One per process, never written anywhere.
@@ -291,9 +291,11 @@ class Connection:
     def ask_owner(self, ops, own_pids=()):
         """Ask ``ops.tcp_owner`` once who owns the guest's end of this connection, and its image once if it names
         someone; returns ``owner`` (``OWNER_*``). The guest's end goes first (Ruling 88): asked with ours, Windows
-        finds this program's row and answers its own pid, with no error. That answer, or any pid of ``own_pids``,
-        is not an owner (``OWNER_OWN_PID``). Nothing raises out of here: a table that cannot be read is
-        ``OWNER_FAILED`` with the reason, and the connection is served as if it had not been asked."""
+        finds this program's row and answers its own pid, with no error. Asked from the guest's end, a pid of
+        ``own_pids`` is TDC's own client (the tool-update check reaching the fake internet): it is the owner,
+        counted as ``OWNER_OWN_PID``, so that its events are TDC's own. Nothing raises out of here: a table that
+        cannot be read is ``OWNER_FAILED`` with the reason, and the connection is served as if it had not been
+        asked."""
         if self.owner:
             return self.owner
         try:
@@ -306,19 +308,22 @@ class Connection:
             self.owner = OWNER_NO_ROW
             self.attribution_reason = ("the TCP table had no row for the guest's end %s:%s at the accept (the "
                                        "connection had ended, or was not listed yet)" % (self.peer_ip, self.peer_port))
-        elif pid in own_pids:
-            self.owner = OWNER_OWN_PID
-            self.attribution_reason = ("the TCP table named this program's own pid %s for the guest's end, which "
-                                       "means it was asked from the wrong end; not taken as the owner" % pid)
         else:
-            self.owner, self.pid, self.attribution = OWNER_OBSERVED, pid, "observed"
+            own = pid in own_pids
+            self.owner = OWNER_OWN_PID if own else OWNER_OBSERVED
+            self.pid, self.attribution = pid, "observed"
+            said = ("the TCP table named this program's own pid %s for the guest's end: TDC's own connection"
+                    % pid) if own else ""
+            self.attribution_reason = said
             try:
                 self.process = ntpath.basename(ops.process_image(pid) or "")
             except Exception as exc:    # noqa: BLE001 - the pid is the answer; the name is a convenience
-                self.attribution_reason = "the image of pid %s could not be read: %s" % (pid, _text_of(exc))
+                self.attribution_reason = "; ".join(x for x in (said, "the image of pid %s could not be read: %s"
+                                                                % (pid, _text_of(exc))) if x)
             else:
                 if not self.process:
-                    self.attribution_reason = "pid %s had no image to read (it had ended)" % pid
+                    self.attribution_reason = "; ".join(x for x in (said, "pid %s had no image to read (it had "
+                                                                          "ended)" % pid) if x)
         return self.owner
 
     def _owned(self, event):

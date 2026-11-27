@@ -697,9 +697,17 @@ def test_a_host_process_the_sample_injected_is_the_sample_by_its_pid_and_not_eve
     assert s.classify({"pid": 901, "process": "explorer.exe", "dest": "c2.evil"}) == "unattributed"
 
 
-def test_a_copy_of_the_sample_under_its_own_name_is_the_sample():
-    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
-    assert s.classify({"pid": 777, "process": "X.EXE", "dest": "c2.evil"}) == "sample"
+def test_a_process_named_like_the_sample_outside_a_known_tree_is_not_the_sample():
+    # Ruling 168: a copy is the provider's to find by its hash; a name makes no member of a tree that is known
+    s = _session(sample="svchost.exe", tree=_tree((500, "svchost.exe", "sample")))
+    assert s.classify({"pid": 777, "process": "SVCHOST.EXE", "dest": "c2.evil"}) == "unattributed"
+    assert s.classify({"pid": 500, "process": "svchost.exe", "dest": "c2.evil"}) == "sample"
+
+
+def test_a_tree_known_only_by_names_still_matches_by_name_and_is_not_complete():
+    s = _session(sample="x.exe", tree={"x.exe"})
+    assert s.classify({"pid": 777, "process": "x.exe", "dest": "c2.evil"}) == "sample"
+    assert s.summarise([])["tree"]["complete"] is False
 
 
 def test_a_housekeeping_destination_asked_by_the_sample_is_the_sample():
@@ -714,8 +722,54 @@ def test_housekeeping_is_matched_on_label_boundaries_not_on_a_substring():
                        "sni": "settings-win.data.microsoft.com"}) == "housekeeping"
 
 
-def test_a_housekeeping_destination_without_a_process_is_unattributed():
-    assert _session().classify({"dest": "www.msftconnecttest.com", "type": "http"}) == "unattributed"
+def test_a_housekeeping_destination_without_a_process_is_housekeeping_and_makes_nothing_incomplete():
+    # Ruling 167: NCSI has no owner the table names; it is not a reason the report is incomplete
+    s = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    event = {"dest": "www.msftconnecttest.com", "type": "http", "pid": None, "process": "",
+             "attribution_reason": "the TCP table had no row"}
+    assert s.classify(event) == "housekeeping"
+    summary = s.summarise([event, {"dest": "c2.evil", "type": "http", "pid": None, "process": "",
+                                   "attribution_reason": "the TCP table had no row"}])
+    assert summary["set_aside"]["housekeeping"] == 1 and summary["unattributed"]["without_process"] == 1
+    assert "1 event(s)" in net_session.unattributed_incomplete(summary)
+    assert net_session.traffic_incomplete(summary) == [net_session.unattributed_incomplete(summary)]
+
+
+def test_the_hosts_tdc_itself_contacts_are_housekeeping_without_a_process_and_the_samples_with_one():
+    hosts = net_session.hosts_of("https://api.github.com", "https://download.sysinternals.com/files/Sysmon.zip",
+                                 "https://raw.githubusercontent.com/a/b/master/c.xml")
+    assert hosts == ("api.github.com", "download.sysinternals.com", "raw.githubusercontent.com")
+    clock = Clock(0.0)
+    s = net_session.Session(net_pcap.SessionContext(), clock=clock, sample="x.exe",
+                            own=net_session.own_processes(net_system.FakeSystemOps()), own_hosts=hosts)
+    s.set_tree(_tree((500, "x.exe", "sample")))
+    lookup = {"type": "dns", "dest": "api.github.com", "pid": None, "process": "",
+              "attribution_reason": net_session.DNS_CLIENT}
+    assert s.classify(lookup) == "housekeeping"
+    assert "TDC" in s.traffic._decide(lookup)[1]
+    assert s.classify({"type": "http", "dest": "raw.githubusercontent.com", "pid": None, "process": ""}) == \
+        "housekeeping"
+    assert s.classify({"type": "http", "dest": "evilapi.github.com.c2", "pid": None, "process": ""}) == \
+        "unattributed"
+    assert s.classify({"type": "http", "dest": "api.github.com", "pid": 500, "process": "x.exe"}) == "sample"
+    summary = s.summarise([dict(lookup)])
+    assert net_session.traffic_incomplete(summary) == []
+
+
+def test_an_unknown_tree_with_events_of_other_processes_set_aside_makes_the_report_incomplete():
+    events = [{"type": "conn", "dest": "198.18.0.4", "pid": 950, "process": "rundll32.exe"},
+              {"type": "http", "dest": "c2.evil", "pid": 950, "process": "rundll32.exe"}]
+    unknown = _session(sample="x.exe", tree={"members": [], "note": "no process of the sample started"})
+    [reason] = net_session.traffic_incomplete(unknown.summarise([dict(e) for e in events]))
+    assert "2 event(s)" in reason and "tree" in reason and "no process of the sample started" in reason
+    cut = _session(sample="x.exe", tree=dict(_tree((500, "x.exe", "sample")), complete=False,
+                                             note="the Sysmon read was cut at 5000 records"))
+    [reason] = net_session.traffic_incomplete(cut.summarise([dict(e) for e in events]))
+    assert "2 event(s)" in reason and "cut at 5000" in reason
+    known = _session(sample="x.exe", tree=_tree((500, "x.exe", "sample")))
+    summary = known.summarise([dict(e) for e in events])
+    assert summary["tree"]["complete"] is True and net_session.traffic_incomplete(summary) == []
+    assert net_session.traffic_incomplete(unknown.summarise([])) == []
 
 
 def test_tdcs_own_services_are_found_by_the_owners_of_their_listening_ports():

@@ -2640,7 +2640,6 @@ def _build_full_process_map():
     (all relevant EIDs) so the caller can attach scoped activity. If Sysmon is
     unavailable locally, falls back to the alert-only process tree.
     """
-    proc_map = {}
     sysmon_events = []
 
     if _is_sysmon_running():
@@ -2654,6 +2653,14 @@ def _build_full_process_map():
         # Events with an "error" key mean the query failed — ignore them.
         sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
 
+    return _process_map_from(sysmon_events), sysmon_events
+
+
+def _process_map_from(sysmon_events):
+    """The {key: proc} map with `children` links of `_build_full_process_map`, from the Sysmon events given
+    (their ProcessCreate and ProcessTerminate records) merged with the alert tree."""
+    proc_map = {}
+    if sysmon_events:
         # One node per ProcessCreate (EID 1): each is a distinct process,
         # even when Windows handed out the same PID again later.
         groups = {}
@@ -2814,7 +2821,7 @@ def _build_full_process_map():
             node["parent_key"] = stub_key
             proc_map[stub_key]["children"].append(key)
 
-    return proc_map, sysmon_events
+    return proc_map
 
 
 @app.route("/api/process-graph")
@@ -4685,40 +4692,79 @@ def _net_sysmon_connections(start_ts, end_ts):
     return records
 
 
-def _net_sample_tree(process, sha256, start_ts, end_ts):
-    """The process tree of a network session's sample, for its runner at the stop (``net_session.Traffic.set_tree``,
-    which owns the contract): ``{"members": [{"pid", "process", "why"}], "note", "error"}``.
+_NET_TREE_MAX = 5000            # ProcessCreate and CreateRemoteThread records one session's tree reads at most
+_NET_TREE_SLACK_S = 60          # the span read around the session's: a sample may start just before its first contact
 
-    Built from what the process graph is built from (``_build_full_process_map``: Sysmon's ProcessCreate records and
-    the alert tree), the way ``_pipe_activity_for`` scopes a sample to its subtree. The roots are the processes that
-    started within 60 s of the session's span and run the sample: its image is named `process`, or its hashes hold
-    `sha256`, or a submission marked it the agent's detonation. Then their descendants (``why`` "child"), and every
-    process Sysmon saw one of them inject into (CreateRemoteThread, EID 8, ``why`` "injected") with that process's
-    own descendants, until nothing more is added. No root found is an empty tree whose note says so.
+
+def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
+    """The process tree of a network session's sample, for its runner at the stop (``net_session.Traffic.set_tree``,
+    which owns the contract): ``{"members": [{"pid", "process", "why"}], "note", "error", "complete"}``.
+
+    Sysmon's ProcessCreate (EID 1) and CreateRemoteThread (EID 8) records of the session's span (60 s either side)
+    are read in one query, oldest first and at most ``_NET_TREE_MAX``, so that a busy log cannot push the sample's
+    own start out of the read; they are merged with the alert tree (``_process_map_from``). The roots are the
+    processes started in that span whose Sysmon hash is the sample's ``sha256`` (exactly, ``_extract_sha256``):
+    the sample and every copy of it, under any name (Ruling 168). Without one, the roots are the processes whose
+    parent is the agent (``agent_pids``) or that a submission marked as the agent's detonation. Only when neither
+    finds a process is the sample's name a root, a last resort the note says. Then their descendants (``why``
+    "child"), and every process Sysmon saw one of them inject into (``why`` "injected") with that process's own
+    descendants, until nothing more is added.
+
+    ``complete`` is False when the read was cut (the note names the cap), when Sysmon is not running (the tree is
+    then the alerts' only, and the note says so), when the roots are by name, or when there are none. A Sysmon
+    query that fails raises, with its reason.
     """
-    proc_map, sysmon_events = _build_full_process_map()
+    since = float(start_ts) - _NET_TREE_SLACK_S
+    until = float(end_ts) + _NET_TREE_SLACK_S
+
+    def iso(ts):
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+    notes, complete, events = [], True, []
+    if not _is_sysmon_running():
+        notes.append("Sysmon is not running, so the tree is the alerts' only")
+        complete = False
+    else:
+        read = _read_sysmon_events(max_events=_NET_TREE_MAX, event_ids=[1, 8], since=iso(since), until=until,
+                                   newest_first=False)
+        read = read if isinstance(read, list) else []
+        failed = [e for e in read if isinstance(e, dict) and "error" in e]
+        if failed:
+            raise RuntimeError("Sysmon could not be read: %s" % failed[0]["error"])
+        events = [e for e in read if isinstance(e, dict)]
+        if len(read) >= _NET_TREE_MAX:
+            complete = False
+            notes.append("the Sysmon read was cut at %d records (ProcessCreate and CreateRemoteThread, oldest first, "
+                         "up to %s): processes started or injected into later are not in the tree"
+                         % (_NET_TREE_MAX, events[-1].get("timestamp") if events else iso(since)))
+    proc_map = _process_map_from(events)
     instances = _PidInstances(proc_map)
     name = _basename(str(process or "")).lower()
-    sha = str(sha256 or "").upper()
-    since, until = float(start_ts) - 60, float(end_ts) + 60
-    roots = []
+    sha = str(sha256 or "").strip().lower()
+    agents = {str(p) for p in agent_pids or ()}
+    in_span = {}
     for key, node in proc_map.items():
         began = _to_epoch(node.get("started") or node.get("first_seen"))
-        if began is None or not since <= began <= until:
-            continue
-        image = _basename(node.get("image") or "").lower() or (node.get("name") or "").lower()
-        if ((name and image == name) or (sha and "SHA256=" + sha in str(node.get("hashes") or "").upper())
-                or "agent" in (node.get("detonation_sources") or [])):
-            roots.append(key)
+        if began is not None and since <= began <= until and not node.get("is_stub"):
+            in_span[key] = node
+    roots = [k for k, n in in_span.items() if sha and _extract_sha256(n.get("hashes")) == sha]
     if not roots:
-        return {"members": [], "error": None,
-                "note": "no process of the sample (%s) started between %s and %s in Sysmon or the alerts"
-                        % (process or sha256 or "unnamed",
-                           datetime.datetime.fromtimestamp(since, datetime.timezone.utc).isoformat(),
-                           datetime.datetime.fromtimestamp(until, datetime.timezone.utc).isoformat())}
+        roots = [k for k, n in in_span.items()
+                 if str(n.get("parent_pid") or "") in agents or "agent" in (n.get("detonation_sources") or [])]
+    if not roots and name:
+        roots = [k for k, n in in_span.items()
+                 if (_basename(n.get("image") or "").lower() or (n.get("name") or "").lower()) == name]
+        if roots:
+            complete = False
+            notes.append("no process had the sample's hash or the agent as its parent, so the processes named %s are "
+                         "the sample's as a last resort" % name)
+    if not roots:
+        notes.insert(0, "no process of the sample (%s) started between %s and %s in Sysmon or the alerts"
+                     % (process or sha256 or "unnamed", iso(since), iso(until)))
+        return {"members": [], "error": None, "note": "; ".join(notes), "complete": False}
     why = {key: "sample" for key in roots}
     keys = _subtree_keys(proc_map, roots)
-    injections = [ev for ev in sysmon_events if ev.get("event_id") == 8]
+    injections = [ev for ev in events if ev.get("event_id") == 8]
     grown = True
     while grown:
         grown = False
@@ -4734,6 +4780,7 @@ def _net_sample_tree(process, sha256, start_ts, end_ts):
             keys |= _subtree_keys(proc_map, [target])
             grown = True
     members = []
+
     def began(key):
         return _to_epoch(proc_map[key].get("started") or proc_map[key].get("first_seen")) or 0
 
@@ -4745,7 +4792,7 @@ def _net_sample_tree(process, sha256, start_ts, end_ts):
             continue
         members.append({"pid": pid, "process": _basename(node.get("image") or "") or node.get("name") or "",
                         "why": why.get(key, "child")})
-    return {"members": members, "error": None, "note": None}
+    return {"members": members, "error": None, "note": "; ".join(notes) or None, "complete": complete}
 
 
 def _network_beaconing_for_pid(pid):
@@ -8874,7 +8921,10 @@ def _net_session_runner():
             _net_runner = net_runner.SessionRunner(store=lambda report: _net_store_report(report),
                                                    rules=_net_rules_file(), baseline=_net_baseline,
                                                    sysmon_reader=_net_sysmon_connections,
-                                                   tree_provider=_net_sample_tree)
+                                                   tree_provider=_net_sample_tree,
+                                                   own_hosts=net_runner.net_session.hosts_of(
+                                                       tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
+                                                       tool_updates.SYSMON_CONFIG_URL))
         return _net_runner
 
 

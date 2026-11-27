@@ -907,19 +907,25 @@ def test_the_captures_events_get_the_owner_of_their_connection_by_its_four_numbe
     assert _attribution(report)["table"]["observed"] == 2
 
 
-def test_the_programs_own_pid_from_the_table_is_no_owner_and_is_counted(tmp_path):
-    ops = net_system.FakeSystemOps()
+def test_the_programs_own_pid_from_the_table_for_the_guests_end_is_tdcs_own_traffic(tmp_path):
+    # the guest's end is asked first (Ruling 88), so this program's pid for it is TDC's own client (I2)
+    ops = net_system.FakeSystemOps(images={os.getpid(): r"C:\Python\python.exe"})
     r = _runner(tmp_path, ops=ops)
     _start(r)
     address = r.address_for("c2.evil")
-    ops.tcp_owners[(GUEST, 49510, address, 80)] = os.getpid()     # what the server's view would have answered
-    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49510))
+    ops.tcp_owners[(GUEST, 49510, address, 80)] = os.getpid()
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49510))
     out = r.stop()
-    [http] = [e for e in out["report"]["events"] if e["type"] == "http"]
-    assert http["pid"] is None and http["process"] == "" and http["attribution"] == "none"
-    assert "own pid" in http["attribution_reason"]
-    table = _attribution(out["report"])["table"]
-    assert table["own_pid"] == 1 and table["observed"] == 0
+    report = out["report"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert (http["pid"], http["process"], http["attribution"]) == (os.getpid(), "python.exe", "observed")
+    assert http["origin"] == "own" and "own pid" in http["attribution_reason"]
+    assert report["rule_hits"] == [] and not any("c2.evil" in i["value"] for i in report["iocs"])
+    table = _attribution(report)["table"]
+    assert table["own_pid"] == 1
+    traffic = report["session"]["traffic"]
+    assert traffic["set_aside"]["own"] == 2 and traffic["unattributed"]["without_process"] == 0
+    assert not any("not scored" in reason for reason in report["incomplete"])
     assert "own pid" in _log(out)
 
 
@@ -983,7 +989,7 @@ def test_a_sysmon_reader_that_fails_is_said_on_the_events_and_in_the_summary(tmp
     assert "Sysmon is not running" in _attribution(report)["sysmon"]["error"]
 
 
-def test_the_programs_own_connections_in_sysmon_are_never_an_owner(tmp_path):
+def test_the_programs_own_connections_in_sysmon_are_tdcs_own_traffic(tmp_path):
     holder = {}
     r = _runner(tmp_path, sysmon_reader=lambda start, end: holder["records"])
     _start(r)
@@ -991,14 +997,30 @@ def test_the_programs_own_connections_in_sysmon_are_never_an_owner(tmp_path):
     holder["records"] = [_record(os.getpid(), r"C:\Python\python.exe", 49560, address, 80, time.time())]
     r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49560))
     [http] = [e for e in r.stop()["report"]["events"] if e["type"] == "http"]
-    assert http["pid"] is None and http["attribution"] == "none"
+    assert (http["pid"], http["attribution"], http["origin"]) == (os.getpid(), "correlated", "own")
+
+
+def test_the_tool_update_checks_lookups_without_a_process_are_no_indicator_and_nothing_incomplete(tmp_path):
+    r = _runner(tmp_path, own_hosts=("api.github.com",))
+    _start(r)
+    import dpkt
+    query = dpkt.dns.DNS(id=9, qd=[dpkt.dns.DNS.Q(name="api.github.com", type=dpkt.dns.DNS_A)])
+    assert r.servers["dns"].answer(bytes(query), ("127.0.0.1", 53), (GUEST, 50002)) is not None
+    report = r.stop()["report"]
+    [lookup] = [e for e in report["events"] if e["type"] == "dns"]
+    assert lookup["pid"] is None and lookup["origin"] == "housekeeping"
+    assert not any("github" in i["value"] for i in report["iocs"])
+    assert report["session"]["traffic"]["unattributed"]["without_process"] == 0
+    assert not any("not scored" in reason for reason in report["incomplete"])
 
 
 # --- whose traffic it is (Task 16, Ruling 165) -----------------------------------------------------------------------
 
-def _tree_provider(asked, *members):
-    def provide(process, sha256, start_ts, end_ts):
+def _tree_provider(asked, *members, agents=None):
+    def provide(process, sha256, start_ts, end_ts, agent_pids=()):
         asked.append((process, sha256, start_ts, end_ts))
+        if agents is not None:
+            agents.append(list(agent_pids))
         return {"members": [dict(zip(("pid", "process", "why"), m)) for m in members]}
     return provide
 
@@ -1082,7 +1104,7 @@ def test_events_that_could_not_be_attributed_are_not_scored_and_the_report_says_
 
 
 def test_a_tree_provider_that_fails_is_said_and_the_sample_is_known_by_its_name(tmp_path):
-    def failing(*args):
+    def failing(*args, **kw):
         raise RuntimeError("Sysmon is not running")
 
     ops = net_system.FakeSystemOps(images={SAMPLE_PID: r"C:\Users\Public\x.exe"})
@@ -1115,3 +1137,29 @@ def test_a_classification_that_fails_scores_every_event_and_the_report_says_none
     assert traffic["scored"] == len(report["events"]) and traffic["unclassified"] == len(report["events"])
     assert sum(traffic["set_aside"].values()) == 0
     assert "not classified" in report["note"]
+
+
+def test_the_tree_is_asked_with_the_agents_pid_so_a_sample_without_a_hash_is_found_as_its_child(tmp_path):
+    asked, agents = [], []
+    ops = net_system.FakeSystemOps(listeners=[("0.0.0.0", 8080, AGENT_PID)])
+    r = _runner(tmp_path, ops=ops, tree_provider=_tree_provider(asked, (SAMPLE_PID, "x.exe", "sample"),
+                                                                agents=agents))
+    _start(r)
+    r.stop()
+    assert agents == [[AGENT_PID]]
+
+
+def test_an_unknown_tree_while_events_of_other_processes_were_set_aside_makes_the_report_incomplete(tmp_path):
+    ops = net_system.FakeSystemOps(images={950: r"C:\Windows\System32\rundll32.exe"})
+    r = _runner(tmp_path, ops=ops, tree_provider=lambda *a, **kw: {
+        "members": [], "note": "no process of the sample (x.exe) started between a and b"})
+    _start(r)
+    address = r.address_for("c2.evil")
+    ops.tcp_owners[(GUEST, 49630, address, 80)] = 950
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49630))
+    out = r.stop()
+    report = out["report"]
+    assert report["session"]["traffic"]["unattributed"]["outside_tree"] == 2
+    [reason] = [x for x in report["incomplete"] if "tree" in x]
+    assert "2 event(s)" in reason and "no process of the sample (x.exe)" in reason
+    assert "incomplete: " in _log(out)
