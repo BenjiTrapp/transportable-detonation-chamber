@@ -218,7 +218,8 @@ transportable-detonation-chamber/
 │   ├── net_raw.py                 # NETWORK tab: traffic no other parser could name, profiled into raw events
 │   ├── net_resolve.py             # Fake internet: the DNS server, where a faked name gets its address
 │   ├── net_answers.py             # Fake internet: the answers to IP, geolocation and bot-API lookups, one location per session
-│   ├── net_servers.py             # Fake internet: the HTTP and HTTPS servers and the answers that keep a sample going
+│   ├── net_servers.py             # Fake internet: the HTTP and HTTPS servers, DNS over HTTPS and WebSocket, and the ports bound in advance
+│   ├── net_mail.py                # Fake internet: the SMTP, IMAP, POP3 and FTP servers, and the uploads kept in files\
 │   ├── net_decode.py              # NETWORK tab: encoded values decoded when the result means something
 │   ├── net_behavior.py            # NETWORK tab: beacons, retries and fanout over time
 │   ├── net_rules.py               # NETWORK tab: YAML rules over network events (rules/network/default.yaml)

@@ -338,6 +338,7 @@ deploy:
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
 		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
 		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
+		vagrant upload webui/net_mail.py C:\\DetonationChamberUI\\net_mail.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \
@@ -408,6 +409,7 @@ deploy-app:
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
 		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
 		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
+		vagrant upload webui/net_mail.py C:\\DetonationChamberUI\\net_mail.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \

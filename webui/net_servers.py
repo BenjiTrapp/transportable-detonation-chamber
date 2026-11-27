@@ -39,23 +39,41 @@ private directory for the duration of the load, and is removed in ``finally``. N
 report or session directory.
 
 Who opened a connection (pid, process) is not looked up here; that is added later, where the connection is accepted.
+
+Two things arrive on an HTTP connection that are not page requests. A WebSocket upgrade is accepted (RFC 6455) and the
+connection carries frames from then on; the capture has them, as it has any plaintext, and over TLS the recorder gets
+the ``websocket`` event ``net_http`` makes. A DNS query over HTTPS (RFC 8484, and the JSON API of Google and
+Cloudflare) is answered by the session's DNS logic, so a sample that hides its lookups in HTTPS gets the address it
+would have got over DNS; the lookup goes to the recorder as a ``dns`` event, and no DNS datagram is written for it.
+
+The mail and file servers (SMTP, IMAP, POP3, FTP) are in ``net_mail``, built on the connection layer here, and named
+here too. ``PREBOUND_TCP`` and ``PREBOUND_UDP`` are the ports the runner listens on before the sample starts.
 """
 
+import base64
+import binascii
 import collections
+import hashlib
+import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import tempfile
 import threading
 import time
+import urllib.parse
 import warnings
 
+import dpkt
 from cryptography.hazmat.primitives import serialization
 
 import net_ca
+import net_dns
 import net_flows
 import net_http
+import net_resolve
 from net_answers import CREDIBLE, answer_for, credible_for   # noqa: F401 - CREDIBLE is named here by the plan
 
 NO_TASK = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
@@ -70,6 +88,7 @@ _KEY_PASSWORD = secrets.token_hex(32).encode("ascii")
 
 _STREAM_ROOM = net_flows.MAX_STREAM_BYTES + 1   # what the writer keeps of a direction (see CaptureWriter._cut)
 _TLS_HANDSHAKE = 0x16
+_DNS_PORT = 53
 _START = re.compile(rb"\A[A-Z][A-Z-]{0,19}(?: |\Z)")
 _REQUEST_LINE = re.compile(r"([A-Z][A-Z-]*) +(\S+)(?: +HTTP/(\d)\.(\d))?[ \t]*\Z")
 _HEAD_END = re.compile(rb"\r?\n\r?\n")
@@ -100,16 +119,34 @@ class _Tls:
             while True:
                 chunk = self.obj.read(65536)
                 if not chunk:
-                    self.closed = True
+                    self._close_notify()
                     break
                 plain.append(chunk)
         except ssl.SSLWantReadError:
             pass
         except ssl.SSLZeroReturnError:
-            self.closed = True
+            self._close_notify()
         except (ssl.SSLError, OSError, ValueError):
             self.failed = True
         return b"".join(plain), self.outgoing.read()
+
+    def _close_notify(self):
+        """The client closed TLS: answer with our close_notify, as a server does. A client that waits for it (an
+        FTPS data connection, ``SSLSocket.unwrap``) would otherwise see the connection end in a protocol error."""
+        self.closed = True
+        try:
+            self.obj.unwrap()
+        except (ssl.SSLError, OSError, ValueError):
+            pass
+
+    def shutdown(self):
+        """Our close_notify, for a server that ends TLS first."""
+        try:
+            self.obj.unwrap()
+        except (ssl.SSLError, OSError, ValueError):
+            pass
+        self.closed = True
+        return self.outgoing.read()
 
     def send(self, data):
         try:
@@ -153,6 +190,11 @@ class Connection:
     upgrades later). ``name`` is the diverter's name for the local address, None on the shared address; ``sni`` is the
     server name a TLS client asked for, or "". ``error`` says why a connection was given up that the guest did not
     end (TLS that could not be set up), or is "".
+
+    ``greeting`` is what a protocol in which the server speaks first (SMTP, FTP, IMAP, POP3) says before the guest
+    has said anything: the runner sends it right after the accept, and it is the first turn of the conversation. It is
+    ``b""`` where the guest speaks first (HTTP), and on a port that is TLS from the first byte, where the banner comes
+    after the handshake, encrypted. ``drain()`` gives what the server has to say later without being fed.
     """
 
     def __init__(self, server, local_addr, peer_addr, ts=None):
@@ -164,6 +206,7 @@ class Connection:
         self.name = server.name_for(self.local_ip)
         self.sni = ""
         self.error = ""
+        self.greeting = b""
         self.done = False
         self.closed = False
         self._first = True
@@ -173,6 +216,7 @@ class Connection:
         self._plain = []
         self._plain_room = {"c": net_flows.MAX_STREAM_BYTES, "s": net_flows.MAX_STREAM_BYTES}
         self._plain_capped = False
+        self._outbox = []
         self._lock = threading.Lock()
 
     @property
@@ -202,6 +246,7 @@ class Connection:
                 return
             self.closed = True
             self.done = True
+            self._outbox = []
             if self._tls is not None:
                 self.server._forget(self._tls.obj)
         writer = self.server.ctx.writer
@@ -212,10 +257,39 @@ class Connection:
             for event in self._plain_events():
                 recorder(event)
 
+    def drain(self):
+        """What the server has to send that no ``feed`` answered, or ``b""``: FTP's ``226`` once a data connection
+        has ended is said on the control connection, which the guest did not write to. The runner calls it after a
+        ``feed`` and whenever it waits on the connection; ``done`` may have become True without a ``feed`` too."""
+        with self._lock:
+            if self.closed or not self._outbox:
+                return b""
+            plain, self._outbox = b"".join(self._outbox), []
+            if self._tls is None:
+                out = plain
+            elif self._tls.established and not self._tls.failed:
+                self._keep_plain("s", plain)
+                out = self._tls.send(plain)
+            else:
+                out = b""
+            self._keep_raw("s", out)
+            return out
+
     # --- for the protocols ---
 
     def _on_data(self, data):
         raise NotImplementedError
+
+    def _on_established(self):
+        """Plaintext to send as soon as a TLS handshake is complete: the banner of a port that is TLS from the
+        first byte (465, 993, 995), which comes encrypted. Nothing by default."""
+        return b""
+
+    def _push(self, data):
+        """Queue ``data`` for ``drain``; for another connection's thread (an FTP data connection that ended)."""
+        with self._lock:
+            if not self.closed and data:
+                self._outbox.append(data)
 
     def _plain_events(self):
         """The recorder's events of the decrypted content; none unless a protocol says what it was."""
@@ -250,6 +324,10 @@ class Connection:
         plain, out = tls.receive(data)
         if tls.established and not was_established:
             self.server._forget(tls.obj)
+            hello = b"" if self.done else self._on_established()
+            if hello:
+                self._keep_plain("s", hello)
+                out += tls.send(hello)
         if plain and not self.done:
             self._keep_plain("c", plain)
             answer = self._on_data(plain)
@@ -494,7 +572,8 @@ def _read_chunked(buffer, pos):
 
 
 class HttpConnection(Connection):
-    """An HTTP/1.x connection: requests in order, each answered as soon as it is whole."""
+    """An HTTP/1.x connection: requests in order, each answered as soon as it is whole. A request the server answered
+    with ``101`` turns the rest of the connection into WebSocket frames (``_WebSocketFrames``)."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -502,20 +581,29 @@ class HttpConnection(Connection):
         self._pending = None            # (method, target, version, pairs) of a request whose body is still coming
         self._body = bytearray()
         self._remaining = 0
+        self._ws = None
 
     def _on_data(self, data):
+        if self._ws is not None:
+            return self._ws.feed(data)
         self._buffer += data
         out = []
         try:
-            while not self.done:
+            while not self.done and self._ws is None:
                 request = self._next_request()
                 if request is None:
                     break
-                out.append(self.server.answer(request, self))
+                answer = self.server.answer(request, self)
+                out.append(answer)
                 if request.close:
                     self.done = True
+                elif answer.startswith(_SWITCHING):
+                    self._ws = _WebSocketFrames(self)
         except _NotHttp:
             self.done = True
+        if self._ws is not None and self._buffer and not self.done:
+            rest, self._buffer = bytes(self._buffer), bytearray()
+            out.append(self._ws.feed(rest))
         if self.done:
             self._buffer = bytearray()
         return b"".join(out)
@@ -569,16 +657,405 @@ class HttpConnection(Connection):
 class HttpServer(_Server):
     """HTTP and HTTPS on any port: ``CREDIBLE`` answers for the services a sample checks first, ``NO_TASK`` for the
     rest. The name a request is answered for is the diverter's name for the address it reached; only on the shared
-    address the server name of TLS or else the Host header, and with neither the address itself."""
+    address the server name of TLS or else the Host header, and with neither the address itself.
+
+    Two requests are not answered as pages. A WebSocket upgrade is accepted (``101``) and the connection carries
+    frames from then on. A DNS query to a known DNS-over-HTTPS service (``DOH_HOSTS``, on ``/dns-query`` or
+    ``/resolve``), or to ``/dns-query`` anywhere in the form RFC 8484 gives it, is answered by ``DohServer``'s logic:
+    a sample that resolves its C2 over HTTPS, to stay out of the DNS logs, gets the same address as over DNS.
+    ``dns`` is the session's ``net_resolve.DnsServer``, so its summary counts those queries too; without one the
+    server makes its own.
+    """
 
     tls = True
     connection_class = HttpConnection
 
+    def __init__(self, ctx, dns=None):
+        super().__init__(ctx)
+        self.doh = _Doh(ctx, dns)
+
     def answer(self, request, conn):
         name = conn.name or conn.sni or request.host or conn.local_ip
-        response = answer_for(name, request, self.ctx)
+        response = self._special(name, request, conn)
+        if response is None:
+            response = answer_for(name, request, self.ctx)
         if response is None:
             return NO_TASK
         if request.method == "HEAD":
             response = response.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
         return response
+
+    def _special(self, name, request, conn):
+        if _websocket_key(request) is not None:
+            return _upgrade(request)
+        if self._is_doh(name, request):
+            return self.doh.answer(name, request, conn)
+        return None
+
+    def _is_doh(self, name, request):
+        return _is_doh(name, request)
+
+
+# --- DNS over HTTPS ------------------------------------------------------------------------------------------------
+
+# The public DNS-over-HTTPS services a sample, or the browser it rides in, asks by name. Matched on label boundaries,
+# as the answers are. The addresses are there for a client that asks one by address (``https://1.1.1.1/dns-query``).
+DOH_HOSTS = (
+    "dns.google", "dns.google.com", "8888.google",
+    "cloudflare-dns.com", "one.one.one.one", "1dot1dot1dot1.cloudflare-dns.com",
+    "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net",
+    "doh.opendns.com", "doh.familyshield.opendns.com", "doh.umbrella.com",
+    "dns.adguard.com", "dns.adguard-dns.com", "doh.cleanbrowsing.org", "dns.nextdns.io",
+    "doh.dns.sb", "dns.alidns.com", "doh.pub", "doh.360.cn", "dns.twnic.tw", "doh.mullvad.net",
+    "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "208.67.222.222", "208.67.220.220",
+)
+DOH_PATHS = ("/dns-query", "/resolve")
+DNS_MESSAGE = "application/dns-message"
+DNS_JSON = "application/dns-json"
+
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]*\Z")
+_QTYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "SRV": 33,
+                "HTTPS": 65, "ANY": 255}
+
+
+def _is_doh(name, request):
+    """A known service on one of its DoH paths, or ``/dns-query`` anywhere with a query in RFC 8484's form."""
+    path = request.path.rstrip("/") or "/"
+    if path not in DOH_PATHS:
+        return False
+    key = str(name).rstrip(".").lower()
+    if any(key == host or key.endswith("." + host) for host in DOH_HOSTS):
+        return True
+    if path != "/dns-query":
+        return False
+    params = urllib.parse.parse_qs(request.query, keep_blank_values=True)
+    wanted = request.headers.get("content-type", "") + " " + request.headers.get("accept", "")
+    return "dns" in params or DNS_MESSAGE in wanted.lower() or DNS_JSON in wanted.lower()
+
+
+def _response(status, reason, content_type, body, extra=()):
+    head = ["HTTP/1.1 %d %s" % (status, reason), "Content-Type: %s" % content_type,
+            "Content-Length: %d" % len(body)] + list(extra)
+    return ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
+
+
+def _bad_request(text="Bad Request"):
+    return _response(400, "Bad Request", "text/plain; charset=utf-8", text.encode("ascii"))
+
+
+class _DnsFlow(net_flows.Flow):
+    """A DoH query and its reply as the UDP flow ``net_dns`` reads; built here, never written to the capture."""
+
+    def __init__(self, conn, query, reply, ts):
+        super().__init__("udp", (conn.peer_ip, conn.peer_port), (conn.local_ip, _DNS_PORT), ts, False)
+        self.packets = [(ts, "c", query)] + ([(ts + 0.001, "s", reply)] if reply else [])
+
+
+class _Doh:
+    """The answer to a DNS-over-HTTPS request, by the DNS server's own logic.
+
+    The query is answered by ``net_resolve.DnsServer.answer`` with ``capture=False``: on the wire it was HTTPS, and
+    the capture has that connection; a pair of DNS datagrams written for it would be traffic that never was. What the
+    lookup was goes to the recorder instead, as the ``dns`` event ``net_dns`` makes of a query and its reply, with
+    ``doh`` True, ``doh_server`` the service's name, ``tls`` and the real ``port``.
+    """
+
+    def __init__(self, ctx, dns=None):
+        self.ctx = ctx
+        self._dns = dns
+        self._lock = threading.Lock()
+
+    @property
+    def dns(self):
+        with self._lock:
+            if self._dns is None:
+                self._dns = net_resolve.DnsServer(self.ctx)
+            return self._dns
+
+    def answer(self, name, request, conn):
+        if request.method not in ("GET", "POST", "HEAD"):
+            return _response(405, "Method Not Allowed", "text/plain; charset=utf-8", b"Method Not Allowed",
+                             ["Allow: GET, POST"])
+        params = urllib.parse.parse_qs(request.query, keep_blank_values=True)
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        as_json = False
+        if request.method == "POST":
+            if content_type != DNS_MESSAGE:
+                return _response(415, "Unsupported Media Type", "text/plain; charset=utf-8", b"Unsupported Media Type")
+            wire = request.body
+        elif "dns" in params:
+            wire = _from_base64url(params["dns"][0])
+        elif "name" in params:
+            wire = _json_query(params["name"][0], (params.get("type") or ["A"])[0])
+            as_json = True
+        else:
+            wire = None
+        question = _question(wire)
+        if question is None:
+            return _bad_request()
+        ts = conn._now()
+        reply = self.dns.answer(wire, (conn.local_ip, conn.local_port), (conn.peer_ip, conn.peer_port), ts,
+                                capture=False)
+        if reply is None:
+            reply = _servfail(question)
+        self._record(conn, name, wire, reply, ts)
+        if as_json:
+            accept = request.headers.get("accept", "").lower()
+            ctype = DNS_JSON if DNS_JSON in accept else "application/json"
+            return _response(200, "OK", ctype, _as_json(reply), ["Cache-Control: max-age=%d" % _ttl(reply)])
+        return _response(200, "OK", DNS_MESSAGE, reply, ["Cache-Control: max-age=%d" % _ttl(reply)])
+
+    def _record(self, conn, name, query, reply, ts):
+        recorder = self.ctx.recorder
+        if recorder is None:
+            return
+        for event in net_dns.events_from_flow(_DnsFlow(conn, query, reply, ts)):
+            event["port"] = conn.local_port
+            event["doh"] = True
+            event["doh_server"] = name
+            event["tls"] = conn.tls
+            recorder(event)
+
+
+def _from_base64url(text):
+    text = text.strip()
+    if not _BASE64URL.match(text):
+        return None
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (ValueError, binascii.Error):
+        return None
+
+
+def _json_query(name, qtype):
+    """The wire query the JSON API's ``name`` and ``type`` stand for, or None."""
+    qtype = qtype.strip().upper()
+    code = int(qtype) if qtype.isdigit() and 0 < int(qtype) < 65536 else _QTYPE_CODES.get(qtype)
+    name = name.strip().rstrip(".")
+    if code is None or not name or len(name) > 253:
+        return None
+    try:
+        msg = dpkt.dns.DNS(id=0, qr=dpkt.dns.DNS_Q, opcode=dpkt.dns.DNS_QUERY, rd=1)
+        msg.qd = [dpkt.dns.DNS.Q(name=name, type=code, cls=dpkt.dns.DNS_IN)]
+        return bytes(msg)
+    except Exception:           # a name dpkt cannot write is not a name to ask for
+        return None
+
+
+def _question(wire):
+    """The first question of a DNS query, or None for what is not one (a reply, a message without a question)."""
+    if not wire:
+        return None
+    try:
+        msg = dpkt.dns.DNS(bytes(wire))
+    except Exception:           # whatever bytes that are not DNS make the parser raise
+        return None
+    if msg.qr != dpkt.dns.DNS_Q or not msg.qd:
+        return None
+    return msg
+
+
+def _servfail(query):
+    """SERVFAIL for a query the DNS server leaves unanswered (a name let through, which is not resolved before Phase
+    3): over UDP the guest would wait for the timeout, over HTTP it would wait for a response that never comes."""
+    reply = dpkt.dns.DNS(id=query.id, qr=dpkt.dns.DNS_R, opcode=query.opcode, rd=query.rd, ra=1,
+                         rcode=dpkt.dns.DNS_RCODE_SERVFAIL)
+    reply.qd = query.qd[:1]
+    return bytes(reply)
+
+
+def _ttl(reply):
+    try:
+        return min([rr.ttl for rr in dpkt.dns.DNS(reply).an] or [net_resolve.TTL])
+    except Exception:           # a reply the server built is readable; this is for the one that is not
+        return net_resolve.TTL
+
+
+def _as_json(reply):
+    """A DNS reply in the JSON form Google's and Cloudflare's resolvers answer with."""
+    msg = dpkt.dns.DNS(reply)
+    out = {"Status": msg.rcode, "TC": bool(msg.tc), "RD": bool(msg.rd), "RA": bool(msg.ra), "AD": False,
+           "CD": False, "Question": [{"name": q.name.rstrip(".") + ".", "type": q.type} for q in msg.qd]}
+    answers = []
+    for rr in msg.an:
+        data = socket.inet_ntoa(rr.rdata) if rr.type == dpkt.dns.DNS_A and len(rr.rdata) == 4 else rr.rdata.hex()
+        answers.append({"name": rr.name.rstrip(".") + ".", "type": rr.type, "TTL": rr.ttl, "data": data})
+    if answers:
+        out["Answer"] = answers
+    return json.dumps(out, separators=(",", ":")).encode("ascii")
+
+
+class DohServer(HttpServer):
+    """An HTTP server where every request on a DoH path is a DNS query, whatever the host: for a port or an address
+    the runner knows a DoH client asks (the resolver a sample was configured with). ``HttpServer`` answers the known
+    services the same way; this one does not need the name to be one of them."""
+
+    def _is_doh(self, name, request):
+        return (request.path.rstrip("/") or "/") in DOH_PATHS
+
+
+# --- WebSocket -----------------------------------------------------------------------------------------------------
+
+_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_SWITCHING = b"HTTP/1.1 101 "
+
+
+def _websocket_key(request):
+    """The client's ``Sec-WebSocket-Key`` when ``request`` is a WebSocket opening handshake (RFC 6455 4.1), else
+    None. A key that is not 16 bytes in base64 is not a handshake."""
+    headers = request.headers
+    tokens = {t.strip().lower() for t in headers.get("connection", "").split(",")}
+    if (request.method != "GET" or request.version < (1, 1) or "upgrade" not in tokens
+            or "websocket" not in headers.get("upgrade", "").lower()):
+        return None
+    key = headers.get("sec-websocket-key", "").strip()
+    try:
+        if len(base64.b64decode(key, validate=True)) != 16:
+            return None
+    except (ValueError, binascii.Error):
+        return None
+    return key
+
+
+def _upgrade(request):
+    """``101`` with the accept value RFC 6455 derives from the key; the first subprotocol offered is taken, because
+    a client that asked for one may refuse a server that names none. A version other than 13 gets ``426`` with the
+    version this server speaks, as the RFC says."""
+    version = request.headers.get("sec-websocket-version", "13").strip()
+    if version != "13":
+        return _response(426, "Upgrade Required", "text/plain; charset=utf-8", b"Upgrade Required",
+                         ["Sec-WebSocket-Version: 13"])
+    key = _websocket_key(request).encode("ascii")
+    accept = base64.b64encode(hashlib.sha1(key + _WS_GUID).digest()).decode("ascii")
+    lines = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
+             "Sec-WebSocket-Accept: " + accept]
+    offered = [p.strip() for p in request.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
+    if offered:
+        lines.append("Sec-WebSocket-Protocol: " + offered[0])
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+
+class _WebSocketFrames:
+    """The frames of an upgraded connection, read as they come: a Ping is answered with a Pong of its payload, a
+    Close with a Close of its status code (and the connection is done), and nothing else is answered. Data frames are
+    passed over without being held, so a frame of any size costs nothing; what they said is in the capture (or, over
+    TLS, in the recorder's ``websocket`` event) because the connection keeps its bytes. What is not a frame ends it."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.buffer = bytearray()
+        self.skip = 0
+
+    def feed(self, data):
+        self.buffer += data
+        out = []
+        while not self.conn.done:
+            if self.skip:
+                take = min(self.skip, len(self.buffer))
+                del self.buffer[:take]
+                self.skip -= take
+                if self.skip:
+                    break
+                continue
+            frame = self._header()
+            if frame is None:
+                break
+            opcode, size, head = frame
+            if opcode >= 8:
+                if len(self.buffer) < head + size:
+                    break
+                payload = self._unmask(bytes(self.buffer[head:head + size]))
+                del self.buffer[:head + size]
+                out.append(self._control(opcode, payload))
+            else:
+                del self.buffer[:head]
+                self.skip = size
+        if self.conn.done:
+            self.buffer = bytearray()
+        return b"".join(out)
+
+    def _header(self):
+        """``(opcode, payload size, header size)`` of the frame at the start, or None while it is incomplete. What
+        cannot be a frame (a reserved opcode, a control frame over 125 bytes or fragmented) ends the connection."""
+        buf = self.buffer
+        if len(buf) < 2:
+            return None
+        b0, b1 = buf[0], buf[1]
+        opcode = b0 & 0x0F
+        size = b1 & 0x7F
+        head = 2 + {126: 2, 127: 8}.get(size, 0) + (4 if b1 & 0x80 else 0)
+        if opcode in (3, 4, 5, 6, 7) or opcode > 10 or (opcode >= 8 and (size > 125 or not b0 & 0x80)):
+            self.conn.done = True
+            return None
+        if len(buf) < head:
+            return None
+        if size == 126:
+            size = int.from_bytes(buf[2:4], "big")
+        elif size == 127:
+            size = int.from_bytes(buf[2:10], "big") & ((1 << 63) - 1)
+        self._mask = bytes(buf[head - 4:head]) if b1 & 0x80 else b""
+        return opcode, size, head
+
+    def _unmask(self, payload):
+        if not self._mask:
+            return payload
+        return bytes(b ^ self._mask[i % 4] for i, b in enumerate(payload))
+
+    def _control(self, opcode, payload):
+        if opcode == 9:                         # Ping
+            return bytes([0x8A, len(payload)]) + payload
+        if opcode == 8:                         # Close: echo the status code, then nothing more
+            self.conn.done = True
+            code = payload[:2] if len(payload) >= 2 else b""
+            return bytes([0x88, len(code)]) + code
+        return b""                              # Pong: nothing to say
+
+
+class WebSocketServer(HttpServer):
+    """An HTTP server for a port that only speaks WebSocket: the upgrade is accepted as by every ``HttpServer``, and
+    a request that is not one gets ``426 Upgrade Required``, as a WebSocket-only endpoint answers it."""
+
+    def _special(self, name, request, conn):
+        response = super()._special(name, request, conn)
+        if response is None:
+            response = _response(426, "Upgrade Required", "text/plain; charset=utf-8", b"Upgrade Required",
+                                 ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13"])
+        return response
+
+
+# --- what the runner binds before the sample starts ----------------------------------------------------------------
+
+# Which server serves which port. HTTP covers HTTPS too: TLS is recognised by its first byte on any port.
+SERVICE_PORTS = collections.OrderedDict([
+    ("http", (80, 443, 8000, 8008, 8080, 8081, 8443, 8888)),
+    ("smtp", (25, 465, 587, 2525)),
+    ("ftp", (21, 990, 2121)),
+    ("imap", (143, 993)),
+    ("pop3", (110, 995)),
+])
+
+# The TCP ports listened on from the start: every port a server above serves, and the ports commodity C2 uses by
+# default, so that a sample's first connection finds a listener and is not refused before a catch-all could take it:
+# 4444 (Metasploit's reverse shell), 4782 (Quasar), 5552 (njRAT), 6606/7707/8808 (AsyncRAT), 1604 (DarkComet),
+# 6667 (IRC bots), 9001 (Tor's ORPort, which some samples dial directly), 1337 and 31337 (hand-picked by many kits).
+PREBOUND_TCP = tuple(sorted(set(port for ports in SERVICE_PORTS.values() for port in ports)
+                            | {1337, 1604, 4444, 4782, 5552, 6606, 6667, 7707, 8808, 9001, 31337}))
+
+# The UDP ports listened on from the start: DNS and what a Windows machine and its samples send on their own (NTP 123,
+# NetBIOS 137, SNMP 161, IKE 500, SSDP 1900, mDNS 5353), and the UDP C2 and tunnels use: TFTP 69 (droppers fetch
+# stages with tftp.exe), QUIC on 443, OpenVPN 1194, IKE NAT traversal 4500 and WireGuard 51820 (Sliver's wg
+# transport). Who answers the ports other than 53 is not decided here.
+PREBOUND_UDP = (53, 69, 123, 137, 161, 443, 500, 1194, 1900, 4500, 5353, 51820)
+
+
+# The mail and FTP servers live in net_mail, which builds on the connection layer above; they are named here, where
+# the plan names every server. Imported on first use, because net_mail imports this module.
+_MAIL_NAMES = frozenset(("SmtpServer", "FtpServer", "ImapServer", "Pop3Server", "FtpDataConnection", "DataEndpoint",
+                         "uploads", "MAX_LINE", "MAX_FILE_BYTES", "MAX_FILES_BYTES", "PASSIVE_PORTS"))
+
+
+def __getattr__(name):
+    if name in _MAIL_NAMES:
+        import net_mail
+        return getattr(net_mail, name)
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))

@@ -403,6 +403,7 @@ switch ($Target) {
             Copy-Item 'webui\net_rules.py' -Destination 'C:\DetonationChamberUI\net_rules.py' -ToSession $s -Force
             Copy-Item 'webui\net_answers.py' -Destination 'C:\DetonationChamberUI\net_answers.py' -ToSession $s -Force
             Copy-Item 'webui\net_servers.py' -Destination 'C:\DetonationChamberUI\net_servers.py' -ToSession $s -Force
+            Copy-Item 'webui\net_mail.py' -Destination 'C:\DetonationChamberUI\net_mail.py' -ToSession $s -Force
             Copy-Item 'webui\net_system.py' -Destination 'C:\DetonationChamberUI\net_system.py' -ToSession $s -Force
             Copy-Item 'webui\net_tls.py' -Destination 'C:\DetonationChamberUI\net_tls.py' -ToSession $s -Force
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\rules\network' -Force | Out-Null }
@@ -488,6 +489,7 @@ switch ($Target) {
             Copy-Item 'webui\net_rules.py' -Destination 'C:\DetonationChamberUI\net_rules.py' -ToSession $s -Force
             Copy-Item 'webui\net_answers.py' -Destination 'C:\DetonationChamberUI\net_answers.py' -ToSession $s -Force
             Copy-Item 'webui\net_servers.py' -Destination 'C:\DetonationChamberUI\net_servers.py' -ToSession $s -Force
+            Copy-Item 'webui\net_mail.py' -Destination 'C:\DetonationChamberUI\net_mail.py' -ToSession $s -Force
             Copy-Item 'webui\net_system.py' -Destination 'C:\DetonationChamberUI\net_system.py' -ToSession $s -Force
             Copy-Item 'webui\net_tls.py' -Destination 'C:\DetonationChamberUI\net_tls.py' -ToSession $s -Force
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\rules\network' -Force | Out-Null }

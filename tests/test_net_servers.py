@@ -1,4 +1,5 @@
-"""The HTTP and HTTPS servers of the fake internet (webui/net_servers.py).
+"""The servers of the fake internet: HTTP and HTTPS, DNS over HTTPS and WebSocket (webui/net_servers.py), and SMTP,
+IMAP, POP3 and FTP (webui/net_mail.py, named by net_servers too).
 
 Everything runs in memory: a connection object is fed the guest's bytes and gives back the server's, the capture is a
 real ``CaptureWriter`` file read back with ``net_analyze.analyze_pcap``, and the TLS client is a real ``ssl.SSLObject``
@@ -477,3 +478,694 @@ def test_the_answers_live_in_net_answers_and_are_named_by_net_servers_too():
     import net_answers
     assert net_servers.CREDIBLE is net_answers.CREDIBLE
     assert net_servers.credible_for("api.ipify.org") is net_answers.credible_for("API.ipify.org.")
+
+
+# === Task 8: mail, FTP, DNS over HTTPS, WebSocket ==================================================================
+
+import base64
+import hashlib
+
+import dpkt
+
+import net_mail_ftp
+
+
+class _Mail(_Session):
+    """A session with a files directory, as the runner gives it for uploads."""
+
+    def __init__(self, tmp_path, ca=None):
+        super().__init__(tmp_path, ca=ca)
+        self.files = tmp_path / "files"
+        self.files.mkdir()
+        self.ctx.files_dir = str(self.files)
+
+    def kept(self):
+        return sorted(p.name for p in self.files.iterdir())
+
+
+@pytest.fixture
+def mail(tmp_path, ca):
+    s = _Mail(tmp_path, ca=ca)
+    yield s
+    s.writer.close()
+
+
+@pytest.fixture
+def plain_mail(tmp_path):
+    s = _Mail(tmp_path)
+    yield s
+    s.writer.close()
+
+
+def _b64(text):
+    return base64.b64encode(text.encode()) + b"\r\n"
+
+
+def _of(report, kind):
+    return [e for e in report["events"] if e["type"] == kind]
+
+
+def _talk(conn, *lines):
+    """Each line fed on its own; the answers joined."""
+    return b"".join(conn.feed(line) for line in lines)
+
+
+class _TlsPeer(_Client):
+    """A TLS client that also reads what the server sends without being asked (a banner after the handshake)."""
+
+    def pump(self, conn):
+        data = self.outgoing.read()
+        if data:
+            self.incoming.write(conn.feed(data))
+        out = b""
+        while True:
+            try:
+                chunk = self.tls.read(65536)
+            except ssl.SSLWantReadError:
+                return out
+            except ssl.SSLZeroReturnError:
+                chunk = b""
+            if not chunk:
+                self.ended = True               # the server's close_notify
+                return out
+            out += chunk
+
+    ended = False
+
+    def say(self, conn, data):
+        self.tls.write(data)
+        return self.pump(conn)
+
+
+MESSAGE = (b"From: bot@evil\r\nTo: drop@evil\r\nSubject: passwords\r\nMIME-Version: 1.0\r\n"
+           b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+           b".a line that starts with a dot\r\n--XX\r\nContent-Type: application/zip\r\n"
+           b"Content-Disposition: attachment; filename=\"loot.zip\"\r\n\r\nUEsDBA==\r\n--XX--\r\n")
+
+
+def _stuffed(message):
+    return b"".join(b"." + line if line.startswith(b".") else line for line in message.splitlines(True))
+
+
+# --- SMTP ----------------------------------------------------------------------------------------------------------
+
+def test_a_login_to_the_smtp_server_is_accepted_and_the_credentials_are_recorded(mail):
+    server = net_servers.SmtpServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("smtp.evil"), 587), (GUEST, 49400), ts=TS)
+    assert conn.greeting.startswith(b"220 ") and conn.greeting.endswith(b"\r\n")
+    ehlo = conn.feed(b"EHLO DESKTOP-1\r\n")
+    lines = ehlo.split(b"\r\n")[:-1]
+    assert all(line.startswith(b"250-") for line in lines[:-1]) and lines[-1].startswith(b"250 ")
+    caps = {line[4:].split()[0] for line in lines[1:]}
+    assert {b"AUTH", b"STARTTLS", b"8BITMIME", b"SIZE"} <= caps
+    assert b"PLAIN" in ehlo and b"LOGIN" in ehlo
+    assert conn.feed(b"AUTH LOGIN\r\n") == b"334 VXNlcm5hbWU6\r\n"
+    assert conn.feed(_b64("bot@evil")) == b"334 UGFzc3dvcmQ6\r\n"
+    assert conn.feed(_b64("hunter2")).startswith(b"235 ")
+    assert conn.feed(b"MAIL FROM:<bot@evil>\r\n").startswith(b"250 ")
+    assert conn.feed(b"RCPT TO:<drop@evil>\r\n").startswith(b"250 ")
+    assert conn.feed(b"DATA\r\n").startswith(b"354 ")
+    assert conn.feed(_stuffed(MESSAGE)) == b""
+    assert conn.feed(b".\r\n").startswith(b"250 ")
+    assert conn.feed(b"QUIT\r\n").startswith(b"221 ") and conn.done
+    conn.close()
+    # the message is kept whole, as the client meant it (dots unstuffed), under its hash, and never opened
+    digest = hashlib.sha256(MESSAGE).hexdigest()
+    assert mail.kept() == [digest + ".bin"]
+    assert (mail.files / (digest + ".bin")).read_bytes() == MESSAGE
+    report = mail.report()
+    assert not report["errors"]
+    [event] = _of(report, "smtp")
+    # analyze_pcap gives the report masked; the password was read (the recorder's events carry it as a Secret)
+    assert event["user"] == "bot@evil" and event["password_captured"] is True and event["auth_ok"] is True
+    assert event["mail_from"] == "bot@evil" and event["rcpt_to"] == ["drop@evil"]
+    assert event["subject"] == "passwords" and event["attachments"] == ["loot.zip"] and event["data_complete"]
+    assert event["password"] == "***" and net_mail_ftp.masked(event)["password"] == "***"
+    assert mail.events == []                            # plaintext: the capture has it
+    summary = net_servers.uploads(mail.ctx)
+    assert summary["kept"] == 1 and summary["files"][0]["sha256"] == digest
+    assert summary["files"][0]["size"] == len(MESSAGE) and summary["files"][0]["protocol"] == "smtp"
+
+
+def test_smtp_commands_split_across_feeds_and_pipelined_are_answered_in_order(plain_mail):
+    server = net_servers.SmtpServer(plain_mail.ctx)
+    conn = server.begin_exchange((plain_mail.address("smtp.evil"), 25), (GUEST, 49401), ts=TS)
+    plain = base64.b64encode(b"\x00bot\x00pw").decode()
+    script = ("EHLO x\r\nAUTH PLAIN %s\r\nMAIL FROM:<a@b>\r\nRCPT TO:<c@d>\r\nDATA\r\n" % plain).encode()
+    out = b"".join(conn.feed(script[i:i + 3]) for i in range(0, len(script), 3))
+    codes = [line[:3] for line in out.split(b"\r\n") if line[:3].isdigit() and line[3:4] == b" "]
+    assert codes == [b"250", b"235", b"250", b"250", b"354"]
+    assert b"STARTTLS" not in out                       # no CA, no TLS to offer
+    assert conn.feed(b"Subject: x\r\n\r\nbody\r\n.\r\nQUIT\r\n").split(b"\r\n")[:2][0].startswith(b"250 ")
+    assert conn.done
+    conn.close()
+    [event] = _of(plain_mail.report(), "smtp")
+    assert event["user"] == "bot" and event["password_captured"] and event["subject"] == "x"
+
+
+def test_smtp_refuses_what_it_does_not_know_and_a_line_too_long_without_growing(plain_mail):
+    server = net_servers.SmtpServer(plain_mail.ctx)
+    conn = server.begin_exchange((plain_mail.address("smtp.evil"), 25), (GUEST, 49402), ts=TS)
+    assert conn.feed(b"XYZZY\r\n").startswith(b"500 ")
+    assert conn.feed(b"RCPT TO:<a@b>\r\n").startswith(b"503 ")
+    assert conn.feed(b"AUTH CRAM-MD5\r\n").startswith(b"504 ")
+    assert conn.feed(b"STARTTLS\r\n").startswith(b"454 ")
+    for _ in range(64):
+        assert conn.feed(b"A" * 65536) == b""
+    assert len(conn._buffer) <= net_servers.MAX_LINE
+    assert conn.feed(b"\r\nNOOP\r\n") == b"500 5.5.0 Line too long\r\n250 2.0.0 Ok\r\n"
+    assert conn.feed(b"\x00\xff\r\n").startswith(b"500 ")
+    conn.close()
+    assert not plain_mail.report()["errors"]
+
+
+def test_smtp_closed_in_the_middle_of_data_keeps_no_file_and_reads_back(plain_mail):
+    server = net_servers.SmtpServer(plain_mail.ctx)
+    conn = server.begin_exchange((plain_mail.address("smtp.evil"), 25), (GUEST, 49403), ts=TS)
+    _talk(conn, b"HELO x\r\n", b"MAIL FROM:<a@b>\r\n", b"RCPT TO:<c@d>\r\n", b"DATA\r\n", b"Subject: half\r\n\r\nhal")
+    conn.close()
+    assert plain_mail.kept() == []                      # a message without its end is not a message
+    report = plain_mail.report()
+    assert not report["errors"]
+    [event] = _of(report, "smtp")
+    assert event["data_complete"] is False and event["subject"] == "half"
+    assert net_servers.uploads(plain_mail.ctx)["incomplete"] == 1
+
+
+def test_smtp_after_starttls_is_decrypted_and_recorded_not_written(mail):
+    server = net_servers.SmtpServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("smtp.evil"), 587), (GUEST, 49404), ts=TS)
+    assert b"STARTTLS" in conn.feed(b"EHLO x\r\n")
+    assert conn.feed(b"STARTTLS\r\n").startswith(b"220 ")
+    client = _TlsPeer(mail.ctx.ca.pem, "smtp.evil")
+    client.handshake(conn)
+    ehlo = client.say(conn, b"EHLO x\r\n")
+    assert b"AUTH" in ehlo and b"STARTTLS" not in ehlo
+    plain = base64.b64encode(b"\x00tls-user\x00tls-pass").decode()
+    assert client.say(conn, ("AUTH PLAIN %s\r\n" % plain).encode()).startswith(b"235 ")
+    assert client.say(conn, b"QUIT\r\n").startswith(b"221 ")
+    conn.close()
+    report = mail.report()
+    [wire] = _of(report, "smtp")
+    assert wire["starttls"] is True and wire["encrypted"] is True and not wire["password_captured"]
+    [event] = mail.events
+    assert event["type"] == "smtp" and event["tls"] is True
+    assert event["user"] == "tls-user" and event["password"] == "tls-pass" and event["port"] == 587
+
+
+def test_smtps_on_465_greets_after_the_handshake_inside_tls(mail):
+    server = net_servers.SmtpServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("smtp.evil"), 465), (GUEST, 49405), ts=TS)
+    assert conn.greeting == b""
+    client = _TlsPeer(mail.ctx.ca.pem, "smtp.evil")
+    client.handshake(conn)
+    assert client.pump(conn).startswith(b"220 ")
+    assert client.say(conn, b"EHLO x\r\n").startswith(b"250")
+    conn.close()
+    [event] = mail.events
+    assert event["type"] == "smtp" and event["tls"] is True and event["port"] == 465
+
+
+def test_a_failed_starttls_ends_the_connection_without_raising(mail, monkeypatch):
+    def boom(self, *a, **kw):
+        raise ssl.SSLError("boom")
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", boom)
+    server = net_servers.SmtpServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("smtp.evil"), 25), (GUEST, 49406), ts=TS)
+    conn.feed(b"EHLO x\r\n")
+    assert conn.feed(b"STARTTLS\r\n").startswith(b"454 ")
+    assert conn.done and "boom" in conn.error
+    assert conn.feed(b"MAIL FROM:<a@b>\r\n") == b""
+    conn.close()
+    assert not mail.report()["errors"]
+
+
+# --- FTP -----------------------------------------------------------------------------------------------------------
+
+def _pasv_port(reply):
+    numbers = reply.split(b"(")[1].split(b")")[0].split(b",")
+    return int(numbers[4]) * 256 + int(numbers[5])
+
+
+def test_an_ftp_stor_is_accepted_and_the_file_is_kept(plain_mail):
+    s = plain_mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49500), ts=TS)
+    assert conn.greeting.startswith(b"220 ")
+    assert conn.feed(b"USER stealer\r\n").startswith(b"331 ")
+    assert conn.feed(b"PASS s3cret\r\n").startswith(b"230 ")
+    assert conn.feed(b"SYST\r\n").startswith(b"215 ")
+    assert conn.feed(b"PWD\r\n") == b'257 "/" is the current directory\r\n'
+    assert conn.feed(b"TYPE I\r\n").startswith(b"200 ")
+    reply = conn.feed(b"PASV\r\n")
+    assert reply.startswith(b"227 ") and b"(%s," % ip.replace(".", ",").encode() in reply
+    port = _pasv_port(reply)
+    [endpoint] = server.data_endpoints()
+    assert (endpoint.mode, endpoint.local_ip, endpoint.local_port) == ("passive", ip, port)
+    data = server.accept_data((ip, port), (GUEST, 49501), ts=TS + 1)
+    assert data is not None and server.data_endpoints() == []
+    assert conn.feed(b"STOR loot.zip\r\n").startswith(b"150 ")
+    payload = b"PK\x03\x04" + bytes(range(256)) * 40
+    assert data.feed(payload[:1000]) == b"" and data.feed(payload[1000:]) == b""
+    assert conn.drain() == b""                          # the transfer has not ended
+    data.close()
+    assert conn.drain().startswith(b"226 ")
+    assert conn.feed(b"QUIT\r\n").startswith(b"221 ") and conn.done
+    conn.close()
+    digest = hashlib.sha256(payload).hexdigest()
+    assert s.kept() == [digest + ".bin"] and (s.files / (digest + ".bin")).read_bytes() == payload
+    report = s.report()
+    assert not report["errors"]
+    [event] = _of(report, "ftp")
+    assert event["user"] == "stealer" and event["password_captured"] is True and event["auth_ok"] is True
+    assert event["uploaded"] == ["loot.zip"] and "PASS ***" in event["commands"]
+    conns = _conns(report)
+    assert sorted(c["port"] for c in conns) == sorted([21, port])
+    [carried] = [c for c in conns if c["port"] == port]
+    assert carried["client_bytes"] == len(payload)
+    [kept] = net_servers.uploads(s.ctx)["files"]
+    assert kept["name"] == "loot.zip" and kept["protocol"] == "ftp" and kept["kept"] is True
+
+
+def test_ftp_lists_an_empty_directory_and_has_no_file_to_give(plain_mail):
+    s = plain_mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49502), ts=TS)
+    _talk(conn, b"USER anonymous\r\n", b"PASS a@b\r\n")
+    reply = conn.feed(b"EPSV\r\n")
+    assert reply.startswith(b"229 ") and b"(|||" in reply
+    port = int(reply.split(b"|||")[1].split(b"|")[0])
+    data = server.accept_data((ip, port), (GUEST, 49503), ts=TS)
+    assert conn.feed(b"LIST\r\n").startswith(b"150 ")
+    assert data.done and data.drain() == b""            # nothing to list: the runner closes it
+    data.close()
+    assert conn.drain().startswith(b"226 ")
+    assert conn.feed(b"RETR stage2.exe\r\n").startswith(b"550 ")
+    assert conn.feed(b"STOR x\r\n").startswith(b"425 ")    # no data connection was asked for
+    assert conn.feed(b"BOGUS\r\n").startswith(b"500 ")
+    conn.close()
+    assert server.accept_data((ip, 1), (GUEST, 1)) is None
+    assert not s.report()["errors"]
+    assert s.kept() == []
+
+
+def test_ftp_in_active_mode_names_the_guest_port_to_dial_and_refuses_another_host(plain_mail):
+    s = plain_mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49504), ts=TS)
+    _talk(conn, b"USER u\r\n", b"PASS p\r\n")
+    assert conn.feed(b"PORT 10,9,9,9,4,1\r\n").startswith(b"500 ")      # an FTP bounce is not dialled
+    assert server.data_endpoints() == []
+    assert conn.feed(b"PORT %s,195,81\r\n" % GUEST.replace(".", ",").encode()).startswith(b"200 ")
+    [endpoint] = server.data_endpoints()
+    assert (endpoint.mode, endpoint.peer_ip, endpoint.peer_port, endpoint.local_ip) == ("active", GUEST, 50001, ip)
+    assert conn.feed(b"STOR a.txt\r\n").startswith(b"150 ")
+    data = server.connect_data(endpoint, (ip, 20), ts=TS)
+    data.feed(b"active upload")
+    data.close()
+    assert conn.drain().startswith(b"226 ")
+    assert conn.feed(b"EPRT |1|%s|50002|\r\n" % GUEST.encode()).startswith(b"200 ")
+    conn.close()
+    assert server.data_endpoints() == []                # a closed control connection takes its endpoints along
+    assert s.kept() == [hashlib.sha256(b"active upload").hexdigest() + ".bin"]
+    assert not s.report()["errors"]
+
+
+def test_without_a_files_dir_nothing_is_written_but_the_upload_is_hashed(tmp_path):
+    s = _Session(tmp_path)
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49505), ts=TS)
+    port = _pasv_port(_talk(conn, b"USER u\r\n", b"PASS p\r\n", b"PASV\r\n").split(b"\r\n")[2])
+    data = server.accept_data((ip, port), (GUEST, 49506))
+    conn.feed(b"STOR x.bin\r\n")
+    data.feed(b"secret data")
+    data.close()
+    conn.close()
+    s.writer.close()
+    assert sorted(os.listdir(tmp_path)) == ["capture.pcap"]
+    summary = net_servers.uploads(s.ctx)
+    assert summary["kept"] == 0 and summary["files"][0]["sha256"] == hashlib.sha256(b"secret data").hexdigest()
+    assert summary["files"][0]["kept"] is False
+
+
+def test_an_upload_over_the_file_cap_is_not_kept_and_counted(plain_mail, monkeypatch):
+    import net_mail
+    monkeypatch.setattr(net_mail, "MAX_FILE_BYTES", 100)
+    s = plain_mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49507), ts=TS)
+    port = _pasv_port(_talk(conn, b"USER u\r\n", b"PASS p\r\n", b"PASV\r\n").split(b"\r\n")[2])
+    data = server.accept_data((ip, port), (GUEST, 49508))
+    conn.feed(b"STOR big\r\n")
+    for _ in range(10):
+        data.feed(b"x" * 50)
+    data.close()
+    conn.close()
+    assert s.kept() == []
+    summary = net_servers.uploads(s.ctx)
+    assert summary["too_large"] == 1 and summary["files"][0]["size"] == 500
+    assert summary["files"][0]["sha256"] == hashlib.sha256(b"x" * 500).hexdigest()
+
+
+def test_the_uploads_of_a_session_stop_at_the_session_cap(plain_mail, monkeypatch):
+    import net_mail
+    monkeypatch.setattr(net_mail, "MAX_FILES_BYTES", 160)     # two messages of 76 bytes
+    s = plain_mail
+    server = net_servers.SmtpServer(s.ctx)
+    for n in range(3):
+        conn = server.begin_exchange((s.address("smtp.evil"), 25), (GUEST, 49510 + n), ts=TS)
+        _talk(conn, b"HELO x\r\n", b"MAIL FROM:<a@b>\r\n", b"RCPT TO:<c@d>\r\n", b"DATA\r\n",
+              b"Subject: %d\r\n\r\n" % n + b"y" * 60 + b"\r\n.\r\n")
+        conn.close()
+    summary = net_servers.uploads(s.ctx)
+    assert summary["kept"] == 2 and summary["over_budget"] == 1 and len(s.kept()) == 2
+    assert not [p for p in s.files.iterdir() if not p.name.endswith(".bin")]     # no half-written file is left
+
+
+# --- IMAP and POP3 ---------------------------------------------------------------------------------------------------
+
+def test_an_imap_login_gets_ok_and_an_empty_inbox(mail):
+    server = net_servers.ImapServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("imap.evil"), 143), (GUEST, 49600), ts=TS)
+    assert conn.greeting.startswith(b"* OK ")
+    caps = conn.feed(b"a1 CAPABILITY\r\n")
+    assert caps.startswith(b"* CAPABILITY IMAP4rev1") and b"STARTTLS" in caps and b"AUTH=PLAIN" in caps
+    assert caps.endswith(b"a1 OK CAPABILITY completed\r\n")
+    assert conn.feed(b'a2 LOGIN "bot@evil" "pa ss"\r\n').startswith(b"a2 OK")
+    select = conn.feed(b"a3 SELECT INBOX\r\n")
+    assert b"* 0 EXISTS\r\n" in select and b"* 0 RECENT\r\n" in select
+    assert select.split(b"\r\n")[-2].startswith(b"a3 OK [READ-WRITE]")
+    assert conn.feed(b"a4 UID SEARCH ALL\r\n") == b"* SEARCH\r\na4 OK SEARCH completed\r\n"
+    assert conn.feed(b"a5 FROB\r\n").startswith(b"a5 BAD")
+    assert conn.feed(b"a6 LOGIN {3}\r\n") == b"+ Ready for literal data\r\n"
+    assert conn.feed(b"bot {2}\r\n") == b"+ Ready for literal data\r\n"
+    assert conn.feed(b"pw\r\n").startswith(b"a6 OK")
+    logout = conn.feed(b"a7 LOGOUT\r\n")
+    assert logout.startswith(b"* BYE") and logout.endswith(b"a7 OK LOGOUT completed\r\n") and conn.done
+    conn.close()
+    report = mail.report()
+    assert not report["errors"]
+    [c] = _conns(report)
+    assert c["port"] == 143 and c["client_bytes"] > 0 and c["server_bytes"] > 0
+
+
+def test_an_imap_append_is_kept_as_an_upload(plain_mail):
+    server = net_servers.ImapServer(plain_mail.ctx)
+    conn = server.begin_exchange((plain_mail.address("imap.evil"), 143), (GUEST, 49601), ts=TS)
+    conn.feed(b"a1 LOGIN u p\r\n")
+    message = b"Subject: exfil\r\n\r\ndata\r\n"
+    assert conn.feed(b"a2 APPEND Drafts (\\Seen) {%d}\r\n" % len(message)) == b"+ Ready for literal data\r\n"
+    assert conn.feed(message + b"\r\n").startswith(b"a2 OK")
+    conn.close()
+    assert plain_mail.kept() == [hashlib.sha256(message).hexdigest() + ".bin"]
+
+
+def test_imaps_on_993_greets_inside_tls(mail):
+    server = net_servers.ImapServer(mail.ctx)
+    conn = server.begin_exchange((mail.address("imap.evil"), 993), (GUEST, 49602), ts=TS)
+    assert conn.greeting == b""
+    client = _TlsPeer(mail.ctx.ca.pem, "imap.evil")
+    client.handshake(conn)
+    assert client.pump(conn).startswith(b"* OK")
+    assert client.say(conn, b"a LOGIN u p\r\n").startswith(b"a OK")
+    conn.close()
+    assert len(_conns(mail.report())) == 1
+
+
+def test_a_pop3_session_ends_without_mail(mail):
+    server = net_servers.Pop3Server(mail.ctx)
+    conn = server.begin_exchange((mail.address("pop.evil"), 110), (GUEST, 49700), ts=TS)
+    assert conn.greeting.startswith(b"+OK")
+    assert b"STLS\r\n" in conn.feed(b"CAPA\r\n")
+    assert conn.feed(b"USER bot\r\n").startswith(b"+OK")
+    assert conn.feed(b"PASS pw\r\n").startswith(b"+OK")
+    assert conn.feed(b"STAT\r\n") == b"+OK 0 0\r\n"
+    assert conn.feed(b"LIST\r\n") == b"+OK 0 messages\r\n.\r\n"
+    assert conn.feed(b"UIDL\r\n") == b"+OK\r\n.\r\n"
+    assert conn.feed(b"RETR 1\r\n").startswith(b"-ERR")
+    assert conn.feed(b"XTND\r\n").startswith(b"-ERR")
+    assert conn.feed(b"QUIT\r\n").startswith(b"+OK") and conn.done
+    conn.close()
+    report = mail.report()
+    assert not report["errors"] and len(_conns(report)) == 1
+
+
+def test_pop3_auth_plain_and_stls(mail):
+    server = net_servers.Pop3Server(mail.ctx)
+    conn = server.begin_exchange((mail.address("pop.evil"), 110), (GUEST, 49701), ts=TS)
+    assert conn.feed(b"AUTH PLAIN\r\n") == b"+ \r\n"
+    assert conn.feed(base64.b64encode(b"\x00u\x00p") + b"\r\n").startswith(b"+OK")
+    assert conn.feed(b"STLS\r\n").startswith(b"+OK")
+    client = _TlsPeer(mail.ctx.ca.pem, "pop.evil")
+    client.handshake(conn)
+    assert client.say(conn, b"STAT\r\n") == b"+OK 0 0\r\n"
+    conn.close()
+    assert not mail.report()["errors"]
+
+
+@pytest.mark.parametrize("kind,port", [("SmtpServer", 25), ("FtpServer", 21), ("ImapServer", 143),
+                                       ("Pop3Server", 110)])
+def test_nothing_a_guest_sends_raises_and_a_close_mid_command_reads_back(plain_mail, kind, port):
+    server = getattr(net_servers, kind)(plain_mail.ctx)
+    conn = server.begin_exchange((plain_mail.address("x.evil"), port), (GUEST, 49800), ts=TS)
+    for junk in (b"\r\n", b"\x00" * 9000, b"\xff\xfe\r\n", b"AUTH PLAIN\r\n", b"!!!\r\n", b"PORT 1,2\r\n",
+                 b"a {5}\r\nab", b"EPRT ||||\r\n", b"DATA\r\n", b"a {99999999}\r\n", b"\x16\x03\x01\x00\x05hello",
+                 b"USER"):
+        conn.feed(junk)
+    conn.close()
+    conn.close()
+    assert not plain_mail.report()["errors"]
+
+
+def test_handle_is_one_connection_for_each_server(plain_mail):
+    for kind, port, request in (("SmtpServer", 25, b"QUIT\r\n"), ("FtpServer", 21, b"QUIT\r\n"),
+                                ("ImapServer", 143, b"a LOGOUT\r\n"), ("Pop3Server", 110, b"QUIT\r\n")):
+        server = getattr(net_servers, kind)(plain_mail.ctx)
+        assert server.handle(request, (plain_mail.address("h.evil"), port), (GUEST, 49900))
+    assert len(_conns(plain_mail.report())) == 4
+
+
+# --- DNS over HTTPS ------------------------------------------------------------------------------------------------
+
+def _dns_query(name, qid=0x4242):
+    msg = dpkt.dns.DNS(id=qid, qr=dpkt.dns.DNS_Q, opcode=dpkt.dns.DNS_QUERY, rd=1)
+    msg.qd = [dpkt.dns.DNS.Q(name=name, type=dpkt.dns.DNS_A, cls=dpkt.dns.DNS_IN)]
+    return bytes(msg)
+
+
+def _a_records(reply):
+    import socket
+    return [socket.inet_ntoa(rr.rdata) for rr in dpkt.dns.DNS(reply).an if rr.type == dpkt.dns.DNS_A]
+
+
+def test_a_doh_query_is_answered_with_the_address_the_diverter_gave_the_name(session):
+    import net_resolve
+    dns = net_resolve.DnsServer(session.ctx)
+    server = net_servers.HttpServer(session.ctx, dns=dns)
+    local = (session.address("dns.google"), 443)
+    wanted = session.address("c2.evil")
+    # RFC 8484 GET: base64url without padding
+    encoded = base64.urlsafe_b64encode(_dns_query("c2.evil")).rstrip(b"=").decode()
+    status, headers, body = _split(server.handle(_get("dns.google", "/dns-query?dns=" + encoded), local,
+                                                 (GUEST, 50100)))
+    assert status == 200 and headers["content-type"] == "application/dns-message"
+    assert _a_records(body) == [wanted] and dpkt.dns.DNS(body).id == 0x4242
+    # RFC 8484 POST
+    status, headers, body = _split(server.handle(
+        _get("dns.google", "/dns-query", method="POST", body=_dns_query("C2.evil", 7),
+             headers=["Content-Type: application/dns-message", "Accept: application/dns-message"]),
+        local, (GUEST, 50101)))
+    assert status == 200 and _a_records(body) == [wanted]
+    # the JSON API
+    status, headers, body = _split(server.handle(_get("dns.google", "/resolve?name=c2.evil&type=A"), local,
+                                                 (GUEST, 50102)))
+    answer = json.loads(body)
+    assert status == 200 and answer["Status"] == 0
+    assert [a["data"] for a in answer["Answer"]] == [wanted] and answer["Answer"][0]["type"] == 1
+    cf = (session.address("cloudflare-dns.com"), 443)
+    status, headers, body = _split(server.handle(
+        _get("cloudflare-dns.com", "/dns-query?name=c2.evil", headers=["Accept: application/dns-json"]),
+        cf, (GUEST, 50103)))
+    assert status == 200 and headers["content-type"] == "application/dns-json"
+    assert json.loads(body)["Answer"][0]["data"] == wanted
+    # what is not a DNS query is refused as the real services do
+    assert _split(server.handle(_get("dns.google", "/dns-query?dns=!!"), local, (GUEST, 50104)))[0] == 400
+    # the same logic as the DNS server, and its summary counts them; no datagram is invented
+    assert dns.summary()["queries"] == {"A": 4}
+    assert [e["query"] for e in session.events] == ["c2.evil"] * 4
+    assert all(e["type"] == "dns" and e["doh"] is True and e["answers"] == [wanted] for e in session.events)
+    report = session.report()
+    assert _of(report, "dns") == [] and _of(report, "udp") == []
+    assert len(_http_events(report)) == 5
+
+
+def test_a_doh_query_for_a_passthrough_name_gets_servfail(tmp_path):
+    s = _Session(tmp_path)
+    s.ctx.passthrough.append("mine.example")
+    server = net_servers.DohServer(s.ctx)
+    encoded = base64.urlsafe_b64encode(_dns_query("mine.example")).rstrip(b"=").decode()
+    status, _h, body = _split(server.handle(_get("doh.example", "/dns-query?dns=" + encoded),
+                                            (s.address("doh.example"), 443), (GUEST, 50105)))
+    assert status == 200 and dpkt.dns.DNS(body).rcode == dpkt.dns.DNS_RCODE_SERVFAIL
+    s.writer.close()
+
+
+def test_a_known_doh_host_only_answers_doh_on_its_doh_paths(session):
+    assert _ask(session, "dns.google", "/") == net_servers.NO_TASK
+    assert _ask(session, "c2.evil", "/resolve?name=x") == net_servers.NO_TASK
+
+
+def test_doh_over_tls_is_recorded_as_a_dns_event_and_the_https_as_http(tls_session):
+    s = tls_session
+    conn = s.server.begin_exchange((s.address("cloudflare-dns.com"), 443), (GUEST, 50106), ts=TS)
+    client = _Client(s.ctx.ca.pem, "cloudflare-dns.com")
+    client.handshake(conn)
+    encoded = base64.urlsafe_b64encode(_dns_query("c2.evil")).rstrip(b"=").decode()
+    _status, _h, body = _split(client.request(conn, _get("cloudflare-dns.com", "/dns-query?dns=" + encoded)))
+    assert _a_records(body) == [s.address("c2.evil")]
+    conn.close()
+    assert [e["type"] for e in s.events] == ["dns", "http"]
+    assert s.events[0]["tls"] is True and s.events[0]["port"] == 443
+
+
+# --- WebSocket -----------------------------------------------------------------------------------------------------
+
+def _frame(opcode, payload, mask=b"\x01\x02\x03\x04"):
+    head = bytes([0x80 | opcode])
+    size = len(payload)
+    if size < 126:
+        head += bytes([0x80 | size])
+    elif size < 65536:
+        head += bytes([0x80 | 126]) + size.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + size.to_bytes(8, "big")
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return head + mask + masked
+
+
+UPGRADE = ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+           "Sec-WebSocket-Version: 13"]
+
+
+def test_a_websocket_upgrade_is_accepted_and_frames_are_recorded(session):
+    conn = session.server.begin_exchange((session.address("ws.evil"), 80), (GUEST, 50200), ts=TS)
+    status, headers, rest = _split(conn.feed(_get("ws.evil", "/socket", headers=UPGRADE)))
+    assert status == 101 and rest == b""
+    assert headers["sec-websocket-accept"] == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="       # RFC 6455's own example
+    assert headers["upgrade"].lower() == "websocket" and headers["connection"].lower() == "upgrade"
+    hello = _frame(1, b'{"hello":"bot"}')
+    assert conn.feed(hello[:3]) == b"" and conn.feed(hello[3:]) == b""
+    assert conn.feed(_frame(2, b"\x00" * 70000)) == b""
+    assert conn.feed(_frame(9, b"beat")) == b"\x8a\x04beat"                        # ping -> pong, unmasked
+    assert conn.feed(_frame(8, b"\x03\xe8bye")) == b"\x88\x02\x03\xe8" and conn.done
+    conn.close()
+    report = session.report()
+    assert not report["errors"]
+    [ws] = _of(report, "websocket")
+    texts = [m["text"] for m in ws["messages"] if m["direction"] == "c"]
+    assert texts[0] == '{"hello":"bot"}' and len(ws["messages"]) == 2
+    assert session.events == []
+
+
+def test_a_websocket_upgrade_without_a_key_is_not_an_upgrade(session):
+    status, _h, _b = _split(_ask(session, "ws.evil", "/socket", headers=UPGRADE[:2]))
+    assert status == 200
+
+
+def test_a_websocket_over_tls_is_recorded(tls_session):
+    s = tls_session
+    conn = s.server.begin_exchange((s.address("ws.evil"), 443), (GUEST, 50201), ts=TS)
+    client = _TlsPeer(s.ctx.ca.pem, "ws.evil")
+    client.handshake(conn)
+    assert _split(client.say(conn, _get("ws.evil", "/s", headers=UPGRADE + ["Sec-WebSocket-Protocol: chat, x"])))[
+        1]["sec-websocket-protocol"] == "chat"
+    client.say(conn, _frame(1, b"tasks?"))
+    conn.close()
+    [http, ws] = s.events
+    assert http["status"] == 101 and ws["type"] == "websocket" and ws["tls"] is True
+    assert ws["messages"][0]["text"] == "tasks?"
+
+
+def test_a_websocket_only_server_asks_for_the_upgrade(session):
+    server = net_servers.WebSocketServer(session.ctx)
+    local = (session.address("ws.evil"), 8080)
+    assert _split(server.handle(_get("ws.evil", "/"), local, (GUEST, 50202)))[0] == 426
+    assert _split(server.handle(_get("ws.evil", "/", headers=UPGRADE), local, (GUEST, 50203)))[0] == 101
+
+
+# --- what is bound in advance --------------------------------------------------------------------------------------
+
+def test_the_ports_bound_in_advance_cover_every_server_and_the_spec():
+    assert {53, 123, 137, 161, 500, 1900, 5353} <= set(net_servers.PREBOUND_UDP)
+    assert {21, 25, 80, 110, 143, 443, 465, 587, 993, 995, 8080, 8443} <= set(net_servers.PREBOUND_TCP)
+    for ports in net_servers.SERVICE_PORTS.values():
+        assert set(ports) <= set(net_servers.PREBOUND_TCP)
+    for ports in (net_servers.PREBOUND_TCP, net_servers.PREBOUND_UDP):
+        assert len(set(ports)) == len(ports) and all(0 < p < 65536 for p in ports)
+
+
+def test_ftp_after_auth_tls_is_recorded_and_a_private_data_connection_is_kept(mail):
+    s = mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49520), ts=TS)
+    assert b"AUTH TLS" in conn.feed(b"FEAT\r\n")
+    assert conn.feed(b"AUTH TLS\r\n").startswith(b"234 ")
+    control = _TlsPeer(s.ctx.ca.pem, "ftp.evil")
+    control.handshake(conn)
+    assert control.say(conn, b"USER tls-user\r\n").startswith(b"331 ")
+    assert control.say(conn, b"PASS tls-pass\r\n").startswith(b"230 ")
+    assert control.say(conn, b"PBSZ 0\r\nPROT P\r\n") == b"200 PBSZ set to 0.\r\n200 PROT now Private.\r\n"
+    port = _pasv_port(control.say(conn, b"PASV\r\n"))
+    data = server.accept_data((ip, port), (GUEST, 49521), ts=TS)
+    assert control.say(conn, b"STOR keys.txt\r\n").startswith(b"150 ")
+    channel = _TlsPeer(s.ctx.ca.pem, "ftp.evil")
+    channel.handshake(data)
+    channel.say(data, b"private bytes")
+    with pytest.raises(ssl.SSLWantReadError):           # the client ends TLS and waits for the server's end of it
+        channel.tls.unwrap()
+    channel.incoming.write(data.feed(channel.outgoing.read()))
+    assert data.done
+    channel.tls.unwrap()                                # it came: a clean end, not an EOF in violation of protocol
+    data.close()
+    control.incoming.write(conn.drain())
+    assert control.pump(conn).startswith(b"226 ")
+    conn.close()
+    assert s.kept() == [hashlib.sha256(b"private bytes").hexdigest() + ".bin"]
+    report = s.report()
+    assert not report["errors"]
+    [wire] = _of(report, "ftp")
+    assert wire["starttls"] is True and wire["encrypted"] is True and wire["user"] == ""
+    [event] = s.events
+    assert event["type"] == "ftp" and event["tls"] is True
+    assert event["user"] == "tls-user" and event["password"] == "tls-pass" and event["uploaded"] == ["keys.txt"]
+
+
+def test_a_private_listing_ends_with_close_notify_after_the_handshake(mail):
+    s = mail
+    server = net_servers.FtpServer(s.ctx)
+    ip = s.address("ftp.evil")
+    conn = server.begin_exchange((ip, 21), (GUEST, 49530), ts=TS)
+    conn.feed(b"AUTH TLS\r\n")
+    control = _TlsPeer(s.ctx.ca.pem, "ftp.evil")
+    control.handshake(conn)
+    control.say(conn, b"USER u\r\nPASS p\r\nPROT P\r\n")
+    port = _pasv_port(control.say(conn, b"PASV\r\n"))
+    data = server.accept_data((ip, port), (GUEST, 49531), ts=TS)
+    assert control.say(conn, b"NLST\r\n").startswith(b"150 ")
+    assert not data.done                                # under PROT P the client's TLS comes first
+    channel = _TlsPeer(s.ctx.ca.pem, "ftp.evil")
+    channel.handshake(data)
+    assert channel.pump(data) == b"" and channel.ended    # the end of the (empty) listing, said in TLS
+    assert data.done
+    data.close()
+    control.incoming.write(conn.drain())
+    assert control.pump(conn).startswith(b"226 ")
+    conn.close()
+    assert not s.report()["errors"]
