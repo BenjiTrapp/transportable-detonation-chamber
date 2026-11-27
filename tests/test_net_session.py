@@ -38,6 +38,8 @@ def test_a_quiet_session_ends_after_the_quiet_window_but_not_before_the_floor():
 
 def test_an_event_resets_the_quiet_window():
     s = _session(now=0.0)
+    s.note_event(50.0)
+    s.note_event(60.0)
     s.note_event(80.0)
     assert s.should_end(now=130.0)[0] is False
     assert s.should_end(now=145.0)[0] is True
@@ -97,7 +99,7 @@ def test_remaining_never_goes_negative():
 
 def test_the_budget_ends_a_session_that_keeps_talking():
     s = _session(now=0.0)
-    for t in range(10, 300, 10):
+    for t in range(0, 300, 10):
         s.note_event(float(t))
     assert s.should_end(now=299.0)[0] is False
     assert s.should_end(now=300.0) == (True, net_session.END_BUDGET)
@@ -114,10 +116,12 @@ def test_the_hard_cap_ends_a_session_whatever_the_deadline():
 def test_the_quiet_window_is_measured_from_the_last_event_not_the_first():
     s = _session(now=0.0)
     s.note_event(10.0)
-    s.note_event(100.0)
-    s.note_event(50.0)
-    assert s.should_end(now=159.0)[0] is False
-    assert s.should_end(now=160.0) == (True, net_session.END_QUIET)
+    s.note_event(40.0)
+    s.note_event(20.0)
+    s.note_event(0.0)
+    s.note_event(30.0)
+    assert s.should_end(now=99.0)[0] is False
+    assert s.should_end(now=100.0) == (True, net_session.END_QUIET)
 
 
 def test_should_end_without_now_reads_the_injected_clock():
@@ -131,11 +135,12 @@ def test_a_noted_interval_widens_the_quiet_window_to_two_intervals():   # Ruling
     s = _session(now=0.0)
     assert s.quiet_window == net_session.QUIET_S
     s.note_event(10.0)
+    s.note_event(20.0)
     s.note_interval(300.0)
     assert s.quiet_window == 600.0
     assert s.should_end(now=500.0)[0] is False
-    assert s.should_end(now=609.0)[0] is False
-    assert s.should_end(now=610.0) == (True, net_session.END_QUIET)
+    assert s.should_end(now=619.0)[0] is False
+    assert s.should_end(now=620.0) == (True, net_session.END_QUIET)
 
 
 def test_a_short_interval_leaves_the_quiet_window_at_its_floor():
@@ -401,3 +406,184 @@ def test_several_threads_calling_one_session_keep_it_consistent():   # Ruling 14
     granted = sum(e["seconds"] for e in s.log)
     assert s.deadline == pytest.approx(net_session.START_BUDGET_S + granted)
     assert len(s.incomplete()) == 3
+
+
+# Ruling 148: what the quiet end does depends on how much the session has seen.
+
+def _beacon(s, period, start, count, tell_after=None):
+    """Feeds a beacon's real events the way Task 11's loop would, polling the session at each one; returns the
+    list of (t, ended) polls. ``tell_after`` is the number of events after which the detector calls note_interval."""
+    polls = []
+    for n in range(count):
+        t = start + n * period
+        s.clock.now = t
+        s.note_event(t)
+        if tell_after is not None and n + 1 == tell_after:
+            s.note_interval(period)
+        polls.append((t, s.should_end()[0]))
+    return polls
+
+
+def test_a_sample_silent_from_the_start_ends_at_ninety_seconds():
+    s = _session(now=0.0)
+    assert s.should_end(now=89.0) == (False, None)
+    assert s.should_end(now=90.0) == (True, net_session.END_QUIET)
+
+
+def test_one_contact_then_silence_runs_to_first_plus_the_start_budget():
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    assert s.deadline == 320.0
+    assert s.log[-1]["reason"] == "first contact"
+    assert s.log[-1]["seconds"] == 20.0
+    assert s.should_end(now=200.0) == (False, None)
+    assert s.should_end(now=319.0) == (False, None)
+    assert s.should_end(now=320.0) == (True, net_session.END_BUDGET)
+
+
+def test_a_first_contact_that_the_budget_already_covers_is_not_an_extension():
+    s = _session(now=0.0)
+    s.note_event(0.0)
+    assert s.deadline == 300.0
+    assert s.log == []
+
+
+def test_a_first_contact_late_in_the_run_is_capped_by_the_hard_cap():
+    s = _session(now=0.0)
+    s.note_event(1700.0)
+    assert s.deadline == net_session.HARD_CAP_S
+    assert s.log[-1]["capped"] is True
+    assert s.should_end(now=1799.0) == (False, None)
+    assert s.should_end(now=1800.0) == (True, net_session.END_HARD_CAP)
+
+
+def test_the_quiet_window_of_two_events_is_two_gaps_wide():
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    s.note_event(320.0)
+    assert s.quiet_window == 600.0
+    s.note_event(320.0 + 30.0)
+    assert s.quiet_window == 600.0
+
+
+def test_a_300_second_beacon_gets_its_check_ins_once_the_detector_has_its_third_event():
+    s = _session(now=0.0)
+    polls = _beacon(s, 300.0, 20.0, 5, tell_after=3)
+    assert all(not ended for _, ended in polls)
+    assert s.deadline == 20.0 + 4 * 300.0 + net_session.INTERVAL_BUFFER_S
+    assert s.should_end(now=1279.0) == (False, None)
+
+
+def test_a_300_second_beacon_that_stops_ends_two_missed_check_ins_later_or_at_the_deadline():
+    s = _session(now=0.0)
+    _beacon(s, 300.0, 20.0, 4, tell_after=3)   # last check-in at 920
+    assert s.deadline == 1280.0
+    assert s.should_end(now=1279.0) == (False, None)
+    assert s.should_end(now=1280.0) == (True, net_session.END_BUDGET)
+    t = _session(now=0.0)
+    _beacon(t, 300.0, 20.0, 3, tell_after=3)   # stops after 620; quiet window 600
+    assert t.should_end(now=1219.0)[0] is False
+    assert t.should_end(now=1220.0) == (True, net_session.END_QUIET)
+
+
+def test_a_300_second_beacon_survives_between_its_first_check_ins_before_any_interval_is_noted():
+    s = _session(now=0.0)
+    s.clock.now = 20.0
+    s.note_event(20.0)
+    assert s.should_end(now=319.0)[0] is False
+    s.clock.now = 320.0
+    s.note_event(320.0)
+    assert s.should_end(now=320.0) == (False, None)
+    assert s.should_end(now=619.0) == (False, None)
+
+
+def test_a_65_second_beacon_never_told_its_interval_survives_to_its_budget():
+    s = _session(now=0.0)
+    polls = _beacon(s, 65.0, 0.0, 4)   # 0, 65, 130, 195
+    assert all(not ended for _, ended in polls)
+    assert s.should_end(now=145.0)[0] is False
+    assert s.should_end(now=299.0)[0] is False
+
+
+def test_a_60_second_beacon_with_a_second_of_jitter_survives_past_140_seconds():
+    s = _session(now=0.0)
+    for t in (10.0, 71.0, 131.0):
+        s.clock.now = t
+        s.note_event(t)
+    assert s.should_end(now=140.0)[0] is False
+    assert s.should_end(now=250.0)[0] is False
+
+
+def test_the_hard_cap_still_wins_for_a_beacon_that_never_stops():
+    s = _session(now=0.0)
+    _beacon(s, 300.0, 20.0, 6, tell_after=3)   # the interval's deadline, 1280, has passed by the last event
+    s.extend(5000.0, "operator", operator=True)
+    assert s.deadline == net_session.HARD_CAP_S
+    assert s.should_end(now=1799.0)[0] is False
+    assert s.should_end(now=1800.0) == (True, net_session.END_HARD_CAP)
+
+
+def test_a_short_gap_does_not_push_the_deadline_so_a_chatty_sample_still_meets_its_budget():
+    s = _session(now=0.0)
+    for t in (0.0, 10.0, 20.0, 30.0):
+        s.note_event(t)
+    assert s.deadline == 300.0
+    assert [e["reason"] for e in s.log] == []
+
+
+def test_once_an_interval_is_noted_the_gap_rule_stands_down():
+    s = _session(now=0.0)
+    s.note_event(0.0)
+    s.note_event(100.0)
+    s.note_interval(100.0)
+    n = len(s.log)
+    s.note_event(200.0)
+    assert len(s.log) == n
+
+
+# Ruling 146: the operator's extension suspends the quiet end.
+
+def test_an_operator_extension_suspends_the_quiet_end_until_the_new_deadline():
+    s = _session(now=0.0)
+    s.clock.now = 30.0
+    assert s.extend(600.0, "operator", operator=True) == 600.0
+    assert s.deadline == 900.0
+    assert s.should_end(now=90.0) == (False, None)
+    assert s.should_end(now=500.0) == (False, None)
+    assert s.should_end(now=899.0) == (False, None)
+    assert s.should_end(now=900.0) == (True, net_session.END_BUDGET)
+    assert s.log[-1]["operator"] is True
+    assert s.state()["quiet_suspended_until"] == 900.0
+
+
+def test_an_extension_that_is_not_the_operators_leaves_the_quiet_end_alone():
+    s = _session(now=0.0)
+    s.extend(600.0, "operator")
+    assert s.log[-1]["operator"] is False
+    assert s.should_end(now=90.0) == (True, net_session.END_QUIET)
+
+
+def test_stop_ends_a_session_whose_quiet_end_the_operator_suspended():
+    s = _session(now=0.0)
+    s.extend(600.0, "operator", operator=True)
+    s.stop("operator")
+    assert s.should_end(now=10.0) == (True, net_session.END_OPERATOR)
+
+
+def test_an_operator_extension_at_the_cap_still_suspends_to_the_cap():
+    s = _session(now=0.0)
+    s.extend(5000.0, "operator", operator=True)
+    assert s.deadline == net_session.HARD_CAP_S
+    assert s.should_end(now=1000.0) == (False, None)
+    assert s.should_end(now=1800.0) == (True, net_session.END_HARD_CAP)
+
+
+def test_the_quiet_end_is_back_after_the_operators_deadline_when_an_interval_pushes_it_on():
+    s = _session(now=0.0)
+    s.note_event(0.0)
+    s.note_event(10.0)
+    s.extend(100.0, "operator", operator=True)   # deadline 400, suspended until 400
+    s.note_interval(100.0)                       # deadline 0 + 400 + 60 = 460
+    assert s.deadline == 460.0
+    assert s.should_end(now=399.0) == (False, None)
+    assert s.should_end(now=400.0) == (True, net_session.END_QUIET)
