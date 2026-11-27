@@ -224,6 +224,7 @@ class _Limits:
         self.answers_left = MAX_DNS_ANSWERS
         self.answers_capped = False
         self.flow_of = {}           # id of a parser event -> the index of its flow
+        self.ends_of = {}           # id of an event -> (proto, (src, sport), (dst, dport)) of its connection
 
 
 def _parse(name, flow, budget):
@@ -408,6 +409,8 @@ def _collect(path, limits=None):
                 events.append(connection_event(flow))
             except Exception as exc:
                 errors.append(_failure("net_analyze on %s" % _describe(flow), exc))
+                continue
+            limits.ends_of[id(events[-1])] = _ends(flow)
             continue
         allowed = min(limits.events_left, MAX_EVENTS_PER_FLOW)
         limits.flow_events = allowed
@@ -431,11 +434,17 @@ def _collect(path, limits=None):
         limits.events_left -= len(parsed)
         for e in parsed:
             limits.flow_of[id(e)] = index
+        for e in connections + parsed:
+            limits.ends_of[id(e)] = _ends(flow)
             if e.get("type") == "dns":
                 _charge_answers(e, limits)
         events += connections + parsed
     events = net_events.sort_events(_render_names(e) for e in events)
     return events, errors, result, claimed
+
+
+def _ends(flow):
+    return (flow.proto, (flow.src, flow.sport), (flow.dst, flow.dport))
 
 
 def _extra_flow(event):
@@ -473,6 +482,8 @@ def _admit_extra(extra_events, limits):
         counts[flow] = counts.get(flow, 0) + 1
         limits.events_left -= 1
         limits.flow_of[id(event)] = flow
+        # the guest's address is not on a recorder event: its port is, and the connection's other end
+        limits.ends_of[id(event)] = ("tcp", (None, flow[1]), (flow[2], flow[3]))
         if event.get("type") == "dns":
             _charge_answers(event, limits)
         admitted.append(_render_names(event))
@@ -887,7 +898,7 @@ def _remap(hits, positions):
     return out
 
 
-def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None):
+def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None, attribute=None):
     """The network report of a capture (see the module docstring).
 
     ``rules`` is None (``rules/network/default.yaml``), a list of rule files or
@@ -904,6 +915,14 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     in place) and go through every step a parser event of the capture goes
     through, from the rendering to the masking, so that one name has one
     spelling and an event counts the same wherever it was read.
+
+    ``attribute(events, ends)`` (a session's ``net_session.Attribution.apply``)
+    is called once with the capture's and the extra events, before anything
+    reads them, so that the decoding, the behaviour, the rules and the
+    evidence see the process that owned each one. ``ends(event)`` is its
+    connection, ``(proto, (src, sport), (dst, dport))``, where the guest's
+    address is None on an extra event; None for an event of no connection. A
+    hook that raises is a line in ``errors``.
     """
     if mode not in MODES:
         raise ValueError("mode must be one of %s, not %r" % (", ".join(MODES), mode))
@@ -916,6 +935,11 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     errors += parse_errors
     if extra_events:
         base = net_events.sort_events(base + _admit_extra(extra_events, limits))
+    if attribute is not None:
+        try:
+            attribute(base, lambda event: limits.ends_of.get(id(event)))
+        except Exception as exc:
+            errors.append(_failure("attribution", exc))
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
     # With a baseline, only the answers of the resolvers it learned on the clean machine count

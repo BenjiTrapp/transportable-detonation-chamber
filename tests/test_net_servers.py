@@ -17,6 +17,7 @@ import net_ca
 import net_divert
 import net_pcap
 import net_servers
+import net_session
 import net_system
 
 GUEST = "192.168.64.4"
@@ -1252,3 +1253,159 @@ def test_a_passive_port_that_cannot_be_bound_is_a_425_and_no_endpoint(plain_mail
     assert conn.feed(b"STOR x\r\n").startswith(b"425 ")    # no data connection to send it on
     conn.close()
     assert not s.report()["errors"]
+
+
+# --- who opened the connection (Task 15) -----------------------------------------------------------------------------
+
+EVIL = r"C:\Users\analyst\AppData\Local\Temp\evil.exe"
+
+
+def _sysmon(pid, image, sport, dest_ip, dest_port, ts=TS, protocol="tcp", hostname=""):
+    """One Sysmon NetworkConnect record as the reader app.py gives the runner hands it over."""
+    return {"ts": ts, "pid": pid, "image": image, "protocol": protocol, "initiated": True, "src_ip": GUEST,
+            "src_port": sport, "dest_ip": dest_ip, "dest_port": dest_port, "dest_hostname": hostname}
+
+
+def _attributed(s, attribution):
+    s.writer.close()
+    return net_analyze.analyze_pcap(s.path, mode="isolated", extra_events=list(s.events),
+                                    attribute=attribution.apply)
+
+
+def _plain_get(s, name, sport, attribution):
+    conn = s.server.begin_exchange((s.address(name), 80), (GUEST, sport), ts=TS)
+    attribution.ask(conn)
+    assert conn.feed(_get(name, "/gate.php")) == net_servers.NO_TASK
+    conn.close()
+    return conn
+
+
+def test_the_owner_from_the_tcp_table_is_on_the_event(tls_session):
+    s = tls_session
+    address = s.address("c2.evil")
+    # keyed in the client's view (Ruling 88): the sample's end first, ours second
+    ops = net_system.FakeSystemOps(tcp_owners={(GUEST, 49300, address, 443): 4242}, images={4242: EVIL})
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST)
+    conn = s.server.begin_exchange((address, 443), (GUEST, 49300), ts=TS)
+    attribution.ask(conn)
+    assert (conn.pid, conn.process, conn.attribution) == (4242, "evil.exe", "observed")
+    client = _Client(s.ctx.ca.pem, "c2.evil")
+    client.handshake(conn)
+    client.request(conn, _get("c2.evil", "/tasks?id=7"))
+    conn.close()
+    [recorded] = s.events
+    assert (recorded["pid"], recorded["process"], recorded["attribution"]) == (4242, "evil.exe", "observed")
+    report = _attributed(s, attribution)
+    kinds = {e["type"]: e for e in report["events"]}
+    assert {"conn", "tls", "http"} <= set(kinds)
+    for kind in ("conn", "tls", "http"):            # the capture's own events too, by the connection's four numbers
+        assert (kinds[kind]["pid"], kinds[kind]["process"], kinds[kind]["attribution"]) == \
+            (4242, "evil.exe", "observed"), kind
+    assert attribution.summary()["table"]["observed"] == 1
+
+
+def test_a_table_that_does_not_answer_falls_back_to_sysmon_correlation(session):
+    s = session
+    address = s.address("c2.evil")
+    records = [_sysmon(777, r"C:\ProgramData\dropper.exe", 49310, address, 80, ts=TS + 0.4)]
+    asked = []
+
+    def reader(start, end):
+        asked.append((start, end))
+        return records
+
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=reader)
+    conn = _plain_get(s, "c2.evil", 49310, attribution)
+    assert conn.pid is None and conn.attribution == ""
+    report = _attributed(s, attribution)
+    [http] = _http_events(report)
+    [connection] = _conns(report)
+    for event in (http, connection):
+        assert (event["pid"], event["process"], event["attribution"]) == (777, "dropper.exe", "correlated")
+    [(start, end)] = asked                              # read once, around the connections that needed it
+    assert start <= TS <= end
+    assert attribution.summary()["connections"]["correlated"] == 1
+
+
+def test_a_correlated_owner_is_marked_as_correlated_not_observed(session):
+    s = session
+    seen, guessed = s.address("seen.evil"), s.address("guessed.evil")
+    ops = net_system.FakeSystemOps(tcp_owners={(GUEST, 49320, seen, 80): 100}, images={100: r"C:\a\seen.exe"})
+    reader = lambda start, end: [_sysmon(200, r"C:\a\guessed.exe", 49321, guessed, 80),     # noqa: E731
+                                 _sysmon(100, r"C:\a\seen.exe", 49320, seen, 80)]
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST, reader=reader)
+    _plain_get(s, "seen.evil", 49320, attribution)
+    _plain_get(s, "guessed.evil", 49321, attribution)
+    report = _attributed(s, attribution)
+    by_dest = {e["dest"]: e for e in _http_events(report)}
+    assert (by_dest["seen.evil"]["pid"], by_dest["seen.evil"]["attribution"]) == (100, "observed")
+    guessed_event = by_dest["guessed.evil"]
+    assert (guessed_event["pid"], guessed_event["process"]) == (200, "guessed.exe")
+    assert guessed_event["attribution"] == "correlated"
+    assert "no row" in guessed_event["attribution_reason"]       # why it was not observed
+
+
+def test_no_owner_at_all_leaves_the_process_empty_and_says_why(session):
+    s = session
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=lambda start, end: [])
+    _plain_get(s, "c2.evil", 49330, attribution)
+    report = _attributed(s, attribution)
+    for event in _http_events(report) + _conns(report):
+        assert event["pid"] is None and event["process"] == ""
+        assert event["attribution"] == "none"
+        reason = event["attribution_reason"]
+        assert "no row" in reason and "Sysmon logged no connection" in reason and "49330" in reason
+    assert attribution.summary()["connections"]["none"] == 1
+
+
+def test_a_failing_table_is_counted_and_never_raised_into_the_connection(session):
+    s = session
+    ops = net_system.FakeSystemOps(fail={"tcp_owner": net_system.SystemOpsError("the table cannot be read")})
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST)
+    conn = _plain_get(s, "c2.evil", 49340, attribution)
+    assert conn.pid is None and "the table cannot be read" in conn.attribution_reason
+    table = attribution.summary()["table"]
+    assert table["failed"] == 1 and "the table cannot be read" in table["errors"][0]
+
+
+def test_an_image_that_cannot_be_read_keeps_the_pid_and_says_so(session):
+    s = session
+    address = s.address("c2.evil")
+    ops = net_system.FakeSystemOps(tcp_owners={(GUEST, 49350, address, 80): 4242},
+                                   fail={"process_image": net_system.SystemOpsError("access denied")})
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST)
+    conn = _plain_get(s, "c2.evil", 49350, attribution)
+    assert (conn.pid, conn.process, conn.attribution) == (4242, "", "observed")
+    assert "access denied" in conn.attribution_reason
+
+
+def test_the_table_is_asked_once_per_connection(session):
+    s = session
+    asked = []
+
+    class Ops(net_system.FakeSystemOps):
+        def tcp_owner(self, *args):
+            asked.append(args)
+            return super().tcp_owner(*args)
+
+    attribution = net_session.Attribution(Ops(), own_pids=[os.getpid()], guest_ip=GUEST)
+    conn = s.server.begin_exchange((s.address("c2.evil"), 80), (GUEST, 49360), ts=TS)
+    attribution.ask(conn)
+    attribution.ask(conn)
+    conn.close()
+    assert asked == [(GUEST, 49360, s.address("c2.evil"), 80)]
+
+
+def test_a_sysmon_record_outside_the_window_or_of_another_port_is_not_the_connections(session):
+    s = session
+    address = s.address("c2.evil")
+    late = TS + net_session.CORRELATION_WINDOW_S + 30
+    reader = lambda start, end: [_sysmon(500, r"C:\x\late.exe", 49370, address, 80, ts=late),   # noqa: E731
+                                 _sysmon(501, r"C:\x\other.exe", 49371, address, 80)]
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=reader)
+    _plain_get(s, "c2.evil", 49370, attribution)
+    [http] = _http_events(_attributed(s, attribution))
+    assert http["pid"] is None and http["attribution"] == "none"

@@ -744,3 +744,28 @@ def test_a_stop_during_the_wait_after_the_servers_end_resets_at_once(tmp_path):
     finally:
         c.close()
     assert _Aborts.aborted == [(1, 0)] and out["cleanup"]["threads_left"] == 0
+
+
+def test_the_tcp_table_is_asked_in_the_connections_thread_from_the_clients_end(tmp_path):
+    asked = []
+
+    class Ops(net_system.FakeSystemOps):
+        def tcp_owner(self, *args):
+            asked.append((threading.current_thread().name, args))
+            return 4242
+
+    r = _session(tmp_path, ops=Ops(images={4242: r"C:\x\evil.exe"}))
+    c = _connect(r, 80)
+    try:
+        client = c.getsockname()[:2]
+        server = c.getpeername()[:2]
+        c.sendall(GET)
+        assert _recv_all(c, until=net_servers.NO_TASK) == net_servers.NO_TASK
+    finally:
+        c.close()
+    out = r.stop()
+    [(thread, args)] = asked
+    assert thread.startswith("tdc-net-conn-")              # not the accept loop
+    assert args == (client[0], client[1], server[0], 80)  # the sample's end first (Ruling 88)
+    [http] = [e for e in out["report"]["events"] if e["type"] == "http"]
+    assert (http["pid"], http["process"], http["attribution"]) == (4242, "evil.exe", "observed")

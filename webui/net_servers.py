@@ -38,7 +38,10 @@ from a file; the file holds it encrypted with a password that exists only in thi
 private directory for the duration of the load, and is removed in ``finally``. Nothing of it reaches a capture,
 report or session directory.
 
-Who opened a connection (pid, process) is not looked up here; that is added later, where the connection is accepted.
+Who opened a connection is asked by ``Connection.ask_owner``, once, right after the accept and in the connection's
+own thread (``net_session.Attribution`` calls it for the runner): the TCP table's row of the *guest's* end (Ruling
+88: asked for our end, the table names this program). The pid and the process name are kept on the connection and
+put on every event it gives the recorder; the capture's events of the connection get them at the stop.
 
 Two things arrive on an HTTP connection that are not page requests. A WebSocket upgrade is accepted (RFC 6455) and the
 connection carries frames from then on; the capture has them, as it has any plaintext, and over TLS the recorder gets
@@ -56,6 +59,7 @@ import binascii
 import collections
 import hashlib
 import json
+import ntpath
 import os
 import re
 import secrets
@@ -85,6 +89,12 @@ MAX_HEAD = 64 * 1024            # a request head longer than this is not HTTP to
 MAX_BODY = net_flows.MAX_STREAM_BYTES   # body bytes kept per request; the rest is counted and dropped
 MAX_CHUNKED = 16 * 1024 * 1024  # a chunked body is held whole until its end; past this it is not waited for
 
+# What the TCP table said of a connection's owner when it was asked (``Connection.ask_owner``).
+OWNER_OBSERVED = "observed"     # a pid that is not this program's
+OWNER_NO_ROW = "no_row"         # no row for the guest's end: the connection had ended, or was not listed yet
+OWNER_OWN_PID = "own_pid"       # this program's own pid: the table was asked from the wrong end, a defect
+OWNER_FAILED = "failed"         # the table could not be read
+
 # The password the leaf key is encrypted with while it is a file. One per process, never written anywhere.
 _KEY_PASSWORD = secrets.token_hex(32).encode("ascii")
 
@@ -98,6 +108,10 @@ _HEX = re.compile(rb"[0-9a-fA-F]{1,8}\Z")
 
 
 # --- the connection layer, shared by every server of this module ----------------------------------------------------
+
+def _text_of(exc):
+    return str(exc) or exc.__class__.__name__
+
 
 class _Tls:
     """The server side of one TLS connection, in memory. ``receive`` and ``send`` never raise: a failure sets
@@ -197,6 +211,10 @@ class Connection:
     has said anything: the runner sends it right after the accept, and it is the first turn of the conversation. It is
     ``b""`` where the guest speaks first (HTTP), and on a port that is TLS from the first byte, where the banner comes
     after the handshake, encrypted. ``drain()`` gives what the server has to say later without being fed.
+
+    ``pid`` and ``process`` are the owner of the guest's end as the TCP table named it at ``ask_owner`` (None and ""
+    until then, and when it named none); ``attribution`` is ``"observed"`` then, else ""; ``attribution_reason``
+    says why there is no owner, or no name for it; ``owner`` is what the table said (``OWNER_*``), or "" if unasked.
     """
 
     def __init__(self, server, local_addr, peer_addr, ts=None):
@@ -211,6 +229,11 @@ class Connection:
         self.sni = ""
         self.error = ""
         self.greeting = b""
+        self.pid = None
+        self.process = ""
+        self.attribution = ""
+        self.attribution_reason = ""
+        self.owner = ""
         self.done = False
         self.closed = False
         self._first = True
@@ -262,7 +285,47 @@ class Connection:
         if recorder is not None and self._plain:
             for event in self._plain_events():
                 event.setdefault("sport", self.peer_port)   # which connection: the analysis budgets per flow
+                self._owned(event)
                 recorder(event)
+
+    def ask_owner(self, ops, own_pids=()):
+        """Ask ``ops.tcp_owner`` once who owns the guest's end of this connection, and its image once if it names
+        someone; returns ``owner`` (``OWNER_*``). The guest's end goes first (Ruling 88): asked with ours, Windows
+        finds this program's row and answers its own pid, with no error. That answer, or any pid of ``own_pids``,
+        is not an owner (``OWNER_OWN_PID``). Nothing raises out of here: a table that cannot be read is
+        ``OWNER_FAILED`` with the reason, and the connection is served as if it had not been asked."""
+        if self.owner:
+            return self.owner
+        try:
+            pid = ops.tcp_owner(self.peer_ip, self.peer_port, self.local_ip, self.local_port)
+        except Exception as exc:        # noqa: BLE001 - asked in the connection's thread, which must serve it
+            self.owner = OWNER_FAILED
+            self.attribution_reason = "the TCP table could not be read at the accept: %s" % _text_of(exc)
+            return self.owner
+        if pid is None:
+            self.owner = OWNER_NO_ROW
+            self.attribution_reason = ("the TCP table had no row for the guest's end %s:%s at the accept (the "
+                                       "connection had ended, or was not listed yet)" % (self.peer_ip, self.peer_port))
+        elif pid in own_pids:
+            self.owner = OWNER_OWN_PID
+            self.attribution_reason = ("the TCP table named this program's own pid %s for the guest's end, which "
+                                       "means it was asked from the wrong end; not taken as the owner" % pid)
+        else:
+            self.owner, self.pid, self.attribution = OWNER_OBSERVED, pid, "observed"
+            try:
+                self.process = ntpath.basename(ops.process_image(pid) or "")
+            except Exception as exc:    # noqa: BLE001 - the pid is the answer; the name is a convenience
+                self.attribution_reason = "the image of pid %s could not be read: %s" % (pid, _text_of(exc))
+            else:
+                if not self.process:
+                    self.attribution_reason = "pid %s had no image to read (it had ended)" % pid
+        return self.owner
+
+    def _owned(self, event):
+        """Put the owner the table named on an event of this connection; one without stays for the stop."""
+        if self.pid is not None:
+            event["pid"], event["process"], event["attribution"] = self.pid, self.process, self.attribution
+            event["attribution_reason"] = self.attribution_reason
 
     def drain(self):
         """What the server has to send that no ``feed`` answered, or ``b""``: FTP's ``226`` once a data connection
@@ -829,6 +892,7 @@ class _Doh:
             event["doh_server"] = name
             event["tls"] = conn.tls
             event.setdefault("sport", conn.peer_port)
+            conn._owned(event)
             recorder(event)
 
 

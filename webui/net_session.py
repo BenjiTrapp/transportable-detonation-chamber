@@ -46,7 +46,9 @@ reaper polls ``should_end``. The reaper and the request threads call one instanc
 ``ctx`` is the ``net_pcap.SessionContext`` the runner built; it is kept for the runner and not used here.
 """
 
+import collections
 import math
+import ntpath
 import threading
 import time
 
@@ -277,6 +279,255 @@ class Session:
                 "max_gap_s": self._max_gap,
                 "quiet_suspended_until": self._quiet_suspended_until,
             }
+
+
+# --- who opened what ---------------------------------------------------------------------------------------------------
+
+OBSERVED = "observed"           # the TCP table named the owner while the connection was open
+CORRELATED = "correlated"       # a Sysmon NetworkConnect record of the same connection names it, after the fact
+UNATTRIBUTED = "none"
+CORRELATION_WINDOW_S = 5.0      # a Sysmon record this far from a connection's first event may be that connection's
+CONNECTION_SLACK_S = 1.0        # a connection's events begin at its accept, give or take the capture's spacing
+MAX_ATTRIBUTION_ERRORS = 20     # reasons of failed table reads kept for the report; the rest are counted
+
+NO_READER = "no Sysmon reader was given to the session, so nothing was correlated"
+NO_CONNECTION = "the event belongs to no connection the session could name"
+NOT_ASKED_UDP = "the TCP table knows no UDP"
+NOT_ASKED = "no connection of the fake internet was accepted for it, so the TCP table was not asked"
+OWN_PID_NOTE = ("the TCP table named this program's own pid for a guest's end: it was asked from the wrong end "
+                "(Ruling 88), and those connections were not attributed by the table")
+
+
+class Attribution:
+    """Who opened each connection of a session, and so which process every event of it belongs to.
+
+    **At the accept** (``ask``, in the connection's thread, once): the TCP table is asked for the owner of the guest's
+    end (``net_servers.Connection.ask_owner``, Ruling 88). A pid that is this program's (``own_pids``) is not an owner
+    but a defect, counted as ``own_pid``; a table that cannot be read is counted as ``failed`` with its reason. Nothing
+    raises into the connection. The pid and the process name go on the connection and on its recorder events.
+
+    **At the stop** (``apply``, ``net_analyze.analyze_pcap``'s ``attribute``): every event of the capture and of the
+    recorder is matched to its connection by its four numbers, the guest's port and our address and port (the
+    guest's address is the capture's, not the socket's, so it is not part of the key). An event of a connection the
+    table answered gets that owner (``attribution: "observed"``). The others are correlated against Sysmon
+    NetworkConnect records (EID 3), read once through ``reader(start_ts, end_ts) -> [record]`` around the connections
+    that need it: a record of the same protocol, source port, destination port and destination (its address, or its
+    host name against the event's names), from a process that is not this program, initiated by it, within
+    ``window`` seconds of the connection's first event. One process among those records is the owner
+    (``attribution: "correlated"``); two or more are ambiguous and attribute nothing; none, or no ``reader``, leaves
+    the event without a process (``attribution: "none"``). Every event that is not observed says why in
+    ``attribution_reason``: what the table said, and what Sysmon did.
+
+    A record is a dict: ``ts`` (Unix seconds), ``pid`` (int), ``image`` (path), ``protocol`` ("tcp"/"udp"),
+    ``initiated`` (bool, or absent), ``src_ip``, ``src_port`` (int), ``dest_ip``, ``dest_port`` (int) and
+    ``dest_hostname`` ("" when unknown). A reader that raises, or returns something else than a list, correlates
+    nothing, and its error is on the events and in ``summary``.
+    """
+
+    def __init__(self, ops, own_pids=(), guest_ip=None, reader=None, window=CORRELATION_WINDOW_S, log=None):
+        self.ops = ops
+        self.own_pids = frozenset(own_pids)
+        self.guest_ip = guest_ip
+        self.reader = reader
+        self.window = float(window)
+        self._log = log
+        self._lock = threading.Lock()
+        self._conns = {}            # (proto, guest port, our address, our port) -> [(ts, conn)]
+        self._table = {"asked": 0, "observed": 0, "no_row": 0, "own_pid": 0, "failed": 0}
+        self._errors = []
+        self._errors_more = 0
+        self._own_logged = False
+        self._records = None
+        self._read_error = None
+        self._read_span = None
+        self._skipped = 0
+        self._outcome = {OBSERVED: 0, CORRELATED: 0, "ambiguous": 0, UNATTRIBUTED: 0}
+        self._unconnected = 0
+
+    # --- at the accept ---
+
+    def ask(self, conn):
+        """Ask the table once for ``conn``'s owner (see the class); returns what it said. Never raises."""
+        try:
+            with self._lock:
+                if conn.owner:
+                    return conn.owner
+            owner = conn.ask_owner(self.ops, self.own_pids)
+            key = ("tcp", conn.peer_port, conn.local_ip, conn.local_port)
+            note = None
+            with self._lock:
+                self._table["asked"] += 1
+                self._table[owner] = self._table.get(owner, 0) + 1
+                self._conns.setdefault(key, []).append((conn.ts, conn))
+                if owner == "failed":
+                    if len(self._errors) < MAX_ATTRIBUTION_ERRORS:
+                        self._errors.append(conn.attribution_reason)
+                    else:
+                        self._errors_more += 1
+                elif owner == "own_pid" and not self._own_logged:
+                    self._own_logged = True
+                    note = "%s: %s" % (OWN_PID_NOTE, conn.attribution_reason)
+            if note is not None and self._log is not None:
+                self._log(note)
+            return owner
+        except Exception:               # noqa: BLE001 - nothing of this may end the connection's thread
+            return ""
+
+    # --- at the stop ---
+
+    def apply(self, events, ends):
+        """Put ``pid``, ``process``, ``attribution`` and ``attribution_reason`` on every event (see the class)."""
+        groups = collections.OrderedDict()
+        for event in events:
+            key = self._key(ends(event))
+            if key is None:
+                if event.get("pid") is not None:
+                    event.setdefault("attribution", OBSERVED)
+                    event.setdefault("attribution_reason", "")
+                else:
+                    self._none([event], NO_CONNECTION, count=False)
+                    with self._lock:
+                        self._unconnected += 1
+                continue
+            groups.setdefault(key, []).append(event)
+        pending = []
+        for key, members in groups.items():
+            start = min(float(e.get("ts") or 0.0) for e in members)
+            conn = self._conn(key, start)
+            if conn is not None and conn.pid is not None:
+                self._stamp(members, conn.pid, conn.process, OBSERVED, conn.attribution_reason)
+                continue
+            carried = next((e for e in members if e.get("pid") is not None), None)
+            if carried is not None:     # a recorder event that came with its owner
+                self._stamp(members, carried["pid"], carried.get("process") or "", OBSERVED,
+                            carried.get("attribution_reason") or "")
+                continue
+            pending.append((key, members, start, conn))
+        if pending:
+            self._read(min(p[2] for p in pending), max(p[2] for p in pending))
+        for key, members, start, conn in pending:
+            self._correlate(key, members, start, conn)
+
+    def summary(self):
+        with self._lock:
+            table = dict(self._table, errors=list(self._errors), errors_more=self._errors_more,
+                         note=OWN_PID_NOTE if self._table["own_pid"] else None)
+            return {
+                "table": table,
+                "sysmon": {"reader": self.reader is not None, "read": self._read_span is not None,
+                           "span": list(self._read_span) if self._read_span else None,
+                           "records": len(self._records or ()), "skipped": self._skipped,
+                           "error": self._read_error, "window_s": self.window},
+                "connections": dict(self._outcome),
+                "events_without_connection": self._unconnected,
+            }
+
+    # --- internals ---
+
+    def _key(self, ends):
+        """``(proto, guest port, our address, our port)`` of an event's connection, whichever end opened it."""
+        if not ends:
+            return None
+        try:
+            proto, (src, sport), (dst, dport) = ends
+        except (TypeError, ValueError):
+            return None
+        if dst is not None and dst == self.guest_ip and src is not None and src != self.guest_ip:
+            src, sport, dst, dport = dst, dport, src, sport     # a connection our server dialled (FTP active)
+        if not isinstance(sport, int) or not isinstance(dport, int) or dst is None:
+            return None
+        return (proto, sport, dst, dport)
+
+    def _conn(self, key, start):
+        """The connection accepted for ``key`` whose events begin at ``start``: the last one accepted by then."""
+        with self._lock:
+            known = sorted(self._conns.get(key, ()), key=lambda item: item[0])
+        if not known:
+            return None
+        before = [conn for ts, conn in known if ts <= start + CONNECTION_SLACK_S]
+        return before[-1] if before else known[0][1]
+
+    def _read(self, first, last):
+        if self.reader is None or self._read_span is not None:
+            return
+        span = (first - self.window, last + self.window)
+        self._read_span = span
+        try:
+            records = self.reader(span[0], span[1])
+        except Exception as exc:        # noqa: BLE001 - a reader of the event log, which may fail in many ways
+            self._read_error = "Sysmon could not be read: %s" % (str(exc) or exc.__class__.__name__)
+            return
+        if not isinstance(records, list):
+            self._read_error = "Sysmon could not be read: the reader gave %s, not a list" % type(records).__name__
+            return
+        self._records = []
+        for record in records:
+            try:
+                self._records.append(self._checked(record))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                self._skipped += 1
+
+    @staticmethod
+    def _checked(record):
+        out = {"ts": float(record["ts"]), "pid": int(record["pid"]), "image": str(record.get("image") or ""),
+               "protocol": str(record.get("protocol") or "").lower(), "initiated": record.get("initiated"),
+               "src_port": int(record["src_port"]), "dest_ip": str(record.get("dest_ip") or ""),
+               "dest_port": int(record["dest_port"]),
+               "dest_hostname": str(record.get("dest_hostname") or "").lower().rstrip(".")}
+        if isinstance(out["pid"], bool) or not math.isfinite(out["ts"]):
+            raise ValueError("not a record")
+        return out
+
+    def _table_reason(self, key, conn):
+        if conn is not None:
+            return conn.attribution_reason or "the TCP table named no owner at the accept"
+        return NOT_ASKED_UDP if key[0] == "udp" else NOT_ASKED
+
+    def _correlate(self, key, members, start, conn):
+        table = self._table_reason(key, conn)
+        if self.reader is None:
+            self._none(members, "%s; %s" % (table, NO_READER))
+            return
+        if self._records is None:
+            self._none(members, "%s; %s" % (table, self._read_error or "Sysmon was not read"))
+            return
+        proto, sport, address, port = key
+        names = {str(e.get("dest")).lower().rstrip(".") for e in members
+                 if isinstance(e.get("dest"), str) and e.get("dest") and not e.get("dest_is_ip")}
+        found = [r for r in self._records
+                 if r["src_port"] == sport and r["dest_port"] == port
+                 and (not r["protocol"] or r["protocol"] == proto)
+                 and (r["dest_ip"] == address or (r["dest_hostname"] and r["dest_hostname"] in names))
+                 and r["initiated"] is not False and r["pid"] not in self.own_pids
+                 and abs(r["ts"] - start) <= self.window]
+        pids = sorted({r["pid"] for r in found})
+        if len(pids) == 1:
+            image = next(r["image"] for r in found)
+            self._stamp(members, pids[0], ntpath.basename(image), CORRELATED, table)
+            return
+        if pids:
+            with self._lock:
+                self._outcome["ambiguous"] += 1
+            self._none(members, "%s; ambiguous: Sysmon names %d processes for it (pids %s), so none is taken"
+                       % (table, len(pids), ", ".join(str(p) for p in pids)), count=False)
+            return
+        self._none(members, "%s; Sysmon logged no connection from port %d to %s:%d (%s) within %g s of its start"
+                   % (table, sport, address, port, proto, self.window))
+
+    def _stamp(self, members, pid, process, how, reason):
+        for event in members:
+            event["pid"], event["process"], event["attribution"] = pid, process, how
+            event["attribution_reason"] = reason
+        with self._lock:
+            self._outcome[how] += 1
+
+    def _none(self, members, reason, count=True):
+        for event in members:
+            event["pid"], event["process"], event["attribution"] = None, "", UNATTRIBUTED
+            event["attribution_reason"] = reason
+        if count:
+            with self._lock:
+                self._outcome[UNATTRIBUTED] += 1
 
 
 _RUNNER_NAMES = frozenset(("SessionRunner", "SessionBusy", "NoSession", "ARTIFACT_ROOT"))

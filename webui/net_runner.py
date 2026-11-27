@@ -179,6 +179,9 @@ class SessionRunner:
     ``network(runner)`` makes the session's sockets and threads (``net_listen.Network``; None: nothing listens, and a
     port counts as served once a server stands for it, as in the tests that feed the servers directly). ``listen(port)
     -> bool``, used only without a ``network``, opens a TCP listener. ``keep`` is how many session folders are kept.
+    ``sysmon_reader(start_ts, end_ts) -> [record]`` gives the Sysmon NetworkConnect records the stop correlates the
+    connections with whose owner the TCP table did not name (``net_session.Attribution``; ``webui/app.py``'s
+    ``_net_sysmon_connections``); None correlates nothing, and the events say so.
 
     While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
     ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
@@ -187,7 +190,7 @@ class SessionRunner:
 
     def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
                  clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP,
-                 network=_sockets):
+                 network=_sockets, sysmon_reader=None):
         self.ops = ops
         self.index = index
         self.artifact_root = artifact_root
@@ -200,6 +203,7 @@ class SessionRunner:
         self.listen = listen
         self.keep = keep
         self.network = network
+        self.sysmon_reader = sysmon_reader
         self._lock = threading.Lock()
         self._phase = IDLE
         self._info = None
@@ -211,6 +215,7 @@ class SessionRunner:
     def _reset(self):
         self.ctx = self.session = self.diverter = self.ca = self.writer = self.ports = self.syn_watch = None
         self.net = None
+        self.attribution = None
         self.servers = {}
         self.tcp_ports = {}
         self.recorded = []
@@ -460,6 +465,8 @@ class SessionRunner:
         self.syn_watch = net_catchall.SynSentWatch(self.ops, self.ports, diverter=self.diverter, guest_ips=[guest_ip],
                                                    own_pids=[os.getpid()])
         self.session = net_session.Session(ctx, clock=self.clock)
+        self.attribution = net_session.Attribution(self.ops, own_pids=[os.getpid()], guest_ip=guest_ip,
+                                                   reader=self.sysmon_reader, log=self._log)
 
     def _catchall(self, port):
         server = net_catchall.CatchAll(self.ctx, port=port, dns=self.servers["dns"])
@@ -522,6 +529,9 @@ class SessionRunner:
         with self._open_lock:
             self._open.add(conn)
             self._opened += 1
+        # Called where the connection is made: in its own thread, right after the accept, never in the accept loop.
+        if self.attribution is not None:
+            self.attribution.ask(conn)
         return conn
 
     def _connection_error(self, conn):
@@ -725,7 +735,7 @@ class SessionRunner:
             recorded = list(self.recorded)
         return net_analyze.analyze_pcap(os.path.join(self._dir, "capture.pcap"), rules=self.rules,
                                         baseline=self.baseline, process=self._info["process"], mode=ANALYSIS_MODE,
-                                        extra_events=recorded)
+                                        extra_events=recorded, attribute=self.attribution.apply)
 
     def _failed_report(self, error):
         return {"events": [], "event_summary": {}, "behavior": [], "rule_hits": [], "evidence_findings": [],
@@ -788,6 +798,7 @@ class SessionRunner:
             "catchall": [s.profile() for name, s in sorted(self.servers.items())
                          if name.startswith("catchall_") and s.profile()["connections"]],
             "uploads": net_mail.uploads(self.ctx),
+            "attribution": self.attribution.summary(),
             "network": network,
             "cleanup": cleanup,
         }
@@ -802,6 +813,14 @@ class SessionRunner:
                   % (recorder["events"], recorder["dropped"], recorder["cap"]))
         self._log("connections: %d opened, %d given up with an error"
                   % (section["connections"]["opened"], section["connections"]["errors"]))
+        attribution = section["attribution"]
+        table, sysmon, outcome = attribution["table"], attribution["sysmon"], attribution["connections"]
+        self._log("owners: table asked %d time(s): %d observed, %d without a row, %d this program's own pid, %d "
+                  "failed; Sysmon %s; connections %d observed, %d correlated, %d ambiguous, %d without an owner"
+                  % (table["asked"], table["observed"], table["no_row"], table["own_pid"], table["failed"],
+                     sysmon["error"] or ("%d record(s) read" % sysmon["records"] if sysmon["read"] else
+                                         "not read" if sysmon["reader"] else "no reader"),
+                     outcome["observed"], outcome["correlated"], outcome["ambiguous"], outcome["none"]))
         for entry in section["extensions"]:
             self._log("extension: %s +%g s, deadline %s%s%s"
                       % (entry["reason"], entry["seconds"], entry["deadline"], ", capped" if entry["capped"] else "",

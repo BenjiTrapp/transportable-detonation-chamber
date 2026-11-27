@@ -4623,6 +4623,56 @@ def _sysmon_network_events(pid):
     return conns, image
 
 
+_NET_SYSMON_MAX = 5000          # NetworkConnect records one session's correlation reads at most
+
+
+def _net_sysmon_connections(start_ts, end_ts):
+    """Sysmon NetworkConnect events (EID 3) logged between two Unix times, for the network session's correlation
+    of connections whose owner the TCP table did not name (``net_session.Attribution``, which owns the contract).
+
+    One wevtutil query with the time range in the XPath, newest first and at most ``_NET_SYSMON_MAX`` records.
+    Each record: ``ts`` (Sysmon's UtcTime as Unix seconds), ``pid``, ``image``, ``protocol``, ``initiated``,
+    ``src_ip``, ``src_port``, ``dest_ip``, ``dest_port``, ``dest_hostname``; a record without a readable time,
+    pid or port is left out. Raises when Sysmon is not running, so the events can say why nothing was correlated.
+    """
+    import datetime as _dt
+    import xml.etree.ElementTree as ET
+    if not _is_sysmon_running():
+        raise RuntimeError("Sysmon is not running")
+
+    def iso(ts):
+        return _dt.datetime.fromtimestamp(float(ts), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    query = ("*[System[(EventID=3) and TimeCreated[@SystemTime>='%s' and @SystemTime<='%s']]]"
+             % (iso(start_ts), iso(end_ts)))
+    raw, _ = _wevtutil_query("Microsoft-Windows-Sysmon/Operational", query, count=_NET_SYSMON_MAX, timeout=30)
+    ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+    records = []
+    for chunk in raw.split("</Event>"):
+        start = chunk.find("<Event")
+        if start < 0:
+            continue
+        try:
+            ev = ET.fromstring(chunk[start:] + "</Event>")
+        except ET.ParseError:
+            continue
+        data = {d.get("Name"): (d.text or "") for d in ev.iter(f"{ns}Data")}
+        try:
+            ts = _dt.datetime.strptime(data.get("UtcTime", "")[:23], "%Y-%m-%d %H:%M:%S.%f").replace(
+                tzinfo=_dt.timezone.utc).timestamp()
+            pid, sport, dport = (int(data.get(k, "")) for k in ("ProcessId", "SourcePort", "DestinationPort"))
+        except ValueError:
+            continue
+        initiated = data.get("Initiated", "").strip().lower()
+        records.append({"ts": ts, "pid": pid, "image": data.get("Image", ""),
+                        "protocol": data.get("Protocol", "").strip().lower(),
+                        "initiated": True if initiated == "true" else False if initiated == "false" else None,
+                        "src_ip": data.get("SourceIp", ""), "src_port": sport,
+                        "dest_ip": data.get("DestinationIp", ""), "dest_port": dport,
+                        "dest_hostname": data.get("DestinationHostname", "")})
+    return records
+
+
 def _network_beaconing_for_pid(pid):
     """Score a process's outbound connections for check-in periodicity.
 
@@ -8741,7 +8791,8 @@ def _net_session_runner():
     with _net_runner_lock:
         if _net_runner is None:
             _net_runner = net_runner.SessionRunner(store=lambda report: _net_store_report(report),
-                                                   rules=_net_rules_file(), baseline=_net_baseline)
+                                                   rules=_net_rules_file(), baseline=_net_baseline,
+                                                   sysmon_reader=_net_sysmon_connections)
         return _net_runner
 
 

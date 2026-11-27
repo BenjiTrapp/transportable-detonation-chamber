@@ -858,3 +858,120 @@ def test_an_attempt_to_a_passthrough_address_is_a_blocked_attempt_marked_as_on_t
     assert other["passthrough"] is False and "note" not in other
     assert session["passthrough"]["addresses"] == ["203.0.113.50"]
     assert session["passthrough"]["address_note"] == net_runner.PASSTHROUGH_ADDRESS_NOTE
+
+
+# --- who opened the connection (Task 15) -----------------------------------------------------------------------------
+
+def _record(pid, image, sport, dest_ip, dest_port, ts):
+    return {"ts": ts, "pid": pid, "image": image, "protocol": "tcp", "initiated": True, "src_ip": GUEST,
+            "src_port": sport, "dest_ip": dest_ip, "dest_port": dest_port, "dest_hostname": ""}
+
+
+def _attribution(report):
+    return report["session"]["attribution"]
+
+
+def test_the_captures_events_get_the_owner_of_their_connection_by_its_four_numbers(tmp_path):
+    ops = net_system.FakeSystemOps(images={100: r"C:\x\a.exe", 200: r"C:\x\b.exe"})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    one, two = r.address_for("c2.evil"), r.address_for("api.ipify.org")
+    ops.tcp_owners[(GUEST, 49500, one, 80)] = 100
+    ops.tcp_owners[(GUEST, 49501, two, 80)] = 200
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (one, 80), (GUEST, 49500))
+    r.servers["http"].handle(_get("api.ipify.org", "/"), (two, 80), (GUEST, 49501))
+    report = r.stop()["report"]
+    http = {e["dest"]: e for e in report["events"] if e["type"] == "http"}
+    conns = {e["sport"]: e for e in report["events"] if e["type"] == "conn"}
+    assert (http["c2.evil"]["pid"], http["c2.evil"]["process"]) == (100, "a.exe")
+    assert (http["api.ipify.org"]["pid"], http["api.ipify.org"]["process"]) == (200, "b.exe")
+    assert (conns[49500]["pid"], conns[49501]["pid"]) == (100, 200)
+    assert all(e["attribution"] == "observed" for e in list(http.values()) + list(conns.values()))
+    assert _attribution(report)["table"]["observed"] == 2
+
+
+def test_the_programs_own_pid_from_the_table_is_no_owner_and_is_counted(tmp_path):
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    address = r.address_for("c2.evil")
+    ops.tcp_owners[(GUEST, 49510, address, 80)] = os.getpid()     # what the server's view would have answered
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49510))
+    out = r.stop()
+    [http] = [e for e in out["report"]["events"] if e["type"] == "http"]
+    assert http["pid"] is None and http["process"] == "" and http["attribution"] == "none"
+    assert "own pid" in http["attribution_reason"]
+    table = _attribution(out["report"])["table"]
+    assert table["own_pid"] == 1 and table["observed"] == 0
+    assert "own pid" in _log(out)
+
+
+def test_a_sysmon_match_that_names_two_processes_is_not_attributed(tmp_path):
+    holder = {}
+    r = _runner(tmp_path, sysmon_reader=lambda start, end: holder["records"])
+    _start(r)
+    address = r.address_for("c2.evil")
+    now = time.time()
+    holder["records"] = [_record(10, r"C:\x\one.exe", 49520, address, 80, now),
+                         _record(11, r"C:\x\two.exe", 49520, address, 80, now)]
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49520))
+    report = r.stop()["report"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert http["pid"] is None and http["attribution"] == "none"
+    assert "ambiguous" in http["attribution_reason"] and "10" in http["attribution_reason"]
+    assert _attribution(report)["connections"]["ambiguous"] == 1
+
+
+def test_a_stop_without_a_sysmon_reader_correlates_nothing_and_the_events_say_why(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    address = r.address_for("c2.evil")
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49530))
+    report = r.stop()["report"]
+    events = [e for e in report["events"] if e["type"] in ("http", "conn")]
+    assert len(events) == 2
+    for event in events:
+        assert event["pid"] is None and event["attribution"] == "none"
+        assert "no Sysmon reader" in event["attribution_reason"]
+    assert _attribution(report)["sysmon"]["reader"] is False
+
+
+def test_a_table_that_fails_falls_back_to_sysmon_and_the_connection_is_served(tmp_path):
+    ops = net_system.FakeSystemOps(fail={"tcp_owner": net_system.SystemOpsError("GetExtendedTcpTable failed")})
+    holder = {}
+    r = _runner(tmp_path, ops=ops, sysmon_reader=lambda start, end: holder["records"])
+    _start(r)
+    address = r.address_for("c2.evil")
+    holder["records"] = [_record(31, r"C:\x\late.exe", 49540, address, 80, time.time())]
+    answer = r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49540))
+    assert answer == net_servers.NO_TASK
+    report = r.stop()["report"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert (http["pid"], http["process"], http["attribution"]) == (31, "late.exe", "correlated")
+    assert "GetExtendedTcpTable failed" in http["attribution_reason"]
+    assert _attribution(report)["table"]["failed"] == 1
+
+
+def test_a_sysmon_reader_that_fails_is_said_on_the_events_and_in_the_summary(tmp_path):
+    def reader(start, end):
+        raise RuntimeError("Sysmon is not running")
+
+    r = _runner(tmp_path, sysmon_reader=reader)
+    _start(r)
+    address = r.address_for("c2.evil")
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49550))
+    report = r.stop()["report"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert http["attribution"] == "none" and "Sysmon is not running" in http["attribution_reason"]
+    assert "Sysmon is not running" in _attribution(report)["sysmon"]["error"]
+
+
+def test_the_programs_own_connections_in_sysmon_are_never_an_owner(tmp_path):
+    holder = {}
+    r = _runner(tmp_path, sysmon_reader=lambda start, end: holder["records"])
+    _start(r)
+    address = r.address_for("c2.evil")
+    holder["records"] = [_record(os.getpid(), r"C:\Python\python.exe", 49560, address, 80, time.time())]
+    r.servers["http"].handle(_get("c2.evil", "/gate.php"), (address, 80), (GUEST, 49560))
+    [http] = [e for e in r.stop()["report"]["events"] if e["type"] == "http"]
+    assert http["pid"] is None and http["attribution"] == "none"

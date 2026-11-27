@@ -1271,3 +1271,45 @@ def test_the_routes_answer_503_naming_the_fix_when_a_dependency_is_missing(block
         status, error = out[key]
         assert status == 503 and "pip install -r webui/requirements.txt" in error, key
     assert out["reports"] == 200 and out["/"] == 200
+
+
+# --- the Sysmon reader the runner correlates with (Task 15) ----------------------------------------------------------
+
+_EID3 = """<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3</EventID></System>
+<EventData><Data Name='UtcTime'>2026-11-27 10:00:01.250</Data><Data Name='ProcessId'>4242</Data>
+<Data Name='Image'>C:\\Users\\a\\evil.exe</Data><Data Name='Protocol'>tcp</Data><Data Name='Initiated'>true</Data>
+<Data Name='SourceIp'>192.168.64.4</Data><Data Name='SourcePort'>49300</Data>
+<Data Name='DestinationIp'>198.18.0.5</Data><Data Name='DestinationHostname'>c2.evil</Data>
+<Data Name='DestinationPort'>443</Data></EventData></Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3</EventID></System>
+<EventData><Data Name='UtcTime'>not a time</Data><Data Name='ProcessId'>1</Data></EventData></Event>"""
+
+
+def test_the_sysmon_reader_gives_the_runner_network_connects_between_two_times(tdc, monkeypatch):
+    asked = []
+
+    def query(log, query=None, count=None, newest_first=True, timeout=30):
+        asked.append((log, query, count))
+        return _EID3, None
+
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_wevtutil_query", query)
+    start = 1795773600.0                                   # 2026-11-27 10:00:00 UTC
+    [record] = tdc._net_sysmon_connections(start, start + 60)
+    assert record == {"ts": start + 1.25, "pid": 4242, "image": "C:\\Users\\a\\evil.exe", "protocol": "tcp",
+                      "initiated": True, "src_ip": "192.168.64.4", "src_port": 49300, "dest_ip": "198.18.0.5",
+                      "dest_port": 443, "dest_hostname": "c2.evil"}
+    [(log, xpath, count)] = asked
+    assert log == "Microsoft-Windows-Sysmon/Operational" and "EventID=3" in xpath
+    assert "2026-11-27T10:00:00.000Z" in xpath and "2026-11-27T10:01:00.000Z" in xpath and count
+
+
+def test_the_sysmon_reader_says_when_sysmon_is_not_running(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: False)
+    with pytest.raises(RuntimeError, match="Sysmon is not running"):
+        tdc._net_sysmon_connections(0.0, 1.0)
+
+
+def test_the_module_runner_is_given_the_sysmon_reader(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert tdc._net_session_runner().sysmon_reader is tdc._net_sysmon_connections
