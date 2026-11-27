@@ -704,6 +704,55 @@ def test_pop3_replies_are_matched_to_lines_in_order_after_the_greeting_and_past_
     assert _one(110, client, replies, syn=False)["auth_ok"] is False
 
 
+def test_a_blank_line_before_the_login_does_not_shift_the_replies_of_pop3():
+    # the server answers a blank line with -ERR, so the PASS is answered by the fourth reply
+    e = _one(110, b"\r\nUSER a\r\nPASS b\r\n", _POP3_BANNER + b"-ERR unknown\r\n+OK\r\n-ERR bad\r\n")
+    assert e["password_captured"] is True and e["auth_ok"] is False
+    spaced = _one(110, b"  \r\n\r\nUSER a\r\nPASS b\r\n",
+                  _POP3_BANNER + b"-ERR x\r\n-ERR y\r\n+OK\r\n+OK in\r\n")
+    assert spaced["auth_ok"] is True
+
+
+def test_a_pop3_login_past_the_number_of_lines_remembered_has_no_answer_and_not_a_wrong_one():
+    many = net_mail_ftp.MAX_UNITS + 5
+    client = b"NOOP\r\n" * many + b"USER a\r\nPASS b\r\n"
+    server = _POP3_BANNER + b"+OK\r\n" * many + b"+OK\r\n-ERR bad\r\n"
+    e = _one(110, client, server)
+    assert e["password"] == "b" and e["auth_attempts"] == 1 and e["auth_ok"] is None
+    # an AUTH continuation past the cap does not shift what comes after it either
+    sasl = b"NOOP\r\n" * (net_mail_ftp.MAX_UNITS - 1) + ("AUTH PLAIN\r\n%s\r\n" % _b64("\x00u\x00p")).encode()
+    done = _one(110, sasl, _POP3_BANNER + b"+OK\r\n" * (net_mail_ftp.MAX_UNITS - 1) + b"+ \r\n-ERR no\r\n")
+    assert done["password"] == "p" and done["auth_ok"] is None
+
+
+def test_an_imap_reply_is_matched_by_tag_even_when_an_unknown_command_used_it_first():
+    e = _one(143, b"a1 FROB\r\na1 LOGIN u p\r\n", _IMAP_BANNER + b"a1 BAD unknown\r\na1 OK in\r\n")
+    assert e["auth_ok"] is True
+    # an untagged marker is no tag: the server's "* OK" lines are not its answer
+    star = _one(143, b"* LOGIN u p\r\n", _IMAP_BANNER)
+    assert star["password_captured"] is True and star["auth_ok"] is None
+    plus = _one(143, b"+ LOGIN u p\r\n", _IMAP_BANNER + b"+ ok\r\n")
+    assert plus["auth_ok"] is None
+
+
+def test_a_long_imap_session_is_read_in_linear_time():
+    import time
+    client = b"a NOOP\r\n" * (net_mail_ftp.MAX_UNITS - 2) + b"a LOGIN u p\r\n"
+    flow = _line_flow(143, client, _IMAP_BANNER)
+    start = time.monotonic()
+    [e] = net_mail_ftp.events_from_flow(flow)
+    assert e["user"] == "u" and time.monotonic() - start < 2.0
+
+
+def test_a_pop3_line_longer_than_a_command_is_no_credential():
+    long = b"x" * (net_mail_ftp.MAX_COMMAND + 10)
+    e = _one(110, b"USER bot\r\nPASS " + long + b"\r\nQUIT\r\n", _POP3_BANNER)
+    assert e["password_captured"] is False and e["auth_attempts"] == 0 and e["user"] == "bot"
+    assert e["commands"] == ["USER", "PASS", "QUIT"]
+    u = _one(110, b"USER " + long + b"\r\n", _POP3_BANNER)
+    assert u["user"] == ""
+
+
 class _Imap:
     """The IMAP server of Task 8, a real capture file, and what the analysis reads back from it."""
 

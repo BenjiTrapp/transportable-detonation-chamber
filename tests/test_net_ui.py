@@ -1881,3 +1881,10 @@ def test_every_helper_of_the_session_panel_is_listed_for_the_node_tests():
         body = re.sub(r'\bon[a-z]+="[A-Za-z_]\w*\(', 'onX="(', _function_source(name))
         todo += [c for c in re.findall(r"\b([A-Za-z_]\w*)\(", body) if c in defined and c != name]
     assert seen - stubbed <= set(SESSION_FNS), sorted(seen - stubbed - set(SESSION_FNS))
+
+
+def test_the_imap_and_pop3_rows_raised_the_asset_version():
+    """Task 18 changed app.js (the connection types and the summary of an imap or pop3 event)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=169"' not in html, "app.js changed, its version did not"

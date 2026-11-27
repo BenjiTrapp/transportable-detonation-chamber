@@ -105,6 +105,7 @@ client's first byte (the ``MAIL FROM`` line for an ``smtp`` event).
 """
 
 import base64
+import collections
 import re
 from collections.abc import Iterable, Mapping
 from email.header import decode_header, make_header
@@ -776,7 +777,7 @@ def _imap_status(side, tag, occurrence):
 
 def _read_imap(side):
     s = _Session()
-    tags = []                   # the tag of each command, to tell which reply a reused tag has
+    seen = collections.Counter()    # how many commands each tag has had, to tell which reply a reused tag has
     expect = None
     for _start, end, parts in _imap_commands(side.client):
         tokens = _imap_tokens(parts)
@@ -794,13 +795,16 @@ def _read_imap(side):
             expect = None
         if len(tokens) < 2 or tokens[0] is None or tokens[1] is None:
             continue
-        tag, verb = tokens[0], tokens[1].decode("latin-1").upper()
+        tag, verb = tokens[0][:64], tokens[1].decode("latin-1").upper()
+        # the server answers every command with its tag, a command it does not know too; "*" and "+"
+        # mark the server's own lines, so a command that has one is no tag to find a reply by
+        mark = None
+        if tag not in (b"*", b"+") and len(seen) < MAX_UNITS:
+            seen[tag] += 1
+            mark = (tag, seen[tag])
         if verb not in _IMAP_VERBS:
             continue
-        if len(tags) < MAX_UNITS:
-            tags.append(tag[:64])
         _keep(s.capped, "commands", s.commands, verb)
-        mark = (tag[:64], tags.count(tag[:64])) if len(tags) < MAX_UNITS else None
         args = tokens[2:]
         if verb == "LOGIN" and len(args) >= 2 and args[0] is not None and args[1] is not None:
             s.user, s.password = _name(args[0]), _text(args[1])
@@ -840,19 +844,26 @@ def _is_pop3_command(line):
 def _read_pop3(side):
     s = _Session()
     units = []                  # for each line the client sent: does a +OK to it have lines after it?
+    count = 0                   # lines so far; units stops at MAX_UNITS and so does what can be matched
     expect = None
     for _start, end, raw in _lines(side.client):
+        index = count
+        count += 1
+        long = len(raw) > MAX_COMMAND           # no argument of such a line is read, as for IMAP
         line = _text(raw).lstrip()
-        if not line.strip():
-            continue
-        index = len(units)
-        if expect:
-            if line.strip() == "*":
-                expect = None
+        if not line.strip():                    # the server answers a blank line too
+            if index < MAX_UNITS:
                 units.append(False)
+            continue
+        if expect:
+            if line.strip() == "*" or long:
+                expect = None
+                if index < MAX_UNITS:
+                    units.append(False)
                 continue
             if not _is_pop3_command(line):
-                units.append(False)
+                if index < MAX_UNITS:
+                    units.append(False)
                 before = s.attempts
                 expect = _credentials(s, expect, line)
                 if expect is None and s.attempts != before:
@@ -862,11 +873,13 @@ def _read_pop3(side):
         word, _sep, arg = line.partition(" ")
         verb = word.upper()
         multi = verb in _POP3_MULTILINE or (verb in _POP3_LISTS and not arg.strip())
-        if len(units) < MAX_UNITS:
+        if index < MAX_UNITS:
             units.append(multi)
         if verb not in _POP3_VERBS:
             continue
         _keep(s.capped, "commands", s.commands, verb)
+        if long:
+            continue
         if verb == "USER":
             s.user = _name(raw).lstrip().partition(" ")[2].strip()
         elif verb == "PASS":
@@ -922,7 +935,7 @@ def _pop3_status(side, units, index):
 def _pop3_event(side):
     s, units = _read_pop3(side)
     ok = None
-    if s.last is not None and not side.server_cut:
+    if s.last is not None and s.last < MAX_UNITS and not side.server_cut:
         ok = _pop3_status(side, units, s.last)
     return NetEvent(
         "pop3", side.at(0), dest=side.addr, port=side.port, commands=s.commands, auth=s.auth,

@@ -1253,6 +1253,21 @@ def test_an_imap_or_pop3_login_read_inside_tls_is_recorded_with_tls_and_is_no_cl
     assert _credential_hits(clear) == ["net.imap_cleartext_credentials", "net.pop3_cleartext_credentials"]
 
 
+def test_pop3s_on_995_is_read_inside_tls_with_its_greeting_and_answers(mail):
+    s = mail
+    conn = net_servers.Pop3Server(s.ctx).begin_exchange((s.address("pop.evil"), 995), (GUEST, 49564), ts=TS)
+    assert conn.greeting == b""
+    client = _TlsPeer(s.ctx.ca.pem, "pop.evil")
+    client.handshake(conn)
+    assert client.pump(conn).startswith(b"+OK")
+    assert client.say(conn, b"USER tls-bot\r\nPASS tls-pass\r\n").endswith(b"+OK Logged in.\r\n")
+    conn.close()
+    [event] = s.events
+    assert event["type"] == "pop3" and event["tls"] is True and event["port"] == 995
+    assert event["user"] == "tls-bot" and event["password"] == "tls-pass" and event["auth_ok"] is True
+    assert _credential_hits(s.events) == []
+
+
 def test_a_passive_port_is_bound_before_the_reply_names_it(plain_mail):
     s = plain_mail
     ip = s.address("ftp.evil")
