@@ -174,14 +174,24 @@ class GuestDiverter(Diverter):
     this class adds it (see the module). One passed in must be an IPv4 address that is not on the walk.
     ``dns_address`` is where the guest's DNS is pointed (the DNS server of Task 6 listens there).
 
+    ``original`` is the addressing ``stop`` gives back, when the caller knows better than the adapter: after a session
+    that crashed on a static adapter, the adapter reads as that session left it (static, DNS on us), and only a record
+    made before it was changed still knows the lease it had. ``on_saved(state)`` is called with what ``stop`` will give
+    back, before the adapter is first changed, so that the caller can write it down where a crash does not take it; an
+    exception from it fails the start with nothing of the adapter changed.
+
     Thread safety: the DNS server and the others ask from their own threads. Adding is serialised, so that two
     threads asking for one name get one address and one ``add_address``. Asking for a name that is already known
     takes no lock and no call."""
 
-    def __init__(self, ops, index, prefix=DEFAULT_PREFIX, shared=None, dns_address=DEFAULT_DNS):
+    def __init__(self, ops, index, prefix=DEFAULT_PREFIX, shared=None, dns_address=DEFAULT_DNS, original=None,
+                 on_saved=None):
         ipaddress.IPv4Address(prefix + ".1.1")          # a prefix that is not two octets is the caller's bug
         ipaddress.IPv4Address(dns_address)
         self.dns_address = dns_address
+        self._original = original
+        self._on_saved = on_saved
+        self._address: Optional[str] = None             # the adapter's own address, kept static for the session
         self.ops = ops
         self.index = index
         self.prefix = prefix
@@ -364,6 +374,11 @@ class GuestDiverter(Diverter):
         primary = next((e for e in state["addresses"] if not e.get("skip_as_source")), None)
         if primary is None:
             raise SystemOpsError("adapter %s has no address of its own to keep: it cannot be made static" % self.index)
+        if self._original is not None:
+            state = self._original
+        if self._on_saved is not None:
+            self._on_saved(state)       # before _saved: a failure here leaves nothing for stop to give back
+        self._address = primary["address"]
         self._saved = state             # from here on the adapter may be changed, and stop gives this back
         self.ops.set_static(self.index, primary["address"], primary["mask"], state.get("gateway"), None)
         with self._lock:
@@ -531,7 +546,10 @@ class GuestDiverter(Diverter):
         ``profiles_off`` and whether the rule is ``effective`` on the adapter, ``found_at_start`` rules of an
         earlier session that did not clean up, ``found_at_stop`` rules that were still there and ``lost``: True when
         none was, the sign that something removed it during the detonation, None while it is not known), ``stop_errors``
-        (the errors of the last ``stop``), ``blocked`` (distinct attempts) and ``blocked_overflow``."""
+        (the errors of the last ``stop``), ``blocked`` (distinct attempts) and ``blocked_overflow``; ``address`` (the
+        adapter's own address the session kept, None before start) and which steps of ``stop`` went through:
+        ``addresses_removed``, ``rule_removed``, ``restored``, and ``adapter_changed`` (whether the adapter's
+        addressing was saved to be changed, so that there is anything to restore)."""
         with self._blocked_lock:
             blocked, overflow = len(self._blocked), self._blocked_overflow
         with self._lock:
@@ -543,7 +561,9 @@ class GuestDiverter(Diverter):
                                   "found_at_start": self._rules_at_start, "found_at_stop": self._rules_at_stop,
                                   "lost": lost},
                     "stop_errors": list(self._stop_errors), "blocked": blocked, "blocked_overflow": overflow,
-                    "dns_address": self.dns_address,
+                    "dns_address": self.dns_address, "address": self._address,
+                    "addresses_removed": self._addresses_done, "rule_removed": self._rule_done,
+                    "restored": self._restore_done, "adapter_changed": self._saved is not None,
                     "names": dict(self._by_name), "shared": self.shared, "shared_on_adapter": self._shared_ready,
                     "shared_names": list(self._shared_names), "shared_reason": self._shared_reason,
                     "unaddressed_names": list(self._unaddressed),

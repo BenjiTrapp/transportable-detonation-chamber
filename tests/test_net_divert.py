@@ -486,6 +486,52 @@ def test_stop_hands_back_exactly_what_it_read():
     assert _calls(d, "restore_addressing")[0][1:] == (7, DHCP)
 
 
+# What a session that crashed on a DHCP adapter leaves: static with the lease's address, DNS pointed at us.
+LEFT_STATIC = {"index": 7, "dhcp": False,
+               "addresses": [{"address": GUEST, "mask": "255.255.255.0", "skip_as_source": False}],
+               "gateway": "192.168.64.1", "dns": ["127.0.0.1"], "dns_static": ["127.0.0.1"]}
+
+
+def test_an_original_given_is_what_stop_gives_back_and_not_what_the_adapter_reads_now():
+    d = _diverter(started=False, addressing=LEFT_STATIC, original=DHCP)
+    d.start()
+    assert _calls(d, "set_static")[0][1:3] == (7, GUEST)        # made static with the address it has now
+    d.stop()
+    assert _calls(d, "restore_addressing")[0][1:] == (7, DHCP)
+
+
+def test_on_saved_is_told_what_stop_will_give_back_before_the_adapter_is_first_changed():
+    seen = []
+    d = _diverter(started=False, addressing=DHCP,
+                  on_saved=lambda state: seen.append((dict(state), list(_kinds(d)))))
+    d.start()
+    [(state, kinds_then)] = seen
+    assert state == DHCP and "set_static" not in kinds_then
+    assert d.state()["address"] == GUEST
+
+
+def test_a_failing_on_saved_fails_the_start_and_changes_nothing_of_the_adapter():
+    boom = net_system.SystemOpsError("cannot write the note")
+
+    def refuse(_state):
+        raise boom
+
+    d = _diverter(started=False, addressing=DHCP, on_saved=refuse)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        d.start()
+    assert e.value is boom
+    assert _calls(d, "set_static") == [] and _calls(d, "restore_addressing") == []
+
+
+def test_the_state_says_which_steps_of_stop_went_through():
+    d = _diverter(started=False, addressing=DHCP)
+    d.start()
+    assert (d.state()["addresses_removed"], d.state()["rule_removed"], d.state()["restored"]) == (False,) * 3
+    d.ops.fail["restore_addressing"] = net_system.SystemOpsError("netsh failed")
+    with pytest.raises(net_system.SystemOpsError):
+        d.stop()
+    assert (d.state()["addresses_removed"], d.state()["rule_removed"], d.state()["restored"]) == (True, True, False)
+
 def test_the_isolation_rule_is_named_and_is_removed_at_start_and_stop():
     d = _diverter(started=False)
     d.start()
