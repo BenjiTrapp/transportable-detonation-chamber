@@ -336,6 +336,7 @@ deploy:
 		vagrant upload webui/net_raw.py C:\\DetonationChamberUI\\net_raw.py; \
 		vagrant upload webui/net_resolve.py C:\\DetonationChamberUI\\net_resolve.py; \
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
+		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
 		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
@@ -405,6 +406,7 @@ deploy-app:
 		vagrant upload webui/net_raw.py C:\\DetonationChamberUI\\net_raw.py; \
 		vagrant upload webui/net_resolve.py C:\\DetonationChamberUI\\net_resolve.py; \
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
+		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
 		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \

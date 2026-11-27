@@ -97,17 +97,33 @@ def test_an_unknown_host_gets_an_empty_200_so_the_beacon_lives(session):
 
 def test_an_ip_lookup_service_gets_a_plausible_address(session):
     import ipaddress
-    plain = {}
-    for name, path in (("api.ipify.org", "/"), ("icanhazip.com", "/"), ("checkip.amazonaws.com", "/"),
-                       ("ifconfig.me", "/ip"), ("ipinfo.io", "/ip"), ("ipv4.icanhazip.com", "/")):
+    ip = _split(_ask(session, "api.ipify.org"))[2].decode("ascii")
+    address = ipaddress.ip_address(ip)                  # no newline: a strict parser takes the body as it is
+    assert address.is_global, address                   # not 198.18.x.x, not private: what a real lookup returns
+    # Each service ends the address the way the real one does (measured against them in the review).
+    for name, path, end in (("api.ipify.org", "/", ""), ("api64.ipify.org", "/", ""), ("ipinfo.io", "/ip", ""),
+                            ("ifconfig.me", "/ip", ""), ("ident.me", "/", ""), ("ipecho.net", "/plain", ""),
+                            ("icanhazip.com", "/", "\n"), ("ipv4.icanhazip.com", "/", "\n"),
+                            ("checkip.amazonaws.com", "/", "\n")):
         status, headers, body = _split(_ask(session, name, path))
         assert status == 200 and headers["content-type"].startswith("text/plain")
-        plain[name] = body.decode("ascii").strip()
-    assert len(set(plain.values())) == 1, plain
-    address = ipaddress.ip_address(plain["api.ipify.org"])
-    assert address.is_global, address                   # not 198.18.x.x, not private: what a real lookup returns
+        assert body == (ip + end).encode("ascii"), name
     status, _h, body = _split(_ask(session, "api.ipify.org", "/?format=json"))
     assert json.loads(body) == {"ip": str(address)}
+
+
+def test_ifconfig_co_answers_a_country_where_a_country_is_asked_for(session):
+    ip = _split(_ask(session, "api.ipify.org"))[2].decode("ascii")
+    info = json.loads(_split(_ask(session, "ipinfo.io", "/json"))[2])
+    api = json.loads(_split(_ask(session, "ip-api.com", "/json/"))[2])
+    assert _split(_ask(session, "ifconfig.co"))[2] == (ip + "\n").encode()
+    assert _split(_ask(session, "ifconfig.co", "/country-iso"))[2] == (info["country"] + "\n").encode()
+    assert _split(_ask(session, "ifconfig.co", "/country"))[2] == (api["country"] + "\n").encode()
+    assert _split(_ask(session, "ifconfig.co", "/city"))[2] == (api["city"] + "\n").encode()
+    assert _split(_ask(session, "ifconfig.co", "/asn"))[2] == (api["as"].split()[0] + "\n").encode()
+    co = json.loads(_split(_ask(session, "ifconfig.co", "/json"))[2])
+    assert co["ip"] == ip and co["country_iso"] == info["country"] and co["country"] == api["country"]
+    assert co["city"] == api["city"] and co["asn"] == api["as"].split()[0]
 
 
 def test_a_geolocation_lookup_gets_a_consistent_country_for_that_address(session):
@@ -120,7 +136,7 @@ def test_a_geolocation_lookup_gets_a_consistent_country_for_that_address(session
     assert info["country"] == api["countryCode"] == co["country_code"]
     assert api["country"] == co["country_name"]
     assert info["loc"] == "%s,%s" % (api["lat"], api["lon"])
-    assert _split(_ask(session, "ipinfo.io", "/country"))[2].decode().strip() == info["country"]
+    assert _split(_ask(session, "ipinfo.io", "/country"))[2] == (info["country"] + "\n").encode()
     # another server of the same session answers with the same address
     other = net_servers.HttpServer(session.ctx)
     answer = other.handle(_get("api.ipify.org"), (session.address("api.ipify.org"), 80), (GUEST, 1))
@@ -420,3 +436,44 @@ def test_the_key_written_for_loading_is_encrypted(tls_session, monkeypatch):
 def test_a_plain_request_to_port_443_is_still_answered_as_http(tls_session):
     s = tls_session
     assert s.server.handle(_get("c2.evil"), (s.address("c2.evil"), 443), (GUEST, 49309)) == net_servers.NO_TASK
+
+
+def _client_hello(name="c2.evil"):
+    client = _Client(None, name, verify=False)
+    try:
+        client.tls.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return client.outgoing.read()
+
+
+def test_a_client_hello_to_a_server_without_a_ca_is_recorded_and_closed_not_raised(session):
+    assert session.ctx.ca is None
+    conn = session.server.begin_exchange((session.address("c2.evil"), 443), (GUEST, 49310), ts=TS)
+    assert conn.feed(_client_hello()) == b""
+    assert conn.done and conn.error
+    assert conn.feed(_get("c2.evil")) == b""            # what follows is not read as plaintext HTTP
+    conn.close()
+    report = session.report()
+    assert len(_conns(report)) == 1
+    assert [e["sni"] for e in report["events"] if e["type"] == "tls"] == ["c2.evil"]
+
+
+def test_a_certificate_that_cannot_be_loaded_closes_the_connection_not_raises(tls_session, monkeypatch):
+    def boom(self, *a, **kw):
+        raise ssl.SSLError("boom")
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", boom)
+    s = tls_session
+    conn = s.server.begin_exchange((s.address("c2.evil"), 443), (GUEST, 49311), ts=TS)
+    assert conn.feed(_client_hello()) == b""
+    assert conn.done and "boom" in conn.error
+    assert conn.feed(_get("c2.evil")) == b""
+    conn.close()
+    assert len(_conns(s.report())) == 1
+
+
+def test_the_answers_live_in_net_answers_and_are_named_by_net_servers_too():
+    import net_answers
+    assert net_servers.CREDIBLE is net_answers.CREDIBLE
+    assert net_servers.credible_for("api.ipify.org") is net_answers.credible_for("API.ipify.org.")

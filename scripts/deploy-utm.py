@@ -55,6 +55,7 @@ FILES = {
     "webui/net_raw.py": r"C:\DetonationChamberUI\net_raw.py",
     "webui/net_resolve.py": r"C:\DetonationChamberUI\net_resolve.py",
     "webui/net_rules.py": r"C:\DetonationChamberUI\net_rules.py",
+    "webui/net_answers.py": r"C:\DetonationChamberUI\net_answers.py",
     "webui/net_servers.py": r"C:\DetonationChamberUI\net_servers.py",
     "webui/net_system.py": r"C:\DetonationChamberUI\net_system.py",
     "webui/net_tls.py": r"C:\DetonationChamberUI\net_tls.py",

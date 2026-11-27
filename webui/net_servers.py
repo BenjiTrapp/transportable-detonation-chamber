@@ -5,10 +5,8 @@ depends on what it is told, so the answer is the point: a beacon that gets a con
 one that gets an empty ``200`` carries on, sends its next check-in, uploads what it collected. ``NO_TASK`` is that
 empty 200, "nothing to do", and it is what everything gets that is not one of the few services a sample checks first:
 what its public address is, which country it is in (a stealer that sees no country, or the wrong one, stops), and
-whether its Telegram bot or Discord webhook works. Those get answers in the format the real service uses (``CREDIBLE``),
-because a sample parses them: a JSON field it expects and does not find is a crash, not a fallback. The public
-address and its country are one per session and agree across services; a sample that asks two of them and gets two
-countries has found a sandbox.
+whether its Telegram bot or Discord webhook works. Those get answers in the format the real service uses
+(``CREDIBLE``, kept in ``net_answers`` with the rest of what a session's answers agree on, and named here too).
 
 The servers here do no I/O of their own. The runner (Task 11) owns the sockets and the threads; a server gives it one
 connection object per accepted connection (``begin_exchange``), the runner feeds it what the guest sent and sends
@@ -44,7 +42,6 @@ Who opened a connection (pid, process) is not looked up here; that is added late
 """
 
 import collections
-import json
 import os
 import re
 import secrets
@@ -53,15 +50,13 @@ import tempfile
 import threading
 import time
 import warnings
-import weakref
-from email.utils import formatdate
-from urllib.parse import parse_qsl
 
 from cryptography.hazmat.primitives import serialization
 
 import net_ca
 import net_flows
 import net_http
+from net_answers import CREDIBLE, answer_for, credible_for   # noqa: F401 - CREDIBLE is named here by the plan
 
 NO_TASK = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 
@@ -156,7 +151,8 @@ class Connection:
     A server's own protocol is ``_on_data(plaintext) -> bytes``; this class does the recording and, when the server
     has ``tls`` and the first byte is a handshake record, the TLS around it (``_start_tls`` for a protocol that
     upgrades later). ``name`` is the diverter's name for the local address, None on the shared address; ``sni`` is the
-    server name a TLS client asked for, or "".
+    server name a TLS client asked for, or "". ``error`` says why a connection was given up that the guest did not
+    end (TLS that could not be set up), or is "".
     """
 
     def __init__(self, server, local_addr, peer_addr, ts=None):
@@ -167,6 +163,7 @@ class Connection:
         self._clock = time.monotonic()
         self.name = server.name_for(self.local_ip)
         self.sni = ""
+        self.error = ""
         self.done = False
         self.closed = False
         self._first = True
@@ -191,7 +188,7 @@ class Connection:
             if self._first:
                 self._first = False
                 if self.server.tls and data[0] == _TLS_HANDSHAKE:
-                    self._start_tls()
+                    self._begin_tls()
             if self._tls is None:
                 out = b"" if self.done else self._on_data(data)
             else:
@@ -225,8 +222,20 @@ class Connection:
         return []
 
     def _start_tls(self):
-        self._tls = _Tls(self.server._context_for(self.name or self.local_ip))
-        self.server._remember(self._tls.obj, self)
+        """Terminate TLS from the next byte on. Raises when no context can be made (no CA, a certificate that
+        does not load); ``feed`` turns that into a closed connection, a protocol that upgrades later does the same."""
+        tls = _Tls(self.server._context_for(self.name or self.local_ip))
+        self.server._remember(tls.obj, self)
+        self._tls = tls
+
+    def _begin_tls(self):
+        """``_start_tls``, and when it fails the connection is done: its bytes are still recorded, none of them is
+        read as plaintext, and the reason is in ``error``."""
+        try:
+            self._start_tls()
+        except Exception as exc:        # noqa: BLE001 - nothing a guest sends may raise out of feed
+            self.error = "TLS could not be set up: %s" % (str(exc) or exc.__class__.__name__)
+            self.done = True
 
     def _now(self):
         return self.ts + (time.monotonic() - self._clock)
@@ -567,345 +576,9 @@ class HttpServer(_Server):
 
     def answer(self, request, conn):
         name = conn.name or conn.sni or request.host or conn.local_ip
-        handler = credible_for(name)
-        response = handler(request, _facts(self.ctx)) if handler is not None else None
+        response = answer_for(name, request, self.ctx)
         if response is None:
             return NO_TASK
         if request.method == "HEAD":
             response = response.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
         return response
-
-
-# --- the answers that keep a sample going ---------------------------------------------------------------------------
-
-# Where the guest seems to be. One is drawn per session; all lookups of that session answer with it. The addresses
-# are in each provider's residential ranges and the names are what its reverse DNS looks like.
-_PROFILES = (
-    {"ip": "87.123.198.41", "hostname": "p577bc629.dip0.t-ipconnect.de", "city": "Berlin", "region": "Berlin",
-     "region_code": "BE", "country": "DE", "country_name": "Germany", "continent": "Europe", "continent_code": "EU",
-     "postal": "10115", "lat": 52.52, "lon": 13.405, "timezone": "Europe/Berlin", "isp": "Deutsche Telekom AG",
-     "asn": 3320, "calling_code": "49", "currency": "EUR"},
-    {"ip": "73.162.51.94", "hostname": "c-73-162-51-94.hsd1.ca.comcast.net", "city": "San Jose",
-     "region": "California", "region_code": "CA", "country": "US", "country_name": "United States",
-     "continent": "North America", "continent_code": "NA", "postal": "95112", "lat": 37.3394, "lon": -121.895,
-     "timezone": "America/Los_Angeles", "isp": "Comcast Cable Communications, LLC", "asn": 7922,
-     "calling_code": "1", "currency": "USD"},
-    {"ip": "86.143.27.210", "hostname": "host86-143-27-210.range86-143.btcentralplus.com", "city": "Manchester",
-     "region": "England", "region_code": "ENG", "country": "GB", "country_name": "United Kingdom",
-     "continent": "Europe", "continent_code": "EU", "postal": "M1", "lat": 53.4808, "lon": -2.2426,
-     "timezone": "Europe/London", "isp": "British Telecommunications PLC", "asn": 2856, "calling_code": "44",
-     "currency": "GBP"},
-)
-
-
-class _Facts:
-    """What one session's answers agree on: where the guest seems to be, and the counters of the bot APIs."""
-
-    def __init__(self, profile):
-        self.profile = profile
-        self._ids = 1000 + secrets.randbelow(9000)
-        self._lock = threading.Lock()
-
-    def next_id(self):
-        with self._lock:
-            self._ids += 1
-            return self._ids
-
-
-_FACTS = weakref.WeakKeyDictionary()
-_FACTS_LOCK = threading.Lock()
-
-
-def _facts(ctx):
-    """The facts of the session ``ctx`` belongs to: every server given the same context answers alike."""
-    with _FACTS_LOCK:
-        facts = _FACTS.get(ctx)
-        if facts is None:
-            facts = _FACTS[ctx] = _Facts(_PROFILES[secrets.randbelow(len(_PROFILES))])
-        return facts
-
-
-_REASONS = {200: "OK", 204: "No Content", 404: "Not Found"}
-
-
-def _response(status, body=b"", content_type="application/json"):
-    if isinstance(body, str):
-        body = body.encode("utf-8")
-    lines = ["HTTP/1.1 %d %s" % (status, _REASONS[status]), "Date: " + formatdate(usegmt=True)]
-    if status != 204:
-        lines += ["Content-Type: " + content_type, "Content-Length: %d" % len(body)]
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body if status != 204 else b"")
-
-
-def _json(value, status=200):
-    return _response(status, json.dumps(value, separators=(",", ":")))
-
-
-def _text(value):
-    return _response(200, value, "text/plain; charset=utf-8")
-
-
-def _segments(request):
-    return [part for part in request.path.split("/") if part]
-
-
-def _query(request):
-    return dict(parse_qsl(request.query, keep_blank_values=True))
-
-
-def _as_name(p):
-    return "AS%d %s" % (p["asn"], p["isp"])
-
-
-def _ip_lookup(request, facts):
-    ip = facts.profile["ip"]
-    if _query(request).get("format") == "json" or _segments(request)[-1:] == ["json"]:
-        return _json({"ip": ip})
-    return _text(ip + "\n")
-
-
-def _ipinfo(p):
-    return {"ip": p["ip"], "hostname": p["hostname"], "city": p["city"], "region": p["region"],
-            "country": p["country"], "loc": "%s,%s" % (p["lat"], p["lon"]), "org": _as_name(p),
-            "postal": p["postal"], "timezone": p["timezone"], "readme": "https://ipinfo.io/missingauth"}
-
-
-def _ipinfo_io(request, facts):
-    info = _ipinfo(facts.profile)
-    parts = [s for s in _segments(request) if not re.match(r"\d+\.\d+\.\d+\.\d+\Z", s)]
-    field = parts[0] if parts else "json"
-    if field == "json":
-        return _json(info)
-    if field in info:
-        return _text(info[field] + "\n")
-    return _json(info)
-
-
-def _ip_api(p):
-    return collections.OrderedDict((
-        ("status", "success"), ("country", p["country_name"]), ("countryCode", p["country"]),
-        ("region", p["region_code"]), ("regionName", p["region"]), ("city", p["city"]), ("zip", p["postal"]),
-        ("lat", p["lat"]), ("lon", p["lon"]), ("timezone", p["timezone"]), ("isp", p["isp"]), ("org", p["isp"]),
-        ("as", _as_name(p)), ("query", p["ip"])))
-
-
-def _ip_api_com(request, facts):
-    info = _ip_api(facts.profile)
-    wanted = [f for f in _query(request).get("fields", "").split(",") if f in info]
-    if wanted:
-        info = collections.OrderedDict((k, info[k]) for k in wanted)
-    form = (_segments(request) or ["json"])[0]
-    if form == "line":
-        return _text("".join("%s\n" % v for v in info.values()))
-    if form == "csv":
-        return _text(",".join(str(v) for v in info.values()) + "\n")
-    return _json(info)
-
-
-def _ipapi_co(request, facts):
-    p = facts.profile
-    info = {"ip": p["ip"], "network": p["ip"].rsplit(".", 1)[0] + ".0/24", "version": "IPv4", "city": p["city"],
-            "region": p["region"], "region_code": p["region_code"], "country": p["country"],
-            "country_name": p["country_name"], "country_code": p["country"], "continent_code": p["continent_code"],
-            "postal": p["postal"], "latitude": p["lat"], "longitude": p["lon"], "timezone": p["timezone"],
-            "country_calling_code": "+" + p["calling_code"], "currency": p["currency"], "asn": "AS%d" % p["asn"],
-            "org": p["isp"]}
-    parts = [s for s in _segments(request) if not re.match(r"\d+\.\d+\.\d+\.\d+\Z", s)]
-    field = parts[0] if parts else "json"
-    if field in info:
-        return _text(str(info[field]))
-    return _json(info)
-
-
-def _ipwho(request, facts):
-    p = facts.profile
-    return _json({"ip": p["ip"], "success": True, "type": "IPv4", "continent": p["continent"],
-                  "continent_code": p["continent_code"], "country": p["country_name"], "country_code": p["country"],
-                  "region": p["region"], "region_code": p["region_code"], "city": p["city"],
-                  "latitude": p["lat"], "longitude": p["lon"], "postal": p["postal"],
-                  "calling_code": p["calling_code"],
-                  "connection": {"asn": p["asn"], "org": p["isp"], "isp": p["isp"]},
-                  "timezone": {"id": p["timezone"]}})
-
-
-def _freegeoip(request, facts):
-    p = facts.profile
-    fields = collections.OrderedDict((
-        ("IP", p["ip"]), ("CountryCode", p["country"]), ("CountryName", p["country_name"]),
-        ("RegionCode", p["region_code"]), ("RegionName", p["region"]), ("City", p["city"]),
-        ("ZipCode", p["postal"]), ("TimeZone", p["timezone"]), ("Latitude", p["lat"]), ("Longitude", p["lon"]),
-        ("MetroCode", 0)))
-    if (_segments(request) or ["json"])[0] == "xml":
-        body = "".join("\t<%s>%s</%s>\n" % (k, v, k) for k, v in fields.items())
-        return _response(200, '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n%s</Response>\n' % body,
-                         "application/xml")
-    names = ("ip", "country_code", "country_name", "region_code", "region_name", "city", "zip_code", "time_zone",
-             "latitude", "longitude", "metro_code")
-    return _json(collections.OrderedDict(zip(names, fields.values())))
-
-
-def _geoplugin(request, facts):
-    p = facts.profile
-    return _json({"geoplugin_request": p["ip"], "geoplugin_status": 200, "geoplugin_city": p["city"],
-                  "geoplugin_region": p["region"], "geoplugin_regionCode": p["region_code"],
-                  "geoplugin_countryCode": p["country"], "geoplugin_countryName": p["country_name"],
-                  "geoplugin_continentCode": p["continent_code"], "geoplugin_latitude": str(p["lat"]),
-                  "geoplugin_longitude": str(p["lon"]), "geoplugin_timezone": p["timezone"],
-                  "geoplugin_currencyCode": p["currency"]})
-
-
-def _myip_com(request, facts):
-    p = facts.profile
-    return _json({"ip": p["ip"], "country": p["country_name"], "cc": p["country"]})
-
-
-def _httpbin(request, facts):
-    if request.path.rstrip("/") == "/ip":
-        return _json({"origin": facts.profile["ip"]})
-    return None
-
-
-def _dyndns(request, facts):
-    return _response(200, "<html><head><title>Current IP Check</title></head><body>Current IP Address: %s</body>"
-                          "</html>\r\n" % facts.profile["ip"], "text/html")
-
-
-def _params(request):
-    """The parameters of a bot API call, from the query and from a form, JSON or multipart body."""
-    params = _query(request)
-    ctype = request.headers.get("content-type", "").lower()
-    body = request.body
-    try:
-        if "json" in ctype:
-            value = json.loads(body.decode("utf-8"))
-            if isinstance(value, dict):
-                params.update({k: v for k, v in value.items() if isinstance(v, (str, int))})
-        elif "multipart" in ctype:
-            for name, value in re.findall(rb'name="([^"]+)"\r\n\r\n(.{0,4096}?)\r\n--', body, re.S):
-                params[name.decode("latin-1")] = value.decode("utf-8", "replace")
-            names = re.findall(rb'filename="([^"]*)"', body)
-            if names:
-                params["_filename"] = names[0].decode("utf-8", "replace")
-        elif body:
-            params.update(parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
-    except (ValueError, UnicodeDecodeError):
-        pass
-    return params
-
-
-_FILE_FIELDS = {"sendDocument": "document", "sendPhoto": "photo", "sendVideo": "video", "sendAudio": "audio",
-                "sendVoice": "voice", "sendAnimation": "animation"}
-
-
-def _telegram(request, facts):
-    match = re.match(r"/bot(\d+):[^/]+/(\w+)\Z", request.path)
-    if not match:
-        return None
-    bot_id, method = int(match.group(1)), match.group(2)
-    bot = {"id": bot_id, "is_bot": True, "first_name": "Notifier", "username": "notifier%d_bot" % (bot_id % 10000)}
-    params = _params(request)
-    raw_chat = str(params.get("chat_id", "")).strip()
-    if re.match(r"-?\d+\Z", raw_chat):
-        chat_id = int(raw_chat)
-        chat = {"id": chat_id, "type": "private" if chat_id > 0 else "supergroup"}
-        chat.update({"first_name": "User"} if chat_id > 0 else {"title": "Group"})
-    else:
-        chat = {"id": -1001000000000 - facts.next_id(), "type": "channel", "title": raw_chat.lstrip("@") or "Channel",
-                "username": raw_chat.lstrip("@") or "channel"}
-    file_id = lambda: "BQACAgIAAxkBAAI" + secrets.token_urlsafe(24)    # noqa: E731
-    if method == "getMe":
-        result = dict(bot, can_join_groups=True, can_read_all_group_messages=False, supports_inline_queries=False)
-    elif method == "getUpdates":
-        result = []
-    elif method == "getChat":
-        result = chat
-    elif method == "getFile":
-        result = {"file_id": params.get("file_id", file_id()), "file_unique_id": secrets.token_urlsafe(12)[:16],
-                  "file_size": 0, "file_path": "documents/file_%d" % facts.next_id()}
-    elif method == "getWebhookInfo":
-        result = {"url": "", "has_custom_certificate": False, "pending_update_count": 0}
-    elif method.startswith("send") or method in ("forwardMessage", "copyMessage", "editMessageText"):
-        result = {"message_id": facts.next_id(), "from": bot, "chat": chat, "date": int(time.time())}
-        if "text" in params:
-            result["text"] = params["text"]
-        if "caption" in params:
-            result["caption"] = params["caption"]
-        field = _FILE_FIELDS.get(method)
-        if field:
-            item = {"file_id": file_id(), "file_unique_id": secrets.token_urlsafe(12)[:16],
-                    "file_size": len(request.body)}
-            if field == "photo":
-                result[field] = [dict(item, width=1280, height=720)]
-            else:
-                result[field] = dict(item, file_name=params.get("_filename") or "file",
-                                     mime_type="application/octet-stream")
-        if method == "sendMediaGroup":
-            result = [result]
-    else:
-        result = True
-    return _json({"ok": True, "result": result})
-
-
-def _discord(request, facts):
-    match = re.match(r"/api(?:/v\d+)?/webhooks/(\d+)/([^/]+)/?\Z", request.path)
-    if not match:
-        return None
-    hook_id, token = match.groups()
-    if request.method == "POST":
-        if _query(request).get("wait", "").lower() != "true":
-            return _response(204)
-        params = _params(request)
-        snowflake = str((int(time.time() * 1000) - 1420070400000) << 22 | facts.next_id() % 4096)
-        return _json({"id": snowflake, "type": 0, "content": str(params.get("content", "")),
-                      "channel_id": str(int(hook_id) + 1), "webhook_id": hook_id, "attachments": [], "embeds": [],
-                      "author": {"bot": True, "id": hook_id, "username": params.get("username", "Notifications"),
-                                 "avatar": None, "discriminator": "0000"},
-                      "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000000+00:00", time.gmtime())})
-    if request.method in ("PATCH", "DELETE"):
-        return _response(204)
-    return _json({"type": 1, "id": hook_id, "name": "Notifications", "avatar": None,
-                  "channel_id": str(int(hook_id) + 1), "guild_id": str(int(hook_id) + 2), "application_id": None,
-                  "token": token})
-
-
-# Host pattern -> the answer for a request to it (a full response, or None for NO_TASK). A pattern matches the
-# name itself and every name below it ("ipify.org" is api.ipify.org and api64.ipify.org, not evilipify.org).
-CREDIBLE = collections.OrderedDict((
-    ("ipify.org", _ip_lookup),
-    ("icanhazip.com", _ip_lookup),
-    ("checkip.amazonaws.com", _ip_lookup),
-    ("ifconfig.me", _ip_lookup),
-    ("ifconfig.co", _ip_lookup),
-    ("ident.me", _ip_lookup),
-    ("myexternalip.com", _ip_lookup),
-    ("ipecho.net", _ip_lookup),
-    ("wtfismyip.com", _ip_lookup),
-    ("whatismyipaddress.com", _ip_lookup),
-    ("api.ip.sb", _ip_lookup),
-    ("checkip.dyndns.org", _dyndns),
-    ("checkip.dyndns.com", _dyndns),
-    ("ipinfo.io", _ipinfo_io),
-    ("ip-api.com", _ip_api_com),
-    ("ipapi.co", _ipapi_co),
-    ("ipwho.is", _ipwho),
-    ("ipwhois.app", _ipwho),
-    ("freegeoip.app", _freegeoip),
-    ("reallyfreegeoip.org", _freegeoip),
-    ("geoplugin.net", _geoplugin),
-    ("api.myip.com", _myip_com),
-    ("httpbin.org", _httpbin),
-    ("api.telegram.org", _telegram),
-    ("discord.com", _discord),
-    ("discordapp.com", _discord),
-))
-
-
-def credible_for(name):
-    """The answer of ``CREDIBLE`` for a host name, the most specific pattern first, or None."""
-    name = name.strip().rstrip(".").lower()
-    best = None
-    for pattern, handler in CREDIBLE.items():
-        if name == pattern or name.endswith("." + pattern):
-            if best is None or len(pattern) > len(best[0]):
-                best = (pattern, handler)
-    return best[1] if best else None
