@@ -13,6 +13,7 @@ one test that calls the real API is skipped off Windows. What netsh does to a DH
 
 import base64
 import json
+import os
 import re
 import socket
 import sys
@@ -74,6 +75,7 @@ CALLS = [
     ("tcp_owner", ("10.0.0.5", 51000, "198.18.1.1", 80)),
     ("firewall_rule_state", ("TDC-NET-ISOLATE", 7)),
     ("tcp_listeners", ()),
+    ("process_image", (4242,)),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -116,6 +118,10 @@ REFUSED = [
     ("firewall_rule_state", ("isolate", 7)),
     ("firewall_rule_state", ("TDC-NET-*", 7)),
     ("firewall_rule_state", ("TDC-NET-ISOLATE", 0)),
+    ("process_image", (0,)),
+    ("process_image", ("4242",)),
+    ("process_image", (True,)),
+    ("process_image", (2 ** 32,)),
 ]
 
 
@@ -135,7 +141,7 @@ def test_the_fake_refuses_what_the_windows_ops_refuse(method, args):
     assert ops.rules == {} and ops.cas == {}
 
 
-@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state")],
+@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state", "process_image")],
                          ids=lambda v: v if isinstance(v, str) else "")
 def test_a_call_the_fake_refuses_is_recorded_first_so_a_test_can_see_what_was_attempted(method, args):
     ops = net_system.FakeSystemOps()
@@ -990,3 +996,40 @@ def test_a_runner_that_raises_is_an_error_of_this_module_not_a_stray_exception(w
 
     with pytest.raises(net_system.SystemOpsError, match="cannot start"):
         net_system.WindowsSystemOps(run=run).remove_address(7, "198.18.1.1")
+
+
+# --------------------------------------------------------------------------------------------------
+# the image of a process (Task 15)
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_fake_answers_an_image_from_its_table_and_nothing_for_a_pid_it_does_not_know():
+    ops = net_system.FakeSystemOps(images={4242: r"C:\x\evil.exe"})
+    assert ops.process_image(4242) == r"C:\x\evil.exe"
+    assert ops.process_image(4243) == ""
+    assert ops.calls == []                  # asked once per connection, like tcp_owner: not recorded
+
+
+def test_a_failure_asked_for_at_process_image_is_raised():
+    ops = net_system.FakeSystemOps(fail={"process_image": net_system.SystemOpsError("access denied")})
+    with pytest.raises(net_system.SystemOpsError, match="access denied"):
+        ops.process_image(4242)
+
+
+def test_the_windows_ops_read_the_image_through_the_function_they_were_given(win):
+    asked = []
+
+    def read(pid):
+        asked.append(pid)
+        return r"C:\x\evil.exe" if pid == 4242 else ""
+
+    ops = _windows_ops(read_process_image=read)
+    assert ops.process_image(4242) == r"C:\x\evil.exe" and ops.process_image(7) == ""
+    assert asked == [4242, 7]
+
+
+def test_reading_an_image_off_windows_is_an_error_not_an_empty_answer():
+    if os.name == "nt":
+        pytest.skip("off Windows only")
+    with pytest.raises(net_system.SystemOpsError):
+        net_system.read_process_image(4242)

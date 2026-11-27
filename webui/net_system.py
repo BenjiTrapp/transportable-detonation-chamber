@@ -159,6 +159,12 @@ class SystemOps:
         answer is the server's own pid, with no error: to find the process that connected, pass its end first."""
         raise NotImplementedError
 
+    def process_image(self, pid):
+        """The full path of the image of the running process ``pid``, or "" when there is none to read (the process
+        has ended, or this program may not open it). Asked once per connection whose owner the TCP table named, while
+        the process most likely still runs; a pid that is not a positive 32-bit integer is a ``ValueError``."""
+        raise NotImplementedError
+
     def syn_sent(self):
         """``[(local_ip, local_port, remote_ip, remote_port, pid)]`` of the IPv4 connections this machine is opening
         and that nobody has answered yet (the TCP table's SYN-SENT rows), in the table's order. ``pid`` is None where
@@ -189,7 +195,8 @@ class FakeSystemOps(SystemOps):
     recorded: it is asked once per accepted connection and says nothing about what was done to the machine.
 
     ``tcp_owners`` maps ``(owner_ip, owner_port, peer_ip, peer_port)`` to a pid, the owner's end first as at
-    ``SystemOps.tcp_owner``. ``addressing`` is what ``read_addressing`` answers (a copy; its shape is the caller's, the
+    ``SystemOps.tcp_owner``; ``images`` maps a pid to what ``process_image`` answers ("" for a pid it does not hold),
+    and that is not recorded either. ``addressing`` is what ``read_addressing`` answers (a copy; its shape is the caller's, the
     Windows class's is described at ``WindowsSystemOps.read_addressing``, and ``restore_addressing`` insists on that
     one). ``fail`` maps a method name to an exception that is raised by that method, after the call is recorded and
     before it has any effect (``tcp_owner`` and ``syn_sent``, which are not recorded, raise it too). ``syn_sent`` is
@@ -210,9 +217,11 @@ class FakeSystemOps(SystemOps):
                  addressing: Optional[Dict[str, Any]] = None, fail: Optional[Dict[str, BaseException]] = None,
                  profiles_off: Optional[List[str]] = None, profile: Optional[str] = "Private",
                  syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None,
-                 listeners: Optional[List[Tuple[str, int, Optional[int]]]] = None):
+                 listeners: Optional[List[Tuple[str, int, Optional[int]]]] = None,
+                 images: Optional[Dict[int, str]] = None):
         self.calls: List[tuple] = []
         self.tcp_owners = dict(tcp_owners or {})
+        self.images = dict(images or {})
         self.syn_sent_rows = list(syn_sent or [])
         self.listener_rows = list(listeners or [])
         self.rules_disabled = set()         # names of written rules a test has switched off
@@ -315,6 +324,13 @@ class FakeSystemOps(SystemOps):
         _tcp_ends(owner_ip, owner_port, peer_ip, peer_port)
         return self.tcp_owners.get((owner_ip, owner_port, peer_ip, peer_port))
 
+    def process_image(self, pid):
+        # Not recorded, like tcp_owner, whose answer it follows.
+        failure = self.fail.get("process_image")
+        if failure is not None:
+            raise failure
+        return self.images.get(_pid(pid), "")
+
     def syn_sent(self):
         # Not recorded, like tcp_owner: it is polled. A row Windows could not have (an address that is not IPv4, a
         # port out of range) is refused, so a test cannot feed the caller what the real table never holds.
@@ -354,6 +370,13 @@ def _fake_internet_address(value: Any) -> str:
     if ipaddress.IPv4Address(address) not in FAKE_INTERNET:
         raise ValueError(f"{address} is not in {FAKE_INTERNET}: add_address only adds the fake internet's own addresses")
     return address
+
+
+def _pid(pid: Any) -> int:
+    """A process id as Windows has them: a positive integer of 32 bits (0 is the idle process, nobody's image)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 32:
+        raise ValueError(f"a pid must be a positive 32-bit integer, not {pid!r}")
+    return pid
 
 
 def _tcp_ends(owner_ip: Any, owner_port: Any, peer_ip: Any, peer_port: Any) -> Tuple[Any, Any]:
@@ -568,6 +591,19 @@ if os.name == "nt":
                                               ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
 
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+IMAGE_PATH_MAX = 32768          # characters: the longest path QueryFullProcessImageNameW can give
+_kernel32 = None
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.restype = ctypes.c_void_p
+    _kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    _kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    _kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p,
+                                                     ctypes.POINTER(ctypes.c_uint32)]
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+
 def _win_error(code: int, what: str) -> SystemOpsError:
     fmt = getattr(ctypes, "FormatError", None)
     text = fmt(code).strip() if fmt else f"error {code}"
@@ -601,6 +637,26 @@ def read_tcp_table() -> bytes:
         size = ctypes.c_uint32(size.value + TCP_TABLE_SLACK)
         buf = ctypes.create_string_buffer(size.value)
     raise SystemOpsError("GetExtendedTcpTable failed: the table kept growing")
+
+
+def read_process_image(pid: int) -> str:
+    """The image of a running process: ``OpenProcess`` with ``PROCESS_QUERY_LIMITED_INFORMATION`` (which a process
+    of another user, and most protected ones, grant an administrator) and ``QueryFullProcessImageNameW``, two calls
+    and no process started. "" when the process cannot be opened (it has ended, or access is denied) or its name
+    not read; off Windows a ``SystemOpsError``, since "no image" must not be the answer to "could not look"."""
+    if _kernel32 is None:
+        raise SystemOpsError("the image of a process needs Windows (kernel32)")
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(IMAGE_PATH_MAX)
+        size = ctypes.c_uint32(IMAGE_PATH_MAX)
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def parse_tcp_table(raw: bytes) -> List[Tuple[int, str, int, str, int, int]]:
@@ -774,7 +830,8 @@ class WindowsSystemOps(SystemOps):
     """The real operations: ``netsh``, ``certutil``, one PowerShell script, and ``iphlpapi`` through ctypes.
 
     ``run`` is the runner, ``run(args: list[str]) -> (returncode, stdout, stderr)`` (``firewall_rules.run_powershell``
-    by default); ``read_tcp_table`` returns the raw table (``read_tcp_table`` by default). Both are for the tests.
+    by default); ``read_tcp_table`` returns the raw table (``read_tcp_table`` by default), ``read_process_image(pid)``
+    a process's image (``read_process_image`` by default). All three are for the tests.
     Raises ``RuntimeError`` when constructed off Windows.
 
     The addressing as ``read_addressing`` returns it::
@@ -791,11 +848,13 @@ class WindowsSystemOps(SystemOps):
     """
 
     def __init__(self, run: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
-                 read_tcp_table: Optional[Callable[[], bytes]] = None):
+                 read_tcp_table: Optional[Callable[[], bytes]] = None,
+                 read_process_image: Optional[Callable[[int], str]] = None):
         if not _is_windows():
             raise RuntimeError("WindowsSystemOps needs Windows; use FakeSystemOps")
         self._run = run or run_powershell
         self._read_table = read_tcp_table or globals()["read_tcp_table"]
+        self._read_image = read_process_image or globals()["read_process_image"]
 
     # -- running --
 
@@ -1073,6 +1132,9 @@ class WindowsSystemOps(SystemOps):
             if (laddr, lport, raddr, rport) == wanted and pid != IDLE_PID:
                 found = pid     # a TIME_WAIT leftover of the same four numbers has pid 0 and never wins
         return found
+
+    def process_image(self, pid):
+        return self._read_image(_pid(pid))
 
     def syn_sent(self):
         # What this relies on, from the Windows documentation of MIB_TCPROW_OWNER_PID and GetExtendedTcpTable:
