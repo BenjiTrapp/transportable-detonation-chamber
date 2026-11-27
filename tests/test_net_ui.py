@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+from html.parser import HTMLParser
 
 import pytest
 
@@ -641,7 +642,7 @@ def test_an_error_body_that_is_no_json_reads_as_its_status():
 def test_every_fetch_of_the_tab_reads_its_answer_through_networkjson():
     block = "\n".join(_function_source(n) for n in re.findall(r"^(?:async )?function (network\w+)\(", SOURCE, re.M)
                       if n != "networkJson")
-    assert "resp.json()" not in block and block.count("networkJson(resp)") == 5
+    assert "resp.json()" not in block and block.count("networkJson(resp)") == 6
 
 
 @needs_node
@@ -1198,11 +1199,11 @@ def test_the_dead_submit_edr_control_is_gone():
 
 def test_asset_versions_are_bumped():
     """The four assets of the page are one above what they were before the mode field (style.css 98, theme-layout
-    13, theme-cyberpunk 39, app.js 166); a later change may only raise them."""
+    13, theme-cyberpunk 39, app.js 166); the session panel raised them to 101, 14, 41 and 169; a later change may only raise them."""
     html = _index_html()
     got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
     assert set(got) == {"style.css", "theme-layout.css", "theme-cyberpunk.css", "app.js"}
-    floor = {"style.css": 99, "theme-layout.css": 14, "theme-cyberpunk.css": 40, "app.js": 167}
+    floor = {"style.css": 101, "theme-layout.css": 14, "theme-cyberpunk.css": 41, "app.js": 169}
     assert {k: v >= floor[k] for k, v in got.items()} == {k: True for k in floor}, got
 
 
@@ -1425,3 +1426,458 @@ def test_a_password_in_the_file_name_is_in_no_session_answer(client, submit_worl
     r = _submit(client, name="x.exe --password=hunter2zz", netmode="isolated")
     assert "hunter2zz" not in json.dumps(r.get_json()["network_session"])
     assert "hunter2zz" not in json.dumps(submit_world.machine.status())
+
+
+# --- the session panel (Task 14) ------------------------------------------------------------------
+#
+# renderNetworkSession(state) draws the answer of GET /api/network/session. The polling lives in
+# networkSessionPoll: one request at a time, the next one 2 s after the answer (a timeout chain, so
+# two polls cannot overlap), only while the NETWORK tab is on screen and a session is under way.
+
+SESSION_FNS = [
+    "renderNetworkSession", "networkSessionLiveHtml", "networkSessionControlsHtml", "networkSessionClock",
+    "networkSessionPick", "networkSessionDraw", "networkSessionPoll", "networkSessionSchedule",
+    "networkSessionApply", "networkSessionExtend", "networkSessionStopSession", "networkSessionPause",
+    "networkSessionShown", "networkSessionKick", "networkSessionExtendWords", "networkSessionStopWords",
+    "networkSessionCall", "networkSessionSeconds", "networkSessionLastHtml", "networkJson", "networkText", "networkTime", "escapeHtml", "jsArg", "cssToken",
+]
+SESSION_CONSTS = ["NETWORK_SESSION_POLL_MS", "NETWORK_SESSION_EXTEND_CHOICES", "networkSessionState"]
+SESSION_PRELUDE = "\n".join(_const(c) for c in SESSION_CONSTS)
+
+RUNNING = {
+    "phase": "running", "running": True, "busy": True, "id": "20261127-101500-ab12", "mode": "isolated+passthrough",
+    "process": "sample.exe", "sha256": "ab" * 32, "passthrough": ["updates.example"], "started": 1000.0,
+    "remaining": 272.0, "deadline": 1272.0, "hard_cap_at": 2800.0, "events": 12, "incomplete": [],
+    "ended": False, "end_reason": None, "last": None, "last_start_error": None,
+    "log": [
+        {"ts": 1020.5, "reason": "first contact", "seconds": 60.0, "deadline": 1320.0, "capped": False, "operator": False},
+        {"ts": 1100.0, "reason": "interval 90 s", "seconds": 120.0, "deadline": 1440.0, "capped": False, "operator": False},
+        {"ts": 1150.0, "reason": "operator", "seconds": 300.0, "deadline": 1740.0, "capped": False, "operator": True},
+        {"ts": 1160.0, "reason": "operator", "seconds": 10.0, "deadline": 2800.0, "capped": True, "operator": True},
+    ],
+}
+IDLE = {"phase": "idle", "running": False, "busy": False, "last": None, "last_start_error": None,
+        "last_start_dir": None, "message": "no network session is running"}
+
+
+def _tags_removed(html):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", html)).strip()
+
+
+def _session(script, fns=SESSION_FNS):
+    """Runs `script` against a fake page: two elements (the live part and the controls), a fetch that
+    answers from `answers` and records its calls, and timers that only record, `fire()` runs the
+    pending one. Prints what the script puts in `out`."""
+    head = r"""
+        class El { constructor() { this.html = ''; this.writes = 0; this.hidden = false; }
+            get innerHTML() { return this.html; } set innerHTML(v) { this.html = v; this.writes++; } }
+        const els = { 'net-session-live': new El(), 'net-session-controls': new El() };
+        globalThis.document = { getElementById: id => els[id] || null, hidden: false };
+        globalThis.state = { activeTab: 'network' };
+        const calls = [], timers = [], extra = [];
+        let answers = [], gate = null;
+        globalThis.fetch = async (url, opts) => {
+            calls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body });
+            if (gate) await gate;
+            const a = answers.length > 1 ? answers.shift() : answers[0];
+            if (a.reject) throw new Error(a.reject);
+            return { ok: a.status < 400, status: a.status, json: async () => { if (a.html) throw new SyntaxError('x'); return a.body; } };
+        };
+        globalThis.setTimeout = (fn, ms) => { const t = { fn, ms, live: true }; timers.push(t); return t; };
+        globalThis.clearTimeout = t => { if (t) t.live = false; };
+        const pending = () => timers.filter(t => t.live);
+        const fire = async () => { const t = pending()[0]; t.live = false; await t.fn(); };
+        function networkRefreshReports() { extra.push('reports'); }
+        function networkOpenReport(id) { extra.push('open ' + id); }
+        const live = () => els['net-session-live'].html, ctl = () => els['net-session-controls'].html;
+        const ok = body => ({ status: 200, body }), say = (status, body) => ({ status, body });
+    """
+    body = head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });"
+    return _run_node(fns, body, SESSION_PRELUDE + "\n" + _const("networkState"))
+
+
+@needs_node
+def test_the_panel_names_the_mode_and_counts_down_the_remaining_time():
+    out = _session(r"""
+        const a = JSON.parse(%s), b = JSON.parse(%s);
+        b.remaining = 270; b.events = 15;
+        const html = renderNetworkSession(a);
+        answers = [ok(a), ok(b)];
+        await networkSessionPoll(); const first = live();
+        await fire(); const second = live();
+        console.log(JSON.stringify({ html, first, second }));
+    """ % (json.dumps(json.dumps(RUNNING)), json.dumps(json.dumps(RUNNING))))
+    text = _tags_removed(out["html"])
+    assert "isolated+passthrough" in text and "sample.exe" in text and "updates.example" in text
+    assert "4:32" in text and "12" in text
+    assert "4:32" in _tags_removed(out["first"]) and "4:30" not in _tags_removed(out["first"])
+    second = _tags_removed(out["second"])
+    assert "4:30" in second and "4:32" not in second and "15" in second
+    assert not re.search(r"undefined|NaN|null", text + second)
+
+
+@needs_node
+def test_the_event_count_and_the_time_to_go_have_their_own_labelled_places():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    assert re.search(r'data-net-session="remaining"[^>]*>4:32<', html)
+    assert re.search(r'data-net-session="events"[^>]*>12<', html)
+    assert re.search(r'data-net-session="mode"[^>]*>isolated\+passthrough<', html)
+
+
+@needs_node
+def test_every_extension_is_listed_with_its_reason():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    rows = re.findall(r'<li class="net-session-ext[^"]*"[^>]*>(.*?)</li>', html, re.S)
+    assert len(rows) == 4
+    texts = [_tags_removed(r) for r in rows]
+    assert "first contact" in texts[0] and "+60 s" in texts[0]
+    assert "interval 90 s" in texts[1] and "+120 s" in texts[1]
+    assert "operator" in texts[2] and "+300 s" in texts[2]
+    assert "capped" in texts[3] and "+10 s" in texts[3]
+    operator = [bool(re.search(r"net-session-operator", r)) for r in rows]
+    assert operator == [False, False, True, True], "operator extensions are marked, the others are not"
+    assert [bool(re.search(r"net-session-capped", r)) for r in rows] == [False, False, False, True]
+
+
+@needs_node
+def test_a_session_without_an_extension_says_so_and_incomplete_reasons_are_listed():
+    state = dict(RUNNING, log=[], incomplete=["isolation lost 40 s into the session: the rule was found missing",
+                                              "the capture file failed: disk full"])
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(state))
+    assert "net-session-ext" not in html and "No extension" in html
+    items = re.findall(r'<li class="net-session-incomplete">(.*?)</li>', html, re.S)
+    assert [_tags_removed(i) for i in items] == state["incomplete"]
+    assert "INCOMPLETE" in html
+    clean = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    assert "INCOMPLETE" not in clean and "net-session-incomplete" not in clean
+
+
+HOSTILE = '<img src=x onerror=alert(1)>'
+
+
+class _Elements(HTMLParser):
+    """The elements and attributes a browser would make of the markup."""
+
+    def __init__(self):
+        super().__init__()
+        self.tags, self.handlers = [], {}
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        for name, value in attrs:
+            self.handlers.setdefault(name, []).append(value)
+
+
+@needs_node
+def test_a_reason_a_process_name_and_an_incomplete_reason_render_as_text_never_as_markup():
+    state = dict(RUNNING, process=HOSTILE + ".exe", passthrough=[HOSTILE],
+                 log=[{"ts": 1.0, "reason": HOSTILE, "seconds": 5, "deadline": 9, "capped": False, "operator": False}],
+                 incomplete=["lost: " + HOSTILE], mode=HOSTILE)
+    idle = dict(IDLE, last={"id": HOSTILE, "report_id": HOSTILE, "reason": HOSTILE, "failed": [
+        {"step": HOSTILE, "error": HOSTILE}]}, last_start_error=HOSTILE)
+    out = _session(r"""
+        const htmls = [renderNetworkSession(%s), renderNetworkSession(%s)];
+        answers = [say(409, { error: %s, cap_remaining: 3 })];
+        await networkSessionPoll();
+        await networkSessionExtend();
+        htmls.push(live());
+        console.log(JSON.stringify(htmls));
+    """ % (json.dumps(state), json.dumps(idle), json.dumps(HOSTILE)))
+    assert len(out) == 3
+    for html in out:
+        seen = _Elements()
+        seen.feed(html)
+        assert "img" not in seen.tags and not seen.handlers.get("onerror"), html
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html
+        assert "<img" not in html
+    # the report link of the idle panel hands its id through jsArg, never raw into the handler
+    assert "networkOpenReport(" in out[1] and "networkOpenReport(<" not in out[1]
+
+
+@needs_node
+def test_stop_and_extend_call_their_routes():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const before = ctl();
+        networkSessionPick('600');
+        answers = [ok({ granted: 600, requested: 600, capped: false, remaining: 800, deadline: 1800, hard_cap_at: 2800, cap_remaining: 1100 }), ok(%s)];
+        await networkSessionExtend();
+        const afterExtend = live();
+        answers = [ok({ report_id: 'R-1', session_id: 's', reason: 'operator', dir: 'd', stored: true, incomplete: [], cleanup: {}, failed: [] }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify({ calls, before, afterExtend, afterStop: live(), extra, controls: ctl() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING), json.dumps(IDLE)))
+    methods = [(c["method"], c["url"]) for c in out["calls"]]
+    assert methods == [("GET", "/api/network/session"),
+                       ("POST", "/api/network/session/extend"), ("GET", "/api/network/session"),
+                       ("DELETE", "/api/network/session"), ("GET", "/api/network/session")]
+    assert json.loads(out["calls"][1]["body"]) == {"seconds": 600}
+    assert "EXTEND" in out["before"] and "STOP" in out["before"]
+    assert re.search(r'onclick="networkSessionExtend\(\)"', out["before"])
+    assert re.search(r'onclick="networkSessionStopSession\(\)"', out["before"])
+    assert "Extended by 600 s" in _tags_removed(out["afterExtend"])
+    stop = _tags_removed(out["afterStop"])
+    assert "R-1" in stop and "stopped" in stop.lower()
+    assert re.search(r"networkOpenReport\(", out["afterStop"])
+    assert out["controls"] == "", "no session left: no buttons"
+    assert "reports" in out["extra"], "the new report is listed"
+
+
+@needs_node
+def test_extend_offers_fixed_choices_and_sends_the_chosen_one():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const options = ctl();
+        networkSessionPick('abc'); networkSessionPick('99999'); networkSessionPick('60');
+        answers = [ok({ granted: 60, requested: 60, capped: false, remaining: 500, cap_remaining: 900 }), ok(%s)];
+        await networkSessionExtend();
+        console.log(JSON.stringify({ options, body: calls[1].body, chosen: networkSessionState.seconds }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    values = re.findall(r'<option value="(\d+)"( selected)?', out["options"])
+    assert [v for v, _ in values] == ["60", "300", "600"]
+    assert [v for v, sel in values if sel] == ["300"], "5 minutes is the default"
+    assert json.loads(out["body"]) == {"seconds": 60} and out["chosen"] == 60
+
+
+@needs_node
+@pytest.mark.parametrize("answer, expect", [
+    ((200, {"granted": 300, "requested": 300, "capped": False, "remaining": 500, "cap_remaining": 900}),
+     ["Extended by 300 s", "500 s remain"]),
+    ((200, {"granted": 100, "requested": 300, "capped": True, "remaining": 400, "cap_remaining": 100}),
+     ["Asked for 300 s", "100 s granted", "hard cap", "400 s remain"]),
+    ((409, {"granted": 0, "requested": 300, "capped": True, "remaining": 30, "cap_remaining": 30,
+            "error": "the session already runs to its hard cap, 30 s from now; nothing more can be granted"}),
+     ["Nothing more can be granted", "hard cap", "30 s from now"]),
+    ((409, {"error": "the session is being stopped: operator"}), ["the session is being stopped: operator"]),
+    ((404, {"error": "no network session is running"}), ["no network session is running"]),
+])
+def test_the_answer_of_extend_is_shown_in_words(answer, expect):
+    status, body = answer
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(%d, %s), ok(%s)];
+        await networkSessionExtend();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), status, json.dumps(body), json.dumps(RUNNING)))
+    text = _tags_removed(out)
+    for part in expect:
+        assert part in text, (part, text)
+    assert ("net-session-note-error" in out) == (status != 200)
+
+
+@needs_node
+def test_a_failed_stop_says_what_went_wrong_and_the_buttons_come_back():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(500, { error: 'the session could not be stopped cleanly (OSError)' }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify({ live: live(), ctl: ctl(), busy: networkSessionState.busy }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert "could not be stopped cleanly" in out["live"] and out["busy"] is False
+    assert "STOP" in out["ctl"] and "disabled" not in out["ctl"]
+
+
+@needs_node
+def test_a_stop_that_stored_no_report_or_left_a_step_undone_says_so():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [ok({ report_id: 'R-2', stored: false, incomplete: ['the capture file failed: disk full'],
+                        failed: [{ step: 'ca', error: 'access denied' }], cleanup: {} }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), json.dumps(IDLE)))
+    text = _tags_removed(out)
+    assert "could not be stored" in text and "ca" in text and "access denied" in text
+    assert "the capture file failed: disk full" in text
+    assert "networkOpenReport" not in out, "a report that was not stored cannot be opened"
+
+
+@needs_node
+def test_without_a_session_the_panel_says_so_and_does_not_poll():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        console.log(JSON.stringify({ live: live(), ctl: ctl(), timers: timers.length, calls: calls.length }));
+    """ % json.dumps(IDLE))
+    assert "No network session is running" in _tags_removed(out["live"])
+    assert out["ctl"] == "" and out["timers"] == 0 and out["calls"] == 1
+    assert "STOP" not in out["live"] and "EXTEND" not in out["live"]
+
+
+@needs_node
+def test_the_idle_panel_names_the_last_session_and_a_failed_start():
+    state = dict(IDLE, last={"id": "s9", "report_id": "R-9", "reason": "quiet", "failed": []},
+                 last_start_error="CA install refused")
+    text = _tags_removed(_session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(state)))
+    assert "quiet" in text and "R-9" in text and "CA install refused" in text and "start failed" in text.lower()
+
+
+@needs_node
+def test_it_polls_every_two_seconds_while_a_session_runs():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const afterFirst = pending().map(t => t.ms);
+        await fire(); await fire();
+        console.log(JSON.stringify({ afterFirst, calls: calls.length, left: pending().map(t => t.ms) }));
+    """ % json.dumps(RUNNING))
+    assert out == {"afterFirst": [2000], "calls": 3, "left": [2000]}
+
+
+@needs_node
+def test_a_session_that_ends_by_itself_stops_the_polling_and_is_said_so():
+    ended = dict(IDLE, last={"id": "s1", "report_id": "R-5", "reason": "quiet", "failed": []})
+    out = _session(r"""
+        answers = [ok(%s), ok(%s)];
+        await networkSessionPoll();
+        await fire();
+        console.log(JSON.stringify({ pending: pending().length, live: live(), ctl: ctl(), extra }));
+    """ % (json.dumps(RUNNING), json.dumps(ended)))
+    assert out["pending"] == 0, "the reaper ended it: the next answer is idle, so nothing is scheduled"
+    text = _tags_removed(out["live"])
+    assert "quiet" in text and "R-5" in text and "ended" in text.lower()
+    assert out["ctl"] == "" and out["extra"] == ["reports"], "the report the session stored is listed"
+
+
+@needs_node
+def test_polls_never_overlap():
+    out = _session(r"""
+        answers = [ok(%s)];
+        let release; gate = new Promise(r => { release = r; });
+        const one = networkSessionPoll(), two = networkSessionPoll(), three = networkSessionKick();
+        const during = calls.length;
+        release(); await Promise.all([one, two, three]);
+        console.log(JSON.stringify({ during, after: calls.length, timers: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out == {"during": 1, "after": 2, "timers": 1}, "the kick is run after the ask on its way, never beside it"
+
+
+@needs_node
+def test_leaving_the_tab_stops_the_polling_and_coming_back_polls_at_once():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        networkSessionPause();
+        const stopped = pending().length;
+        state.activeTab = 'submit';
+        await networkSessionPoll();                 // an answer that was on its way when the tab was left
+        const afterLate = pending().length;
+        state.activeTab = 'network';
+        await networkSessionShown();
+        console.log(JSON.stringify({ stopped, afterLate, shown: calls.length, again: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out == {"stopped": 0, "afterLate": 0, "shown": 3, "again": 1}
+
+
+@needs_node
+def test_a_session_started_from_the_submit_tab_is_picked_up_without_a_reload():
+    """The submission's own answer calls the kick: one poll, then the 2 s polling if the tab is on screen.
+    A session that nobody looked at yet is also found by the poll the tab runs when it is shown."""
+    out = _session(r"""
+        state.activeTab = 'submit';
+        answers = [ok(%s)];
+        await networkSessionKick();
+        const offscreen = { calls: calls.length, timers: pending().length, live: live() };
+        state.activeTab = 'network';
+        await networkSessionShown();
+        console.log(JSON.stringify({ offscreen, calls: calls.length, timers: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out["offscreen"]["calls"] == 1 and out["offscreen"]["timers"] == 0 and "4:32" in out["offscreen"]["live"]
+    assert out["calls"] == 2 and out["timers"] == 1
+
+
+def test_the_submission_kicks_the_session_panel_and_the_tab_shows_and_hides_it():
+    assert "networkSessionKick()" in _function_source("submitSample")
+    src = _function_source("switchTab")
+    assert "networkSessionShown()" in src and "networkSessionPause()" in src
+    assert src.index("networkSessionPause()") < src.index("state.activeTab = tabName"), "the old tab is still known"
+
+
+@needs_node
+def test_a_failed_poll_is_said_and_a_running_session_is_polled_again():
+    out = _session(r"""
+        answers = [ok(%s), { reject: 'connection refused' }];
+        await networkSessionPoll();
+        await fire();
+        const failing = { live: live(), timers: pending().length };
+        answers = [ok(%s)];
+        await fire();
+        console.log(JSON.stringify({ failing, healed: live() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert "connection refused" in out["failing"]["live"] and out["failing"]["timers"] == 1
+    assert "4:32" in out["healed"] and "connection refused" not in out["healed"]
+
+
+@needs_node
+def test_a_missing_dependency_is_said_with_its_text_and_not_polled():
+    text = "the network session needs packages: pip install -r webui/requirements.txt and restart the web UI"
+    out = _session(r"""
+        answers = [say(503, { error: %s })];
+        await networkSessionPoll();
+        console.log(JSON.stringify({ live: live(), timers: pending().length }));
+    """ % json.dumps(text))
+    assert text in out["live"] and out["timers"] == 0
+
+
+@needs_node
+def test_the_buttons_are_not_redrawn_by_a_poll_so_an_open_choice_survives():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll(); await fire(); await fire();
+        console.log(JSON.stringify({ live: els['net-session-live'].writes, controls: els['net-session-controls'].writes }));
+    """ % json.dumps(RUNNING))
+    assert out == {"live": 3, "controls": 1}
+
+
+@needs_node
+def test_the_buttons_are_disabled_while_a_request_of_theirs_is_on_its_way():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        let release; gate = new Promise(r => { release = r; });
+        answers = [ok({ granted: 300, requested: 300, capped: false, remaining: 5, cap_remaining: 5 }), ok(%s)];
+        const first = networkSessionExtend(), second = networkSessionExtend();
+        const during = ctl(), n = calls.length;
+        release(); await Promise.all([first, second]);
+        console.log(JSON.stringify({ during, n, total: calls.length, after: ctl() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert out["during"].count("disabled") == 3, "EXTEND, STOP and the choice"
+    assert out["n"] == 2 and out["total"] == 3, "the first poll, the extension; the second click sent nothing; then the poll after the extension"
+    assert "disabled" not in out["after"]
+
+
+def test_the_session_panel_has_its_places_in_the_tab_before_the_import_bar():
+    block = _tab_block("network")
+    assert block.index('id="net-session-live"') < block.index('id="net-session-controls"') < block.index('class="net-bar"')
+    assert re.search(r'id="net-session"[^>]*aria-label="[^"]+"', block)
+
+
+def test_the_session_panel_draws_in_theme_variables_only():
+    names = re.findall(r"^(?:async )?function (networkSession\w+|renderNetworkSession)\(", SOURCE, re.M)
+    assert len(names) >= 12
+    src = "\n".join(_function_source(n) for n in names) + "\n".join(_const(c) for c in SESSION_CONSTS)
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsl\(", src)
+    assert 'style="' not in src
+
+
+def test_every_helper_of_the_session_panel_is_listed_for_the_node_tests():
+    defined = set(re.findall(r"^(?:async )?function (\w+)\(", SOURCE, re.M))
+    # the two the node page replaces with its own: the list of the reports and the tab's opening of one
+    stubbed = {"networkRefreshReports", "networkOpenReport"}
+    seen, todo = set(), ["renderNetworkSession", "networkSessionPoll", "networkSessionExtend",
+                         "networkSessionStopSession", "networkSessionPause", "networkSessionShown", "networkSessionKick"]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name in stubbed:
+            continue
+        body = re.sub(r'\bon[a-z]+="[A-Za-z_]\w*\(', 'onX="(', _function_source(name))
+        todo += [c for c in re.findall(r"\b([A-Za-z_]\w*)\(", body) if c in defined and c != name]
+    assert seen - stubbed <= set(SESSION_FNS), sorted(seen - stubbed - set(SESSION_FNS))

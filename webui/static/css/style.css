@@ -167,6 +167,11 @@
     --net-file: #ff9a3c;
     --net-behavior: #ff2bd6;
     --net-other: #6c7399;
+    /* The session panel of the NETWORK tab: a running session, an extension of the operator's, an extension the hard cap cut, an ended session */
+    --net-session-live: #34f5a0;
+    --net-session-operator: #ff2bd6;
+    --net-session-capped: #ff9a3c;
+    --net-session-ended: #6c7399;
     /* The binary graph of the SYSCALLS tab: a kind of node each, the curated edge (the word of the Win32 to Nt
        table, not of a binary) and a filter match; neither of the last two may look like a deviation state */
     --graph-node-dll: #9b8cff;
@@ -12814,6 +12819,109 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .net-summary {
     font-size: 11px;
     color: var(--text-muted);
+}
+.net-session {
+    padding: 4px 14px 8px;
+    border-bottom: 1px solid var(--border-primary);
+}
+.net-session-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 4px 0 6px;
+}
+.net-session-mode {
+    padding: 2px 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    color: var(--net-session-live);
+    border: 1px solid var(--net-session-live);
+    border-radius: var(--radius-lg);
+}
+.net-session-mode.net-session-phase-starting,
+.net-session-mode.net-session-phase-stopping {
+    color: var(--net-session-ended);
+    border-color: var(--net-session-ended);
+}
+.net-session-phase {
+    font-size: 10px;
+    letter-spacing: .08em;
+    color: var(--text-muted);
+}
+.net-session-remaining {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--net-session-live);
+}
+.net-session-log {
+    margin: 0 0 6px;
+    padding: 0;
+    list-style: none;
+    font-size: 11px;
+}
+.net-session-ext {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 2px 0;
+    color: var(--text-secondary);
+}
+.net-session-time,
+.net-session-secs {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+}
+.net-session-reason {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.net-session-operator,
+.net-session-capped {
+    padding: 0 6px;
+    font-size: 10px;
+    letter-spacing: .06em;
+    border: 1px solid currentColor;
+    border-radius: var(--radius-lg);
+}
+.net-session-operator {
+    color: var(--net-session-operator);
+}
+.net-session-capped {
+    color: var(--net-session-capped);
+}
+.net-session-note {
+    margin: 6px 0;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--net-session-live);
+    border-radius: var(--radius-lg);
+    overflow-wrap: anywhere;
+}
+.net-session-note.net-session-note-error {
+    border-left-color: var(--net-session-capped);
+}
+.net-session-last {
+    font-size: 11px;
+    color: var(--net-session-ended);
+}
+.net-session-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px 12px;
+}
+.net-session-controls:empty {
+    display: none;
+}
+.net-session-live .net-empty {
+    padding: 4px 2px;
 }
 .net-subtabs {
     display: flex;

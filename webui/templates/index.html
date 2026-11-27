@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=100">
+    <link rel="stylesheet" href="/static/css/style.css?v=101">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=40">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=41">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -589,6 +589,11 @@
                         <span class="net-summary" id="net-summary" aria-live="polite"></span>
                     </div>
                 </div>
+                <section class="net-session" id="net-session" aria-label="Network session">
+                    <div class="net-section-label" data-info="The fake-internet session of the sample under detonation: its mode, the time left, the events it caused and every extension with its reason. A session started by an isolated submission shows here; it ends by itself when the sample goes quiet, or when STOP or the time limit says so.">SESSION</div>
+                    <div id="net-session-live"><div class="net-empty">Looking for a network session&hellip;</div></div>
+                    <div class="net-session-controls" id="net-session-controls"></div>
+                </section>
                 <div class="net-bar">
                     <label class="net-field"><span>Report</span>
                         <select id="net-report-select" class="etw-select" aria-label="Stored network report" onchange="networkSelectReport(this.value)"><option value="">No report yet</option></select></label>
@@ -2066,6 +2071,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=168"></script>
+    <script src="/static/js/app.js?v=169"></script>
 </body>
 </html>

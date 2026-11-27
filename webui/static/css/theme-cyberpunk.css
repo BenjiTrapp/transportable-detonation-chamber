@@ -210,6 +210,11 @@
     --net-file: var(--cp-orange);
     --net-behavior: var(--cp-magenta);
     --net-other: var(--cp-text-dim);
+    /* The session panel of the NETWORK tab */
+    --net-session-live: var(--cp-green);
+    --net-session-operator: var(--cp-magenta);
+    --net-session-capped: var(--cp-orange);
+    --net-session-ended: var(--cp-text-dim);
     --graph-node-dll: var(--cp-violet);
     --graph-node-dll-rgb: var(--cp-violet-rgb);
     --graph-node-exe: var(--cp-teal);

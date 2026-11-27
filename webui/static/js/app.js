@@ -439,6 +439,7 @@ function switchTab(tabName) {
     // it abandons the searches that are running, so their answers draw
     // nothing. Coming back starts them again (dashboardTabShown).
     if (state.activeTab === 'dashboard' && tabName !== 'dashboard') dashboardStopPanels();
+    if (state.activeTab === 'network' && tabName !== 'network') networkSessionPause();
     state.activeTab = tabName;
     document.querySelectorAll('.sidebar-tabs .tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
@@ -474,6 +475,7 @@ function switchTab(tabName) {
     }
     if (tabName === 'network') {
         networkTabShown();
+        networkSessionShown();
     }
     if (tabName === 'submit') {
         refreshSubmissions();
@@ -9453,6 +9455,7 @@ async function submitSample() {
 
     btn.disabled = false;
     btn.textContent = 'Detonate';
+    networkSessionKick();
     refreshSubmissions();
 }
 
@@ -15921,7 +15924,12 @@ function networkSetSub(name) {
 async function networkJson(resp) {
     let data = null;
     try { data = await resp.json(); } catch (e) { data = null; }
-    if (!resp.ok) throw new Error((data && typeof data === 'object' && data.error) || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+        const err = new Error((data && typeof data === 'object' && data.error) || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        err.data = data;
+        throw err;
+    }
     if (data === null || typeof data !== 'object') throw new Error(`HTTP ${resp.status}: the answer is not JSON`);
     return data;
 }
@@ -16089,6 +16097,294 @@ function networkTabShown() {
         networkRefreshBaseline();
     }
     networkRefreshReports();
+}
+
+// --- The session panel: the answer of GET /api/network/session drawn on top of the tab ---
+// renderNetworkSession(status) draws what the server says: the mode, the time to go, the number of
+// events, every extension with its reason (the operator's marked) and the reasons the session is
+// incomplete; STOP and EXTEND while it runs. The live part is drawn again at each answer, the controls
+// only when their markup changes, so that a choice the operator is making is not taken away by a poll.
+// Polling: networkSessionPoll asks once, and the next ask is scheduled 2 s after the answer (a chain of
+// timeouts, so two asks never overlap) while the NETWORK tab is on screen and the answer says a session is
+// under way. An idle answer schedules nothing. It is asked once when the tab is shown (that finds a session
+// started from the Submit tab, whose submission also calls networkSessionKick), it stops when the tab is left,
+// and it ends by itself with the first answer that says idle (the reaper ended the session).
+const NETWORK_SESSION_POLL_MS = 2000;
+const NETWORK_SESSION_EXTEND_CHOICES = [60, 300, 600];
+const networkSessionState = { status: null, error: '', timer: null, inFlight: false, again: false, busy: false, seconds: 300, note: null, controls: null };
+
+// Seconds as m:ss (h:mm:ss from an hour); '\u2014' for what is no number
+function networkSessionClock(seconds) {
+    if (seconds === null || seconds === undefined || seconds === '') return '\u2014';
+    const n = Number(seconds);
+    if (!Number.isFinite(n)) return '\u2014';
+    const total = Math.max(0, Math.floor(n));
+    const h = Math.floor(total / 3600), m = Math.floor(total % 3600 / 60), sec = total % 60;
+    const two = v => String(v).padStart(2, '0');
+    return h > 0 ? `${h}:${two(m)}:${two(sec)}` : `${m}:${two(sec)}`;
+}
+
+// A number of seconds as text, rounded to a tenth
+function networkSessionSeconds(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : networkText(value);
+}
+
+// The last session when the answer is idle: how it ended, its report, what the take-back left undone
+function networkSessionLastHtml(last) {
+    if (!last || typeof last !== 'object') return '';
+    let html = `<div class="net-session-last">The last session${last.id ? ' (' + escapeHtml(networkText(last.id)) + ')' : ''} ended: ${escapeHtml(networkText(last.reason) || 'no reason given')}.`;
+    if (last.report_id) {
+        html += ` Report ${escapeHtml(networkText(last.report_id))} <button type="button" class="btn btn-sm" onclick="networkOpenReport(${jsArg(networkText(last.report_id))})">Open</button>`;
+    }
+    html += '</div>';
+    const failed = Array.isArray(last.failed) ? last.failed : [];
+    if (failed.length) {
+        html += `<div class="net-session-note net-session-note-error">The take-back left these undone: ${escapeHtml(failed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; '))}</div>`;
+    }
+    return html;
+}
+
+function networkSessionLiveHtml(status, view) {
+    view = view || networkSessionState;
+    const st = status && typeof status === 'object' ? status : null;
+    let html = '';
+    if (view.error) {
+        html += `<div class="net-session-note net-session-note-error" role="status">The session status could not be read: ${escapeHtml(view.error)}</div>`;
+    }
+    if (!st) {
+        if (!view.error) html += '<div class="net-empty">Looking for a network session&hellip;</div>';
+    } else if (!st.busy) {
+        html += '<div class="net-empty net-session-none">No network session is running.</div>';
+        html += networkSessionLastHtml(st.last);
+        if (st.last_start_error) {
+            html += `<div class="net-session-note net-session-note-error">The last start failed: ${escapeHtml(networkText(st.last_start_error))}</div>`;
+        }
+    } else {
+        const phase = networkText(st.phase) || 'running';
+        const passthrough = Array.isArray(st.passthrough) ? st.passthrough.map(networkText).filter(Boolean) : [];
+        html += `<div class="net-session-head">
+            <span class="net-session-mode net-session-phase-${cssToken(phase)}" data-net-session="mode">${escapeHtml(networkText(st.mode))}</span>
+            <span class="net-session-phase">${escapeHtml(phase.toUpperCase())}</span>
+        </div>
+        <div class="net-meta">
+            <span><b>REMAINING</b> <span class="net-session-remaining" data-net-session="remaining">${escapeHtml(networkSessionClock(st.remaining))}</span></span>
+            <span><b>EVENTS</b> <span data-net-session="events">${escapeHtml(networkText(st.events === undefined ? 0 : st.events))}</span></span>
+            <span><b>SAMPLE</b> ${escapeHtml(networkText(st.process) || 'not named')}</span>
+            ${st.sha256 ? `<span><b>SHA256</b> ${escapeHtml(networkText(st.sha256).slice(0, 16))}&hellip;</span>` : ''}
+            <span><b>SESSION</b> ${escapeHtml(networkText(st.id))}</span>
+            ${passthrough.length ? `<span><b>LET THROUGH</b> ${escapeHtml(passthrough.join(', '))}</span>` : ''}
+        </div>`;
+        if (st.ended) {
+            html += `<div class="net-session-note" role="status">Ending: ${escapeHtml(networkText(st.end_reason) || 'no reason given')}</div>`;
+        }
+        const log = Array.isArray(st.log) ? st.log : [];
+        html += '<div class="net-section-label">EXTENSIONS</div>';
+        if (!log.length) {
+            html += '<div class="net-empty">No extension so far.</div>';
+        } else {
+            const started = Number(st.started);
+            html += '<ul class="net-session-log">' + log.map(entry => {
+                const e = entry && typeof entry === 'object' ? entry : {};
+                const when = Number.isFinite(started) && Number.isFinite(Number(e.ts)) ? networkSessionClock(Number(e.ts) - started) + ' in' : networkTime(e.ts);
+                return `<li class="net-session-ext${e.operator ? ' net-session-ext-by-operator' : ''}">`
+                    + `<span class="net-session-time" title="${escapeHtml(networkTime(e.ts))} UTC">${escapeHtml(when)}</span>`
+                    + `<span class="net-session-secs">+${escapeHtml(networkSessionSeconds(e.seconds))} s</span>`
+                    + `<span class="net-session-reason">${escapeHtml(networkText(e.reason))}</span>`
+                    + (e.operator ? '<span class="net-session-operator">operator</span>' : '')
+                    + (e.capped ? '<span class="net-session-capped">capped</span>' : '')
+                    + '</li>';
+            }).join('') + '</ul>';
+        }
+        const incomplete = Array.isArray(st.incomplete) ? st.incomplete : [];
+        if (incomplete.length) {
+            html += `<div class="net-banner net-banner-undecided"><div class="net-banner-title">INCOMPLETE</div><ul>`
+                + incomplete.map(r => `<li class="net-session-incomplete">${escapeHtml(networkText(r))}</li>`).join('') + '</ul></div>';
+        }
+    }
+    const note = view.note;
+    if (note && note.text) {
+        html += `<div class="net-session-note${note.error ? ' net-session-note-error' : ''}" role="status">${escapeHtml(note.text)}`
+            + (note.reportId ? ` <button type="button" class="btn btn-sm" onclick="networkOpenReport(${jsArg(note.reportId)})">Open report</button>` : '')
+            + '</div>';
+    }
+    return html;
+}
+
+// STOP and EXTEND with the fixed choice of how much; only while the session runs
+function networkSessionControlsHtml(status, view) {
+    view = view || networkSessionState;
+    if (!status || typeof status !== 'object' || !status.running) return '';
+    const off = view.busy ? ' disabled' : '';
+    const options = NETWORK_SESSION_EXTEND_CHOICES.map(n =>
+        `<option value="${n}"${n === view.seconds ? ' selected' : ''}>+${n / 60} min</option>`).join('');
+    return `<label class="net-field"><span>EXTEND BY</span>`
+        + `<select class="etw-select net-session-choice" aria-label="How long to extend the session by" onchange="networkSessionPick(this.value)"${off}>${options}</select></label>`
+        + `<button type="button" class="etw-btn" onclick="networkSessionExtend()"${off}>EXTEND</button>`
+        + `<button type="button" class="btn btn-sm net-session-stop" onclick="networkSessionStopSession()"${off}>STOP</button>`;
+}
+
+function renderNetworkSession(status, view) {
+    view = view || networkSessionState;
+    return `<div class="net-session-live" data-net-session-part="live">${networkSessionLiveHtml(status, view)}</div>`
+        + `<div class="net-session-controls" data-net-session-part="controls">${networkSessionControlsHtml(status, view)}</div>`;
+}
+
+function networkSessionDraw() {
+    const s = networkSessionState;
+    const live = document.getElementById('net-session-live');
+    const controls = document.getElementById('net-session-controls');
+    if (live) live.innerHTML = networkSessionLiveHtml(s.status, s);
+    const markup = networkSessionControlsHtml(s.status, s);
+    if (controls && markup !== s.controls) {
+        controls.innerHTML = markup;
+        s.controls = markup;
+    }
+}
+
+// What is asked of the select: only the fixed choices are taken
+function networkSessionPick(value) {
+    const s = networkSessionState;
+    const n = Number(value);
+    if (!NETWORK_SESSION_EXTEND_CHOICES.includes(n)) return;
+    s.seconds = n;
+    s.controls = networkSessionControlsHtml(s.status, s);   // the select already shows it: nothing to draw again
+}
+
+async function networkSessionCall(method, url, body) {
+    const options = { method };
+    if (body !== undefined) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, options);
+    return networkJson(resp);
+}
+
+function networkSessionApply(data) {
+    const s = networkSessionState;
+    const was = s.status;
+    s.status = data;
+    s.error = '';
+    if (s.note && s.note.sessionId && data.running && data.id !== s.note.sessionId) s.note = null;
+    // a session that ended (stopped, or by itself) has stored its report: list it
+    if (was && was.busy && !data.busy) networkRefreshReports();
+    networkSessionDraw();
+}
+
+function networkSessionSchedule() {
+    const s = networkSessionState;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    if (state.activeTab !== 'network' || !s.status || !s.status.busy) return;
+    s.timer = setTimeout(() => { s.timer = null; return networkSessionPoll(); }, NETWORK_SESSION_POLL_MS);
+}
+
+async function networkSessionPoll() {
+    const s = networkSessionState;
+    if (s.inFlight) return;
+    s.inFlight = true;
+    try {
+        networkSessionApply(await networkSessionCall('GET', '/api/network/session'));
+    } catch (e) {
+        s.error = e.message;
+        networkSessionDraw();
+    } finally {
+        s.inFlight = false;
+    }
+    networkSessionSchedule();
+    if (s.again) {
+        s.again = false;
+        await networkSessionPoll();
+    }
+}
+
+// One look now, from outside the tab (the Submit tab's submission): the answer is drawn, and the
+// polling goes on if the tab is on screen. A look asked for while another is on its way is run after it.
+function networkSessionKick() {
+    const s = networkSessionState;
+    if (s.inFlight) { s.again = true; return Promise.resolve(); }
+    return networkSessionPoll();
+}
+
+// The tab is left: no more asks (an answer on its way is drawn but schedules nothing)
+function networkSessionPause() {
+    const s = networkSessionState;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+}
+
+// The tab is shown: what is known is drawn at once, then one ask; the chain goes on while a session runs
+function networkSessionShown() {
+    networkSessionDraw();
+    return networkSessionPoll();
+}
+
+function networkSessionExtendWords(data, asked) {
+    const granted = Number(data.granted);
+    const requested = data.requested === undefined ? asked : data.requested;
+    if (data.capped && !(granted > 0)) {
+        return { text: `Nothing more can be granted: the session already runs to its hard cap, ${networkSessionSeconds(data.cap_remaining)} s from now.`, error: true };
+    }
+    if (data.capped) {
+        return { text: `Asked for ${networkSessionSeconds(requested)} s; ${networkSessionSeconds(granted)} s granted, because the hard cap cut it. ${networkSessionSeconds(data.remaining)} s remain.`, error: false };
+    }
+    return { text: `Extended by ${networkSessionSeconds(granted)} s; ${networkSessionSeconds(data.remaining)} s remain.`, error: false };
+}
+
+async function networkSessionExtend() {
+    const s = networkSessionState;
+    if (s.busy) return;
+    s.busy = true;
+    s.note = null;
+    networkSessionDraw();
+    const asked = s.seconds;
+    try {
+        const data = await networkSessionCall('POST', '/api/network/session/extend', { seconds: asked });
+        s.note = networkSessionExtendWords(data, asked);
+    } catch (e) {
+        // 409 with nothing left to grant carries the numbers; any other refusal says its own text
+        s.note = e.data && typeof e.data === 'object' && e.data.capped !== undefined
+            ? networkSessionExtendWords(e.data, asked) : { text: e.message, error: true };
+    } finally {
+        s.busy = false;
+    }
+    s.note.sessionId = s.status && s.status.id ? s.status.id : '';
+    networkSessionDraw();
+    await networkSessionPoll();
+}
+
+function networkSessionStopWords(data) {
+    const parts = [`Session stopped (${networkText(data.reason) || 'operator'}).`];
+    let error = false;
+    const reportId = data.report_id && data.stored !== false ? networkText(data.report_id) : '';
+    if (reportId) parts.push(`Report ${reportId} is stored.`);
+    if (data.stored === false) { parts.push('The report could not be stored, so it cannot be opened.'); error = true; }
+    const failed = Array.isArray(data.failed) ? data.failed : [];
+    if (failed.length) {
+        parts.push(`The take-back left these undone: ${failed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; ')}.`);
+        error = true;
+    }
+    const incomplete = Array.isArray(data.incomplete) ? data.incomplete : [];
+    if (incomplete.length) parts.push(`The report is incomplete: ${incomplete.map(networkText).join('; ')}.`);
+    return { text: parts.join(' '), error, reportId };
+}
+
+async function networkSessionStopSession() {
+    const s = networkSessionState;
+    if (s.busy) return;
+    s.busy = true;
+    s.note = null;
+    networkSessionDraw();
+    const id = s.status && s.status.id ? s.status.id : '';
+    try {
+        s.note = networkSessionStopWords(await networkSessionCall('DELETE', '/api/network/session'));
+    } catch (e) {
+        s.note = { text: `The session could not be stopped: ${e.message}`, error: true };
+    } finally {
+        s.busy = false;
+    }
+    s.note.sessionId = id;
+    networkSessionDraw();
+    await networkSessionPoll();
 }
 
 // --- A jump in from another tab (openLogsTab) and the way back ---
