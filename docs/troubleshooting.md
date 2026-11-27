@@ -237,6 +237,61 @@ gone, and the report is marked `incomplete` with the reason. Treat what it
 holds after that point as a lower bound. For a hard isolation use the
 hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at boot.
 
+## How to run the Phase 2 smoke test
+
+`scripts/smoke-phase2.py` checks the fake internet on the VM end to end, with a
+harmless test program instead of a sample. It runs on the host (Python 3.9 with
+`pywinrm`, as `scripts/deploy-utm.py`, and Go to build the program) and deploys
+nothing: run `make deploy` first.
+
+```bash
+python3 scripts/smoke-phase2.py                    # the whole run against 192.168.64.4
+python3 scripts/smoke-phase2.py --skip-abort       # without the forced abort
+python3 scripts/smoke-phase2.py --dry-run          # build the probe, render the guest scripts, touch nothing
+python3 scripts/smoke-phase2.py --vm-ip <vm> --vm-user <user> --vm-pass <pass> --out <folder>
+```
+
+The test program (`scripts/smoke/phase2-probe/main.go`) is built for Windows and
+the VM's architecture at each run. It looks up a few names, makes an HTTP GET, an
+HTTPS GET and a small HTTPS POST with Go's default certificate check (so the
+session CA has to be trusted), connects once to `203.0.113.7:443` without DNS,
+makes three GETs 5 s apart and exits. It writes no file and starts nothing.
+
+The script:
+
+1. reads the guest's state before: the adapter of the default route, DHCP, its
+   addresses, DNS and lease, any 198.18 address, `TDC-NET-ISOLATE*` rules and
+   TDC session CAs. It refuses to start while a session runs or something of one
+   is left.
+2. registers a dead man's switch: the scheduled task `TDC-Smoke-DeadMan`
+   (SYSTEM), with its script in `C:\ProgramData\TDC-smoke`. It fires after 45
+   min and takes back what a session left. It puts the adapter back on DHCP only
+   if the adapter was on DHCP before and is now static with DNS 127.0.0.1.
+3. checks ports 9000 and 5985 every second for the whole run. An outage of more
+   than 3 s fails, except for the web UI while the run has killed it itself.
+4. submits the program through `/api/submit` with netmode `isolated` and waits
+   for the session to end. After 240 s (`--session-bound`) it stops the session
+   itself. It then checks the report for `dns`, `http` and `tls` events, for the
+   decrypted HTTPS requests and for the hard-coded address. It fetches
+   `capture.pcap`, `events.json`, `report.json` and `session.log`, and reads the
+   capture with `net_analyze.analyze_pcap` on the host.
+5. compares the state after the session with the state before.
+6. starts a second session and kills the web UI in the middle of it. It records
+   what is left, restarts the web UI with `scripts/deploy-utm.py --action
+   restart`, waits for `recovery.ran` and compares the state again.
+7. answers the VM questions it measured, and says NOT MEASURED, with the reason,
+   for the others.
+
+Every check prints PASS or FAIL with the measured value. The whole run is
+written to `.superpowers/smoke/phase2/<UTC time>/run.json` (git-ignored), next
+to the fetched artifacts. The exit code is 0 only if every mandatory check
+passed. After an exception, the script stops its session and runs the dead man's
+switch at once. Anything of a session still on the guest at the end is taken
+back the same way (`--no-repair` leaves it there for inspection). If the script
+loses the VM, the switch fires by itself. To disarm a switch that was left
+behind, in an elevated PowerShell on the VM:
+`Unregister-ScheduledTask -TaskName TDC-Smoke-DeadMan -Confirm:$false`.
+
 ## File Structure
 
 ```text
@@ -363,6 +418,8 @@ transportable-detonation-chamber/
 │   ├── build-worldmap.py         # Build webui/static/data/world.json from Natural Earth
 │   ├── deploy-utm.py             # Push code to a UTM VM over WinRM, restart, run installers
 │   ├── pipe-roundtrip-test.py    # Interception round trip on the VM (observe, edit, squat)
+│   ├── smoke-phase2.py           # Phase 2 smoke test of the fake internet, run on the host
+│   ├── smoke/phase2-probe/       # main.go: its harmless test program, built at run time (no binary committed)
 │   ├── build-wiki.py             # Builds the offline wiki from docs/ (make docs)
 │   ├── wiki/                     # The pinned Mermaid 10 bundle and its licence
 │   └── configure-services.ps1    # Service registration (runs on every boot)
