@@ -8501,6 +8501,14 @@ def api_network_import():
     report, error = _net_analyze_upload(_net_baseline, with_sample=True)
     if error:
         return error
+    return jsonify(_net_store_report(report))
+
+
+def _net_store_report(report):
+    """Keep a network report as an import keeps it: the report, its summary for the list and, when it belongs to a
+    sample, the sample's index of reports. ``report`` carries ``id``, ``filename`` and ``sample_sha256`` (None for
+    none); it gets its ``timestamp`` here and is returned. A fake-internet session stores its report through this too,
+    so that a session's report is listed, fetched and polled exactly as an imported one."""
     report["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     summary = {"id": report["id"], "filename": report["filename"],
                "timestamp": report["timestamp"], "mode": report.get("mode"),
@@ -8515,7 +8523,7 @@ def api_network_import():
             ids = [report["id"]] + [i for i in ids if i != report["id"]]
             _net_reports.put("netsample", {"ids": ids[:NET_REPORTS_KEEP]},
                              sha256=report["sample_sha256"])
-    return jsonify(report)
+    return report
 
 
 def _net_sample_ids(entry):

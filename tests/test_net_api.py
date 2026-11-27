@@ -933,3 +933,20 @@ def test_the_reports_list_says_which_report_is_incomplete(client, tmp_path, monk
     rows = {r["filename"]: r["summary"] for r in client.get("/api/network/reports").get_json()["reports"]}
     assert any("more than 50 events" in line for line in rows["pad.pcap"]["incomplete"])
     assert rows["whole.pcap"]["incomplete"] == []
+
+
+def test_a_report_a_session_stores_is_kept_listed_and_polled_as_an_imported_one(client, tdc, tmp_path, monkeypatch):
+    """Regressions covered: the import route kept its report inside the route, so a fake-internet session had no way
+    to store its report the same way. ``_net_store_report`` is that step; a session's report (``filename``
+    capture.pcap, the sample's hash) is fetched by id, listed with a summary that says what was incomplete, and is
+    the sample's newest report."""
+    import net_analyze
+    report = net_analyze.analyze_pcap(_pcap_with_http_c2(tmp_path), mode="isolated")
+    report.update(id="ab" * 16, filename="capture.pcap", sample_sha256=SAMPLE,
+                  session={"incomplete": ["isolation lost 5 s into the session: rule missing"]})
+    assert tdc._net_store_report(report) is report and report["timestamp"]
+    assert client.get("/api/network/report?id=" + "ab" * 16).get_json()["session"] == report["session"]
+    [row] = client.get("/api/network/reports").get_json()["reports"]
+    assert row["id"] == "ab" * 16 and row["mode"] == "isolated" and row["sample_sha256"] == SAMPLE
+    assert "isolation lost 5 s into the session: rule missing" in row["summary"]["incomplete"]
+    assert _poll(client, tdc, monkeypatch, "sha256=%s" % SAMPLE).get_json()["network"]["id"] == "ab" * 16
