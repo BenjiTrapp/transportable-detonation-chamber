@@ -74,6 +74,40 @@ _THINK = 2000
 _SEGMENT = 100
 
 
+class TurnClock:
+    """When, in microseconds after the SYN, each segment of a conversation's turns goes on the wire.
+
+    ``_conversation`` takes every step from here, and a connection that is still being served keeps its own to know
+    where the capture will put what it has kept so far (``at``), so the two cannot disagree. The handshake is
+    over at two round trips, the first data segment follows one more, a change of speaker takes ``_THINK`` and the
+    next segment of the same speaker ``_SEGMENT``.
+    """
+
+    def __init__(self):
+        self.at = 2 * _RTT
+        self._speaker = None
+        self._step = _RTT
+
+    @property
+    def speaker(self):
+        return self._speaker
+
+    def step(self, direction):
+        """The wait before the next segment, sent by ``direction``; the clock moves to it."""
+        if direction != self._speaker and self._speaker is not None:
+            self._step = _THINK
+        self._speaker = direction
+        step, self._step = self._step, _SEGMENT
+        self.at += step
+        return step
+
+    def advance(self, direction, size):
+        """Move past a turn of ``size`` bytes; ``at`` is then the time of its last segment."""
+        for _ in range(0, size, MSS):
+            self.step(direction)
+        return self.at
+
+
 def _address(value, what):
     try:
         return socket.inet_pton(socket.AF_INET, value)
@@ -375,21 +409,17 @@ class CaptureWriter:
             send(_RTT, True, SYN | ACK, c, s + 1)
             send(_RTT, False, ACK, s + 1, c + 1)
         sent, got = c + 1, s + 1        # the next byte each side will send
-        speaker = None
-        step = _RTT
+        pace = TurnClock()
         for direction, data in turns:
-            if direction != speaker and speaker is not None:
-                step = _THINK
-            speaker = direction
             for at in range(0, len(data), MSS):
                 chunk = data[at:at + MSS]
                 if direction == "c":
-                    send(step, True, ACK | PSH, sent, got, chunk)
+                    send(pace.step(direction), True, ACK | PSH, sent, got, chunk)
                     sent += len(chunk)
                 else:
-                    send(step, False, ACK | PSH, got, sent, chunk)
+                    send(pace.step(direction), False, ACK | PSH, got, sent, chunk)
                     got += len(chunk)
-                step = _SEGMENT
+        speaker = pace.speaker
         if opened_by == "c":
             if speaker == "c":
                 send(_THINK, False, ACK, got, sent)

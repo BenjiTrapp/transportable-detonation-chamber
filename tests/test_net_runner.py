@@ -11,11 +11,13 @@ import json
 import os
 import threading
 import time
+import types
 
 import pytest
 
 import net_analyze
 import net_runner
+import net_servers
 import net_session
 import net_system
 from test_net_servers import _Client, _client_hello
@@ -385,6 +387,19 @@ def test_a_decrypted_https_request_reaches_the_events_the_rules_and_the_evidence
     with open(os.path.join(tls.status()["last"]["dir"], "events.json")) as f:
         written = json.load(f)
     assert [e["type"] for e in written if e["type"] in ("http", "tls")] == ["tls", "http"] * 2
+
+
+def test_a_decrypted_request_parsed_at_once_is_never_before_the_handshake_that_carried_it(tmp_path, monkeypatch):
+    frozen = types.SimpleNamespace(monotonic=lambda: 1000.0, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(net_servers, "time", frozen)        # no time passes between the open and the request
+    r = _runner(tmp_path)
+    _start(r)
+    _https_post_gate(r)
+    report = r.stop()["report"]
+    [tls] = [e for e in report["events"] if e["type"] == "tls"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert tls["ts"] <= http["ts"]
+    assert [e["type"] for e in report["events"] if e["type"] in ("http", "tls")] == ["tls", "http"]
 
 
 def test_a_recorder_event_is_rendered_as_a_captured_name_is(tmp_path):

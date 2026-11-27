@@ -74,6 +74,7 @@ import net_ca
 import net_dns
 import net_flows
 import net_http
+import net_pcap
 import net_resolve
 from net_answers import CREDIBLE, answer_for, credible_for   # noqa: F401 - CREDIBLE is named here by the plan
 
@@ -204,6 +205,8 @@ class Connection:
         self.peer_ip, self.peer_port = peer_addr
         self.ts = time.time() if ts is None else ts
         self._clock = time.monotonic()
+        self._pace = net_pcap.TurnClock()   # where the capture will put the turns kept so far
+        self._on_wire = self._pace.at
         self.name = server.name_for(self.local_ip)
         self.sni = ""
         self.error = ""
@@ -316,7 +319,13 @@ class Connection:
             self.done = True
 
     def _now(self):
-        return self.ts + (time.monotonic() - self._clock)
+        """When it is, on the one timeline the capture and the recorder share: the real time since the connection
+        opened, but never before the capture puts the last turn kept (the capture spaces a conversation out from
+        its SYN, so a fast request would otherwise come before the handshake that carried it)."""
+        elapsed = time.monotonic() - self._clock
+        if elapsed * 1000000.0 >= self._on_wire:
+            return self.ts + elapsed
+        return (round(self.ts * 1000000.0) + self._on_wire) / 1000000.0   # the microsecond the capture writes
 
     # --- internals ---
 
@@ -349,6 +358,7 @@ class Connection:
             data = data[:room]
             self._room[direction] = room - len(data)
             self._turns.append((direction, data))
+            self._on_wire = self._pace.advance(direction, len(data))
 
     def _keep_plain(self, direction, data):
         room = self._plain_room[direction]

@@ -192,6 +192,18 @@ def test_the_time_given_is_the_time_the_connection_began_and_time_does_not_go_ba
     assert stamps[-1] - T0 < 1.0
 
 
+def test_the_clock_of_a_connection_still_open_says_when_the_capture_puts_each_turn(tmp_path):
+    turns = [("c", b"a" * 10), ("s", b"b" * 3000), ("s", b"c"), ("c", b"d" * 5)]
+    clock = net_pcap.TurnClock()
+    ends = [clock.advance(direction, len(data)) for direction, data in turns]
+    w, path = _writer(tmp_path)
+    w.conversation(T0, "203.0.113.5", 443, 49200, turns)
+    w.close()
+    data = [round((ts - T0) * 1000000) for ts, eth in _packets(path) if eth.data.data.data]
+    assert data == [3000, 5000, 5100, 5200, 5300, 7300]
+    assert ends == [3000, 5200, 5300, 7300]
+
+
 def test_the_checksums_are_ones_a_real_analyser_accepts(tmp_path):
     w, path = _writer(tmp_path)
     w.exchange(T0, "203.0.113.5", 80, 49200, GET, OK)
