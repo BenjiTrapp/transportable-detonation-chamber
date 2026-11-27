@@ -1483,3 +1483,41 @@ def test_an_extra_event_is_rendered_as_a_name_of_the_capture_is(tmp_path):
     r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[event])
     [http] = [e for e in r["events"] if e["type"] == "http"]
     assert http["dest"] == net_analyze.render_name("c2\x07evil.top") == "c2\\007evil.top"
+
+
+def _extra(dest, sport, ts, **fields):
+    event = {"type": "http", "ts": ts, "dest": dest, "port": 443, "addresses": ["198.18.1.1"], "sport": sport,
+             "method": "GET", "path": "/", "query": "", "url": "https://%s/" % dest, "body_text": "",
+             "resp_text": "", "body_capped": False, "resp_capped": False, "headers": {}, "tls": True}
+    event.update(fields)
+    return event
+
+
+def test_extra_events_count_against_the_events_of_the_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "MAX_EVENTS", 3)
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[_extra("a.top", 50000 + i, 10.0 + i)
+                                                                         for i in range(5)])
+    assert r["event_summary"]["http"] == 3 and r["events_capped"] is True
+
+
+def test_extra_events_of_one_connection_are_held_to_one_flows_events(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "MAX_EVENTS_PER_FLOW", 2)
+    events = [_extra("a.top", 50000, 10.0 + i) for i in range(4)] + [_extra("a.top", 50001, 20.0)]
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=events)
+    assert r["event_summary"]["http"] == 3 and r["flows_capped"] == 1 and r["events_capped"] is False
+
+
+def test_extra_events_share_the_text_budget_of_the_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "ANALYSIS_TEXT_BUDGET", 10)
+    events = [_extra("a.top", 50000, 10.0, body_text="x" * 8), _extra("a.top", 50001, 11.0, body_text="y" * 8)]
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=events)
+    first, second = [e for e in r["events"] if e["type"] == "http"]
+    assert first["body_text"] == "x" * 8 and second["body_text"] == "yy" and second["body_capped"] is True
+    assert r["text_budget_spent"] is True
+
+
+def test_without_extra_events_the_report_is_what_it_was(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    assert json.dumps(net_analyze.analyze_pcap(path), sort_keys=True) == \
+        json.dumps(net_analyze.analyze_pcap(path, extra_events=None), sort_keys=True) == \
+        json.dumps(net_analyze.analyze_pcap(path, extra_events=[]), sort_keys=True)

@@ -258,6 +258,7 @@ class Connection:
         recorder = self.server.ctx.recorder
         if recorder is not None and self._plain:
             for event in self._plain_events():
+                event.setdefault("sport", self.peer_port)   # which connection: the analysis budgets per flow
                 recorder(event)
 
     def drain(self):
@@ -817,6 +818,7 @@ class _Doh:
             event["doh"] = True
             event["doh_server"] = name
             event["tls"] = conn.tls
+            event.setdefault("sport", conn.peer_port)
             recorder(event)
 
 

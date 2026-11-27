@@ -438,6 +438,47 @@ def _collect(path, limits=None):
     return events, errors, result, claimed
 
 
+def _extra_flow(event):
+    """The connection an event from beside the capture came from: the guest's port and our address and port. One
+    connection is one flow, as in the capture, so that it gets one flow's share of every budget, not all of them."""
+    addresses = event.get("addresses") or [event.get("dest")]
+    return ("extra", event.get("sport"), addresses[0] if addresses else None, event.get("port"))
+
+
+def _admit_extra(extra_events, limits):
+    """The events from beside the capture (see ``analyze_pcap``) that its limits still let in, names rendered: each
+    connection is a flow of its own that keeps at most ``MAX_EVENTS_PER_FLOW`` of them (``flows_capped``), every one
+    counts against ``MAX_EVENTS`` after the capture's own (``events_capped``), their body text is charged to the
+    capture's text budget through a share per flow, and their DNS answers to what the capture may keep. A parser
+    applied these limits to the capture's events while it read them; these were read elsewhere, so they are applied
+    here, the same way."""
+    counts, shares, capped, admitted = {}, {}, set(), []
+    for event in extra_events:
+        flow = _extra_flow(event)
+        if limits.events_left <= 0:
+            limits.events_capped = True
+            continue
+        if counts.get(flow, 0) >= MAX_EVENTS_PER_FLOW:
+            if flow not in capped:
+                capped.add(flow)
+                limits.flows_capped += 1
+            continue
+        share = shares.get(flow)
+        if share is None:
+            share = shares[flow] = net_http.TextBudget(FLOW_TEXT_BUDGET, limits.text)
+        for field, flag in (("body_text", "body_capped"), ("resp_text", "resp_capped")):
+            text, cut = net_http._charge_text(event.get(field), share)
+            if cut:
+                event[field], event[flag], event["text_budget_spent"] = text, True, True
+        counts[flow] = counts.get(flow, 0) + 1
+        limits.events_left -= 1
+        limits.flow_of[id(event)] = flow
+        if event.get("type") == "dns":
+            _charge_answers(event, limits)
+        admitted.append(_render_names(event))
+    return admitted
+
+
 def _charge_answers(event, limits):
     """Keep a DNS event's answers within what the capture may still keep."""
     answers = event.get("answers")
@@ -874,11 +915,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     base, parse_errors, result, claimed = _collect(path, limits)
     errors += parse_errors
     if extra_events:
-        extra = [_render_names(e) for e in extra_events]
-        for e in extra:
-            if e.get("type") == "dns":
-                _charge_answers(e, limits)
-        base = net_events.sort_events(base + extra)
+        base = net_events.sort_events(base + _admit_extra(extra_events, limits))
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
     # With a baseline, only the answers of the resolvers it learned on the clean machine count
