@@ -38,6 +38,9 @@ are **not** also put into ``ctx.recorder``: the same lookup would then be in the
 carry, ``summary()`` does: which names were housekeeping, which were let through, which were answered without an
 address that leads anywhere, and how many queries were unreadable or not answered.
 
+A query that came over DNS over HTTPS (``net_servers``) is answered by this same server with ``capture=False``: it was
+HTTPS on the wire, and the capture has that connection, not datagrams. The summary counts it like any other.
+
 A capture that fails is never a reason not to answer: a writer that refuses a datagram (or raises) is counted in
 ``capture_errors`` and the sample gets its answer.
 """
@@ -145,7 +148,7 @@ class DnsServer:
 
     # --- the call of the socket ------------------------------------------------------------------------------------
 
-    def answer(self, query_bytes, local_addr=None, peer_addr=None, ts=None):
+    def answer(self, query_bytes, local_addr=None, peer_addr=None, ts=None, capture=True):
         """The reply to one datagram, or None when nothing is to be sent. It never raises.
 
         ``local_addr`` is the ``(ip, port)`` the datagram arrived at: the DNS server as the guest sees it, which is
@@ -153,13 +156,18 @@ class DnsServer:
         reports it, it is the diverter's ``dns_address`` and port 53). ``peer_addr`` is the guest's ``(ip, port)``;
         the writer knows the guest's address, so only the port is used, and ``DEFAULT_PEER_PORT`` when it is missing.
         ``ts`` is when the datagram arrived, in Unix seconds, and defaults to now.
+
+        ``capture=False`` answers without writing either datagram: a query that came over DNS over HTTPS was never a
+        datagram on the wire (the capture has its HTTPS connection), and one written anyway would be invented traffic.
+        Everything else, the summary included, is as for a datagram.
         """
         ts = time.time() if ts is None else ts
         dest, dport = self._local(local_addr)
         sport = self._peer_port(peer_addr)
-        self._capture(ts, dest, dport, sport, query_bytes, False)
+        if capture:
+            self._capture(ts, dest, dport, sport, query_bytes, False)
         reply = self._reply(query_bytes)
-        if reply is not None:
+        if reply is not None and capture:
             self._capture(ts + REPLY_DELAY, dest, dport, sport, reply, True)
         return reply
 

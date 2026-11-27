@@ -645,15 +645,18 @@ def test_a_capture_that_has_reached_its_budget_drops_what_comes_after_and_says_s
 def test_a_context_holds_what_it_was_given_and_does_nothing_else():
     d, ca, w, ops, rec = object(), object(), object(), object(), object()
     ctx = net_pcap.SessionContext(diverter=d, ca=ca, writer=w, ops=ops, recorder=rec,
-                                  passthrough=["teamserver.mine"], mode="isolated+passthrough", guest_ip=GUEST)
+                                  passthrough=["teamserver.mine"], mode="isolated+passthrough", guest_ip=GUEST,
+                                  files_dir="/session/files")
     assert (ctx.diverter, ctx.ca, ctx.writer, ctx.ops, ctx.recorder) == (d, ca, w, ops, rec)
     assert ctx.passthrough == ["teamserver.mine"]
     assert (ctx.mode, ctx.guest_ip) == ("isolated+passthrough", GUEST)
+    assert ctx.files_dir == "/session/files"
 
 
 def test_a_context_made_with_nothing_has_no_services_and_an_empty_allowlist():
     ctx = net_pcap.SessionContext()
     assert (ctx.diverter, ctx.ca, ctx.writer, ctx.ops, ctx.recorder) == (None, None, None, None, None)
+    assert ctx.files_dir is None
     assert list(ctx.passthrough) == []
     assert ctx.mode == "isolated"
 

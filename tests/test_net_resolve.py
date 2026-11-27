@@ -124,6 +124,14 @@ def test_the_query_and_its_answer_are_both_written_to_the_capture():
     assert s.ctx.writer.datagrams >= 2
 
 
+def test_an_answer_asked_for_without_capture_writes_no_datagram_and_answers_the_same():
+    s, d = _server()
+    reply = s.answer(_query("c2.evil", "A"), capture=False)
+    assert _answers(reply) == [d.address_for("c2.evil")]
+    assert s.ctx.writer.datagrams == 0 and s.summary()["capture_errors"] == 0
+    assert s.summary()["queries"] == {"A": 1}
+
+
 # --- the wire -------------------------------------------------------------------------------------------------------
 
 

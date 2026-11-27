@@ -391,11 +391,13 @@ class SessionContext:
     ``writer`` is the ``CaptureWriter``, ``ops`` the machine's ``SystemOps``, ``recorder`` collects the events of
     the session, ``passthrough`` lists the hosts that are not faked (a fresh list for each context),
     ``mode`` is ``"isolated"`` or ``"isolated+passthrough"`` and ``guest_ip`` the detonation machine's address.
+    ``files_dir`` is where the servers keep what a sample uploaded (an FTP ``STOR``, a mail it sent), one file per
+    content named by its hash; None keeps nothing, and the uploads are still hashed and counted.
     The servers only read it; the runner builds it.
     """
 
     def __init__(self, diverter=None, ca=None, writer=None, ops=None, recorder=None, passthrough=None,
-                 mode="isolated", guest_ip=""):
+                 mode="isolated", guest_ip="", files_dir=None):
         self.diverter = diverter
         self.ca = ca
         self.writer = writer
@@ -404,3 +406,4 @@ class SessionContext:
         self.passthrough = list(passthrough) if passthrough is not None else []
         self.mode = mode
         self.guest_ip = guest_ip
+        self.files_dir = files_dir
