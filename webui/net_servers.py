@@ -47,7 +47,8 @@ Cloudflare) is answered by the session's DNS logic, so a sample that hides its l
 would have got over DNS; the lookup goes to the recorder as a ``dns`` event, and no DNS datagram is written for it.
 
 The mail and file servers (SMTP, IMAP, POP3, FTP) are in ``net_mail``, built on the connection layer here, and named
-here too. ``PREBOUND_TCP`` and ``PREBOUND_UDP`` are the ports the runner listens on before the sample starts.
+here too, and so is the catch-all of every other port (``CatchAll``, in ``net_catchall``). ``PREBOUND_TCP`` and
+``PREBOUND_UDP`` are the ports the runner listens on before the sample starts.
 """
 
 import base64
@@ -1046,7 +1047,7 @@ PREBOUND_TCP = tuple(sorted(set(port for ports in SERVICE_PORTS.values() for por
 # The UDP ports listened on from the start: DNS and what a Windows machine and its samples send on their own (NTP 123,
 # NetBIOS 137, SNMP 161, IKE 500, SSDP 1900, mDNS 5353), and the UDP C2 and tunnels use: TFTP 69 (droppers fetch
 # stages with tftp.exe), QUIC on 443, OpenVPN 1194, IKE NAT traversal 4500 and WireGuard 51820 (Sliver's wg
-# transport). Who answers the ports other than 53 is not decided here.
+# transport). Who answers the ports other than 53: net_catchall.UdpResponder, which answers NTP and only NTP.
 PREBOUND_UDP = (53, 69, 123, 137, 161, 443, 500, 1194, 1900, 4500, 5353, 51820)
 
 
@@ -1056,8 +1057,15 @@ _MAIL_NAMES = frozenset(("SmtpServer", "FtpServer", "ImapServer", "Pop3Server", 
                          "uploads", "MAX_LINE", "MAX_FILE_BYTES", "MAX_FILES_BYTES", "PASSIVE_PORTS"))
 
 
+# The catch-all, the server of every port no server above takes, lives in net_catchall for the same reason.
+_CATCHALL_NAMES = frozenset(("CatchAll",))
+
+
 def __getattr__(name):
     if name in _MAIL_NAMES:
         import net_mail
         return getattr(net_mail, name)
+    if name in _CATCHALL_NAMES:
+        import net_catchall
+        return getattr(net_catchall, name)
     raise AttributeError("module %r has no attribute %r" % (__name__, name))
