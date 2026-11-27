@@ -950,3 +950,311 @@ def test_a_report_a_session_stores_is_kept_listed_and_polled_as_an_imported_one(
     assert row["id"] == "ab" * 16 and row["mode"] == "isolated" and row["sample_sha256"] == SAMPLE
     assert "isolation lost 5 s into the session: rule missing" in row["summary"]["incomplete"]
     assert _poll(client, tdc, monkeypatch, "sha256=%s" % SAMPLE).get_json()["network"]["id"] == "ab" * 16
+
+
+# --- the routes of a fake-internet session (Task 12) ---------------------------------------------
+
+import time
+
+import net_runner
+import net_session
+import net_system
+
+SESSION = "/api/network/session"
+EXTEND = "/api/network/session/extend"
+
+
+class _Clock:
+    def __init__(self):
+        self.now = time.time()
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def machine(tdc, tmp_path, monkeypatch):
+    """The module's one runner replaced by one on a fake machine: its artifacts, adapter note and CA note are the
+    test's own, it listens on nothing, and it keeps its report as the web UI does. Whatever is left running is
+    stopped after the test, so no capture file stays open."""
+    clock = _Clock()
+    ops = net_system.FakeSystemOps()
+    runner = net_runner.SessionRunner(
+        ops=ops, index=7, artifact_root=str(tmp_path / "network"),
+        state_path=str(tmp_path / "session_adapter.json"), ca_state_path=str(tmp_path / "session_ca.json"),
+        clock=clock, store=lambda report: tdc._net_store_report(report), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    runner.clock_ = clock
+    runner.ops_ = ops
+    yield runner
+    if runner.status()["busy"]:
+        try:
+            runner.stop()
+        except Exception:
+            pass
+
+
+def _start(client, **body):
+    body.setdefault("mode", "isolated")
+    return client.post(SESSION, json=body)
+
+
+def test_starting_a_session_answers_with_its_deadline_and_mode(client, machine):
+    r = _start(client, process="x.exe", sha256=SAMPLE)
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["running"] is True and got["phase"] == "running"
+    assert got["mode"] == "isolated" and got["process"] == "x.exe" and got["sha256"] == SAMPLE
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S)
+    assert got["deadline"] == pytest.approx(machine.clock_.now + net_session.START_BUDGET_S)
+    assert got["hard_cap_at"] == pytest.approx(machine.clock_.now + net_session.HARD_CAP_S)
+
+
+def test_a_session_may_start_in_passthrough_mode_with_names(client, machine):
+    r = _start(client, mode="isolated+passthrough", passthrough=["example.org", "203.0.113.5:443"])
+    assert r.status_code == 200
+    assert r.get_json()["mode"] == "isolated+passthrough"
+    assert r.get_json()["passthrough"] == ["example.org", "203.0.113.5:443"]
+
+
+def test_a_second_start_answers_409_and_names_the_running_session(client, machine):
+    first = _start(client, process="x.exe", sha256=SAMPLE).get_json()
+    r = _start(client, process="y.exe")
+    assert r.status_code == 409
+    got = r.get_json()
+    assert first["id"] in got["error"] and got["session"]["id"] == first["id"]
+    assert got["session"]["mode"] == "isolated" and got["session"]["sha256"] == SAMPLE
+    assert got["busy"] is True
+    assert client.get(SESSION).get_json()["id"] == first["id"]
+
+
+def test_the_status_carries_the_remaining_seconds_and_every_extension(client, machine):
+    _start(client)
+    machine.clock_.now += 100
+    got = client.get(SESSION).get_json()
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S - 100)
+    assert got["mode"] == "isolated" and got["events"] == 0 and got["log"] == []
+    assert client.post(EXTEND, json={"seconds": 60}).status_code == 200
+    got = client.get(SESSION).get_json()
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S - 100 + 60)
+    [entry] = got["log"]
+    assert entry["seconds"] == 60 and entry["operator"] is True and entry["capped"] is False
+
+
+def test_extend_answers_the_seconds_granted(client, machine):
+    _start(client)
+    r = client.post(EXTEND, json={"seconds": 120})
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["granted"] == 120 and got["requested"] == 120 and got["capped"] is False
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S + 120)
+
+
+def test_extend_refuses_more_than_the_hard_cap(client, machine):
+    """Ruling 158: capped -> 200 with the seconds the cap left and ``capped``; nothing left to grant -> 409 with
+    the time left to the cap."""
+    _start(client)
+    left = net_session.HARD_CAP_S - net_session.START_BUDGET_S
+    r = client.post(EXTEND, json={"seconds": left + 600})
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["granted"] == pytest.approx(left) and got["requested"] == left + 600 and got["capped"] is True
+    assert got["remaining"] == pytest.approx(net_session.HARD_CAP_S)
+    machine.clock_.now += 10
+    r = client.post(EXTEND, json={"seconds": 60})
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["granted"] == 0 and got["capped"] is True
+    assert got["cap_remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
+    assert str(int(net_session.HARD_CAP_S - 10)) in got["error"] and "hard cap" in got["error"]
+    assert client.get(SESSION).get_json()["remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
+
+
+def test_stopping_answers_with_the_report_id_and_the_report_is_readable(client, machine, tdc):
+    _start(client, process="x.exe", sha256=SAMPLE)
+    r = client.delete(SESSION)
+    assert r.status_code == 200
+    got = r.get_json()
+    assert _hex32(got["report_id"]) and got["reason"] == "operator" and got["stored"] is True
+    assert got["cleanup"]["failed"] == [] and got["failed"] == []
+    report = client.get("/api/network/report?id=" + got["report_id"])
+    assert report.status_code == 200
+    body = report.get_json()
+    assert body["mode"] == "isolated" and body["sample_sha256"] == SAMPLE and body["filename"] == "capture.pcap"
+    assert got["report_id"] in [x["id"] for x in client.get("/api/network/reports").get_json()["reports"]]
+    after = client.get(SESSION).get_json()
+    assert after["phase"] == "idle" and after["running"] is False and after["last"]["report_id"] == got["report_id"]
+
+
+def _hex32(value):
+    import re
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def test_a_stop_leaves_the_machine_as_it_was_and_the_next_start_works(client, machine):
+    _start(client)
+    assert client.delete(SESSION).status_code == 200
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}
+    assert _start(client).status_code == 200
+
+
+def test_without_a_session_the_status_says_so(client, machine):
+    r = client.get(SESSION)
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["phase"] == "idle" and got["running"] is False and got["busy"] is False
+    assert "no network session" in got["message"] and got["last"] is None
+
+
+def test_stopping_or_extending_without_a_session_is_404(client, machine):
+    r = client.delete(SESSION)
+    assert r.status_code == 404 and "no network session" in r.get_json()["error"]
+    r = client.post(EXTEND, json={"seconds": 30})
+    assert r.status_code == 404 and "no network session" in r.get_json()["error"]
+
+
+def test_the_status_of_a_failed_start_says_why(client, machine):
+    machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
+    r = _start(client)
+    assert r.status_code == 500
+    assert r.get_json()["error"] == "a CA note of an earlier session is left"
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and got["last_start_error"] == "a CA note of an earlier session is left"
+
+
+def test_an_unexpected_failure_at_start_is_a_500_that_names_it_and_changes_nothing(client, machine):
+    machine.ops_.fail["read_addressing"] = KeyError("boom")
+    r = _start(client)
+    assert r.status_code == 500
+    assert "KeyError" in r.get_json()["error"]
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+
+
+@pytest.mark.parametrize("body, why", [
+    ({"mode": "online"}, "online"),
+    ({"mode": "offline"}, "mode"),
+    ({"mode": 5}, "mode"),
+    ({"mode": ["isolated"]}, "mode"),
+    ({"process": 5}, "process"),
+    ({"process": "x" * 261}, "process"),
+    ({"sha256": "abc"}, "sha256"),
+    ({"sha256": "g" * 64}, "sha256"),
+    ({"sha256": "a" * 63 + "\n"}, "sha256"),
+    ({"sha256": 5}, "sha256"),
+    ({"passthrough": "example.org"}, "passthrough"),
+    ({"passthrough": [5]}, "passthrough"),
+    ({"passthrough": [{"a": 1}]}, "passthrough"),
+    ({"passthrough": ["a b"]}, "passthrough"),
+    ({"passthrough": ["a\nb"]}, "passthrough"),
+    ({"passthrough": ["a" * 256]}, "passthrough"),
+    ({"passthrough": ["a.example"] * 101, "mode": "isolated+passthrough"}, "passthrough"),
+    ({"passthrough": ["example.org"]}, "passthrough"),
+])
+def test_a_start_with_bad_input_is_a_400_with_a_message_and_starts_nothing(client, machine, body, why):
+    body = dict({"mode": "isolated"}, **body)
+    r = client.post(SESSION, json=body)
+    assert r.status_code == 400
+    assert why in r.get_json()["error"]
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    assert machine.ops_.calls == []
+
+
+@pytest.mark.parametrize("raw", [b"[1]", b'"x"', b"null", b"{nope", b"5"])
+def test_a_body_that_is_no_json_object_is_a_400(client, machine, raw):
+    r = client.post(SESSION, data=raw, content_type="application/json")
+    assert r.status_code == 400 and "JSON object" in r.get_json()["error"]
+
+
+def test_a_start_without_a_mode_is_isolated(client, machine):
+    r = client.post(SESSION, json={})
+    assert r.status_code == 200 and r.get_json()["mode"] == "isolated"
+
+
+def test_the_sample_hash_may_be_written_in_capitals(client, machine):
+    assert _start(client, sha256=SAMPLE.upper()).get_json()["sha256"] == SAMPLE
+
+
+@pytest.mark.parametrize("seconds", [0, -5, True, False, "60", None, [60], {"s": 1}, float("nan"),
+                                     float("inf"), 10 ** 400])
+def test_extend_with_bad_seconds_is_a_400_and_changes_nothing(client, machine, seconds):
+    _start(client)
+    before = client.get(SESSION).get_json()["deadline"]
+    r = client.post(EXTEND, json={"seconds": seconds})
+    assert r.status_code == 400 and "seconds" in r.get_json()["error"]
+    assert client.get(SESSION).get_json()["deadline"] == before
+
+
+def test_extend_without_seconds_or_with_a_body_that_is_no_object_is_a_400(client, machine):
+    _start(client)
+    assert client.post(EXTEND, json={}).status_code == 400
+    assert client.post(EXTEND, data=b"[5]", content_type="application/json").status_code == 400
+    assert client.post(EXTEND).status_code == 400
+
+
+def test_a_password_in_the_process_field_is_in_no_answer_of_the_session(client, machine):
+    secret = "hunter2secret"
+    r = _start(client, process="x.exe --password=%s" % secret)
+    assert r.status_code == 200 and secret not in r.get_data(as_text=True)
+    assert secret not in client.get(SESSION).get_data(as_text=True)
+    out = client.delete(SESSION)
+    assert secret not in out.get_data(as_text=True)
+    assert secret not in client.get("/api/network/report?id=" + out.get_json()["report_id"]).get_data(as_text=True)
+
+
+def test_a_session_that_is_stopping_or_starting_is_409_for_the_others(client, machine):
+    machine._phase = net_runner.STOPPING
+    machine._info = {"id": "i" * 32, "mode": "isolated", "sha256": "", "started": 1.0}
+    try:
+        assert client.delete(SESSION).status_code == 409
+        assert client.post(EXTEND, json={"seconds": 5}).status_code == 409
+        assert _start(client).status_code == 409
+        assert client.get(SESSION).get_json()["phase"] == "stopping"
+    finally:
+        machine._phase = net_runner.IDLE
+        machine._info = None
+
+
+def test_a_stop_between_the_look_and_the_extension_is_no_session_and_not_an_attribute_error(tmp_path):
+    runner = net_runner.SessionRunner(ops=net_system.FakeSystemOps(), artifact_root=str(tmp_path), network=None)
+    with pytest.raises(net_runner.NoSession):
+        runner.extend(30)
+
+
+def test_the_runner_is_made_at_the_first_request_and_needs_no_windows(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    runner = tdc._net_runner
+    assert isinstance(runner, net_runner.SessionRunner) and runner.ops is None
+    assert tdc._net_session_runner() is runner and client.get(SESSION).status_code == 200
+    assert runner.store is not None and runner.baseline is tdc._net_baseline
+
+
+_WITHOUT_SESSION = _WITHOUT_PACKAGES.split('out = {"net_analyze"')[0] + r'''
+out = {"net_runner": tdc.net_runner is None}
+for method, url in (("post", "/api/network/session"), ("get", "/api/network/session"),
+                    ("post", "/api/network/session/extend"), ("delete", "/api/network/session")):
+    r = getattr(client, method)(url, json={"mode": "isolated", "seconds": 5})
+    out[method + " " + url] = [r.status_code, r.get_json().get("error", "")]
+out["reports"] = client.get("/api/network/reports").status_code
+out["/"] = client.get("/").status_code
+print(json.dumps(out))
+'''
+
+
+@pytest.mark.parametrize("blocked", [("dpkt",), ("yaml",), ("cryptography",)])
+def test_the_routes_answer_503_naming_the_fix_when_a_dependency_is_missing(blocked, tmp_path):
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = tmp_path / "without_session.py"
+    script.write_text(_WITHOUT_SESSION)
+    run = subprocess.run([sys.executable, str(script), root] + list(blocked),
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr[-2000:]
+    out = json.loads(run.stdout.strip().splitlines()[-1])
+    assert out["net_runner"] is True
+    for key in ("post /api/network/session", "get /api/network/session",
+                "post /api/network/session/extend", "delete /api/network/session"):
+        status, error = out[key]
+        assert status == 503 and "pip install -r webui/requirements.txt" in error, key
+    assert out["reports"] == 200 and out["/"] == 200

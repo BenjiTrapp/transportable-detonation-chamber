@@ -75,6 +75,18 @@ except ImportError as _net_import_error:
                          "pip install -r webui/requirements.txt and restart the web UI"
                          % _net_import_error)
     print("[network] " + NET_ANALYZE_ERROR)
+# The fake-internet session needs the same packages (and net_analyze itself); the routes of a session answer 503
+# naming the fix when any is missing, as the capture routes do.
+try:
+    import net_runner
+    import net_system
+    NET_SESSION_ERROR = None
+except ImportError as _net_session_import_error:
+    net_runner = net_system = None
+    NET_SESSION_ERROR = ("the network session is not available (%s); install its packages with "
+                         "pip install -r webui/requirements.txt and restart the web UI"
+                         % _net_session_import_error)
+    print("[network] " + NET_SESSION_ERROR)
 # FIREWALL tab: offline geo, assessment, event store, enforcement.
 import firewall
 import firewall_fetch
@@ -8624,6 +8636,229 @@ def api_network_baseline_capture():
         "events_seen": len(events), "learned": learned, "baseline": _net_baseline.stats(),
         "truncated": bool(report.get("truncated")), "errors": report.get("errors") or [],
         "note": report.get("note") or ""}))
+
+
+# --- Network analysis: the session of the fake internet ---------------------------------------------------
+#
+# One session runs at a time on this machine, so the routes keep ONE SessionRunner at module level, made at the
+# first request (importing this module needs no Windows: the runner reaches the machine only when a session starts).
+# A test replaces `_net_runner` with a runner of its own.
+
+_NET_SESSION_MODES = ("isolated", "isolated+passthrough")
+_NET_PASSTHROUGH_MAX = 100          # names on the allowlist
+_NET_PASSTHROUGH_NAME_MAX = 255     # a DNS name, or an address with a port
+_NET_NO_SESSION = "no network session is running"
+_net_runner = None
+_net_runner_lock = threading.Lock()
+
+
+def _net_session_runner():
+    """The module's SessionRunner, made when first asked for. Its reports are kept as an import's are."""
+    global _net_runner
+    with _net_runner_lock:
+        if _net_runner is None:
+            _net_runner = net_runner.SessionRunner(store=lambda report: _net_store_report(report),
+                                                   rules=_net_rules_file(), baseline=_net_baseline)
+        return _net_runner
+
+
+def _net_session_unavailable():
+    """The 503 that names the fix when the session's packages are missing, else None."""
+    if net_runner is None:
+        return jsonify({"error": NET_SESSION_ERROR}), 503
+    return None
+
+
+def _net_session_json(body):
+    """What a session route answers: `body` with every credential masked (the sample's process is the client's text)."""
+    return jsonify(net_analyze.mask_report(body))
+
+
+def _net_session_object():
+    """The JSON object of the request, or ({}, None) for no body at all; (None, error response) when it is not an
+    object."""
+    if not request.get_data():
+        return {}, None
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "the body must be a JSON object"}), 400)
+    return data, None
+
+
+def _net_session_params(data):
+    """(mode, process, sha256, passthrough) of a start request, or (None, error text)."""
+    mode = data.get("mode", "isolated")
+    if not isinstance(mode, str):
+        return None, "mode must be one of %s" % ", ".join(_NET_SESSION_MODES)
+    mode = mode.strip().lower()
+    if mode == "online":
+        return None, ("mode online never starts a session: it is the detonation with the real network. "
+                      "Use one of %s" % ", ".join(_NET_SESSION_MODES))
+    if mode not in _NET_SESSION_MODES:
+        return None, "mode must be one of %s" % ", ".join(_NET_SESSION_MODES)
+    process = data.get("process", "")
+    if process is None:
+        process = ""
+    if not isinstance(process, str):
+        return None, "process must be a string"
+    if len(process) > _NET_PROCESS_MAX:
+        return None, "process must be at most %d characters" % _NET_PROCESS_MAX
+    sha256 = data.get("sha256", "")
+    if sha256 is None:
+        sha256 = ""
+    if not isinstance(sha256, str):
+        return None, "sha256 must be the 64 hex digits of the sample's SHA256"
+    sha256 = sha256.strip().lower()
+    if sha256 and not _NET_SAMPLE_SHA256.fullmatch(sha256):
+        return None, "sha256 must be the 64 hex digits of the sample's SHA256"
+    names = data.get("passthrough", [])
+    if names is None:
+        names = []
+    if not isinstance(names, list):
+        return None, "passthrough must be a list of names"
+    if len(names) > _NET_PASSTHROUGH_MAX:
+        return None, "passthrough may list at most %d names" % _NET_PASSTHROUGH_MAX
+    clean = []
+    for name in names:
+        if not isinstance(name, str):
+            return None, "passthrough must be a list of strings"
+        name = name.strip()
+        if not name or len(name) > _NET_PASSTHROUGH_NAME_MAX or re.search(r"[\s\x00-\x1f\x7f]", name):
+            return None, ("every passthrough name must be 1 to %d characters without spaces or control characters"
+                          % _NET_PASSTHROUGH_NAME_MAX)
+        clean.append(name)
+    if clean and mode != "isolated+passthrough":
+        return None, "passthrough names are for the mode isolated+passthrough only"
+    return (mode, process, sha256, clean), None
+
+
+def _net_session_busy(exc, runner):
+    """The 409 of a session that cannot be started, stopped or extended now: it names the session under way."""
+    session = {k: v for k, v in exc.session.items() if k in ("id", "mode", "process", "sha256", "passthrough",
+                                                              "started")}
+    session["phase"] = runner.status().get("phase")
+    return _net_session_json({"error": str(exc), "busy": True, "session": session}), 409
+
+
+@app.route("/api/network/session", methods=["POST"])
+def api_network_session_start():
+    """Start a fake-internet session. JSON body: `mode` (isolated|isolated+passthrough, default isolated), `process`,
+    `sha256` (the detonated sample, 64 hex digits or empty), `passthrough` (names, only with isolated+passthrough)"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    data, error = _net_session_object()
+    if error:
+        return error
+    params, why = _net_session_params(data)
+    if params is None:
+        return jsonify({"error": why}), 400
+    mode, process, sha256, passthrough = params
+    # masked before it is kept: the process reaches the status, the report, its files and the session's log
+    params = (mode, net_analyze.mask_report(process), sha256, passthrough)
+    runner = _net_session_runner()
+    try:
+        status = runner.start(*params)
+    except net_runner.SessionBusy as e:
+        return _net_session_busy(e, runner)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except net_system.SystemOpsError as e:
+        # the machine refused (the CA note of an earlier session, a firewall that will not take the rule ...): its
+        # text is the answer, unchanged; what was done has been taken back
+        return _net_session_json({"error": str(e), "dir": runner.status().get("last_start_dir")}), 500
+    except Exception as e:
+        print(f"[network] session start failed: {type(e).__name__}: {e}")
+        return _net_session_json({"error": "the session could not be started (%s: %s)" % (type(e).__name__, e),
+                                  "dir": runner.status().get("last_start_dir")}), 500
+    return _net_session_json(status)
+
+
+@app.route("/api/network/session", methods=["GET"])
+def api_network_session_status():
+    """The session under way: `phase`, `running`, `mode`, `remaining`, `deadline`, `events`, `log` (every extension)
+    and the rest of its state. With none: 200, `phase` idle, `running` false, and `last` (the session that ended)"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    status = _net_session_runner().status()
+    if status.get("phase") == "idle":
+        status["message"] = _NET_NO_SESSION
+    return _net_session_json(status)
+
+
+@app.route("/api/network/session/extend", methods=["POST"])
+def api_network_session_extend():
+    """Give the running session more time. JSON body: `seconds` (positive). Answers `granted`, `requested`, `capped`
+    and the new `remaining`: less than asked when the hard cap came first (200); 409 with `cap_remaining` when
+    nothing is left to grant"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    data, error = _net_session_object()
+    if error:
+        return error
+    seconds = data.get("seconds")
+    try:
+        valid = (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+                 and math.isfinite(seconds) and seconds > 0)
+    except OverflowError:
+        valid = False
+    if not valid:
+        return jsonify({"error": "seconds must be a positive number"}), 400
+    seconds = float(seconds)
+    runner = _net_session_runner()
+    phase = runner.status().get("phase")
+    if phase == "idle":
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    try:
+        if phase != "running":
+            raise runner._busy("extended")
+        granted = runner.extend(seconds)
+    except net_runner.NoSession:
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    except net_runner.SessionBusy as e:
+        return _net_session_busy(e, runner)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    state = runner.status()
+    cap_remaining = max(0.0, state.get("hard_cap_at", 0.0) - float(runner.clock()))
+    out = {"granted": granted, "requested": seconds, "capped": granted < seconds,
+           "remaining": state.get("remaining"), "deadline": state.get("deadline"),
+           "hard_cap_at": state.get("hard_cap_at"), "cap_remaining": cap_remaining}
+    if granted <= 0:
+        if state.get("stop_reason") is not None:
+            out["error"] = "the session is being stopped (%s); it cannot be extended" % state["stop_reason"]
+        else:
+            out["error"] = ("the session already runs to its hard cap, %d s from now; nothing more can be granted"
+                            % int(cap_remaining))
+        return _net_session_json(out), 409
+    return _net_session_json(out)
+
+
+@app.route("/api/network/session", methods=["DELETE"])
+def api_network_session_stop():
+    """Stop the session, take everything back and keep the report. Answers `report_id` (fetch it from
+    /api/network/report), `stored`, `reason`, `incomplete` and what the take-back did (`cleanup`, `failed`)"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    runner = _net_session_runner()
+    try:
+        out = runner.stop()
+    except net_runner.NoSession:
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    except net_runner.SessionBusy as e:
+        return _net_session_busy(e, runner)
+    except Exception as e:
+        print(f"[network] session stop failed: {type(e).__name__}: {e}")
+        return jsonify({"error": "the session could not be stopped cleanly (%s)" % type(e).__name__}), 500
+    failed = out["cleanup"].get("failed") or []
+    return _net_session_json({
+        "report_id": out["report_id"], "session_id": out["id"], "reason": out["reason"], "dir": out["dir"],
+        "stored": not any(f.get("step") == "store" for f in failed),
+        "incomplete": out["report"].get("incomplete") or [],
+        "cleanup": out["cleanup"], "failed": failed})
 
 
 @app.route("/api/memory/evidence", methods=["POST"])

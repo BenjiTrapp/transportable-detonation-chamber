@@ -347,8 +347,12 @@ class SessionRunner:
         return self.ports.bind_on_demand(port, reason=reason, dest=dest, pid=pid, at=at)
 
     def extend(self, seconds, reason="operator"):
-        """The operator's extension (``Session.extend(..., operator=True)``): the seconds granted."""
-        granted = self.session.extend(seconds, reason, operator=True)
+        """The operator's extension (``Session.extend(..., operator=True)``): the seconds granted. ``NoSession`` when
+        none runs (a stop may come between the caller's look at ``status()`` and this call)."""
+        session = self.session
+        if session is None:
+            raise NoSession("no network session is running")
+        granted = session.extend(seconds, reason, operator=True)
         self._log("extension: %s +%g s (asked %g s)" % (reason, granted, seconds))
         return granted
 
