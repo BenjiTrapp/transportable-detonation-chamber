@@ -610,3 +610,22 @@ def test_only_sample_events_are_scored_and_the_rest_stay_in_the_report():
 - [ ] **Step 3: Write the documentation and extend the three deploy lists.**
 - [ ] **Step 4: Tests pass, then the full suite.**
 - [ ] **Step 5: Commit.**
+
+---
+
+### Task 18: IMAP and POP3 logins become events (added during execution, Ruling 135)
+
+**Files:**
+- Modify: `webui/net_mail_ftp.py`, `webui/net_events.py`, `webui/net_rules.py`, `webui/net_analyze.py`, `rules/network/default.yaml`
+- Test: `tests/test_net_mail_ftp.py`, `tests/test_net_default_rules.py`
+
+**Interfaces:**
+- Produces: `imap` and `pop3` events from a flow (port and verb detection; `LOGIN`, `AUTHENTICATE PLAIN/LOGIN`, `USER`/`PASS`, `AUTH`), with the user and the password as a `Secret`, the same shape `smtp` and `ftp` events have; both types in `EVENT_TYPES` and `net_rules.FIELDS`; two cleartext-credential rules mapped to `credential_in_transit` that exclude `tls: true` (Ruling 132); the account IOCs `net_analyze` builds for `ftp`/`smtp` also for these two.
+
+Task 8's IMAP and POP3 servers accept any login, but Phase 1 had no parser for either protocol, so a credential sent over them was only raw bytes in the capture and, over TLS, lost. The spec's goal `credential_in_transit` covers every protocol a sample logs in with.
+
+- [ ] **Step 1: Write the failing tests** — `test_an_imap_login_in_clear_text_is_an_event_with_the_credential_masked`, `test_a_pop3_user_pass_login_is_an_event_with_the_credential_masked`, `test_a_login_over_tls_is_not_a_cleartext_credential`, `test_the_imap_server_of_task_8_is_read_back_as_an_imap_event`.
+- [ ] **Step 2: Run them and watch them fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Tests pass.**
+- [ ] **Step 5: Commit.**
