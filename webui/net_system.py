@@ -69,6 +69,7 @@ AF_INET = 2
 TCP_TABLE_OWNER_PID_ALL = 5
 TCP_TABLE_RETRIES = 8
 TCP_TABLE_SLACK = 24 * 64      # rows that may appear between asking for the size and reading the table
+MIB_TCP_STATE_SYN_SENT = 3     # tcpmib.h, MIB_TCP_STATE: CLOSED 1, LISTEN 2, SYN_SENT 3, SYN_RCVD 4, ESTAB 5, ...
 
 IDLE_PID = 0
 
@@ -143,6 +144,14 @@ class SystemOps:
         answer is the server's own pid, with no error: to find the process that connected, pass its end first."""
         raise NotImplementedError
 
+    def syn_sent(self):
+        """``[(local_ip, local_port, remote_ip, remote_port, pid)]`` of the IPv4 connections this machine is opening
+        and that nobody has answered yet (the TCP table's SYN-SENT rows), in the table's order. ``pid`` is None where
+        the table names no process. A sample that connects to a port nothing listens on, or to an address the
+        isolation blocks, is in this list for as long as its SYN goes unanswered, and only then; it is read in a
+        loop, so it changes nothing on the machine."""
+        raise NotImplementedError
+
 
 # --------------------------------------------------------------------------------------------------
 # In-memory fake
@@ -168,7 +177,9 @@ class FakeSystemOps(SystemOps):
     ``SystemOps.tcp_owner``. ``addressing`` is what ``read_addressing`` answers (a copy; its shape is the caller's, the
     Windows class's is described at ``WindowsSystemOps.read_addressing``, and ``restore_addressing`` insists on that
     one). ``fail`` maps a method name to an exception that is raised by that method, after the call is recorded and
-    before it has any effect (``tcp_owner``, which is not recorded, raises it too). ``profiles_off`` is what
+    before it has any effect (``tcp_owner`` and ``syn_sent``, which are not recorded, raise it too). ``syn_sent`` is
+    the table of SYN-SENT rows ``syn_sent()`` answers, kept as ``syn_sent_rows`` for a test to change between polls;
+    a pid of 0 is answered as None, as the Windows class does. ``profiles_off`` is what
     ``add_firewall_rule`` reports and ``profile`` what ``network_profile`` answers. ``rules`` (name to spec) and ``cas`` (thumbprint to pem) hold what was written and
     not yet removed.
 
@@ -182,9 +193,11 @@ class FakeSystemOps(SystemOps):
 
     def __init__(self, tcp_owners: Optional[Dict[Tuple[str, int, str, int], int]] = None,
                  addressing: Optional[Dict[str, Any]] = None, fail: Optional[Dict[str, BaseException]] = None,
-                 profiles_off: Optional[List[str]] = None, profile: Optional[str] = "Private"):
+                 profiles_off: Optional[List[str]] = None, profile: Optional[str] = "Private",
+                 syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None):
         self.calls: List[tuple] = []
         self.tcp_owners = dict(tcp_owners or {})
+        self.syn_sent_rows = list(syn_sent or [])
         self.addressing = addressing
         self.fail = dict(fail or {})
         self.profiles_off = list(profiles_off or [])
@@ -265,6 +278,14 @@ class FakeSystemOps(SystemOps):
         _tcp_ends(owner_ip, owner_port, peer_ip, peer_port)
         return self.tcp_owners.get((owner_ip, owner_port, peer_ip, peer_port))
 
+    def syn_sent(self):
+        # Not recorded, like tcp_owner: it is polled. A row Windows could not have (an address that is not IPv4, a
+        # port out of range) is refused, so a test cannot feed the caller what the real table never holds.
+        failure = self.fail.get("syn_sent")
+        if failure is not None:
+            raise failure
+        return [_syn_sent_row(*row) for row in self.syn_sent_rows]
+
 
 # --------------------------------------------------------------------------------------------------
 # What may be handed to the system
@@ -311,6 +332,15 @@ def _tcp_ends(owner_ip: Any, owner_port: Any, peer_ip: Any, peer_port: Any) -> T
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
             raise ValueError(f"not a port: {str(value)[:20]!r}")
     return ips[0], ips[1]
+
+
+def _syn_sent_row(local_ip: Any, local_port: Any, remote_ip: Any, remote_port: Any,
+                  pid: Any) -> Tuple[str, int, str, int, Optional[int]]:
+    _ipv4(local_ip), _ipv4(remote_ip)
+    _tcp_ends(local_ip, local_port, remote_ip, remote_port)
+    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or not 0 <= pid <= 0xFFFFFFFF):
+        raise ValueError(f"not a pid: {str(pid)[:20]!r}")
+    return (local_ip, local_port, remote_ip, remote_port, None if pid == IDLE_PID else pid)
 
 
 def _mask(value: Any) -> str:
@@ -957,3 +987,19 @@ class WindowsSystemOps(SystemOps):
             if (laddr, lport, raddr, rport) == wanted and pid != IDLE_PID:
                 found = pid     # a TIME_WAIT leftover of the same four numbers has pid 0 and never wins
         return found
+
+    def syn_sent(self):
+        # What this relies on, from the Windows documentation of MIB_TCPROW_OWNER_PID and GetExtendedTcpTable:
+        # - TCP_TABLE_OWNER_PID_ALL (5) with AF_INET gives a MIB_TCPTABLE_OWNER_PID: a DWORD dwNumEntries, then that
+        #   many MIB_TCPROW_OWNER_PID of six DWORDs each (24 bytes, no padding): dwState, dwLocalAddr, dwLocalPort,
+        #   dwRemoteAddr, dwRemotePort, dwOwningPid. "ALL" holds listeners and connections, so the state is filtered.
+        # - dwState is a MIB_TCP_STATE value, and SYN-SENT ("waiting for a matching connection request after having
+        #   sent a connection request") is 3. 2 is LISTEN.
+        # - dwLocalPort and dwRemotePort are in network byte order: the port is the low 16 bits of the DWORD, its
+        #   high byte first in memory; the upper 16 bits are not part of it (``_port`` masks them off).
+        # - dwLocalAddr and dwRemoteAddr have the in_addr layout, the address's first octet first in memory, so the
+        #   DWORD is unpacked in the machine's own byte order (``_address``), which is little-endian on x64 and ARM64.
+        # - dwOwningPid is the process that bound the socket; 0 names none.
+        return [_syn_sent_row(laddr, lport, raddr, rport, pid)
+                for state, laddr, lport, raddr, rport, pid in parse_tcp_table(self._read_table())
+                if state == MIB_TCP_STATE_SYN_SENT]
