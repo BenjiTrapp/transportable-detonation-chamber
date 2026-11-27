@@ -1149,6 +1149,45 @@ def test_the_passthrough_field_is_only_shown_for_the_passthrough_mode():
                    ["online", True]]
 
 
+def test_the_hidden_passthrough_group_is_hidden_by_the_style_sheets_too():
+    """`.option-group { display: flex }` beats the user agent's [hidden] rule, so the group needs its own."""
+    css = {}
+    for name in ("style.css", "theme-layout.css", "theme-cyberpunk.css"):
+        with open(os.path.join(ROOT, "webui", "static", "css", name), encoding="utf-8") as fh:
+            css[name] = fh.read()
+    style = css["style.css"]
+    assert re.search(r"\.option-group\[hidden\]\s*\{\s*display:\s*none;?\s*\}", style)
+    assert style.index(".option-group {") < style.index(".option-group[hidden]"), "the hidden rule comes later"
+    for name in ("theme-layout.css", "theme-cyberpunk.css"):
+        for m in re.finditer(r"([^{}]*\.option-group[^{}]*)\{([^}]*)\}", css[name]):
+            assert "display" not in m.group(2), "a theme sets display on .option-group: %s" % m.group(1)
+
+
+@needs_node
+def test_the_mode_is_synced_once_at_init_for_a_select_the_browser_restored():
+    out = _run_node(["initUpload", "submitNetmodeChanged"], r"""
+        function submitSample() {}
+        function handleFileSelect() {}
+        const listeners = [];
+        const els = {
+            'upload-zone': { addEventListener() {}, classList: { add() {}, remove() {} } },
+            'file-input': { addEventListener() {} },
+            'submit-btn': { addEventListener() {} },
+            'submit-netmode': { value: 'isolated+passthrough' },   // restored by the browser on reload
+            'submit-passthrough-group': { hidden: true },          // the markup's default
+        };
+        globalThis.document = { getElementById: (id) => els[id] };
+        globalThis.window = { addEventListener: (name, fn) => listeners.push([name, fn]) };
+        initUpload();
+        const after = els['submit-passthrough-group'].hidden;
+        els['submit-netmode'].value = 'online';
+        const pageshow = listeners.filter(l => l[0] === 'pageshow');
+        pageshow.forEach(l => l[1]());                             // a page back from the cache
+        console.log(JSON.stringify([after, els['submit-passthrough-group'].hidden, pageshow.length]));
+    """)
+    assert out == [False, True, 1]
+
+
 def test_the_dead_submit_edr_control_is_gone():
     assert "submit-edr" not in _index_html()
     assert "submit-edr" not in SOURCE
@@ -1294,6 +1333,16 @@ def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_wo
 def test_an_unknown_mode_or_bad_names_are_a_400_and_nothing_runs(client, submit_world, fields):
     r = _submit(client, **fields)
     assert r.status_code == 400 and r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert submit_world.order == []
+
+
+@pytest.mark.parametrize("modes", [["online", "isolated"], ["isolated", "online"], ["isolated", "isolated"],
+                                   ["online", "online"], ["isolated", "isolated+passthrough", "online"]])
+def test_more_than_one_netmode_is_a_400_and_nothing_runs(client, submit_world, modes):
+    data = {"target": "agent", "netmode": modes, "file": (io.BytesIO(SAMPLE_BYTES), "a.exe")}
+    r = client.post("/api/submit", data=data, content_type="multipart/form-data")
+    assert r.status_code == 400 and "netmode" in r.get_json()["error"]
     _nothing_ran(submit_world)
     assert submit_world.order == []
 

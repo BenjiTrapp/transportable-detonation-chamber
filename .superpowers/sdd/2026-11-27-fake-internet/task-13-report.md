@@ -83,3 +83,39 @@ info text had to be <=300 chars and <=2 sentences (test_theme); `NET_SESSION_ERR
 5. The session keeps running after a successful submit (its own deadline/reaper); the Submit tab shows only the stage card, the live panel is Task 14.
 
 Other test files (everything except test_net_*, test_docs, test_frontend, test_theme): 4719 passed, 1 skipped in 881.50s.
+
+---
+
+# Fix report, round 1 (I1 + Ruling 162)
+
+## I1: the passthrough group was never hidden in a browser
+Cause as reviewed: `.option-group { display: flex }` beats the user agent's `[hidden]` rule. Neither theme file sets a
+display on `.option-group` (grepped, and now asserted).
+- webui/static/css/style.css: `.option-group[hidden] { display: none; }` right after `.option-group`.
+- webui/static/js/app.js: `initUpload()` calls `submitNetmodeChanged()` once, so a select the browser restored on reload
+  (or back) shows/hides the field; it also registers it for `pageshow` (page back from the bfcache).
+- index.html: style.css `?v=` 99 -> 100, app.js 167 -> 168 (both changed again after the first bump).
+Tests (tests/test_net_ui.py):
+- `test_the_hidden_passthrough_group_is_hidden_by_the_style_sheets_too` (the rule exists, comes after `.option-group {`, no theme sets display on it)
+- `test_the_mode_is_synced_once_at_init_for_a_select_the_browser_restored` (node: select restored as isolated+passthrough, markup says hidden -> init shows it; `pageshow` re-syncs to hidden for online; exactly one pageshow listener)
+
+## Ruling 162: several netmode values
+webui/app.py `_submit_network_mode`: `request.form.getlist("netmode")`; more than one value (even the same twice) -> 400
+`netmode may be given once only, not N times`, before the session, the IOC feed, the arm and the agent. No value = online, as before.
+Test: `test_more_than_one_netmode_is_a_400_and_nothing_runs` x5 ([online, isolated], [isolated, online], [isolated, isolated],
+[online, online], three values): 400, agent never called, no IOC feed, no session, no machine call, `order == []`.
+
+## TDD evidence
+RED (the three source files stashed, new tests against the old code):
+```
+FAILED tests/test_net_ui.py::test_the_hidden_passthrough_group_is_hidden_by_the_style_sheets_too
+FAILED tests/test_net_ui.py::test_the_mode_is_synced_once_at_init_for_a_select_the_browser_restored
+FAILED tests/test_net_ui.py::test_more_than_one_netmode_is_a_400_and_nothing_runs[modes0..modes4]
+7 failed, 115 deselected in 0.96s       (the netmode cases: assert 200 == 400)
+```
+GREEN (without -W error):
+```
+$ webui/.venv/bin/python -m pytest tests/test_net_*.py tests/test_docs.py tests/test_frontend.py tests/test_theme.py
+2723 passed, 1 skipped in 60.86s
+```
+The first GREEN run of the init test failed only because its node stub lacked `submitSample`/`handleFileSelect` (referenced by `initUpload`); stubs added to the test.

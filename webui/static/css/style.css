@@ -4623,6 +4623,8 @@ body.hex-resizing {
     gap: 4px;
 }
 
+.option-group[hidden] { display: none; }
+
 .option-label {
     font-size: 10px;
     color: var(--text-muted);

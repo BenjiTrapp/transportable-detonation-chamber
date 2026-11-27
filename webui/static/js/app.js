@@ -9386,6 +9386,9 @@ function initUpload() {
         if (input.files.length) handleFileSelect(input.files[0]);
     });
     btn.addEventListener('click', submitSample);
+    // a browser may restore the select (reload, back) with a mode other than the one the markup selected
+    submitNetmodeChanged();
+    window.addEventListener('pageshow', submitNetmodeChanged);
 }
 
 function handleFileSelect(file) {

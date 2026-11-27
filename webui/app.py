@@ -4041,10 +4041,10 @@ def _submit_network_mode(target, filename, sha256):
     `_net_start_session`, None for online, which starts no session - else (None, None, (response, code)) with
     nothing started. Form fields: `netmode` (absent = online) and `passthrough` (names, one field or several, each
     split at commas, white space and new lines)."""
-    netmode = request.form.get("netmode")
-    if netmode is None:
-        netmode = "online"
-    netmode = netmode.strip().lower()
+    values = request.form.getlist("netmode")
+    if len(values) > 1:
+        return None, None, (jsonify({"error": "netmode may be given once only, not %d times" % len(values)}), 400)
+    netmode = (values[0] if values else "online").strip().lower()
     if netmode not in _SUBMIT_NETMODES:
         return None, None, (jsonify({"error": "netmode must be one of %s" % ", ".join(_SUBMIT_NETMODES)}), 400)
     names = [name for text in request.form.getlist("passthrough") for name in re.split(r"[,\s]+", text) if name]
