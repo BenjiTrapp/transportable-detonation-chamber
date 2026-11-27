@@ -222,6 +222,7 @@ transportable-detonation-chamber/
 │   ├── net_mail.py                # Fake internet: the SMTP, IMAP, POP3 and FTP servers, and the uploads kept in files\
 │   ├── net_catchall.py            # Fake internet: the catch-all on every other port and its protocol profile, ports bound on demand, UDP
 │   ├── net_session.py             # Fake internet: how long a session lasts: start budget, quiet end, extension by interval, hard cap, operator stop
+│   ├── net_runner.py              # Fake internet: one session from start to report: the machine taken over and given back, the servers, the artifacts
 │   ├── net_decode.py              # NETWORK tab: encoded values decoded when the result means something
 │   ├── net_behavior.py            # NETWORK tab: beacons, retries and fanout over time
 │   ├── net_rules.py               # NETWORK tab: YAML rules over network events (rules/network/default.yaml)

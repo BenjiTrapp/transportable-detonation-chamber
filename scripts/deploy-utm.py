@@ -60,6 +60,7 @@ FILES = {
     "webui/net_mail.py": r"C:\DetonationChamberUI\net_mail.py",
     "webui/net_catchall.py": r"C:\DetonationChamberUI\net_catchall.py",
     "webui/net_session.py": r"C:\DetonationChamberUI\net_session.py",
+    "webui/net_runner.py": r"C:\DetonationChamberUI\net_runner.py",
     "webui/net_system.py": r"C:\DetonationChamberUI\net_system.py",
     "webui/net_tls.py": r"C:\DetonationChamberUI\net_tls.py",
     "webui/syscall_baseline.py": r"C:\DetonationChamberUI\syscall_baseline.py",

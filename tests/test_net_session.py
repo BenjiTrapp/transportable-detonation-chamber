@@ -635,3 +635,66 @@ def test_the_operator_can_reach_a_beacon_beyond_the_automatic_limit():
     assert s.should_end(now=381.0) == (False, None)
     s.note_event(481.0)
     assert s.should_end(now=481.0) == (False, None)
+
+
+# --- the runner: a session wired end to end (webui/net_runner.py, re-exported here) ----------------------------------
+
+import net_analyze  # noqa: E402
+import net_system  # noqa: E402
+
+_RUNNERS = []
+
+
+def _runner(tmp_path, ops=None, **kw):
+    """A runner on a fake machine (adapter 7, strict like Windows) whose artifacts, adapter note and CA note are
+    under ``tmp_path``; what it stores is kept in ``r.stored``. Every runner made here is stopped after its test, so
+    that no capture file is left open."""
+    stored = []
+    kw.setdefault("artifact_root", str(tmp_path / "network"))
+    kw.setdefault("state_path", str(tmp_path / "session_adapter.json"))
+    kw.setdefault("ca_state_path", str(tmp_path / "session_ca.json"))
+    kw.setdefault("store", stored.append)
+    r = net_session.SessionRunner(ops=ops if ops is not None else net_system.FakeSystemOps(), index=7, **kw)
+    r.stored = stored
+    _RUNNERS.append(r)
+    return r
+
+
+@pytest.fixture(autouse=True)
+def _stop_what_is_left():
+    yield
+    while _RUNNERS:
+        r = _RUNNERS.pop()
+        if r.status()["running"]:
+            r.stop()
+
+
+def test_a_session_produces_a_report_that_carries_the_mode_and_the_artifacts(tmp_path):
+    r = _runner(tmp_path)
+    r.start(mode="isolated", process="x.exe", sha256="ab" * 32, passthrough=[])
+    r.servers["http"].handle(b"GET /gate.php HTTP/1.1\r\nHost: c2.evil\r\n\r\n",
+                             ("198.18.1.1", 80), ("10.0.2.15", 49200))
+    out = r.stop()
+    assert out["report"]["mode"] == "isolated"
+    for name in ("capture.pcap", "events.json", "report.json", "session.log"):
+        assert (tmp_path / out["dir"] / name).exists()
+    assert out["report"]["event_summary"].get("http") == 1
+
+
+def test_stopping_mid_exchange_still_takes_everything_back(tmp_path):   # Review Focus 3
+    r = _runner(tmp_path)
+    r.start(mode="isolated", process="x.exe", sha256="", passthrough=[])
+    r.address_for("c2.evil")
+    r.servers["http"].begin_exchange()         # left open on purpose
+    out = r.stop()
+    assert out["cleanup"]["addresses_left"] == 0
+    assert out["cleanup"]["ca_removed"] is True
+    assert out["cleanup"]["firewall_removed"] is True
+    assert net_analyze.analyze_pcap(str(tmp_path / out["dir"] / "capture.pcap"))["errors"] == []
+
+
+def test_a_second_start_is_refused_while_one_runs(tmp_path):
+    r = _runner(tmp_path)
+    r.start(mode="isolated", process="", sha256="", passthrough=[])
+    with pytest.raises(net_session.SessionBusy):
+        r.start(mode="isolated", process="", sha256="", passthrough=[])

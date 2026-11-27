@@ -1,0 +1,768 @@
+"""One fake-internet session from its start to its report: the machine taken over and given back, the servers built
+around one context, and what they saw turned into the report an import would have made.
+
+The pieces exist (the diverter, the CA, the capture, the DNS and the other servers, the session's lifetime). What
+goes wrong is the order between them and what is left behind when one of them fails, and that is this module:
+
+  * **The adapter's original addressing is written down before it is changed** (``state_path``, by default
+    ``session_adapter.json`` beside this module, git-ignored), by the same pattern as ``session_ca.json``: written
+    before acting, atomically and on disk, read at the next start, and an unreadable note refuses the start loudly
+    instead of being read as "nothing". A session that dies on a static adapter leaves it static with our DNS; the
+    next start would read that as the adapter's configuration and give it back at its end, and the machine would
+    never have its lease again (this cost the test VM its network once). So a note that is not marked cleaned is
+    the record of a session that died, and what it holds is the original the next session restores, not what the
+    adapter reads now. It is marked cleaned once a stop has given the addressing back.
+  * **Exactly one session.** Start and stop take a phase under a lock: a start while a session is starting, running
+    or stopping is ``SessionBusy`` naming it, and so is a stop while one is starting. Two starts that raced would
+    both save the adapter, and the second would save the first's static configuration as the original.
+  * **What fails is said as it is.** A ``SystemOpsError`` of the CA (an unreadable note, a store that refuses)
+    names the commands that repair it; it is raised unchanged and written unchanged into ``session.log``.
+  * **A start that fails takes back what it did**: the diverter its own part, this module the CA, the capture and
+    the note, through the same steps a stop runs.
+  * **The stop runs every step whatever one does** (the pattern of ``_exit_capture_watch`` in ``webui/app.py``):
+    the connections still open, the capture, the diverter (addresses, rule, addressing and DNS), the CA, the note,
+    then the analysis, the artifacts, the store and the pruning. Each failure is named in ``cleanup["failed"]`` and in
+    the log, and the steps after it still run. An interrupt is raised after all of them.
+  * **The recorder's events take the capture's path.** What a server decrypted cannot be in the capture as what it
+    was (the capture carries the TLS, so that JA3 and JA4 stay readable), so the servers hand it to the recorder, and
+    ``net_analyze.analyze_pcap`` takes those events as ``extra_events``: rendered, decoded, measured, ruled, scored
+    and masked by the same code as the capture's own. The recorder keeps at most ``MAX_RECORDED_EVENTS`` and counts
+    the rest.
+  * **The report claims nothing that did not happen.** What the capture cannot carry is in ``report["session"]``:
+    the DNS server's summary, the names without an address of their own, a passthrough name that got no answer (in
+    this phase nothing is forwarded), the attempts the isolation refused and how they were seen (and that an empty
+    list is "none seen", not "none made"), the gaps of what can be seen at all, the connections whose TLS could not be
+    set up, what the capture writer and the recorder dropped, every extension of the session, and every reason the
+    report is incomplete, which ``memory_evidence.network_incomplete`` carries into the verdict. The machine's own
+    address is not an indicator: an active FTP data connection makes it a destination in the capture.
+
+No socket, thread or poll is here: the socket loops, the reaper and the polls (Task 11b) drive this runner through
+the methods it offers them (``note_contact``, ``note_isolation_lost``, ``note_blocked``, ``poll_syn_sent``,
+``server_for_port``, ``bind_on_demand``, ``extend``, ``should_end``, ``stop``) and through ``listen``, the callable
+that opens a TCP listener on a port. Only the isolated modes run here; ``online`` never starts a session.
+"""
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+
+import memory_evidence
+import net_analyze
+import net_catchall
+import net_divert
+import net_mail
+import net_pcap
+import net_resolve
+import net_servers
+import net_session
+import net_system
+from net_ca import SessionCA
+from net_system import SystemOpsError
+
+ARTIFACT_ROOT = r"C:\dumps\network"
+NETWORK_KEEP = 20                       # session folders kept, newest first; a capture can be large
+MAX_RECORDED_EVENTS = 10000             # recorder events kept per session; a TLS stream of pipelined requests is many
+MAX_LISTED = 1000                       # connection errors listed in the report; the rest are counted
+DEFAULT_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_adapter.json")
+
+MODES = ("isolated", "isolated+passthrough")
+ANALYSIS_MODE = "isolated"              # what the analysis is told: our servers answered, nothing went out
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_FOLDER = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{12}|nosample)(?:-\d+)?")
+_DEFAULT_PEER_PORT = 49152
+
+PASSTHROUGH_NOTE = ("A passthrough name is not forwarded in this phase: the DNS server gave it no answer, the lookup "
+                    "on the guest timed out, and the isolation rule blocked every other way out. Nothing of it "
+                    "reached the real internet.")
+SYN_SENT_SOURCE = ("the SYN-SENT rows of the machine's TCP table, read during the session: a connection the "
+                   "isolation refused is listed when its SYN was still waiting at a read")
+BLOCKED_SOURCE = "Seen through " + SYN_SENT_SOURCE + "."
+BLOCKED_NONE = ("none seen. The source is " + SYN_SENT_SOURCE + ". Whether a connection the firewall blocks shows "
+                "as SYN-SENT on Windows is not established, so an empty list does not say that the sample used no "
+                "address of its own.")
+IPV6_GAP = ("IPv6 connection attempts are not seen: the SYN-SENT rows are read from the IPv4 TCP table only, so an "
+            "attempt over IPv6 is in no list here (the isolation rule blocks it all the same).")
+ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: something removed it during the detonation"
+                  % net_divert.ISOLATION_RULE)
+
+IDLE, STARTING, RUNNING, STOPPING = "idle", "starting", "running", "stopping"
+
+
+class SessionBusy(RuntimeError):
+    """A start (or a stop) while a session is starting, running or stopping. ``session`` is what runs."""
+
+    def __init__(self, message, session=None):
+        super().__init__(message)
+        self.session = dict(session or {})
+
+
+class NoSession(RuntimeError):
+    """A stop with no session to stop."""
+
+
+def _write_json(path, data):
+    """Replace ``path`` whole and on disk before returning, as ``SessionCA`` writes its note: the note exists for a
+    crash that may follow at once, and after a hard kill NTFS can keep a rename without the data behind it."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, path)
+    if os.name != "nt":                     # a directory cannot be opened on Windows; there the rename is the journal's
+        fd = os.open(directory or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _error_text(exc):
+    return str(exc) or exc.__class__.__name__
+
+
+class SessionRunner:
+    """Runs one session at a time (see the module).
+
+    ``ops`` is the machine's ``net_system.SystemOps`` (``WindowsSystemOps`` when None, made at the first start),
+    ``index`` the adapter's interface index. ``artifact_root`` holds a folder per session; ``state_path`` is the note of
+    the adapter's addressing and ``ca_state_path`` the CA's (``SessionCA``'s default when None). ``clock`` is the
+    session's clock. ``store(report)`` keeps the report (``webui/app.py``'s ``_net_store_report``, as an import keeps
+    one); None keeps it only on disk. ``rules`` and ``baseline`` are handed to ``net_analyze.analyze_pcap``.
+    ``listen(port) -> bool`` opens a TCP listener (Task 11b's socket layer); None: nothing listens, and a port counts
+    as served once a server stands for it. ``keep`` is how many session folders are kept.
+
+    While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
+    ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
+    ``ports`` and ``recorded`` (the recorder's events) are its.
+    """
+
+    def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
+                 clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP):
+        self.ops = ops
+        self.index = index
+        self.artifact_root = artifact_root
+        self.state_path = state_path or DEFAULT_STATE_PATH
+        self.ca_state_path = ca_state_path
+        self.clock = clock
+        self.store = store
+        self.rules = rules
+        self.baseline = baseline
+        self.listen = listen
+        self.keep = keep
+        self._lock = threading.Lock()
+        self._phase = IDLE
+        self._info = None
+        self._last = None
+        self._last_start_error = None
+        self._last_start_dir = None
+        self._reset()
+
+    def _reset(self):
+        self.ctx = self.session = self.diverter = self.ca = self.writer = self.ports = self.syn_watch = None
+        self.servers = {}
+        self.tcp_ports = {}
+        self.recorded = []
+        self._recorded_dropped = 0
+        self._recorder_lock = threading.Lock()
+        self._open = set()
+        self._open_lock = threading.Lock()
+        self._opened = 0
+        self._conn_errors = []
+        self._conn_errors_more = 0
+        self._polls = 0
+        self._poll_errors = 0
+        self._dir = None
+        self._log_lock = threading.Lock()
+        self._note_written = False
+
+    # --- the phases ---------------------------------------------------------------------------------------------------
+
+    def _busy(self, what):
+        info = dict(self._info or {})
+        return SessionBusy("a network session is %s: %s (mode %s, sample %s, started %s)"
+                           % (self._phase, info.get("id"), info.get("mode"), info.get("sha256") or "none",
+                              time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(info.get("started", 0)))) +
+                           ("; it cannot be %s now" % what), info)
+
+    def start(self, mode, process, sha256, passthrough):
+        """Start a session in ``mode`` (``isolated`` or ``isolated+passthrough``) for the sample ``sha256`` (64 hex
+        digits, or "" for none) whose process is ``process``; ``passthrough`` lists the names not to fake (only with
+        ``isolated+passthrough``). Returns ``status()``. ``ValueError`` for what is not one of those,
+        ``SessionBusy`` while another session is under way; anything that fails on the machine is raised as it was,
+        after what was done has been taken back, and its text is in ``session.log`` and ``status()``."""
+        if mode not in MODES:
+            raise ValueError("mode must be one of %s for a session, not %r" % (", ".join(MODES), mode))
+        names = [str(n).strip() for n in (passthrough or []) if str(n).strip()]
+        if names and mode != "isolated+passthrough":
+            raise ValueError("passthrough names are for the mode isolated+passthrough only")
+        sha256 = (sha256 or "").strip().lower()
+        if sha256 and not _SHA256.fullmatch(sha256):
+            raise ValueError("sha256 must be the 64 hex digits of the sample's SHA256")
+        with self._lock:
+            if self._phase != IDLE:
+                raise self._busy("started")
+            self._phase = STARTING
+            self._info = {"id": uuid.uuid4().hex, "mode": mode, "process": str(process or ""), "sha256": sha256,
+                          "passthrough": names, "started": float(self.clock())}
+            self._last_start_error = None
+        try:
+            self._begin()
+        except BaseException as exc:
+            with self._lock:
+                self._last_start_error = _error_text(exc)
+                self._last_start_dir = self._dir
+                self._phase = IDLE
+                self._info = None
+                self._reset()
+            raise
+        with self._lock:
+            self._phase = RUNNING
+        return self.status()
+
+    def stop(self, reason=net_session.END_OPERATOR):
+        """End the session for ``reason`` and take everything back (see the module). Returns ``id``, ``report_id``,
+        ``dir``, ``report``, ``reason`` and ``cleanup`` (``connections_closed``, ``capture_closed``,
+        ``addresses_left`` (None when it could not be told), ``firewall_removed``, ``adapter_restored``,
+        ``ca_removed`` (no CA of the session is in the store), ``note_cleaned`` and ``failed``, the steps that failed
+        as ``{"step", "error"}``). ``NoSession`` when none runs, ``SessionBusy`` while one starts or stops."""
+        with self._lock:
+            if self._phase == IDLE:
+                raise NoSession("no network session is running")
+            if self._phase != RUNNING:
+                raise self._busy("stopped")
+            self._phase = STOPPING
+        try:
+            out = self._end(str(reason))
+            with self._lock:
+                self._last = {"id": out["id"], "report_id": out["report_id"], "dir": out["dir"],
+                              "reason": out["reason"], "failed": list(out["cleanup"]["failed"])}
+            return out
+        finally:
+            with self._lock:
+                self._phase = IDLE
+                self._info = None
+                self._reset()
+
+    def status(self):
+        """``phase`` (idle, starting, running, stopping), ``running``, ``busy``; while a session is under way its
+        ``id``, ``mode``, ``process``, ``sha256``, ``passthrough``, ``dir`` and ``started``, and once it runs what
+        ``Session.state()`` says (``remaining``, ``deadline``, ``events``, ``log``, ``incomplete`` ...).
+        ``last`` is the last session that ended (``id``, ``report_id``, ``dir``, ``reason``, ``failed``), and
+        ``last_start_error`` / ``last_start_dir`` say why the last start failed and where its log is."""
+        with self._lock:
+            phase, info, session = self._phase, dict(self._info or {}), self.session
+            out = {"phase": phase, "running": phase == RUNNING, "busy": phase != IDLE,
+                   "last": dict(self._last) if self._last else None,
+                   "last_start_error": self._last_start_error, "last_start_dir": self._last_start_dir}
+            directory = self._dir
+        if info:
+            out.update(info)
+            out["dir"] = directory
+        if session is not None and phase == RUNNING:
+            out.update(session.state())
+        return out
+
+    # --- for the loops of Task 11b ----------------------------------------------------------------------------------
+
+    def address_for(self, name):
+        return self.diverter.address_for(name)
+
+    def note_contact(self, ts):
+        """A contact of the sample at ``ts``: the session's quiet end and deadline count it."""
+        if self.session is not None:
+            self.session.note_event(ts)
+
+    def note_isolation_lost(self, ts, reason):
+        """The isolation was seen not to hold at ``ts`` (the rule found missing): the report is incomplete."""
+        if self.session is not None:
+            self.session.note_isolation_lost(ts, reason)
+            self._log("isolation lost: %s" % reason)
+
+    def note_blocked(self, dest, port, pid=None, process=None, at=None):
+        """A connection the isolation refused and nothing answered (see ``GuestDiverter.note_blocked``); nothing once
+        the session has ended."""
+        diverter = self.diverter
+        if diverter is not None:
+            diverter.note_blocked(dest, port, pid=pid, process=process, at=at)
+
+    def poll_syn_sent(self):
+        """Read the SYN-SENT rows once (``net_catchall.SynSentWatch.poll``): ports of the fake internet are bound on
+        demand, attempts elsewhere are noted as blocked. Whatever a poll raises is counted and returned in
+        ``error``, never raised: the loop that calls this must not die of one odd row."""
+        self._polls += 1
+        try:
+            result = self.syn_watch.poll()
+        except Exception as exc:        # noqa: BLE001 - a port-0 row raises ValueError, and the next poll may be fine
+            result = {"bound": [], "blocked": 0, "error": "%s: %s" % (exc.__class__.__name__, exc)}
+        if result.get("error"):
+            self._poll_errors += 1
+        return result
+
+    def server_for_port(self, port):
+        """The server of TCP ``port``, or None when nothing serves it."""
+        return self.tcp_ports.get(port)
+
+    def bind_on_demand(self, port, reason=net_catchall.REASON_SYN_SENT, dest=None, pid=None, at=None):
+        return self.ports.bind_on_demand(port, reason=reason, dest=dest, pid=pid, at=at)
+
+    def extend(self, seconds, reason="operator"):
+        """The operator's extension (``Session.extend(..., operator=True)``): the seconds granted."""
+        granted = self.session.extend(seconds, reason, operator=True)
+        self._log("extension: %s +%g s (asked %g s)" % (reason, granted, seconds))
+        return granted
+
+    def should_end(self, now=None):
+        session = self.session
+        if session is None or self._phase != RUNNING:
+            return False, None
+        return session.should_end(now)
+
+    # --- the start ------------------------------------------------------------------------------------------------
+
+    def _begin(self):
+        info = self._info
+        self._dir = self._make_dir(info)
+        os.makedirs(os.path.join(self._dir, "files"), exist_ok=True)
+        self._log("session %s: mode %s, sample %s, process %s, passthrough %s"
+                  % (info["id"], info["mode"], info["sha256"] or "none", info["process"] or "-",
+                     ", ".join(info["passthrough"]) or "none"))
+        try:
+            if self.ops is None:
+                self.ops = net_system.WindowsSystemOps()
+            original = self._read_note()
+            self.ca = SessionCA(self.ops, state_path=self.ca_state_path)
+            self.ca.install()
+            self._log("session CA installed: %s" % self.ca.thumbprint)
+            self.diverter = net_divert.GuestDiverter(self.ops, self.index, original=original,
+                                                     on_saved=self._write_note)
+            self.diverter.start()
+            guest_ip = self.diverter.state()["address"]
+            self._log("adapter %s static with %s, isolation rule %s written, DNS on %s"
+                      % (self.index, guest_ip, net_divert.ISOLATION_RULE, self.diverter.dns_address))
+            self.writer = net_pcap.CaptureWriter(os.path.join(self._dir, "capture.pcap"), guest_ip)
+            self._build(info, guest_ip)
+        except BaseException as exc:
+            self._log("start failed: %s" % _error_text(exc))
+            cleanup = self._take_back()
+            for failure in cleanup["failed"]:
+                self._log("taking back after the failed start, %s failed: %s" % (failure["step"], failure["error"]))
+            raise
+
+    def _make_dir(self, info):
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(info["started"]))
+        base = os.path.join(self.artifact_root, "%s_%s" % (stamp, info["sha256"][:12] or "nosample"))
+        path, n = base, 1
+        while os.path.exists(path):
+            n += 1
+            path = "%s-%d" % (base, n)
+        os.makedirs(path)
+        return path
+
+    def _build(self, info, guest_ip):
+        ctx = net_pcap.SessionContext(diverter=self.diverter, ca=self.ca, writer=self.writer, ops=self.ops,
+                                      recorder=self._record, passthrough=info["passthrough"], mode=info["mode"],
+                                      guest_ip=guest_ip, files_dir=os.path.join(self._dir, "files"))
+        self.ctx = ctx
+        dns = net_resolve.DnsServer(ctx)
+        servers = {"dns": dns, "http": net_servers.HttpServer(ctx, dns=dns), "smtp": net_servers.SmtpServer(ctx),
+                   "imap": net_servers.ImapServer(ctx), "pop3": net_servers.Pop3Server(ctx),
+                   "ftp": net_servers.FtpServer(ctx, bind=self._bind_passive if self.listen else None),
+                   "doh": net_servers.DohServer(ctx, dns=dns), "websocket": net_servers.WebSocketServer(ctx, dns=dns),
+                   "udp": net_catchall.UdpResponder(ctx)}
+        self.servers = servers
+        for name, ports in net_servers.SERVICE_PORTS.items():
+            for port in ports:
+                self.tcp_ports[port] = servers[name]
+        for port in net_servers.PREBOUND_TCP:
+            if port not in self.tcp_ports:
+                self._catchall(port)
+        for name, server in list(servers.items()):
+            if hasattr(server, "begin_exchange"):
+                ports = [p for p, s in self.tcp_ports.items() if s is server]
+                self._track(server, ports[0] if ports else 80)
+        self.ports = net_catchall.OnDemandPorts(prebound=net_servers.PREBOUND_TCP, bind=self._bind_on_demand,
+                                                clock=self.clock)
+        exempt = []
+        for name in info["passthrough"]:
+            try:
+                exempt.append(str(ipaddress.ip_address(name.strip("[]"))))
+            except ValueError:
+                pass                    # a name: its address is not known in this phase, nothing is resolved
+        self.syn_watch = net_catchall.SynSentWatch(self.ops, self.ports, diverter=self.diverter, guest_ips=[guest_ip],
+                                                   exempt=exempt, own_pids=[os.getpid()])
+        self.session = net_session.Session(ctx, clock=self.clock)
+
+    def _catchall(self, port):
+        server = net_catchall.CatchAll(self.ctx, port=port, dns=self.servers["dns"])
+        self.servers["catchall_%d" % port] = server
+        self.tcp_ports[port] = server
+        return server
+
+    def _bind_on_demand(self, port):
+        if port not in self.tcp_ports:
+            self._track(self._catchall(port), port)
+        return self.listen(port) if self.listen else True
+
+    def _bind_passive(self, port):
+        return self.listen(port)
+
+    def _track(self, server, port):
+        """Every connection a server makes is known to the runner, so that the stop can close what is still open and
+        the report can say why a connection was given up. ``begin_exchange`` with no addresses (a test that holds a
+        connection open, Ruling 84) is a connection from the guest to the shared address on the server's port."""
+        begin = server.begin_exchange
+
+        def begin_exchange(local_addr=None, peer_addr=None, ts=None):
+            if local_addr is None:
+                local_addr = (self.diverter.shared, port)
+            if peer_addr is None:
+                peer_addr = (self.ctx.guest_ip, _DEFAULT_PEER_PORT)
+            return self._opened_conn(begin(local_addr, peer_addr, ts))
+
+        server.begin_exchange = begin_exchange
+        for method in ("accept_data", "connect_data"):          # the FTP data connections
+            original = getattr(server, method, None)
+            if original is not None:
+                setattr(server, method, self._tracking(original))
+
+    def _tracking(self, make):
+        def made(*args, **kw):
+            return self._opened_conn(make(*args, **kw))
+        return made
+
+    def _opened_conn(self, conn):
+        if conn is None:
+            return None
+        close = conn.close
+
+        def closing():
+            try:
+                close()
+            finally:
+                with self._open_lock:
+                    self._open.discard(conn)
+                if conn.error and not getattr(conn, "_error_noted", False):
+                    conn._error_noted = True
+                    self._connection_error(conn)
+
+        conn.close = closing
+        with self._open_lock:
+            self._open.add(conn)
+            self._opened += 1
+        return conn
+
+    def _connection_error(self, conn):
+        entry = {"local": "%s:%s" % (conn.local_ip, conn.local_port), "peer": "%s:%s" % (conn.peer_ip, conn.peer_port),
+                 "name": conn.name or conn.sni or "", "ts": conn.ts, "error": conn.error}
+        with self._open_lock:
+            if len(self._conn_errors) < MAX_LISTED:
+                self._conn_errors.append(entry)
+            else:
+                self._conn_errors_more += 1
+        self._log("connection %s from %s given up: %s" % (entry["local"], entry["peer"], conn.error))
+
+    def _record(self, event):
+        with self._recorder_lock:
+            if len(self.recorded) >= MAX_RECORDED_EVENTS:
+                self._recorded_dropped += 1
+                return
+            self.recorded.append(event)
+
+    # --- the note of the adapter's addressing -------------------------------------------------------------------------
+
+    def _unreadable(self, why):
+        return SystemOpsError(
+            "the note of the adapter's addressing (%s) cannot be read: %s. A session that died may have left adapter "
+            "%s static with DNS on 127.0.0.1: compare 'Get-NetIPInterface -InterfaceIndex %s' and "
+            "'Get-DnsClientServerAddress -InterfaceIndex %s' with how the adapter should be (on DHCP: 'netsh "
+            "interface ipv4 set address %s dhcp' and 'netsh interface ipv4 set dnsservers %s dhcp'), then delete the "
+            "note. Nothing was changed." % (self.state_path, why, self.index, self.index, self.index, self.index,
+                                            self.index))
+
+    def _read_note(self):
+        """The original addressing a session that died recorded, or None. No file, or a file marked cleaned, is
+        None. A file that cannot be read as a note is an error: read as "nothing", the next write would replace the
+        only record of the lease the adapter had."""
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except (OSError, ValueError) as exc:
+            raise self._unreadable("%s: %s" % (exc.__class__.__name__, exc)) from exc
+        if not isinstance(data, dict) or not isinstance(data.get("cleaned"), bool) \
+                or not isinstance(data.get("index"), int):
+            raise self._unreadable("it is not a note of an adapter's addressing")
+        if data["cleaned"]:
+            return None
+        try:
+            net_system._checked_state(data["index"], data.get("addressing"))
+        except ValueError as exc:
+            raise self._unreadable("its addressing is not one the adapter can be given back (%s)" % exc) from exc
+        if data["index"] != self.index:
+            raise SystemOpsError(
+                "the note %s says a session that died left adapter %s changed, and this session is for adapter %s: "
+                "give adapter %s back its addressing by hand (it is in the note), then delete the note. Nothing was "
+                "changed." % (self.state_path, data["index"], self.index, data["index"]))
+        self._log("the last session did not finish cleaning up: the adapter is given back what that session "
+                  "recorded before it changed anything, not what it reads now")
+        return data["addressing"]
+
+    def _write_note(self, addressing):
+        try:
+            _write_json(self.state_path, {"index": self.index, "addressing": addressing, "cleaned": False,
+                                          "written": float(self.clock()), "session": self._info["id"]})
+        except OSError as exc:
+            raise SystemOpsError("cannot write the note of the adapter's addressing (%s): %s: %s; nothing of the "
+                                 "adapter was changed" % (self.state_path, exc.__class__.__name__, exc)) from exc
+        self._note_written = True
+
+    def _clean_note(self):
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        data["cleaned"] = True
+        _write_json(self.state_path, data)
+
+    # --- taking back, for the stop and for a start that failed ------------------------------------------------------
+
+    def _take_back(self):
+        """Every step that gives the machine back, each whatever the others did (see the module)."""
+        failed = []
+        interrupt = []
+        cleanup = {"connections_closed": 0, "capture_closed": self.writer is None, "addresses_left": 0,
+                   "firewall_removed": True, "adapter_restored": True, "ca_removed": True, "note_cleaned": False,
+                   "failed": failed}
+
+        def attempt(step, action):
+            try:
+                action()
+            except BaseException as exc:
+                failed.append({"step": step, "error": _error_text(exc)[:500]})
+                if not isinstance(exc, Exception):
+                    interrupt.append(exc)
+
+        def close_connections():
+            with self._open_lock:
+                still = list(self._open)
+            errors = []
+            for conn in still:
+                try:
+                    conn.close()
+                    cleanup["connections_closed"] += 1
+                except BaseException as exc:      # the next connection is closed all the same
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+
+        def close_capture():
+            if self.writer is not None:
+                self.writer.close()
+                cleanup["capture_closed"] = True
+
+        def diverter():
+            if self.diverter is not None:
+                try:
+                    self.diverter.stop()
+                finally:
+                    state = self.diverter.state()
+                    left = len(state["remove_failed"])
+                    cleanup["addresses_left"] = left if state["addresses_removed"] or left else None
+                    cleanup["firewall_removed"] = state["rule_removed"]
+                    cleanup["adapter_restored"] = state["restored"] or not state["adapter_changed"]
+
+        def ca():
+            if self.ca is not None:
+                cleanup["ca_removed"] = False
+                self.ca.remove()
+                cleanup["ca_removed"] = True
+
+        def note():
+            if self._note_written and cleanup["adapter_restored"]:
+                self._clean_note()
+                cleanup["note_cleaned"] = True
+
+        attempt("connections", close_connections)
+        attempt("capture", close_capture)
+        attempt("diverter", diverter)
+        attempt("ca", ca)
+        attempt("note", note)
+        if interrupt:
+            cleanup["interrupt"] = interrupt[0]
+        return cleanup
+
+    # --- the stop ---------------------------------------------------------------------------------------------------
+
+    def _end(self, reason):
+        info = self._info
+        self.session.stop(reason)
+        self._log("stop: %s" % reason)
+        cleanup = self._take_back()
+        interrupt = cleanup.pop("interrupt", None)
+        failed = cleanup["failed"]
+
+        def attempt(step, action):
+            try:
+                return action()
+            except BaseException as exc:
+                failed.append({"step": step, "error": _error_text(exc)[:500]})
+                if not isinstance(exc, Exception):
+                    nonlocal interrupt
+                    interrupt = interrupt or exc
+                return None
+
+        isolation = self.diverter.state()["isolation"]
+        if isolation.get("lost"):
+            self.session.note_isolation_lost(float(self.clock()), ISOLATION_GONE)
+        guest_ip = self.ctx.guest_ip
+        report = attempt("analysis", self._analyze)
+        if report is None:
+            report = self._failed_report(failed[-1]["error"])
+        report["id"] = uuid.uuid4().hex
+        report["filename"] = "capture.pcap"
+        report["sample_sha256"] = info["sha256"] or None
+        report["iocs"] = [i for i in report.get("iocs") or []
+                          if not (i.get("type") == "ip" and i.get("value") == guest_ip)]
+        report["session"] = self._section(info, reason, cleanup, isolation)
+        report["incomplete"] = memory_evidence.network_incomplete(report)
+        self._log_summary(report["session"])
+        attempt("artifacts", lambda: self._write_artifacts(report))
+        if self.store is not None:
+            attempt("store", lambda: self.store(report))
+        attempt("prune", self._prune)
+        for failure in failed:
+            self._log("%s failed: %s" % (failure["step"], failure["error"]))
+        self._log("report %s; %s" % (report["id"], "every step went through" if not failed else
+                                     "failed: " + ", ".join(f["step"] for f in failed)))
+        out = {"id": info["id"], "report_id": report["id"], "dir": self._dir, "report": report, "reason": reason,
+               "cleanup": cleanup}
+        if interrupt is not None:
+            raise interrupt
+        return out
+
+    def _analyze(self):
+        with self._recorder_lock:
+            recorded = list(self.recorded)
+        return net_analyze.analyze_pcap(os.path.join(self._dir, "capture.pcap"), rules=self.rules,
+                                        baseline=self.baseline, process=self._info["process"], mode=ANALYSIS_MODE,
+                                        extra_events=recorded)
+
+    def _failed_report(self, error):
+        return {"events": [], "event_summary": {}, "behavior": [], "rule_hits": [], "evidence_findings": [],
+                "iocs": [], "files": [], "observed": False, "note": "the capture could not be analyzed",
+                "truncated": False, "format": None, "mode": ANALYSIS_MODE, "process": self._info["process"],
+                "errors": ["analysis: %s" % error]}
+
+    def _section(self, info, reason, cleanup, isolation):
+        """What the report says of the session that the capture cannot (see the module)."""
+        writer = self.writer
+        state = self.diverter.state()
+        dns = self.servers["dns"].summary()
+        incomplete = list(self.session.incomplete())
+        capture = {k: getattr(writer, k) for k in ("packets", "flows", "exchanges", "datagrams", "payload_bytes",
+                                                    "truncated", "dropped", "error")}
+        if capture["truncated"]:
+            incomplete.append("%d payload(s) were truncated in the capture" % capture["truncated"])
+        if capture["dropped"]:
+            incomplete.append("the capture dropped %d write(s)" % capture["dropped"])
+        if capture["error"]:
+            incomplete.append("the capture file failed: %s" % capture["error"])
+        with self._recorder_lock:
+            recorder = {"events": len(self.recorded), "dropped": self._recorded_dropped, "cap": MAX_RECORDED_EVENTS}
+        if recorder["dropped"]:
+            incomplete.append("the recorder dropped %d decrypted event(s) past its cap of %d"
+                              % (recorder["dropped"], recorder["cap"]))
+        attempts = self.diverter.blocked_attempts()
+        with self._open_lock:
+            errors = [dict(e) for e in self._conn_errors]
+            errors_count = len(errors) + self._conn_errors_more
+            opened = self._opened
+        passthrough = {"configured": list(info["passthrough"]), "declined": list(dns["passthrough"]),
+                       "note": PASSTHROUGH_NOTE if info["mode"] == "isolated+passthrough" else None}
+        lifetime = self.session.state()
+        return {
+            "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
+            "dir": self._dir, "started": info["started"], "stopped": float(self.clock()), "end_reason": reason,
+            "lifetime": lifetime, "extensions": lifetime["log"], "incomplete": incomplete,
+            "capture": capture, "recorder": recorder, "dns": dns, "passthrough": passthrough,
+            "addressing": {"address": state["address"], "names": len(state["names"]), "shared": state["shared"],
+                           "shared_names": state["shared_names"], "shared_reason": state["shared_reason"],
+                           "unaddressed": [{"name": n, "reason": state["unaddressed_reason"]}
+                                           for n in state["unaddressed_names"]]},
+            "connections": {"opened": opened, "errors": errors_count, "error_list": errors},
+            "blocked": {"attempts": attempts, "overflow": state["blocked_overflow"],
+                        "note": BLOCKED_SOURCE if attempts else BLOCKED_NONE,
+                        "polls": self._polls, "poll_errors": self._poll_errors},
+            "gaps": [IPV6_GAP, net_catchall.UDP_GAP],
+            "isolation": isolation,
+            "ports": self.ports.summary(), "udp": self.servers["udp"].summary(),
+            "catchall": [s.profile() for name, s in sorted(self.servers.items())
+                         if name.startswith("catchall_") and s.profile()["connections"]],
+            "uploads": net_mail.uploads(self.ctx),
+            "cleanup": cleanup,
+        }
+
+    def _log_summary(self, section):
+        capture = section["capture"]
+        self._log("capture: %d packet(s), %d flow(s), %d payload(s) truncated, %d call(s) dropped%s"
+                  % (capture["packets"], capture["flows"], capture["truncated"], capture["dropped"],
+                     ", the file failed: %s" % capture["error"] if capture["error"] else ""))
+        recorder = section["recorder"]
+        self._log("recorder: %d event(s) kept, %d recorder event(s) dropped (cap %d)"
+                  % (recorder["events"], recorder["dropped"], recorder["cap"]))
+        self._log("connections: %d opened, %d given up with an error"
+                  % (section["connections"]["opened"], section["connections"]["errors"]))
+        for entry in section["extensions"]:
+            self._log("extension: %s +%g s, deadline %s%s%s"
+                      % (entry["reason"], entry["seconds"], entry["deadline"], ", capped" if entry["capped"] else "",
+                         ", by the operator" if entry["operator"] else ""))
+        for reason in section["incomplete"]:
+            self._log("incomplete: %s" % reason)
+        cleanup = section["cleanup"]
+        self._log("taken back: CA %s, firewall rule %s, adapter %s, addresses left %s"
+                  % ("removed" if cleanup["ca_removed"] else "NOT removed",
+                     "removed" if cleanup["firewall_removed"] else "NOT removed",
+                     "restored" if cleanup["adapter_restored"] else "NOT restored", cleanup["addresses_left"]))
+
+    def _write_artifacts(self, report):
+        with open(os.path.join(self._dir, "events.json"), "w", encoding="utf-8") as f:
+            json.dump(report.get("events") or [], f, default=str)
+        with open(os.path.join(self._dir, "report.json"), "w", encoding="utf-8") as f:
+            json.dump(report, f, default=str)
+
+    def _prune(self):
+        """Keep the newest ``keep`` session folders (the pattern of ``_exit_capture_prune``); the current one and
+        anything that is not a session folder are never touched."""
+        if not os.path.isdir(self.artifact_root):
+            return
+        folders = [os.path.join(self.artifact_root, f) for f in os.listdir(self.artifact_root) if _FOLDER.fullmatch(f)]
+        folders = sorted((f for f in folders if os.path.isdir(f) and f != self._dir),
+                         key=os.path.getmtime, reverse=True)
+        for old in folders[max(0, self.keep - 1):]:
+            shutil.rmtree(old, ignore_errors=True)
+
+    # --- session.log -------------------------------------------------------------------------------------------------
+
+    def _log(self, text):
+        """One line of ``session.log``, appended at once: what a session that dies leaves is what it logged so far."""
+        if self._dir is None:
+            return
+        line = "%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
+                            str(text).replace("\r", " ").replace("\n", " "))
+        with self._log_lock:
+            try:
+                with open(os.path.join(self._dir, "session.log"), "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError:
+                pass                    # a log that cannot be written must not stop a cleanup

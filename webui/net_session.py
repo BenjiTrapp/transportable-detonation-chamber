@@ -277,3 +277,15 @@ class Session:
                 "max_gap_s": self._max_gap,
                 "quiet_suspended_until": self._quiet_suspended_until,
             }
+
+
+_RUNNER_NAMES = frozenset(("SessionRunner", "SessionBusy", "NoSession", "ARTIFACT_ROOT"))
+
+
+def __getattr__(name):
+    """The runner that wires a session end to end lives in ``net_runner`` (it imports this module); its names are
+    reachable here too, where the plan names them."""
+    if name in _RUNNER_NAMES:
+        import net_runner
+        return getattr(net_runner, name)
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))

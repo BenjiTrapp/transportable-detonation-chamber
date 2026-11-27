@@ -1,0 +1,622 @@
+"""A fake-internet session wired end to end (webui/net_runner.py), without sockets: what the runner owes the machine
+(the adapter's original addressing survives a crash, one session at a time, a cleanup that runs every step whatever
+one does, a start that takes back what it did) and what it owes the report (recorder events on the path of the
+capture's own, nothing claimed that did not happen, every reason a report is incomplete).
+
+Everything runs against ``net_system.FakeSystemOps``, strict like Windows, with tmp paths for the artifacts and the
+notes. The three tests of the plan are in tests/test_net_session.py; ``_runner`` comes from there.
+"""
+
+import json
+import os
+import threading
+import time
+
+import pytest
+
+import net_analyze
+import net_runner
+import net_session
+import net_system
+from test_net_servers import _Client, _client_hello
+from test_net_session import _RUNNERS, _runner, _stop_what_is_left  # noqa: F401 - the fixture stops what is left
+
+SHA = "ab" * 32
+GUEST = "192.168.64.4"
+DHCP = {"index": 7, "dhcp": True,
+        "addresses": [{"address": GUEST, "mask": "255.255.255.0", "skip_as_source": False}],
+        "gateway": "192.168.64.1", "dns": ["192.168.64.1"], "dns_static": []}
+# What a session that crashed on that DHCP adapter leaves: static with the lease's address, DNS pointed at us.
+LEFT_STATIC = {"index": 7, "dhcp": False,
+               "addresses": [{"address": GUEST, "mask": "255.255.255.0", "skip_as_source": False}],
+               "gateway": "192.168.64.1", "dns": ["127.0.0.1"], "dns_static": ["127.0.0.1"]}
+
+
+def _start(r, mode="isolated", passthrough=(), sha256=SHA, process="x.exe"):
+    return r.start(mode=mode, process=process, sha256=sha256, passthrough=list(passthrough))
+
+
+def _note(tmp_path):
+    with open(str(tmp_path / "session_adapter.json")) as f:
+        return json.load(f)
+
+
+def _log(out):
+    with open(os.path.join(out["dir"], "session.log"), encoding="utf-8") as f:
+        return f.read()
+
+
+def _calls(ops, method):
+    return [c for c in ops.calls if c[0] == method]
+
+
+def _get(host, path="/", method="GET", body=b""):
+    head = "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n" % (method, path, host, len(body))
+    return head.encode() + body
+
+
+# --- the adapter's original addressing (R95, R100) ------------------------------------------------------------------
+
+def test_the_adapters_addressing_is_noted_before_it_is_changed_and_marked_cleaned_after_the_stop(tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def set_static(self, *args):
+            seen.append(_note(tmp_path))
+            super().set_static(*args)
+
+    r = _runner(tmp_path, ops=Ops(addressing=DHCP))
+    _start(r)
+    assert seen and seen[0]["addressing"] == DHCP and seen[0]["cleaned"] is False and seen[0]["index"] == 7
+    r.stop()
+    assert _note(tmp_path)["cleaned"] is True
+    assert _calls(r.ops, "restore_addressing")[-1][1:] == (7, DHCP)
+
+
+def test_after_a_crash_the_next_session_restores_the_recorded_original_and_not_what_the_adapter_reads(tmp_path):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False}, f)
+    ops = net_system.FakeSystemOps(addressing=LEFT_STATIC)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert _note(tmp_path)["addressing"] == DHCP          # a second crash still knows the lease
+    out = r.stop()
+    assert _calls(ops, "restore_addressing")[-1][1:] == (7, DHCP)
+    assert _note(tmp_path)["cleaned"] is True
+    assert "did not finish" in _log(out)
+
+
+def test_a_note_marked_cleaned_is_not_an_original_any_more(tmp_path):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": True}, f)
+    ops = net_system.FakeSystemOps(addressing=LEFT_STATIC)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    r.stop()
+    assert _calls(ops, "restore_addressing")[-1][1:] == (7, LEFT_STATIC)
+
+
+@pytest.mark.parametrize("content", ["", "{", "[]", '{"index": 7, "cleaned": false}',
+                                     '{"index": 7, "addressing": {"dhcp": "yes"}, "cleaned": false}',
+                                     '{"index": 7, "addressing": %s, "cleaned": "no"}' % json.dumps(DHCP)])
+def test_a_note_that_cannot_be_read_refuses_the_start_loudly_and_changes_nothing(tmp_path, content):
+    path = tmp_path / "session_adapter.json"
+    path.write_text(content)
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert str(path) in str(e.value) and "Nothing was changed" in str(e.value)
+    assert ops.calls == [] and path.read_text() == content
+    assert r.status()["running"] is False and r.status()["last_start_error"] == str(e.value)
+
+
+def test_a_note_of_another_adapter_refuses_the_start(tmp_path):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 3, "addressing": dict(DHCP, index=3), "cleaned": False}, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(_runner(tmp_path, ops=ops))
+    assert "adapter 3" in str(e.value) and ops.calls == []
+
+
+def test_the_adapter_note_and_its_temporary_are_ignored_by_git():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, ".gitignore")) as f:
+        lines = [line.strip() for line in f]
+    assert "webui/session_adapter.json" in lines and "webui/session_adapter.json.tmp" in lines
+    assert net_runner.DEFAULT_STATE_PATH.endswith(os.path.join("webui", "session_adapter.json"))
+
+
+# --- one session (R99) ----------------------------------------------------------------------------------------------
+
+def test_two_threads_starting_at_once_make_one_session_and_one_session_busy(tmp_path):
+    r = _runner(tmp_path)
+    barrier = threading.Barrier(2)
+    results = []
+
+    def go():
+        barrier.wait()
+        try:
+            results.append(_start(r)["id"])
+        except net_session.SessionBusy as e:
+            results.append(e)
+
+    threads = [threading.Thread(target=go) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    started = [x for x in results if isinstance(x, str)]
+    busy = [x for x in results if isinstance(x, net_session.SessionBusy)]
+    assert len(started) == 1 and len(busy) == 1
+    assert started[0] in str(busy[0])
+    assert len(_calls(r.ops, "set_static")) == 1 and len(_calls(r.ops, "install_ca")) == 1
+
+
+def test_a_start_or_a_stop_while_a_start_is_under_way_is_busy(tmp_path):
+    seen = {}
+
+    class Ops(net_system.FakeSystemOps):
+        def set_static(self, *args):
+            for what, call in (("start", lambda: _start(r)), ("stop", r.stop)):
+                try:
+                    call()
+                except net_session.SessionBusy as e:
+                    seen[what] = str(e)
+            super().set_static(*args)
+
+    r = _runner(tmp_path, ops=Ops())
+    _start(r)
+    assert "starting" in seen["start"] and "starting" in seen["stop"]
+    assert r.status()["running"] is True
+
+
+def test_a_start_while_the_stop_is_under_way_is_busy_and_after_it_one_may_start(tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def remove_ca(self, thumbprint):
+            try:
+                _start(r)
+            except net_session.SessionBusy as e:
+                seen.append(str(e))
+            return super().remove_ca(thumbprint)
+
+    r = _runner(tmp_path, ops=Ops())
+    _start(r)
+    r.stop()
+    assert seen and "stopping" in seen[0]
+    _start(r)
+    assert r.status()["running"] is True
+
+
+def test_stopping_without_a_session_says_so(tmp_path):
+    with pytest.raises(net_session.NoSession):
+        _runner(tmp_path).stop()
+
+
+# --- the start: what fails is said as it is, and what was done is taken back (R102) ----------------------------------
+
+def test_a_system_ops_error_of_the_ca_install_is_shown_unchanged_in_the_error_and_the_log(tmp_path):
+    text = ("certutil -addstore failed (5): Access is denied. Run 'certutil -store Root' and remove "
+            "'TDC fake internet, session CA'.")
+    ops = net_system.FakeSystemOps(fail={"install_ca": net_system.SystemOpsError(text)})
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert str(e.value) == text
+    status = r.status()
+    assert status["last_start_error"] == text and status["running"] is False
+    with open(os.path.join(status["last_start_dir"], "session.log"), encoding="utf-8") as f:
+        assert text in f.read()
+    assert _calls(ops, "set_static") == [] and ops.rules == {}
+
+
+def test_an_unreadable_ca_note_refuses_the_start_with_its_repair_commands_unchanged(tmp_path):
+    (tmp_path / "session_ca.json").write_text("{")
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert "certutil -delstore Root" in str(e.value)
+    assert r.status()["last_start_error"] == str(e.value)
+    assert _calls(ops, "set_static") == []
+
+
+@pytest.mark.parametrize("failing", ["set_dns", "add_firewall_rule", "set_static"])
+def test_a_start_that_fails_halfway_takes_back_the_ca_the_adapter_and_the_rule(tmp_path, failing):
+    boom = net_system.SystemOpsError("%s: access denied" % failing)
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={failing: boom})
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert e.value is boom
+    assert ops.cas == {} and ops.rules == {}
+    if failing != "set_static":
+        assert _calls(ops, "restore_addressing")[-1][1:] == (7, DHCP)
+    assert _note(tmp_path)["cleaned"] is True
+    del ops.fail[failing]
+    _start(r)
+    assert r.status()["running"] is True
+
+
+def test_a_start_whose_cleanup_fails_keeps_the_note_for_the_next_start(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={
+        "set_dns": net_system.SystemOpsError("set_dns failed"),
+        "restore_addressing": net_system.SystemOpsError("restore failed")})
+    with pytest.raises(net_system.SystemOpsError):
+        _start(_runner(tmp_path, ops=ops))
+    assert _note(tmp_path) == {"index": 7, "addressing": DHCP, "cleaned": False,
+                               "written": _note(tmp_path)["written"], "session": _note(tmp_path)["session"]}
+
+
+def test_only_the_isolated_modes_are_the_runners(tmp_path):
+    r = _runner(tmp_path)
+    for mode in ("online", "", "isolated+online"):
+        with pytest.raises(ValueError):
+            _start(r, mode=mode)
+    with pytest.raises(ValueError):
+        _start(r, mode="isolated", passthrough=["c2.evil"])
+    with pytest.raises(ValueError):
+        _start(r, sha256="not a hash")
+    assert r.ops.calls == []
+
+
+# --- the stop: every step whatever one does --------------------------------------------------------------------------
+
+def _break(r, step, monkeypatch):
+    boom = RuntimeError("%s broke" % step)
+    if step == "connections":
+        r.servers["http"].begin_exchange(("198.18.0.1", 80), (GUEST, 49200))     # left open, and its write fails
+        monkeypatch.setattr(r.writer, "conversation", lambda *a, **k: (_ for _ in ()).throw(boom))
+    elif step == "capture":
+        monkeypatch.setattr(r.writer, "close", lambda: (_ for _ in ()).throw(boom))
+    elif step == "addresses":
+        r.address_for("c2.evil")
+        r.ops.fail["remove_address"] = net_system.SystemOpsError("netsh delete address failed")
+    elif step == "firewall":
+        r.ops.fail["remove_firewall_rules"] = net_system.SystemOpsError("Remove-NetFirewallRule failed")
+    elif step == "adapter":
+        r.ops.fail["restore_addressing"] = net_system.SystemOpsError("netsh set address failed")
+    elif step == "ca":
+        r.ops.fail["remove_ca"] = net_system.SystemOpsError("certutil -delstore failed")
+    elif step == "analysis":
+        monkeypatch.setattr(net_analyze, "analyze_pcap", lambda *a, **k: (_ for _ in ()).throw(boom))
+    elif step == "store":
+        r.store = lambda report: (_ for _ in ()).throw(boom)
+    elif step == "prune":
+        monkeypatch.setattr(r, "_prune", lambda: (_ for _ in ()).throw(boom))
+
+
+STEPS = {"connections": "connections", "capture": "capture", "addresses": "diverter", "firewall": "diverter",
+         "adapter": "diverter", "ca": "ca", "analysis": "analysis", "store": "store", "prune": "prune"}
+
+
+@pytest.mark.parametrize("broken", sorted(STEPS))
+def test_a_stop_in_which_one_step_fails_runs_every_other_and_says_which_failed(tmp_path, monkeypatch, broken):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
+    _start(r)
+    writer = r.writer
+    _break(r, broken, monkeypatch)
+    out = r.stop()
+    monkeypatch.undo()
+    writer.close()                                      # the one a broken close left open
+    cleanup = out["cleanup"]
+    assert [f["step"] for f in cleanup["failed"]] == [STEPS[broken]]
+    assert cleanup["failed"][0]["error"]
+    assert cleanup["ca_removed"] is (broken != "ca")
+    assert (r.ops.cas == {}) is (broken != "ca")
+    assert cleanup["firewall_removed"] is (broken != "firewall")
+    assert cleanup["adapter_restored"] is (broken != "adapter")
+    assert _calls(r.ops, "restore_addressing")
+    assert cleanup["capture_closed"] is (broken != "capture")
+    assert (cleanup["addresses_left"] == 0) is (broken != "addresses")
+    assert os.path.exists(os.path.join(out["dir"], "report.json"))
+    assert os.path.exists(os.path.join(out["dir"], "events.json"))
+    assert STEPS[broken] in _log(out)
+    assert (len(r.stored) == 1) is (broken != "store")
+    assert r.status()["running"] is False
+    if broken == "analysis":
+        assert any("analysis" in e for e in out["report"]["errors"])
+    if broken == "adapter":
+        assert _note(tmp_path)["cleaned"] is False             # the next start restores the original
+    else:
+        assert _note(tmp_path)["cleaned"] is True
+
+
+def test_a_connection_left_open_is_closed_by_the_stop_and_is_in_the_capture(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    conn = r.servers["http"].begin_exchange((r.address_for("c2.evil"), 80), (GUEST, 49200))
+    conn.feed(b"GET /half")                                 # the request never finished
+    out = r.stop()
+    assert conn.closed and out["cleanup"]["connections_closed"] == 1
+    report = net_analyze.analyze_pcap(os.path.join(out["dir"], "capture.pcap"))
+    assert report["errors"] == [] and report["event_summary"].get("conn") == 1
+
+
+# --- the recorder's events on the capture's path (R107, R119, R122, R123) --------------------------------------------
+
+def _https(r, name, request, sport=49300):
+    conn = r.servers["http"].begin_exchange((r.address_for(name), 443), (GUEST, sport))
+    client = _Client(r.ca.pem, name)
+    client.handshake(conn)
+    client.request(conn, request)
+    conn.close()
+
+
+def _https_post_gate(r):
+    _https(r, "c2.evil", _get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"))
+
+
+def _requests():
+    return [("c2.evil", _get("c2.evil", "/gate.php", "POST", b"id=42&st=ok")),
+            ("api.ipify.org", _get("api.ipify.org", "/?format=json"))]
+
+
+def _rule_ids(report):
+    return sorted(h["rule_id"] for h in report["rule_hits"])
+
+
+def _kinds(report):
+    return sorted(f["kind"] for f in report["evidence_findings"])
+
+
+def test_a_decrypted_https_request_reaches_the_events_the_rules_and_the_evidence_as_a_captured_one(tmp_path):
+    tls = _runner(tmp_path / "tls")
+    _start(tls)
+    for i, (name, request) in enumerate(_requests()):
+        _https(tls, name, request, 49300 + i)
+    a = tls.stop()["report"]
+    plain = _runner(tmp_path / "plain")
+    _start(plain)
+    for i, (name, request) in enumerate(_requests()):
+        plain.servers["http"].handle(request, (plain.address_for(name), 80), (GUEST, 49400 + i))
+    b = plain.stop()["report"]
+    https = [e for e in a["events"] if e["type"] == "http"]
+    http = [e for e in b["events"] if e["type"] == "http"]
+    assert all(e["tls"] is True and e["url"].startswith("https://") for e in https)
+    assert [e["dest"] for e in https] == [e["dest"] for e in http] == ["c2.evil", "api.ipify.org"]
+    assert a["event_summary"]["tls"] == 2 and a["event_summary"]["http"] == 2
+    assert "net.gate_post" in _rule_ids(a) and "net.ip_lookup" in _rule_ids(a)
+    assert _rule_ids(a) == _rule_ids(b)
+    assert _kinds(a) == _kinds(b) and "recon_service" in _kinds(a)
+    with open(os.path.join(tls.status()["last"]["dir"], "events.json")) as f:
+        written = json.load(f)
+    assert [e["type"] for e in written if e["type"] in ("http", "tls")] == ["tls", "http"] * 2
+
+
+def test_a_recorder_event_is_rendered_as_a_captured_name_is(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    _https_post_gate(r)
+    event = dict(r.recorded[0], dest="c2\x07evil")
+    r.recorded[:] = [event]
+    report = r.stop()["report"]
+    [http] = [e for e in report["events"] if e["type"] == "http"]
+    assert http["dest"] == net_analyze.render_name("c2\x07evil") == "c2\\007evil"
+
+
+def test_the_recorder_is_bounded_and_counts_what_it_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_runner, "MAX_RECORDED_EVENTS", 3)
+    r = _runner(tmp_path)
+    _start(r)
+    _https_post_gate(r)
+    [event] = r.recorded
+    for i in range(4):
+        r.ctx.recorder(dict(event, ts=event["ts"] + i + 1))
+    out = r.stop()
+    recorder = out["report"]["session"]["recorder"]
+    assert recorder == {"events": 3, "dropped": 2, "cap": 3}
+    assert out["report"]["event_summary"]["http"] == 3
+    assert any("recorder" in reason for reason in out["report"]["incomplete"])
+    assert "2 recorder event(s) dropped" in _log(out)
+
+
+# --- what the report says, and nothing more ----------------------------------------------------------------------------
+
+def test_an_empty_blocked_attempts_is_none_seen_with_its_source_and_its_unproven_visibility(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    blocked = r.stop()["report"]["session"]["blocked"]
+    assert blocked["attempts"] == [] and blocked["note"] == net_runner.BLOCKED_NONE
+    assert "none seen" in blocked["note"] and "SYN-SENT" in blocked["note"] and "not established" in blocked["note"]
+    assert "no hard-coded" not in blocked["note"].lower()
+    assert blocked["polls"] == 0
+
+
+def test_a_blocked_attempt_is_listed_with_the_source_and_the_gaps_are_named(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    r.note_blocked("203.0.113.9", 443, pid=4242)
+    session = r.stop()["report"]["session"]
+    [attempt] = session["blocked"]["attempts"]
+    assert (attempt["dest"], attempt["port"], attempt["pid"]) == ("203.0.113.9", 443, 4242)
+    assert session["blocked"]["note"] == net_runner.BLOCKED_SOURCE
+    assert session["gaps"] == [net_runner.IPV6_GAP, net_runner.net_catchall.UDP_GAP]
+    assert "IPv6" in net_runner.IPV6_GAP
+
+
+def test_a_syn_sent_poll_that_raises_is_counted_and_not_raised(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    r.ops.syn_sent_rows = [("10.0.0.5", 50000, "198.18.1.1", 0, 4242)]     # a port-0 row: ValueError today
+    assert r.poll_syn_sent()["error"]
+    r.ops.syn_sent_rows = [("10.0.0.5", 50001, "203.0.113.9", 443, 4242)]
+    assert r.poll_syn_sent()["blocked"] == 1
+    blocked = r.stop()["report"]["session"]["blocked"]
+    assert (blocked["polls"], blocked["poll_errors"]) == (2, 1)
+
+
+def test_passthrough_names_are_said_to_have_got_no_answer_and_nothing_was_forwarded(tmp_path):
+    import net_resolve
+    import dpkt
+    r = _runner(tmp_path)
+    _start(r, mode="isolated+passthrough", passthrough=["teamserver.example"])
+    assert type(r.servers["dns"]) is net_resolve.DnsServer
+    query = dpkt.dns.DNS(id=7, qd=[dpkt.dns.DNS.Q(name="teamserver.example", type=dpkt.dns.DNS_A)])
+    assert r.servers["dns"].answer(bytes(query), ("127.0.0.1", 53), (GUEST, 50000)) is None
+    out = r.stop()
+    report = out["report"]
+    assert report["mode"] == "isolated"                      # the analysis' mode: nothing went out
+    session = report["session"]
+    assert session["mode"] == "isolated+passthrough"
+    assert session["passthrough"]["declined"] == ["teamserver.example"]
+    assert session["passthrough"]["configured"] == ["teamserver.example"]
+    note = session["passthrough"]["note"]
+    assert note == net_runner.PASSTHROUGH_NOTE and "no answer" in note and "timed out" in note
+    assert "not forwarded" in note
+
+
+def test_the_guests_own_address_is_not_an_indicator(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    guest = r.diverter.state()["address"]
+    ftp = r.servers["ftp"]
+    ip = r.address_for("ftp.evil")
+    conn = ftp.begin_exchange((ip, 21), (guest, 49504))
+    for line in (b"USER u\r\n", b"PASS p\r\n", b"PORT %s,195,81\r\n" % guest.replace(".", ",").encode(),
+                 b"STOR a.txt\r\n"):
+        conn.feed(line)
+    [endpoint] = ftp.data_endpoints()
+    data = ftp.connect_data(endpoint, (ip, 20))
+    data.feed(b"active upload")
+    data.close()
+    conn.close()
+    out = r.stop()
+    report = out["report"]
+    assert any(e.get("dest") == guest for e in report["events"] if e["type"] == "conn")    # it is in the capture
+    assert guest not in [i["value"] for i in report["iocs"]]
+    assert [i["type"] for i in report["iocs"]] == ["account"]          # the login is one, the guest is none
+    assert out["report"]["session"]["uploads"]["kept"] == 1
+    assert os.listdir(os.path.join(out["dir"], "files"))
+
+
+def test_the_dns_summary_and_the_names_without_their_own_address_are_in_the_report(tmp_path):
+    ops = net_system.FakeSystemOps(fail={})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    ops.fail["add_address"] = net_system.SystemOpsError("the pool is full")
+    import dpkt
+    query = dpkt.dns.DNS(id=8, qd=[dpkt.dns.DNS.Q(name="c2.evil", type=dpkt.dns.DNS_A)])
+    assert r.servers["dns"].answer(bytes(query), ("127.0.0.1", 53), (GUEST, 50001)) is not None
+    session = r.stop()["report"]["session"]
+    assert session["dns"]["queries"] == {"A": 1}
+    assert [u["name"] for u in session["dns"]["unaddressed"]] == ["c2.evil"]
+    assert session["addressing"]["unaddressed"] == [{"name": "c2.evil",
+                                                     "reason": net_runner.net_divert.UNADDRESSED_REASON}]
+    assert session["addressing"]["shared_names"] == []
+
+
+def test_the_capture_writers_losses_are_in_the_log_and_make_the_report_incomplete(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    r.writer.truncated, r.writer.dropped, r.writer.error = 2, 3, "OSError: disk full"
+    out = r.stop()
+    capture = out["report"]["session"]["capture"]
+    assert (capture["truncated"], capture["dropped"], capture["error"]) == (2, 3, "OSError: disk full")
+    log = _log(out)
+    assert "2 payload(s) truncated" in log and "3 call(s) dropped" in log and "OSError: disk full" in log
+    incomplete = out["report"]["incomplete"]
+    assert any("truncated" in x for x in incomplete) and any("dropped" in x for x in incomplete)
+    assert any("disk full" in x for x in incomplete)
+
+
+def test_a_connection_whose_tls_could_not_be_set_up_is_logged_and_counted(tmp_path, monkeypatch):
+    r = _runner(tmp_path)
+    _start(r)
+    server = r.servers["http"]
+    monkeypatch.setattr(server, "_context_for", lambda name: (_ for _ in ()).throw(OSError("no certificate")))
+    conn = server.begin_exchange((r.address_for("c2.evil"), 443), (GUEST, 49310))
+    conn.feed(_client_hello())
+    conn.close()
+    out = r.stop()
+    connections = out["report"]["session"]["connections"]
+    assert connections["errors"] == 1 and "no certificate" in connections["error_list"][0]["error"]
+    assert "TLS could not be set up: no certificate" in _log(out)
+
+
+def test_isolation_lost_during_or_at_the_end_makes_the_report_incomplete_with_its_reason(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    r.note_isolation_lost(time.time(), "the rule was found missing")
+    r.ops.rules.clear()                                  # the sample removed the rule
+    out = r.stop()
+    incomplete = out["report"]["session"]["incomplete"]
+    assert any("the rule was found missing" in x for x in incomplete)
+    assert any("TDC-NET-ISOLATE" in x and "gone" in x for x in incomplete)
+    assert set(incomplete) <= set(out["report"]["incomplete"])
+    assert out["report"]["session"]["isolation"]["lost"] is True
+    assert "isolation lost" in _log(out)
+
+
+def test_a_session_whose_isolation_held_is_not_incomplete_for_it(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    out = r.stop()
+    assert out["report"]["session"]["incomplete"] == [] and out["report"]["session"]["isolation"]["lost"] is False
+
+
+def test_every_extension_of_the_session_is_in_the_report_and_the_log(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    granted = r.extend(120, "operator")
+    out = r.stop("operator")
+    [entry] = [e for e in out["report"]["session"]["extensions"] if e["reason"] == "operator"]
+    assert entry["seconds"] == granted == 120 and entry["operator"] is True
+    assert out["report"]["session"]["lifetime"]["quiet_suspended_until"] is not None
+    assert "extension: operator +120 s" in _log(out)
+    assert out["report"]["session"]["end_reason"] == "operator"
+
+
+# --- artifacts, storing, pruning, status -------------------------------------------------------------------------------
+
+def test_the_report_is_stored_as_an_import_stores_one_and_written_beside_the_capture(tmp_path):
+    r = _runner(tmp_path)
+    _start(r, sha256=SHA)
+    out = r.stop()
+    [stored] = r.stored
+    assert stored is out["report"] and stored["id"] == out["report_id"]
+    assert stored["filename"] == "capture.pcap" and stored["sample_sha256"] == SHA
+    assert os.path.basename(out["dir"]).endswith("_" + SHA[:12])
+    assert os.path.isdir(os.path.join(out["dir"], "files"))
+    with open(os.path.join(out["dir"], "report.json")) as f:
+        assert json.load(f)["id"] == out["report_id"]
+    unsampled = _runner(tmp_path / "b")
+    _start(unsampled, sha256="")
+    assert unsampled.stop()["report"]["sample_sha256"] is None
+
+
+def test_old_session_folders_are_pruned_and_nothing_else_is(tmp_path, monkeypatch):
+    root = tmp_path / "network"
+    root.mkdir()
+    for i in range(5):
+        old = root / ("20260101T00000%dZ_%s" % (i, "cd" * 6))
+        old.mkdir()
+        os.utime(str(old), (1000 + i, 1000 + i))
+    (root / "not-a-session").mkdir()
+    os.utime(str(root / "not-a-session"), (1, 1))
+    r = _runner(tmp_path, keep=3)
+    _start(r)
+    out = r.stop()
+    left = sorted(os.listdir(str(root)))
+    assert os.path.basename(out["dir"]) in left and "not-a-session" in left
+    assert len(left) == 4
+    assert "20260101T000004Z_" + "cd" * 6 in left and "20260101T000000Z_" + "cd" * 6 not in left
+
+
+def test_the_status_says_what_runs_how_long_it_has_left_and_what_ran_last(tmp_path):
+    r = _runner(tmp_path)
+    assert r.status()["running"] is False and r.status()["phase"] == "idle"
+    _start(r)
+    status = r.status()
+    assert status["running"] is True and status["mode"] == "isolated" and status["sha256"] == SHA
+    assert 0 < status["remaining"] <= net_session.START_BUDGET_S
+    assert status["events"] == 0 and status["log"] == [] and status["incomplete"] == []
+    r.note_contact(time.time())
+    assert r.status()["events"] == 1
+    out = r.stop()
+    status = r.status()
+    assert status["running"] is False and status["last"]["report_id"] == out["report_id"]
+    assert status["last"]["dir"] == out["dir"] and status["last"]["failed"] == []
