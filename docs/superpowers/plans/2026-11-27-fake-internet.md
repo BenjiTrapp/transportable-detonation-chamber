@@ -629,3 +629,35 @@ Task 8's IMAP and POP3 servers accept any login, but Phase 1 had no parser for e
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Tests pass.**
 - [ ] **Step 5: Commit.**
+
+---
+
+### Task 19: What a dead session left behind is taken back when TDC starts (added during execution, Ruling 173)
+
+**Files:**
+- Modify: `webui/net_runner.py`, `webui/app.py`
+- Test: `tests/test_net_runner.py`, `tests/test_net_api.py`
+
+**Interfaces:**
+- Produces: `SessionRunner.recover()` — the same take-back a start runs for what a dead session left (the isolation rule, every `skip_as_source` 198.18 address, the adapter's original addressing from a note not marked cleaned, the session CA named in its note), run once when the Web UI starts, before any session can start (a start during the recovery is `SessionBusy`). Each step is attempted whatever another does, and what fails is logged and named in `status()` as `recovery`. With no note, no rule and no address it changes nothing and makes no system call that writes.
+
+A session ends in its `finally`, but a killed process has none, and until now only the next start took back what it left: the adapter stayed static with our DNS, outbound stayed blocked and the CA stayed trusted until the operator ran another isolated detonation.
+
+- [ ] **Step 1: Write the failing tests** — `test_a_start_of_tdc_takes_back_what_a_killed_session_left`, `test_a_start_of_tdc_with_nothing_left_changes_nothing`, `test_a_session_cannot_start_while_the_recovery_runs`, `test_a_failed_step_of_the_recovery_does_not_skip_the_others`.
+- [ ] **Step 2: Run them and watch them fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Tests pass, then the full suite.**
+- [ ] **Step 5: Commit.**
+
+---
+
+### Task 20: The Phase 2 smoke test (added during execution, Ruling 172)
+
+**Files:**
+- Create: `scripts/smoke-phase2.py`, `scripts/smoke/phase2-probe/main.go`
+- Modify: `docs/troubleshooting.md` (how to run it), `tests/test_docs.py` or a new `tests/test_smoke_phase2.py` (host-side checks of the script's pure parts)
+
+**Interfaces:**
+- Produces: a host-side script that builds a harmless test program (Go, `GOOS=windows`, the VM's architecture), deploys nothing itself (the operator runs the existing `make deploy` first), and over WinRM and the Web UI: records the adapter, its DHCP state and lease, the 198.18 addresses, the isolation rule and the session CA before; submits the probe in `isolated` mode; watches 9000 and 5985 the whole time; waits for the report; checks it holds `http`, `tls`/HTTPS and `dns` events and that `capture.pcap` is readable by `net_analyze.analyze_pcap`; checks after the session that the adapter is as before, the lease is intact and nothing of the session remains; then a forced abort (the Web UI process killed mid-session, the Web UI restarted by the deploy path) and the same checks after the restart. Every check prints PASS/FAIL with the measured value and the whole run is written as JSON. A dead-man's switch (a scheduled task in the guest) restores DHCP and removes the rule and CA if the script loses the VM.
+
+The spec asks for one smoke-test script per phase, run with a harmless test program instead of a sample.
