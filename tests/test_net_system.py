@@ -72,6 +72,7 @@ CALLS = [
     ("install_ca", ("pem",)),
     ("remove_ca", ("A" * 40,)),
     ("tcp_owner", ("10.0.0.5", 51000, "198.18.1.1", 80)),
+    ("firewall_rule_enabled", ("TDC-NET-ISOLATE",)),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -110,6 +111,9 @@ REFUSED = [
     ("tcp_owner", ("not-an-ip", 51000, "198.18.1.1", 80)),
     ("tcp_owner", ("10.0.0.5", "51000", "198.18.1.1", 80)),
     ("tcp_owner", ("10.0.0.5", 70000, "198.18.1.1", 80)),
+    ("firewall_rule_enabled", ("TDC-FW-abc",)),
+    ("firewall_rule_enabled", ("isolate",)),
+    ("firewall_rule_enabled", ("TDC-NET-*",)),
 ]
 
 
@@ -129,7 +133,7 @@ def test_the_fake_refuses_what_the_windows_ops_refuse(method, args):
     assert ops.rules == {} and ops.cas == {}
 
 
-@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] != "tcp_owner"],
+@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_enabled")],
                          ids=lambda v: v if isinstance(v, str) else "")
 def test_a_call_the_fake_refuses_is_recorded_first_so_a_test_can_see_what_was_attempted(method, args):
     ops = net_system.FakeSystemOps()
@@ -792,6 +796,35 @@ def test_rules_are_removed_by_prefix_and_the_number_removed_is_returned(win):
     ops, run = _ops({"powershell.exe": [(0, json.dumps({"removed": 2}), "")]})
     assert ops.remove_firewall_rules("TDC-NET-") == 2
     assert _payload_of(run.calls[0]) == {"op": "remove_rules", "prefix": "TDC-NET-"}
+
+
+@pytest.mark.parametrize("answer,enabled", [({"enabled": True}, True), ({"enabled": False}, False)])
+def test_whether_a_rule_is_in_force_is_asked_by_its_exact_name(win, answer, enabled):
+    ops, run = _ops({"powershell.exe": [(0, json.dumps(answer), "")]})
+    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is enabled
+    assert _payload_of(run.calls[0]) == {"op": "rule_enabled", "name": "TDC-NET-ISOLATE"}
+    assert "'rule_enabled'" in _script_of(run.calls[0]) and "Get-NetFirewallRule -Name" in _script_of(run.calls[0])
+
+
+@pytest.mark.parametrize("out", ["{}", json.dumps({"enabled": "yes"}), "[]", "not json"])
+def test_an_answer_about_a_rule_that_cannot_be_read_is_an_error_and_not_a_missing_rule(win, out):
+    ops, _run = _ops({"powershell.exe": [(0, out, "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.firewall_rule_enabled("TDC-NET-ISOLATE")
+
+
+def test_the_fake_says_a_rule_is_in_force_while_it_is_written_and_does_not_record_the_poll():
+    ops = net_system.FakeSystemOps()
+    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is False
+    ops.add_firewall_rule("TDC-NET-ISOLATE", RULE)
+    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is True
+    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE2") is False       # the exact name, not a prefix
+    del ops.rules["TDC-NET-ISOLATE"]                                     # what a sample that removes it does
+    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is False
+    assert [c[0] for c in ops.calls] == ["add_firewall_rule"]
+    ops.fail["firewall_rule_enabled"] = net_system.SystemOpsError("powershell failed")
+    with pytest.raises(net_system.SystemOpsError):
+        ops.firewall_rule_enabled("TDC-NET-ISOLATE")
 
 
 @pytest.mark.parametrize("prefix", ["", "T", "TDC", "*", "TDC-*", "Core", "TDC-NET-\n", "TDC-NET-?", "[x]"])

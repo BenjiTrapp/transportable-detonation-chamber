@@ -128,6 +128,12 @@ class SystemOps:
         """Remove every rule whose name starts with ``prefix``; returns how many there were."""
         raise NotImplementedError
 
+    def firewall_rule_enabled(self, name):
+        """True when a rule of exactly ``name`` (``TDC-...``) exists and is enabled, False when there is none or it is
+        switched off. A sample with admin rights can remove the isolation rule during a detonation, and the session
+        polls this to find out; an answer that cannot be read is a ``SystemOpsError``, never False."""
+        raise NotImplementedError
+
     def install_ca(self, pem):
         """Add the certificate to the machine's trusted roots; returns its thumbprint."""
         raise NotImplementedError
@@ -258,6 +264,13 @@ class FakeSystemOps(SystemOps):
         for name in gone:
             del self.rules[name]
         return len(gone)
+
+    def firewall_rule_enabled(self, name):
+        # Not recorded, like syn_sent: it is polled. The name is checked as Windows checks it.
+        failure = self.fail.get("firewall_rule_enabled")
+        if failure is not None:
+            raise failure
+        return _rule_name(name) in self.rules
 
     def install_ca(self, pem):
         self._did("install_ca", pem)
@@ -645,6 +658,12 @@ try {
             if ($c) { $category = [string]$c.NetworkCategory }
             ConvertTo-Json -Compress -InputObject ([ordered]@{ category = $category })
         }
+        'rule_enabled' {
+            $rule = @(Get-NetFirewallRule -Name ([string]$p.name) -ErrorAction SilentlyContinue) | Select-Object -First 1
+            $enabled = $false
+            if ($rule) { $enabled = ([string]$rule.Enabled -eq 'True') }
+            ConvertTo-Json -Compress -InputObject ([ordered]@{ enabled = $enabled })
+        }
         'remove_rules' {
             $found = @(Get-NetFirewallRule -Name (([string]$p.prefix) + '*') -ErrorAction SilentlyContinue)
             if ($found.Count -gt 0) { $found | Remove-NetFirewallRule }
@@ -940,6 +959,17 @@ class WindowsSystemOps(SystemOps):
             return int(answer["removed"])
         except (KeyError, TypeError, ValueError):
             raise SystemOpsError("cannot read the answer for removing the rules: no count") from None
+
+    def firewall_rule_enabled(self, name):
+        # Get-NetFirewallRule -Name reads the persistent store, where New-NetFirewallRule wrote the rule and from
+        # which netsh advfirewall or Remove-NetFirewallRule take it away. The name is exact: _rule_name admits no
+        # wildcard character.
+        name = _rule_name(name)
+        answer = self._powershell({"op": "rule_enabled", "name": name}, f"reading the rule {name}")
+        enabled = answer.get("enabled")
+        if not isinstance(enabled, bool):
+            raise SystemOpsError(f"cannot read the answer for reading the rule {name}: no enabled state")
+        return enabled
 
     # -- the certificate --
 
