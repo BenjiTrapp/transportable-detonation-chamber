@@ -140,6 +140,12 @@ def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
     assert "not answered" in section and "gap" in section
 
 
+def test_troubleshooting_says_how_to_delete_a_planted_folder_that_denies_administrators():
+    page = _doc("troubleshooting.md")
+    assert "takeown" in page and "icacls" in page and "/reset" in page and "*S-1-5-32-544" in page
+    assert "exit 1" not in page
+
+
 def test_troubleshooting_says_what_a_session_changes_on_the_adapter():
     """Task 17: the two things that bite. The adapter is static for the length of a session (DHCP off, the real
     address set by hand) and put back at its end; and a sample with admin rights can remove the isolation rule."""
@@ -1909,10 +1915,59 @@ def test_the_deploy_refuses_a_link_for_the_folders_of_the_notes_and_never_delete
     assert block.index("ReparsePoint") < block.index("GetOwner") < block.index("icacls")
 
 
-def test_the_deploy_says_what_an_adapter_note_in_a_removed_folder_held_and_fails_loudly_at_its_end():
+def test_the_deploy_shows_a_removed_note_as_it_is_and_never_fails_because_of_the_folders():
+    """Task 19 fix 4 (Ruling 177): the deploy does not parse a planted note (under Set-StrictMode a note of {} or []
+    threw before the folder was removed, so every redeploy failed), it shows its raw text, bounded, and removes the
+    folder. It never exits non-zero because of the folders: an exit 1 stops Vagrant's provisioners before
+    configure-services.ps1, the one script that starts the web UI again, and the web UI already refuses network
+    sessions while the folders are not secure."""
     script, block = _notes_block()
-    assert "session_adapter.json" in block and "cleaned" in block and "static" in block
+    show = _show_removed_note(script)
+    assert "ConvertFrom-Json" not in script and "$data." not in script
+    assert "session_adapter.json" in block and "Show-RemovedNote" in block and "static" in show
+    assert "ReparsePoint" in show and ".Read(" in show                   # a link is not read, a file only so far
     assert "$notesFailed = $true" in block and "$LASTEXITCODE" in block
+    exits = re.compile(r"(^|[;{])\s*exit\b", re.M)                       # an exit statement, not a word in a text
+    assert not exits.search(block) and not exits.search(show)
     tail = script[script.index("# Copy web UI files"):]
-    assert "if ($notesFailed)" in tail and "exit 1" in tail[tail.index("if ($notesFailed)"):]
+    warn = tail[tail.index("if ($notesFailed)"):]
+    assert "Write-Warning" in warn and not exits.search(warn[:warn.index("\n}")])
     assert tail.index("if ($notesFailed)") > tail.index("Copy-Item $sourceDir")    # after the rest, not mid-way
+
+
+def _show_removed_note(script):
+    at = script.index("function Show-RemovedNote")
+    return script[at:script.index("\n}\n", at) + 3]
+
+
+def _pwsh():
+    import shutil
+    return shutil.which("pwsh") or ("/opt/homebrew/bin/pwsh" if os.path.exists("/opt/homebrew/bin/pwsh") else None)
+
+
+def test_the_deploy_script_parses_and_shows_any_note_under_strict_mode_without_throwing(tmp_path):
+    import subprocess
+    pwsh = _pwsh()
+    if not pwsh:
+        import pytest
+        pytest.skip("pwsh not installed")
+    path = os.path.join(ROOT, "scripts", "install-webui.ps1")
+    parse = ("$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$e);"
+             " if ($e) { $e | ForEach-Object { $_.Message }; exit 3 }" % path.replace("'", "''"))
+    proc = subprocess.run([pwsh, "-NoProfile", "-Command", parse], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    notes = {"empty.json": b"{}", "array.json": b"[]", "garbage.json": b"\xff\xfe not json \x1b[31m{{{",
+             "big.json": b'{"cleaned": false, "index": 7, "pad": "' + b"A" * 200000 + b'"}', "none.json": b""}
+    for name, data in notes.items():
+        with open(str(tmp_path / name), "wb") as f:
+            f.write(data)
+    script = open(path, encoding="utf-8").read()
+    runner = tmp_path / "run.ps1"
+    runner.write_text("$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version Latest\n" + _show_removed_note(script)
+                      + "\n" + "\n".join("Show-RemovedNote '%s'" % str(tmp_path / n) for n in sorted(notes))
+                      + "\nShow-RemovedNote '%s'\nWrite-Output 'DONE'\n" % str(tmp_path / "missing.json"),
+                      encoding="utf-8")
+    proc = subprocess.run([pwsh, "-NoProfile", "-File", str(runner)], capture_output=True, text=True, timeout=120)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0 and out.rstrip().endswith("DONE"), out
+    assert "\x1b" not in out and '"index": 7' in out and "of 200" in out and len(out) < 20000

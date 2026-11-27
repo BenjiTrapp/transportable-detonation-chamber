@@ -49,9 +49,43 @@ Start-Sleep -Seconds 2
 #    rmdir /s /q, which does not descend into links inside it; an adapter note in
 #    it that is not marked cleaned is shown first (its adapter may be left static);
 #  - then the folder gets an access list of SYSTEM and Administrators only.
-# A failure here does not stop the deploy halfway: the rest is installed, and the
-# script ends with exit 1 and says why (the web UI refuses network sessions until
-# the folders are secure, so nothing is left half-trusted meanwhile).
+# A failure here does not stop the deploy, and never makes it exit non-zero: an exit
+# code stops Vagrant's provisioners before configure-services.ps1, the one script
+# that starts the web UI again (stopped above). It is reported loudly at the end;
+# the web UI refuses network sessions until the folders are secure, so nothing is
+# left half-trusted meanwhile.
+#
+# A note in a folder that is removed is shown as it is, never parsed: a planted one
+# may hold anything, and under Set-StrictMode reading a property a note of {} or []
+# lacks throws. Its first 4 KB, control characters as '?'; a link is not read.
+function Show-RemovedNote {
+    param([string]$Note)
+    try {
+        if (-not (Test-Path -LiteralPath $Note)) { return }
+        $item = Get-Item -LiteralPath $Note -Force -ErrorAction Stop
+        if ($item.PSIsContainer) { return }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Write-Host "[!] $Note is a link (a reparse point): not read, removed with its folder. If a network session was running, check the adapter by hand (docs/troubleshooting.md)." -ForegroundColor Red
+            return
+        }
+        $limit = 4096
+        $buffer = New-Object byte[] $limit
+        $stream = [IO.File]::Open($Note, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $count = $stream.Read($buffer, 0, $limit)
+            $length = $stream.Length
+        } finally { $stream.Dispose() }
+        $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $count) -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '?'
+        $cut = ''
+        if ($length -gt $count) { $cut = " (its first $count of $length bytes)" }
+        Write-Host "[!] $Note is removed with its folder; it held$cut, as it is:" -ForegroundColor Red
+        Write-Host $text
+        Write-Host "    If it is an adapter note not marked cleaned (""cleaned"": false), the adapter of its ""index"" may still be static with TDC's DNS. What it recorded is not restored (its folder is not TDC's): check the adapter by hand (docs/troubleshooting.md)." -ForegroundColor Red
+    } catch {
+        Write-Host "[!] $Note cannot be read ($($_.Exception.Message)); it is removed with its folder. If a network session was running, check the adapter by hand (docs/troubleshooting.md)." -ForegroundColor Red
+    }
+}
+
 $notesFailed = $false
 $tdcDir = Join-Path $env:ProgramData 'TDC'
 $notesDir = Join-Path $tdcDir 'network'
@@ -67,17 +101,8 @@ foreach ($dir in @($tdcDir, $notesDir)) {
         if ($item) {
             $owner = (Get-Acl -LiteralPath $dir -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
             if (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner) {
-                foreach ($note in @((Join-Path $dir 'session_adapter.json'), (Join-Path $dir 'network\session_adapter.json'))) {
-                    if (Test-Path -LiteralPath $note -PathType Leaf) {
-                        $data = $null
-                        try { $data = Get-Content -LiteralPath $note -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
-                        if (-not $data) {
-                            Write-Host "[!] $note cannot be read; it is removed with its folder. If a network session was running, check the adapter by hand (docs/troubleshooting.md)." -ForegroundColor Red
-                        } elseif ($data.cleaned -eq $false) {
-                            $recorded = $data.addressing | ConvertTo-Json -Compress -Depth 5
-                            Write-Host "[!] $note is an adapter note not marked cleaned: adapter $($data.index) may still be static with TDC's DNS. It recorded as the adapter's original addressing: $recorded. It is not restored (its folder is not TDC's): check the adapter by hand (docs/troubleshooting.md)." -ForegroundColor Red
-                        }
-                    }
+                foreach ($sub in @($dir, (Join-Path $dir 'network'))) {
+                    foreach ($name in @('session_adapter.json', 'session_ca.json')) { Show-RemovedNote (Join-Path $sub $name) }
                 }
                 Write-Host "[!] $dir is owned by $owner, not by SYSTEM or Administrators: removed" -ForegroundColor Yellow
                 & cmd.exe /c rmdir /s /q "$dir"
@@ -88,8 +113,10 @@ foreach ($dir in @($tdcDir, $notesDir)) {
         & icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls exited with $LASTEXITCODE" }
     } catch {
+        Write-Warning "The folder of the network notes $dir could not be secured: $($_.Exception.Message)"
         Write-Host "[!] The folder of the network notes $dir could not be secured: $($_.Exception.Message)" -ForegroundColor Red
         $notesFailed = $true
+        $global:LASTEXITCODE = 0    # icacls' or rmdir's code is no exit code of this script
         break                   # TDC\network is not made inside a TDC that is not secure
     }
 }
@@ -174,6 +201,7 @@ Write-Host "[+] Web UI installed at $webuiDir" -ForegroundColor Green
 Write-Host "    URL: http://localhost:9000" -ForegroundColor Gray
 
 if ($notesFailed) {
-    Write-Host "[!] The folders of the network notes ($tdcDir, $notesDir) are not secure (see above). The rest of the web UI is installed; network sessions are refused until they are. Fix them and run this script again." -ForegroundColor Red
-    exit 1
+    # Never an exit code: it would stop the provisioners before configure-services.ps1 starts the web UI again.
+    Write-Warning "The folders of the network notes ($tdcDir, $notesDir) are not secure (see above): network sessions are refused until they are."
+    Write-Host "[!] The folders of the network notes ($tdcDir, $notesDir) are not secure (see above). The rest of the web UI is installed and it starts as usual; network sessions are refused until the folders are secure. Fix them (docs/troubleshooting.md) and run this script again." -ForegroundColor Red
 }

@@ -1535,6 +1535,63 @@ def test_the_folders_are_checked_even_without_a_note_and_a_loose_one_of_tdcs_own
     assert all(SAMPLE_USER in f["error"] for f in recovery["failed"])
 
 
+class _InheritingOps(net_system.FakeSystemOps):
+    """Like Windows: a folder's protected list, once set, is handed down to the inherited entries of what is in it."""
+
+    def secure_dirs(self, paths):
+        super().secure_dirs(paths)
+        for path in list(self.security):
+            if os.path.dirname(path) in paths and os.path.isfile(path):
+                self.security[path] = {"owner": self.security[path].get("owner", SYSTEM), "writers": [SYSTEM, ADMINS]}
+
+
+def test_a_note_others_could_write_before_its_folder_was_repaired_is_refused_and_the_folder_left_as_found(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    with open(adapter, "w") as f:
+        json.dump(FORGED, f)
+    loose = {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}
+    ops = _InheritingOps(addressing=LEFT_STATIC, security={folder: dict(loose), adapter: dict(loose)})
+    for _ in range(2):                                      # and again: nothing the first look did lets it pass
+        recovery = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca).recover()
+        # the CA's read would repair the folder and so hand the protected list down to the adapter's note: refused
+        assert [f["step"] for f in recovery["failed"]] == ["adapter", "ca"]
+        adapter_error, ca_error = (f["error"] for f in recovery["failed"])
+        assert USERS in adapter_error and "may be written" in adapter_error and "lets others write" in ca_error
+    assert _calls(ops, "restore_addressing") == [] and ops.secured == []
+    assert ops.security[adapter]["writers"] == loose["writers"]             # left as found, for whoever looks
+
+
+def test_after_its_folder_is_repaired_the_note_is_asked_about_only_to_see_it_is_still_there(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    with open(adapter, "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False}, f)
+    asked = []
+
+    class Ops(_InheritingOps):
+        def path_security(self, paths):
+            asked.append(list(paths))
+            answer = super().path_security(paths)
+            if self.secured and paths == [adapter]:
+                # after the repair: someone else may write it now, which only the look before the repair judges
+                answer[0]["writers"] = [SYSTEM, ADMINS, USERS]
+            return answer
+
+    ops = Ops(addressing=LEFT_STATIC, security={folder: {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}})
+    recovery = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca).recover()
+    assert recovery["failed"] == [] and [folder] in ops.secured and [adapter] in asked
+    assert [c[1:] for c in _calls(ops, "restore_addressing")] == [(7, DHCP)]
+    gone = Ops(addressing=LEFT_STATIC, security={folder: {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}})
+
+    def vanish(paths, real=gone.secure_dirs):
+        real(paths)
+        os.remove(adapter)
+    gone.secure_dirs = vanish
+    with open(adapter, "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False}, f)
+    recovery = _runner(tmp_path, ops=gone, state_path=adapter, ca_state_path=ca).recover()
+    assert [f["step"] for f in recovery["failed"]] == ["adapter"] and "changed while" in recovery["failed"][0]["error"]
+
+
 def test_a_note_replaced_while_it_is_checked_is_refused(tmp_path):
     parent, folder, adapter, ca = _notes(tmp_path)
     with open(adapter, "w") as f:

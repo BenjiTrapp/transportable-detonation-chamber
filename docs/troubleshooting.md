@@ -193,10 +193,17 @@ write is set back, a folder someone else made first is refused — delete it in 
 elevated PowerShell and redeploy. A link (a junction or symbolic link) in place of
 either folder or of a note is refused and never followed; the deploy removes such a
 link as a link (never what it points at), removes a folder someone else owns with
-`rmdir /s /q` after showing any adapter note in it that is not marked cleaned
-(that adapter may still be static), and ends with exit 1 when it could not secure
-the folders, after installing the rest. A note that changes while it is checked is
-refused as well. A noted thumbprint whose certificate is not a
+`rmdir /s /q` after showing the raw text of any note in it (an adapter note with
+`"cleaned": false` means that adapter may still be static), and when it could not
+secure the folders it says so in a warning at its end but installs and starts the
+web UI as usual (network sessions stay refused until the folders are secure). A
+planted folder whose access list denies even Administrators cannot be removed so:
+in an elevated prompt run `takeown /f C:\ProgramData\TDC /r /skipsl` (or
+`icacls C:\ProgramData\TDC /setowner *S-1-5-32-544 /t /l` where `/skipsl` is
+missing), then `icacls C:\ProgramData\TDC /reset /t /l`, then
+`rmdir /s /q C:\ProgramData\TDC`, and redeploy. A note that changes while it is
+checked is refused as well, and so is a note that others could write before TDC
+set its folder's access list back. A noted thumbprint whose certificate is not a
 TDC session CA is never removed from the store; it is named and dropped from the
 note. So the
 simplest fix is to restart the web UI, or to start a session and stop it. A

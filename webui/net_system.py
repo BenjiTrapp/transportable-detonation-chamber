@@ -83,6 +83,7 @@ SID_SYSTEM = "S-1-5-18"
 SID_ADMINISTRATORS = "S-1-5-32-544"
 TRUSTED_SIDS = (SID_SYSTEM, SID_ADMINISTRATORS)
 NOTE_DIRS = ("TDC", "network")      # the folder of the notes is <somewhere>\TDC\network
+NOTE_NAMES = ("session_adapter.json", "session_ca.json")
 
 
 class SystemOpsError(Exception):
@@ -632,6 +633,16 @@ def _identity(st: Any) -> Tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _check_note(entry: Dict[str, Any], path: str) -> None:
+    if entry["reparse"]:
+        raise _link("the note", path)
+    if not entry["exists"]:
+        raise UntrustedNote("the note %s changed while it was checked" % path)
+    why = _untrusted(entry, "the note")
+    if why is not None:
+        raise UntrustedNote(why)
+
+
 def read_note(ops: Any, path: str) -> Optional[str]:
     """The text of the note at ``path``, or None when there is none, read only when it may be believed: it, its folder
     and the folder above are no links (junctions, symbolic links - a user may make one in ProgramData, and both
@@ -641,10 +652,12 @@ def read_note(ops: Any, path: str) -> Optional[str]:
 
     The folders are checked whether or not a note is there, and a folder of the notes (``...\\TDC\\network`` or the
     ``TDC`` above it) that TDC owns but lets others write is repaired at once (``secure_dirs``) instead of being refused
-    for ever; its note is then asked about again, after the repair. The file read is the file checked: its identity
-    when it was found (``lstat``) must be that of the handle that is read (``fstat``), or it changed while it was
-    checked and is refused. Found trusted, the folders are not asked about again (only SYSTEM and Administrators can
-    change them), nor the note until it changes (each ask costs a PowerShell run).
+    for ever. The note is judged by who could write it before that repair (the repair hands the protected list down to
+    its inherited entries), so a note others could write is refused and the folder is left as it was found; after the
+    repair the note is asked about again only to see that it is still there and still no link. The file read is the
+    file checked: its identity when it was found (``lstat``) must be that of the handle that is read (``fstat``), or
+    it changed while it was checked and is refused. Found trusted, the folders are not asked about again (only SYSTEM
+    and Administrators can change them), nor the note until it changes (each ask costs a PowerShell run).
 
     ``UntrustedNote`` for a note or folder that must not be believed; ``SystemOpsError`` when who owns and may write
     them cannot be read; ``OSError`` or ``ValueError`` when the note cannot be read."""
@@ -665,7 +678,8 @@ def read_note(ops: Any, path: str) -> Optional[str]:
     dirs_known = folder in dirs
     note_known = before is not None and notes.get(path) == _identity(before)
     if not dirs_known or (before is not None and not note_known):
-        asked = ([] if dirs_known else [parent, folder]) + ([path] if before is not None and not note_known else [])
+        ask_note = before is not None and not note_known
+        asked = ([] if dirs_known else [parent, folder]) + ([path] if ask_note else [])
         found = {entry["path"]: entry for entry in ops.path_security(asked)}
         if not dirs_known:
             repair = []
@@ -681,25 +695,35 @@ def read_note(ops: Any, path: str) -> Optional[str]:
                 if entry["owner"] not in TRUSTED_SIDS or not _in_note_layout(folder):
                     raise UntrustedNote(why)
                 repair.append(where)
+        if ask_note:
+            # Judged as it was found, before any repair: the repair hands the folder's protected list down to the
+            # note's inherited entries, so a note others could write until then would pass a second look.
+            _check_note(found[path], path)
+        if not dirs_known:
             if repair:
+                # The repair would make the other note in the folder pass as well: judged first, as it is now.
+                beside = [p for p in (os.path.join(folder, n) for n in NOTE_NAMES)
+                          if p != path and os.path.lexists(p)]
+                for entry in (ops.path_security(beside) if beside else []):
+                    why = "is a link" if entry["reparse"] else (_untrusted(entry, "the note")
+                                                                 if entry["exists"] else None)
+                    if why is not None:
+                        raise UntrustedNote("%s lets others write and so does the note %s in it (%s): neither is "
+                                            "believed and the folder is left as it was found"
+                                            % (" and ".join(repair), entry["path"], why))
                 ops.secure_dirs(repair)
                 try:
                     print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
                           % " and ".join(repair))
                 except Exception:       # noqa: BLE001 - a log line must not fail the read
                     pass
-                if before is not None and not note_known:
-                    found[path] = ops.path_security([path])[0]     # asked again: before the repair others could write
+                if ask_note:
+                    again = ops.path_security([path])[0]        # only: is it still there, and still no link
+                    if again["reparse"]:
+                        raise _link("the note", path)
+                    if not again["exists"]:
+                        raise UntrustedNote("the note %s changed while it was checked" % path)
             dirs.add(folder)
-        if before is not None and not note_known:
-            entry = found[path]
-            if entry["reparse"]:
-                raise _link("the note", path)
-            if not entry["exists"]:
-                raise UntrustedNote("the note %s changed while it was checked" % path)
-            why = _untrusted(entry, "the note")
-            if why is not None:
-                raise UntrustedNote(why)
     if before is None:
         return None
     with open(path, "r", encoding="utf-8") as f:
