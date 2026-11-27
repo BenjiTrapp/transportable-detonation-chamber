@@ -10,7 +10,10 @@ the session sees, not a timer:
     ``QUIET_S`` of silence, never before ``QUIET_EARLIEST_S`` after its start: a sample that takes a minute to wake up
     is not written off as silent, one that looks at the environment and gives up is not waited for. With exactly one
     event there is no quiet end: one contact cannot be told from a beacon that sleeps for minutes, and the interval
-    is what the session is for, so the deadline becomes at least that first contact plus ``START_BUDGET_S``. With two
+    is what the session is for, so the deadline becomes at least that first contact plus ``START_BUDGET_S`` plus
+    ``INTERVAL_BUFFER_S``: the buffer is a fifth of five minutes, the usual jitter of a beacon that sleeps for 300 s,
+    and without it the second check-in of such a beacon would come after the deadline. A beacon whose second
+    check-in comes more than 360 s after the first is out of the automatic reach; the operator extends. With two
     or more events the quiet window is two of the largest gaps between them seen so far (``QUIET_S`` at the least),
     and once an interval is noted two intervals. Without that, the quiet end would fire at 90 s on a 300 s
     beacon, before a second check-in could show its rhythm.
@@ -150,7 +153,7 @@ class Session:
 
     def note_event(self, ts):
         """A network event at ``ts`` resets the quiet window and feeds the gaps it is made of. The first event raises
-        the deadline to ``ts`` plus ``START_BUDGET_S``; a later one, while no interval is noted and a gap larger than
+        the deadline to ``ts`` plus ``START_BUDGET_S`` plus ``INTERVAL_BUFFER_S``; a later one, while no interval is noted and a gap larger than
         ``QUIET_S`` has been seen, to ``ts`` plus that gap plus ``INTERVAL_BUFFER_S``. Events after a stop are
         ignored. A gap is measured between neighbours in time order only when the event is the newest or the oldest;
         one that falls between two earlier ones can only have split a gap, and is not measured."""
@@ -168,7 +171,7 @@ class Session:
                 self._max_gap = max(self._max_gap, self._first_event - ts)
                 self._first_event = ts
             if self._events == 1:
-                self._raise_deadline(ts + START_BUDGET_S, "first contact")
+                self._raise_deadline(ts + START_BUDGET_S + INTERVAL_BUFFER_S, "first contact")
             elif self._interval is None and self._max_gap > QUIET_S:
                 self._raise_deadline(self._last_event + self._max_gap + INTERVAL_BUFFER_S,
                                      "gap %g s" % self._max_gap)

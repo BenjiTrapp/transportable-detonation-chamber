@@ -99,10 +99,10 @@ def test_remaining_never_goes_negative():
 
 def test_the_budget_ends_a_session_that_keeps_talking():
     s = _session(now=0.0)
-    for t in range(0, 300, 10):
+    for t in range(0, 360, 10):
         s.note_event(float(t))
-    assert s.should_end(now=299.0)[0] is False
-    assert s.should_end(now=300.0) == (True, net_session.END_BUDGET)
+    assert s.should_end(now=359.0)[0] is False
+    assert s.should_end(now=360.0) == (True, net_session.END_BUDGET)
 
 
 def test_the_hard_cap_ends_a_session_whatever_the_deadline():
@@ -194,7 +194,7 @@ def test_an_interval_extension_is_logged_with_its_numbers():
     assert entry["ts"] == 5.0
     assert entry["reason"].startswith("interval")
     assert entry["deadline"] == 4 * 200.0 + 60.0
-    assert entry["seconds"] == entry["deadline"] - 300.0
+    assert entry["seconds"] == entry["deadline"] - 360.0
 
 
 def test_a_capped_interval_extension_says_so():
@@ -410,16 +410,22 @@ def test_several_threads_calling_one_session_keep_it_consistent():   # Ruling 14
 
 # Ruling 148: what the quiet end does depends on how much the session has seen.
 
-def _beacon(s, period, start, count, tell_after=None):
-    """Feeds a beacon's real events the way Task 11's loop would, polling the session at each one; returns the
-    list of (t, ended) polls. ``tell_after`` is the number of events after which the detector calls note_interval."""
+def _beacon(s, period, start, count, tell_after=None, latency=0.0, jitter=0.0):
+    """Feeds a beacon's real events the way Task 11's loop would. Every check-in comes ``period * (1 + jitter) +
+    latency`` after the one before (the worst case: jitter and latency never cancel). The session is polled just
+    before each event as well as just after it, since a deadline that has passed by the time a check-in arrives is the
+    failure that matters. ``tell_after`` is the number of events after which the detector calls note_interval with
+    the gap it measured. Returns the (time, ended) polls."""
+    gap = period * (1.0 + jitter) + latency
     polls = []
     for n in range(count):
-        t = start + n * period
+        t = start + n * gap
+        s.clock.now = t - 0.001
+        polls.append((t - 0.001, s.should_end()[0]))
         s.clock.now = t
         s.note_event(t)
         if tell_after is not None and n + 1 == tell_after:
-            s.note_interval(period)
+            s.note_interval(gap)
         polls.append((t, s.should_end()[0]))
     return polls
 
@@ -430,22 +436,23 @@ def test_a_sample_silent_from_the_start_ends_at_ninety_seconds():
     assert s.should_end(now=90.0) == (True, net_session.END_QUIET)
 
 
-def test_one_contact_then_silence_runs_to_first_plus_the_start_budget():
+def test_one_contact_then_silence_runs_to_first_plus_the_start_budget_and_the_buffer():
     s = _session(now=0.0)
     s.note_event(20.0)
-    assert s.deadline == 320.0
+    assert s.deadline == 20.0 + 300.0 + net_session.INTERVAL_BUFFER_S
     assert s.log[-1]["reason"] == "first contact"
-    assert s.log[-1]["seconds"] == 20.0
+    assert s.log[-1]["seconds"] == 80.0
     assert s.should_end(now=200.0) == (False, None)
-    assert s.should_end(now=319.0) == (False, None)
-    assert s.should_end(now=320.0) == (True, net_session.END_BUDGET)
+    assert s.should_end(now=379.0) == (False, None)
+    assert s.should_end(now=380.0) == (True, net_session.END_BUDGET)
 
 
-def test_a_first_contact_that_the_budget_already_covers_is_not_an_extension():
+def test_a_first_contact_that_the_deadline_already_covers_is_not_an_extension():
     s = _session(now=0.0)
+    s.extend(200.0, "operator")
     s.note_event(0.0)
-    assert s.deadline == 300.0
-    assert s.log == []
+    assert s.deadline == 500.0
+    assert [e["reason"] for e in s.log] == ["operator"]
 
 
 def test_a_first_contact_late_in_the_run_is_capped_by_the_hard_cap():
@@ -527,8 +534,8 @@ def test_a_short_gap_does_not_push_the_deadline_so_a_chatty_sample_still_meets_i
     s = _session(now=0.0)
     for t in (0.0, 10.0, 20.0, 30.0):
         s.note_event(t)
-    assert s.deadline == 300.0
-    assert [e["reason"] for e in s.log] == []
+    assert s.deadline == 360.0
+    assert [e["reason"] for e in s.log] == ["first contact"]
 
 
 def test_once_an_interval_is_noted_the_gap_rule_stands_down():
@@ -582,8 +589,49 @@ def test_the_quiet_end_is_back_after_the_operators_deadline_when_an_interval_pus
     s = _session(now=0.0)
     s.note_event(0.0)
     s.note_event(10.0)
-    s.extend(100.0, "operator", operator=True)   # deadline 400, suspended until 400
-    s.note_interval(100.0)                       # deadline 0 + 400 + 60 = 460
-    assert s.deadline == 460.0
-    assert s.should_end(now=399.0) == (False, None)
-    assert s.should_end(now=400.0) == (True, net_session.END_QUIET)
+    s.extend(100.0, "operator", operator=True)   # deadline 460, suspended until 460
+    s.note_interval(150.0)                       # deadline 0 + 600 + 60 = 660, quiet window 300
+    assert s.deadline == 660.0
+    assert s.should_end(now=459.0) == (False, None)
+    assert s.should_end(now=460.0) == (True, net_session.END_QUIET)
+
+
+# Ruling 151: after one contact the deadline leaves room for a beacon's jitter.
+
+@pytest.mark.parametrize("latency,jitter", [(0.0, 0.0), (0.5, 0.0), (0.0, 0.2), (0.5, 0.19)])
+def test_a_300_second_beacon_with_latency_and_jitter_reaches_four_check_ins(latency, jitter):
+    s = _session(now=0.0)
+    polls = _beacon(s, 300.0, 20.0, 4, tell_after=3, latency=latency, jitter=jitter)
+    assert len(polls) == 8
+    assert all(not ended for _, ended in polls)
+    assert s.state()["events"] == 4
+
+
+def test_the_second_check_in_of_a_beacon_one_second_late_is_not_too_late():
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    s.clock.now = 320.5
+    assert s.should_end() == (False, None)
+    s.note_event(320.5)
+    assert s.should_end() == (False, None)
+
+
+def test_the_second_check_in_359_seconds_after_the_first_is_still_in_time():
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    assert s.should_end(now=20.0 + 359.0) == (False, None)
+
+
+def test_a_gap_of_more_than_361_seconds_after_one_contact_ends_at_the_deadline():   # the documented limit
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    assert s.should_end(now=381.0) == (True, net_session.END_BUDGET)
+
+
+def test_the_operator_can_reach_a_beacon_beyond_the_automatic_limit():
+    s = _session(now=0.0)
+    s.note_event(20.0)
+    s.extend(300.0, "operator", operator=True)
+    assert s.should_end(now=381.0) == (False, None)
+    s.note_event(481.0)
+    assert s.should_end(now=481.0) == (False, None)
