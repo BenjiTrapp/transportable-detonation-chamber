@@ -21,15 +21,23 @@ Regressions covered:
   * the panel for the Submit tab defined but never called by renderDetonationPanels
   * a data table that cannot be sorted, a chart card without CHART / TABLE, a colour written
     into the script, a colour variable that only one theme defines
+  * the mode field of the Submit tab (Task 13): a submission that ran in another mode than the one chosen
+    (a failed session start must fail the submission, a failed agent call must take the session back), a
+    sample sent before the session stood, an unknown mode that ran something, a busy session that was ignored,
+    the dead #submit-edr control
 """
 
+import io
 import json
 import os
 import re
 
 import pytest
 
+import net_runner
+import net_system
 from test_frontend import ROOT, SOURCE, _function_source, _run_node, needs_node
+from test_net_api import machine  # noqa: F401  (the fixture: the module's runner on a fake machine)
 
 INDEX_HTML = os.path.join(ROOT, "webui", "templates", "index.html")
 STYLE_CSS = os.path.join(ROOT, "webui", "static", "css", "style.css")
@@ -1091,3 +1099,280 @@ def test_a_report_cut_only_in_its_text_says_so_without_could_not_decide():
     overview = _pane(html, "overview")
     assert "8388608 characters" in overview and "analysis read them whole" in overview
     assert "COULD NOT DECIDE" not in overview and "NOTHING FOUND" in overview
+
+
+# --- the mode field of the Submit tab -------------------------------------------------------------
+
+def _submit_block():
+    html = _index_html()
+    return html[html.index('id="tab-submit"'):html.index("</main>")]
+
+
+def _select_options(html, element_id):
+    m = re.search(r'<select id="%s"[^>]*>(.*?)</select>' % element_id, html, re.S)
+    assert m, element_id
+    return re.findall(r'<option value="([^"]*)"([^>]*)>', m.group(1))
+
+
+def test_the_mode_field_offers_three_modes_with_online_selected():
+    html = _index_html()
+    options = _select_options(html, "submit-netmode")
+    assert [value for value, _ in options] == ["online", "isolated", "isolated+passthrough"]
+    assert [value for value, attrs in options if "selected" in attrs] == ["online"], "online is the default"
+    block = _submit_block()
+    assert block.index('id="submit-target"') < block.index('id="submit-netmode"') < block.index('id="submit-btn"')
+    assert re.search(r'<span class="option-label">Network:</span>\s*<select id="submit-netmode"', block)
+
+
+def test_the_passthrough_field_is_only_shown_for_the_passthrough_mode():
+    block = _submit_block()
+    assert re.search(r'<input type="text" id="submit-passthrough"', block), "the free text field"
+    assert re.search(r'<label class="option-group" id="submit-passthrough-group" hidden>(?:(?!</label>).)*'
+                     r'id="submit-passthrough"', block, re.S), "it starts hidden, with its label"
+    assert 'onchange="submitNetmodeChanged()"' in block
+    out = _run_node(["submitNetmodeChanged"], r"""
+        const els = {
+            'submit-netmode': { value: 'online' },
+            'submit-passthrough': { hidden: true, value: 'a.example' },
+            'submit-passthrough-group': { hidden: true },
+        };
+        globalThis.document = { getElementById: (id) => els[id] };
+        const seen = [];
+        for (const mode of ['online', 'isolated', 'isolated+passthrough', 'isolated', 'online']) {
+            els['submit-netmode'].value = mode;
+            submitNetmodeChanged();
+            seen.push([mode, els['submit-passthrough-group'].hidden]);
+        }
+        console.log(JSON.stringify(seen));
+    """)
+    assert out == [["online", True], ["isolated", True], ["isolated+passthrough", False], ["isolated", True],
+                   ["online", True]]
+
+
+def test_the_dead_submit_edr_control_is_gone():
+    assert "submit-edr" not in _index_html()
+    assert "submit-edr" not in SOURCE
+    block = _submit_block()
+    assert "EDR Mode" not in block
+    assert 'id="submit-target"' in block and 'id="submit-btn"' in block, "only the dead control left"
+
+
+def test_asset_versions_are_bumped():
+    """The four assets of the page are one above what they were before the mode field (style.css 98, theme-layout
+    13, theme-cyberpunk 39, app.js 166); a later change may only raise them."""
+    html = _index_html()
+    got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
+    assert set(got) == {"style.css", "theme-layout.css", "theme-cyberpunk.css", "app.js"}
+    floor = {"style.css": 99, "theme-layout.css": 14, "theme-cyberpunk.css": 40, "app.js": 167}
+    assert {k: v >= floor[k] for k, v in got.items()} == {k: True for k in floor}, got
+
+
+def test_the_script_sends_the_mode_and_splits_the_names_before_sending():
+    src = _function_source("submitSample")
+    assert "formData.append('netmode'" in src and "formData.append('passthrough'" in src
+    assert "submit-passthrough" in src and "submitPassthroughNames(" in src
+
+
+@needs_node
+def test_the_names_are_split_at_commas_whitespace_and_new_lines():
+    out = _run_node(["submitPassthroughNames"], r"""
+        console.log(JSON.stringify([
+            submitPassthroughNames('a.example, b.example\n203.0.113.5:443\t c.example,,  \r\n'),
+            submitPassthroughNames(''), submitPassthroughNames('  \n , '), submitPassthroughNames('one')]));
+    """)
+    assert out == [["a.example", "b.example", "203.0.113.5:443", "c.example"], [], [], ["one"]]
+
+
+@needs_node
+def test_a_started_session_is_shown_in_the_results_with_its_deadline():
+    src = _function_source("renderDetonationResults")
+    assert "data.network_session" in src
+    # nothing in it is drawn in a colour of its own: the stage cards carry the theme's classes
+    assert not re.search(r"#[0-9a-fA-F]{3,6}\b", src[src.index("data.network_session"):][:900])
+
+
+SAMPLE_BYTES = b"MZ" + b"\x90" * 30
+
+
+class _Agent:
+    ok, status_code, text = True, 200, ""
+
+    def json(self):
+        return {"pid": 4812, "file_path": "C:\\Users\\Public\\a.exe"}
+
+
+@pytest.fixture
+def submit_world(tdc, machine, monkeypatch):  # noqa: F811
+    """The submission with everything outside the web UI stubbed; `order` records, in order, the session's start,
+    the arming of the exit capture, the agent call, and what the session was at the agent call."""
+    world = type("World", (), {})()
+    world.order = []
+    world.at_agent = []
+    world.agent_calls = []
+    world.agent_answer = lambda url, **kw: _Agent()
+    world.iocs = []
+    real_start = machine.start
+
+    def start(*a, **kw):
+        world.order.append("session")
+        return real_start(*a, **kw)
+
+    def post(url, **kw):
+        world.order.append("agent")
+        world.agent_calls.append((url, kw))
+        status = machine.status()
+        world.at_agent.append((status["phase"], status.get("mode"), status.get("passthrough"),
+                               machine.ops_.rules.copy()))
+        return world.agent_answer(url, **kw)
+
+    monkeypatch.setattr(machine, "start", start)
+    monkeypatch.setattr(tdc.requests, "post", post)
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (world.order.append("arm"), (True, None))[1])
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: world.order.append("watch"))
+    monkeypatch.setattr(tdc, "_exit_capture_disarm", lambda name: world.order.append("disarm"))
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: world.iocs.append(a) or {"status": "test"})
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: world.order.append("record"))
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    world.machine = machine
+    return world
+
+
+def _submit(client, name="a.exe", **fields):
+    data = dict({"target": "agent"}, **fields)
+    data["file"] = (io.BytesIO(SAMPLE_BYTES), name)
+    return client.post("/api/submit", data=data, content_type="multipart/form-data")
+
+
+def _nothing_ran(world):
+    assert world.agent_calls == [] and world.iocs == []
+    assert world.machine.status()["phase"] == "idle" and world.machine.ops_.calls == []
+
+
+def test_submitting_with_online_starts_no_session(client, submit_world):
+    for fields in ({}, {"netmode": "online"}):
+        r = _submit(client, **fields)
+        assert r.status_code == 200
+        body = r.get_json()
+        assert "network_session" not in body and body["agent"]["status"] == 200
+        assert body["file_info"]["agent_pid"] == 4812
+    assert submit_world.machine.status()["phase"] == "idle" and submit_world.machine.ops_.calls == []
+    assert "session" not in submit_world.order and submit_world.order.count("agent") == 2
+
+
+def test_submitting_with_isolated_starts_a_session_before_the_agent_is_called(client, submit_world):
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert submit_world.order[:3] == ["session", "arm", "agent"], submit_world.order
+    phase, mode, names, rules = submit_world.at_agent[0]
+    assert (phase, mode, names) == ("running", "isolated", []) and rules, "the session stood, the firewall blocked"
+    session = body["network_session"]
+    status = submit_world.machine.status()
+    assert session["id"] == status["id"] and session["mode"] == "isolated"
+    assert session["deadline"] == pytest.approx(status["deadline"]) and session["remaining"] > 0
+    assert session["hard_cap_at"] == pytest.approx(status["hard_cap_at"]) and session["passthrough"] == []
+    assert status["sha256"] == body["file_info"]["sha256"] and status["process"] == "a.exe"
+    assert body["agent"]["status"] == 200 and body["file_info"]["agent_pid"] == 4812
+    assert status["running"] is True, "the session goes on after the submission answered"
+
+
+def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_world):
+    r = _submit(client, netmode="isolated+passthrough", passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")
+    assert r.status_code == 200
+    names = ["ts.example.org", "203.0.113.5:443", "more.example", "x.example"]
+    assert r.get_json()["network_session"]["passthrough"] == names
+    assert submit_world.machine.status()["mode"] == "isolated+passthrough"
+    assert submit_world.at_agent[0][2] == names
+
+
+@pytest.mark.parametrize("fields", [
+    {"netmode": "nonsense"}, {"netmode": ""}, {"netmode": "ISOLATED-ish"}, {"netmode": "isolated passthrough"},
+    {"netmode": "online", "passthrough": "a.example"}, {"netmode": "isolated", "passthrough": "a.example"},
+    {"netmode": "isolated+passthrough", "passthrough": "bad name!\x01"},
+    {"netmode": "isolated", "target": "litterbox"},
+])
+def test_an_unknown_mode_or_bad_names_are_a_400_and_nothing_runs(client, submit_world, fields):
+    r = _submit(client, **fields)
+    assert r.status_code == 400 and r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert submit_world.order == []
+
+
+def test_a_busy_session_refuses_the_isolated_submission_with_409_and_runs_nothing(client, submit_world):
+    first = client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"}).get_json()
+    calls = list(submit_world.machine.ops_.calls)
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["id"] == first["id"] and first["id"] in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert submit_world.machine.ops_.calls == calls and submit_world.machine.status()["id"] == first["id"]
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+
+
+def test_a_failed_session_start_fails_the_submission_and_the_sample_never_runs(client, submit_world):
+    submit_world.machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 500 and "a CA note of an earlier session is left" in r.get_json()["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+    assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
+
+
+def test_an_unexpected_failure_of_the_session_start_does_not_run_the_sample_either(client, submit_world):
+    submit_world.machine.ops_.fail["read_addressing"] = KeyError("boom")
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 500 and "KeyError" in r.get_json()["error"]
+    assert submit_world.agent_calls == [] and submit_world.machine.status()["phase"] == "idle"
+
+
+def test_a_failed_agent_call_stops_the_session_and_reports_the_error(client, submit_world):
+    def down(url, **kw):
+        raise ConnectionError("agent unreachable")
+    submit_world.agent_answer = down
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 502
+    got = r.get_json()
+    assert "agent unreachable" in got["error"] and got["agent"]["status"] == 502
+    assert got["network_session"]["stopped"] is True and got["network_session"]["report_id"]
+    status = submit_world.machine.status()
+    assert status["phase"] == "idle" and status["last"]["reason"]
+    assert not submit_world.machine.ops_.rules and not submit_world.machine.ops_.cas, "everything taken back"
+    assert "disarm" in submit_world.order and "record" not in submit_world.order
+
+
+def test_an_agent_that_answers_with_an_error_status_stops_the_session_too(client, submit_world):
+    class Refused:
+        ok, status_code, text = False, 500, "no"
+
+        def json(self):
+            return {}
+    submit_world.agent_answer = lambda url, **kw: Refused()
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 502 and r.get_json()["agent"]["status"] == 500
+    assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
+
+
+def test_an_online_submission_with_a_failed_agent_call_keeps_its_old_answer(client, submit_world):
+    def down(url, **kw):
+        raise ConnectionError("agent unreachable")
+    submit_world.agent_answer = down
+    r = _submit(client)
+    assert r.status_code == 200 and r.get_json()["agent"] == {"status": 502, "error": "agent unreachable"}
+    assert submit_world.machine.status()["phase"] == "idle"
+
+
+def test_without_the_session_packages_an_isolated_submission_is_a_503_and_runs_nothing(client, tdc, submit_world,
+                                                                                         monkeypatch):
+    monkeypatch.setattr(tdc, "net_runner", None)
+    monkeypatch.setattr(tdc, "NET_SESSION_ERROR", "the session needs a package: pip install -r webui/requirements.txt")
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 503 and "pip install" in r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert _submit(client).status_code == 200, "online needs none of them"
+
+
+def test_a_password_in_the_file_name_is_in_no_session_answer(client, submit_world):
+    r = _submit(client, name="x.exe --password=hunter2zz", netmode="isolated")
+    assert "hunter2zz" not in json.dumps(r.get_json()["network_session"])
+    assert "hunter2zz" not in json.dumps(submit_world.machine.status())

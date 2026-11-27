@@ -70,6 +70,19 @@ def test_api_page_documents_each_network_route_exactly_once():
     assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 7
 
 
+def test_the_submit_row_names_the_network_mode_in_the_reference_and_in_the_help():
+    """Task 13: /api/submit takes `netmode` and `passthrough`; both places that list its parameters say so, with
+    the default (online) and the three values, so that a client written from either does not guess."""
+    row = next(line for line in _doc("api.md").splitlines() if re.match(r"\|\s*POST\s*\|\s*`/api/submit`", line))
+    help_row = next(line for line in HELP.splitlines() if "<code>/api/submit</code>" in line)
+    for text in (row, help_row):
+        for part in ("netmode", "passthrough", "online", "isolated+passthrough"):
+            assert part in text, (part, text)
+    for part in ("409", "400"):
+        assert part in row, part
+    assert "network_session" in row
+
+
 def test_help_modal_only_mentions_existing_routes():
     mentioned = {_norm(p) for p in re.findall(r"<code>(/api/[^<]+)</code>", HELP)}
     assert mentioned and mentioned <= ROUTES, mentioned - ROUTES

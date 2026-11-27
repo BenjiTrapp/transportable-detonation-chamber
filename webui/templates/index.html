@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=98">
-    <link rel="stylesheet" href="/static/css/theme-layout.css?v=13">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=39">
+    <link rel="stylesheet" href="/static/css/style.css?v=99">
+    <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=40">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -1570,11 +1570,16 @@
                             </select>
                         </label>
                         <label class="option-group">
-                            <span class="option-label">EDR Mode:</span>
-                            <select id="submit-edr" class="filter-select">
-                                <option value="fibratus">Fibratus</option>
-                                <option value="defender">Defender</option>
+                            <span class="option-label">Network:</span>
+                            <select id="submit-netmode" class="filter-select" onchange="submitNetmodeChanged()" data-info="Online lets the sample reach the real network, as before. Isolated starts a fake-internet session first (Network tab): TDC answers every outgoing connection, and passthrough also lets the names you list through.">
+                                <option value="online" selected>Online (real network)</option>
+                                <option value="isolated">Isolated (fake internet)</option>
+                                <option value="isolated+passthrough">Isolated + passthrough</option>
                             </select>
+                        </label>
+                        <label class="option-group" id="submit-passthrough-group" hidden>
+                            <span class="option-label">Allow through:</span>
+                            <input type="text" id="submit-passthrough" class="filter-input filter-input-wide" placeholder="host or ip:port, separated by commas, spaces or new lines" autocomplete="off" spellcheck="false">
                         </label>
                         <button class="btn btn-primary" id="submit-btn" disabled>Detonate</button>
                     </div>
@@ -1826,7 +1831,7 @@
                     <table class="help-api-table">
                         <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
                         <tbody>
-                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both)</td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both), <code>netmode</code> (online, the default / isolated / isolated+passthrough; a session starts before the agent is called, 409 while another runs, 400 for an unknown mode), <code>passthrough</code> (names for isolated+passthrough)</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/detonation/results</code></td><td>Combined verdict and results. Params: <code>sha256</code>, <code>pid</code>, <code>filename</code>. Carries <code>network</code> (the sample's newest network report, without its events) when one was imported for the sample</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/process-graph</code></td><td>Process tree around a process. Params: <code>pid</code>, <code>at</code>, <code>down_depth</code>, <code>max_nodes</code></td></tr>
                         </tbody>
@@ -2061,6 +2066,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=166"></script>
+    <script src="/static/js/app.js?v=167"></script>
 </body>
 </html>

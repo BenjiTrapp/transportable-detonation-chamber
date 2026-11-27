@@ -4033,6 +4033,68 @@ def proxy_litterbox(path):
         return jsonify({"error": f"LitterBox unavailable: {e}"}), 502
 
 
+_SUBMIT_NETMODES = ("online", "isolated", "isolated+passthrough")
+
+
+def _submit_network_mode(target, filename, sha256):
+    """The network mode of a submission: (netmode, params, None) when it can run - `params` are the arguments of
+    `_net_start_session`, None for online, which starts no session - else (None, None, (response, code)) with
+    nothing started. Form fields: `netmode` (absent = online) and `passthrough` (names, one field or several, each
+    split at commas, white space and new lines)."""
+    netmode = request.form.get("netmode")
+    if netmode is None:
+        netmode = "online"
+    netmode = netmode.strip().lower()
+    if netmode not in _SUBMIT_NETMODES:
+        return None, None, (jsonify({"error": "netmode must be one of %s" % ", ".join(_SUBMIT_NETMODES)}), 400)
+    names = [name for text in request.form.getlist("passthrough") for name in re.split(r"[,\s]+", text) if name]
+    if netmode == "online":
+        if names:
+            return None, None, (jsonify({"error": "passthrough names are for the netmode isolated+passthrough only"}),
+                                400)
+        return netmode, None, None
+    if target not in ("agent", "both"):
+        return None, None, (jsonify({"error": "netmode %s is for a sample the DetonatorAgent runs: the target must be "
+                                              "agent or both" % netmode}), 400)
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return None, None, unavailable
+    process = re.split(r"[\\/]", filename or "")[-1][:_NET_PROCESS_MAX]
+    params, why = _net_session_params({"mode": netmode, "process": process, "sha256": sha256, "passthrough": names})
+    if params is None:
+        return None, None, (jsonify({"error": why}), 400)
+    return netmode, params, None
+
+
+def _submit_session_summary(status):
+    """What /api/submit says of the session it started (its full state is GET /api/network/session)."""
+    keys = ("id", "mode", "passthrough", "started", "deadline", "remaining", "hard_cap_at", "dir")
+    return net_analyze.mask_report({k: status.get(k) for k in keys})
+
+
+def _submit_agent_failed(results, network_session, file_bytes, filename, sha256):
+    """The agent did not start the sample of an isolated submission: stop its session (everything is taken back)
+    and answer 502 with what the agent said and what became of the session. Nothing is recorded as a detonation."""
+    summary = dict(network_session, stopped=False)
+    try:
+        stopped = _net_session_runner().stop()
+        cleanup = stopped.get("cleanup") or {}
+        summary.update(stopped=True, report_id=stopped.get("report_id"), reason=stopped.get("reason"),
+                       failed=cleanup.get("failed") or [])
+    except Exception as e:
+        print(f"[network] the session of a failed submission could not be stopped: {type(e).__name__}: {e}")
+        summary["stop_error"] = "%s: %s" % (type(e).__name__, e)
+    agent = results.get("agent") or {}
+    why = agent.get("error") or "the agent answered HTTP %s" % agent.get("status")
+    error = "the sample was not started (%s); " % why
+    error += ("the network session was stopped" if summary["stopped"] else
+              "the network session could NOT be stopped (%s): stop it from the Network tab" % summary["stop_error"])
+    results["network_session"] = summary
+    results["error"] = error
+    results["file_info"] = {"name": filename, "size": len(file_bytes), "sha256": sha256}
+    return _net_session_json(results), 502
+
+
 @app.route("/api/submit", methods=["POST"])
 def api_submit():
     """Unified submission endpoint - sends to DetonatorAgent and optionally LitterBox.
@@ -4046,9 +4108,22 @@ def api_submit():
 
     file_bytes = file.read()
     filename = file.filename
+    file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+
+    # The network mode is settled, and its session started, before anything else runs: a refused or failed
+    # submission leaves no trace, and the sample never runs in another mode than the one chosen.
+    netmode, params, refused = _submit_network_mode(target, filename, file_sha256)
+    if refused:
+        return refused
+    network_session = None
+    if params:
+        status, failure = _net_start_session(*params)
+        if failure:
+            return failure
+        network_session = _submit_session_summary(status)
+        results["network_session"] = network_session
 
     # Compute file hash and auto-feed to Rustinel IOC list
-    file_sha256 = hashlib.sha256(file_bytes).hexdigest()
     ioc_result = _add_hash_to_ioc(file_sha256, filename)
     results["ioc_feed"] = ioc_result
 
@@ -4056,6 +4131,7 @@ def api_submit():
     agent_pid = None
     agent_file_path = None
     exit_capture_armed_at = None
+    agent_failed = False
     if target in ("agent", "both"):
         # Arm dump-on-exit before the sample starts: a sample that exits within
         # a second is exactly the case the live scanners cannot reach.
@@ -4073,6 +4149,7 @@ def api_submit():
                 timeout=60,
             )
             results["agent"] = {"status": r.status_code, "data": r.json() if r.ok else r.text}
+            agent_failed = not r.ok
             if r.ok:
                 agent_data = r.json() if r.ok else {}
                 if isinstance(agent_data, dict):
@@ -4080,6 +4157,12 @@ def api_submit():
                     agent_file_path = agent_data.get("file_path") or agent_data.get("path")
         except Exception as e:
             results["agent"] = {"status": 502, "error": str(e)}
+            agent_failed = True
+        if network_session and agent_failed:
+            # The sample did not start, so nothing is left to observe: the session ends and gives the machine back
+            if exit_capture_armed_at is not None:
+                _exit_capture_disarm(filename)
+            return _submit_agent_failed(results, network_session, file_bytes, filename, file_sha256)
 
     # Submit to LitterBox + trigger analysis
     lb_hash = None
@@ -8742,6 +8825,29 @@ def _net_session_busy(exc, runner):
     return _net_session_json({"error": str(exc), "busy": True, "session": session}), 409
 
 
+def _net_start_session(mode, process, sha256, passthrough):
+    """Start the session of validated parameters (see `_net_session_params`): (status, None) when it runs, else
+    (None, (response, code)) - the 409 of a busy session, the 400 of what the runner refused, the 500 of a machine
+    that did not take it, after the runner took back what it had done. The route and /api/submit both start here."""
+    # masked before it is kept: the process reaches the status, the report, its files and the session's log
+    params = (mode, net_analyze.mask_report(process), sha256, passthrough)
+    runner = _net_session_runner()
+    try:
+        return runner.start(*params), None
+    except net_runner.SessionBusy as e:
+        return None, _net_session_busy(e, runner)
+    except ValueError as e:
+        return None, (jsonify({"error": str(e)}), 400)
+    except net_system.SystemOpsError as e:
+        # the machine refused (the CA note of an earlier session, a firewall that will not take the rule ...): its
+        # text is the answer, unchanged; what was done has been taken back
+        return None, (_net_session_json({"error": str(e), "dir": runner.status().get("last_start_dir")}), 500)
+    except Exception as e:
+        print(f"[network] session start failed: {type(e).__name__}: {e}")
+        return None, (_net_session_json({"error": "the session could not be started (%s: %s)" % (type(e).__name__, e),
+                                         "dir": runner.status().get("last_start_dir")}), 500)
+
+
 @app.route("/api/network/session", methods=["POST"])
 def api_network_session_start():
     """Start a fake-internet session. JSON body: `mode` (required: isolated|isolated+passthrough), `process`,
@@ -8755,24 +8861,9 @@ def api_network_session_start():
     params, why = _net_session_params(data)
     if params is None:
         return jsonify({"error": why}), 400
-    mode, process, sha256, passthrough = params
-    # masked before it is kept: the process reaches the status, the report, its files and the session's log
-    params = (mode, net_analyze.mask_report(process), sha256, passthrough)
-    runner = _net_session_runner()
-    try:
-        status = runner.start(*params)
-    except net_runner.SessionBusy as e:
-        return _net_session_busy(e, runner)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except net_system.SystemOpsError as e:
-        # the machine refused (the CA note of an earlier session, a firewall that will not take the rule ...): its
-        # text is the answer, unchanged; what was done has been taken back
-        return _net_session_json({"error": str(e), "dir": runner.status().get("last_start_dir")}), 500
-    except Exception as e:
-        print(f"[network] session start failed: {type(e).__name__}: {e}")
-        return _net_session_json({"error": "the session could not be started (%s: %s)" % (type(e).__name__, e),
-                                  "dir": runner.status().get("last_start_dir")}), 500
+    status, failure = _net_start_session(*params)
+    if failure:
+        return failure
     return _net_session_json(status)
 
 

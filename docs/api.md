@@ -26,7 +26,7 @@ Responses are JSON.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/submit` | Submit sample (multipart). Params: `file`, `target` (agent/litterbox/both) |
+| POST | `/api/submit` | Submit sample (multipart). Params: `file`, `target` (agent/litterbox/both), `netmode` (`online` (default, also when absent), `isolated`, `isolated+passthrough`), `passthrough` (names for `isolated+passthrough`, split at commas, white space and new lines). `online` starts no session. An isolated mode starts a network session (target agent or both) before the agent is called and answers `network_session` (`id`, `mode`, `passthrough`, `started`, `deadline`, `remaining`, `hard_cap_at`); an unknown mode or bad names are 400 and nothing runs, another running session is 409 (`busy`, `session`), a machine that refused the session is 500 and the sample is not run, an agent that failed to start it is 502 and the session is stopped (`network_session.stopped`, `report_id`) |
 | GET | `/api/detonation/results` | Poll results. Params: `sha256`, `pid`, `litterbox_hash`, `filename`. With a network report imported for the sample: `network`, the newest one still kept, without its events (`event_count` instead; fetch them from `/api/network/report`), its findings scored in the verdict |
 
 ## Process Graph

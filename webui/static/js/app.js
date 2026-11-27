@@ -9395,9 +9395,21 @@ function handleFileSelect(file) {
     document.getElementById('submit-btn').disabled = false;
 }
 
+// The names of the "Allow through" field: one entry per comma, white space or new line
+function submitPassthroughNames(text) {
+    return String(text || '').split(/[,\s]+/).filter(Boolean);
+}
+
+// The "Allow through" field belongs to isolated+passthrough only
+function submitNetmodeChanged() {
+    const passthrough = document.getElementById('submit-netmode').value === 'isolated+passthrough';
+    document.getElementById('submit-passthrough-group').hidden = !passthrough;
+}
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
+    const netmode = document.getElementById('submit-netmode').value;
     const btn = document.getElementById('submit-btn');
     const result = document.getElementById('submit-result');
 
@@ -9411,6 +9423,11 @@ async function submitSample() {
     const formData = new FormData();
     formData.append('file', input.files[0]);
     formData.append('target', target);
+    formData.append('netmode', netmode);
+    if (netmode === 'isolated+passthrough') {
+        submitPassthroughNames(document.getElementById('submit-passthrough').value)
+            .forEach(name => formData.append('passthrough', name));
+    }
 
     try {
         LoadingSpinner.start();
@@ -9456,6 +9473,20 @@ function renderDetonationResults(data, container) {
 
     // Stage cards
     html += `<div class="det-stages">`;
+
+    // Network session stage: started before the agent was called (isolated modes only)
+    if (data.network_session) {
+        const ns = data.network_session;
+        const names = (ns.passthrough || []).length ? ` — allowed through: ${(ns.passthrough || []).join(', ')}` : '';
+        const until = ns.deadline ? ` — ends ${new Date(ns.deadline * 1000).toLocaleTimeString()} unless extended` : '';
+        html += `<div class="det-stage ok">
+            <div class="det-stage-icon">&#x1F50C;</div>
+            <div class="det-stage-info">
+                <div class="det-stage-title">Network session</div>
+                <div class="det-stage-detail">${escapeHtml(String(ns.mode || ''))}${escapeHtml(names)}${escapeHtml(until)} — Network tab</div>
+            </div>
+        </div>`;
+    }
 
     // Agent stage
     if (data.agent) {
