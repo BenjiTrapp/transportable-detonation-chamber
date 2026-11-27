@@ -36,10 +36,11 @@ goes wrong is the order between them and what is left behind when one of them fa
     report is incomplete, which ``memory_evidence.network_incomplete`` carries into the verdict. The machine's own
     address is not an indicator: an active FTP data connection makes it a destination in the capture.
 
-No socket, thread or poll is here: the socket loops, the reaper and the polls (Task 11b) drive this runner through
-the methods it offers them (``note_contact``, ``note_isolation_lost``, ``note_blocked``, ``poll_syn_sent``,
-``server_for_port``, ``bind_on_demand``, ``extend``, ``should_end``, ``stop``) and through ``listen``, the callable
-that opens a TCP listener on a port. Only the isolated modes run here; ``online`` never starts a session.
+No socket, thread or poll is here: they are ``net_listen.Network``'s, made by ``network(runner)`` once the servers are
+built and the diverter has started, and stopped as the first step of taking back, before the capture closes and
+before anything is reset, so that no thread of one session writes into the next. It drives this runner through the
+methods it offers (``poll_syn_sent``, ``should_end``, ``stop``) and binds the ports ``OnDemandPorts`` and
+``FtpServer`` ask for. Only the isolated modes run here; ``online`` never starts a session.
 """
 
 import ipaddress
@@ -75,6 +76,12 @@ ANALYSIS_MODE = "isolated"              # what the analysis is told: our servers
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FOLDER = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{12}|nosample)(?:-\d+)?")
 _DEFAULT_PEER_PORT = 49152
+
+
+def _sockets(runner):
+    """The guest's sockets (``net_listen.Network`` with its defaults). Imported here: net_listen imports this module."""
+    import net_listen
+    return net_listen.Network(runner)
 
 PASSTHROUGH_NOTE = ("A passthrough name is not forwarded in this phase: the DNS server gave it no answer, the lookup "
                     "on the guest timed out, and the isolation rule blocked every other way out. Nothing of it "
@@ -155,8 +162,9 @@ class SessionRunner:
     the adapter's addressing and ``ca_state_path`` the CA's (``SessionCA``'s default when None). ``clock`` is the
     session's clock. ``store(report)`` keeps the report (``webui/app.py``'s ``_net_store_report``, as an import keeps
     one); None keeps it only on disk. ``rules`` and ``baseline`` are handed to ``net_analyze.analyze_pcap``.
-    ``listen(port) -> bool`` opens a TCP listener (Task 11b's socket layer); None: nothing listens, and a port counts
-    as served once a server stands for it. ``keep`` is how many session folders are kept.
+    ``network(runner)`` makes the session's sockets and threads (``net_listen.Network``; None: nothing listens, and a
+    port counts as served once a server stands for it, as in the tests that feed the servers directly). ``listen(port)
+    -> bool``, used only without a ``network``, opens a TCP listener. ``keep`` is how many session folders are kept.
 
     While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
     ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
@@ -164,7 +172,8 @@ class SessionRunner:
     """
 
     def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
-                 clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP):
+                 clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP,
+                 network=_sockets):
         self.ops = ops
         self.index = index
         self.artifact_root = artifact_root
@@ -176,6 +185,7 @@ class SessionRunner:
         self.baseline = baseline
         self.listen = listen
         self.keep = keep
+        self.network = network
         self._lock = threading.Lock()
         self._phase = IDLE
         self._info = None
@@ -186,6 +196,7 @@ class SessionRunner:
 
     def _reset(self):
         self.ctx = self.session = self.diverter = self.ca = self.writer = self.ports = self.syn_watch = None
+        self.net = None
         self.servers = {}
         self.tcp_ports = {}
         self.recorded = []
@@ -287,6 +298,9 @@ class SessionRunner:
             out["dir"] = directory
         if session is not None and phase == RUNNING:
             out.update(session.state())
+            net = self.net
+            if net is not None:
+                out["network"] = net.summary()
         return out
 
     # --- for the loops of Task 11b ----------------------------------------------------------------------------------
@@ -368,6 +382,10 @@ class SessionRunner:
                       % (self.index, guest_ip, net_divert.ISOLATION_RULE, self.diverter.dns_address))
             self.writer = net_pcap.CaptureWriter(os.path.join(self._dir, "capture.pcap"), guest_ip)
             self._build(info, guest_ip)
+            if self.network is not None:
+                # After GuestDiverter.start(): DNS is bound on its address only now (Ruling 114).
+                self.net = self.network(self)
+                self.net.start()
         except BaseException as exc:
             self._log("start failed: %s" % _error_text(exc))
             cleanup = self._take_back()
@@ -393,7 +411,8 @@ class SessionRunner:
         dns = net_resolve.DnsServer(ctx)
         servers = {"dns": dns, "http": net_servers.HttpServer(ctx, dns=dns), "smtp": net_servers.SmtpServer(ctx),
                    "imap": net_servers.ImapServer(ctx), "pop3": net_servers.Pop3Server(ctx),
-                   "ftp": net_servers.FtpServer(ctx, bind=self._bind_passive if self.listen else None),
+                   "ftp": net_servers.FtpServer(ctx, bind=self._bind_passive
+                                                if self.listen or self.network is not None else None),
                    "doh": net_servers.DohServer(ctx, dns=dns), "websocket": net_servers.WebSocketServer(ctx, dns=dns),
                    "udp": net_catchall.UdpResponder(ctx)}
         self.servers = servers
@@ -424,10 +443,14 @@ class SessionRunner:
     def _bind_on_demand(self, port):
         if port not in self.tcp_ports:
             self._track(self._catchall(port), port)
+        if self.net is not None:
+            return self.net.listen(port)
         return self.listen(port) if self.listen else True
 
     def _bind_passive(self, port):
-        return self.listen(port)
+        if self.net is not None:
+            return self.net.listen_passive(port)
+        return bool(self.listen and self.listen(port))
 
     def _track(self, server, port):
         """Every connection a server makes is known to the runner, so that the stop can close what is still open and
@@ -557,7 +580,7 @@ class SessionRunner:
         interrupt = []
         cleanup = {"connections_closed": 0, "capture_closed": self.writer is None, "addresses_left": 0,
                    "firewall_removed": True, "adapter_restored": True, "ca_removed": True, "note_cleaned": False,
-                   "failed": failed}
+                   "threads_left": 0, "failed": failed}
 
         def attempt(step, action):
             try:
@@ -566,6 +589,10 @@ class SessionRunner:
                 failed.append({"step": step, "error": _error_text(exc)[:500]})
                 if not isinstance(exc, Exception):
                     interrupt.append(exc)
+
+        def sockets():
+            if self.net is not None:
+                cleanup["threads_left"] = self.net.stop()["threads_left"]
 
         def close_connections():
             with self._open_lock:
@@ -607,6 +634,7 @@ class SessionRunner:
                 self._clean_note()
                 cleanup["note_cleaned"] = True
 
+        attempt("sockets", sockets)
         attempt("connections", close_connections)
         attempt("capture", close_capture)
         attempt("diverter", diverter)
@@ -730,6 +758,7 @@ class SessionRunner:
             "catchall": [s.profile() for name, s in sorted(self.servers.items())
                          if name.startswith("catchall_") and s.profile()["connections"]],
             "uploads": net_mail.uploads(self.ctx),
+            "network": self.net.summary() if self.net is not None else None,
             "cleanup": cleanup,
         }
 
@@ -774,15 +803,22 @@ class SessionRunner:
 
     # --- session.log -------------------------------------------------------------------------------------------------
 
-    def _log(self, text):
+    def _logger(self):
+        """``log(text)`` into this session's ``session.log``, for a thread that might outlive it: it never writes into
+        the next session's."""
+        directory = self._dir
+        return lambda text: self._log(text, directory)
+
+    def _log(self, text, directory=None):
         """One line of ``session.log``, appended at once: what a session that dies leaves is what it logged so far."""
-        if self._dir is None:
+        directory = directory or self._dir
+        if directory is None:
             return
         line = "%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
                             str(text).replace("\r", " ").replace("\n", " "))
         with self._log_lock:
             try:
-                with open(os.path.join(self._dir, "session.log"), "a", encoding="utf-8") as f:
+                with open(os.path.join(directory, "session.log"), "a", encoding="utf-8") as f:
                     f.write(line)
             except OSError:
                 pass                    # a log that cannot be written must not stop a cleanup

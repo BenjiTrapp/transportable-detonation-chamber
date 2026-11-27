@@ -654,6 +654,7 @@ def _runner(tmp_path, ops=None, **kw):
     kw.setdefault("state_path", str(tmp_path / "session_adapter.json"))
     kw.setdefault("ca_state_path", str(tmp_path / "session_ca.json"))
     kw.setdefault("store", stored.append)
+    kw.setdefault("network", None)              # no sockets: tests/test_net_listen.py passes its own
     r = net_session.SessionRunner(ops=ops if ops is not None else net_system.FakeSystemOps(), index=7, **kw)
     r.stored = stored
     _RUNNERS.append(r)
