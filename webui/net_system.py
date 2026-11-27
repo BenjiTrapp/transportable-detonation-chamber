@@ -643,6 +643,21 @@ def _check_note(entry: Dict[str, Any], path: str) -> None:
         raise UntrustedNote(why)
 
 
+def _held_by_adapter_note(ops: Any, folder: str, path: str, loose: List[Dict[str, Any]]) -> Optional[str]:
+    """The adapter note beside ``path`` when repairing the ``loose`` folders would make it pass (every foreign writer
+    it has would go with theirs), else None. Only that note counts: the CA note's step removes nothing but TDC session
+    CAs, and a note with an entry of its own for someone else stays refused after a repair."""
+    beside = os.path.join(folder, NOTE_NAMES[0])
+    if beside == path or not os.path.lexists(beside):
+        return None
+    entry = ops.path_security([beside])[0]
+    handed = {w for where in loose for w in where["writers"] if w not in TRUSTED_SIDS}
+    foreign = {w for w in entry["writers"] if w not in TRUSTED_SIDS}
+    if entry["exists"] and not entry["reparse"] and foreign and foreign <= handed:
+        return beside
+    return None
+
+
 def read_note(ops: Any, path: str) -> Optional[str]:
     """The text of the note at ``path``, or None when there is none, read only when it may be believed: it, its folder
     and the folder above are no links (junctions, symbolic links - a user may make one in ProgramData, and both
@@ -701,29 +716,33 @@ def read_note(ops: Any, path: str) -> Optional[str]:
             _check_note(found[path], path)
         if not dirs_known:
             if repair:
-                # The repair would make the other note in the folder pass as well: judged first, as it is now.
-                beside = [p for p in (os.path.join(folder, n) for n in NOTE_NAMES)
-                          if p != path and os.path.lexists(p)]
-                for entry in (ops.path_security(beside) if beside else []):
-                    why = "is a link" if entry["reparse"] else (_untrusted(entry, "the note")
-                                                                 if entry["exists"] else None)
-                    if why is not None:
-                        raise UntrustedNote("%s lets others write and so does the note %s in it (%s): neither is "
-                                            "believed and the folder is left as it was found"
-                                            % (" and ".join(repair), entry["path"], why))
-                ops.secure_dirs(repair)
-                try:
-                    print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
-                          % " and ".join(repair))
-                except Exception:       # noqa: BLE001 - a log line must not fail the read
-                    pass
-                if ask_note:
-                    again = ops.path_security([path])[0]        # only: is it still there, and still no link
-                    if again["reparse"]:
-                        raise _link("the note", path)
-                    if not again["exists"]:
-                        raise UntrustedNote("the note %s changed while it was checked" % path)
-            dirs.add(folder)
+                # The repair would hand the protected list down to the adapter note beside this one, which would then
+                # pass at its own read although others could write it until now: the folder is left as it was found.
+                # Only the adapter note counts (the CA note's step removes nothing but TDC session CAs), and only when
+                # the repair would remove every foreign writer it has (one of its own entries stays and refuses it).
+                held = _held_by_adapter_note(ops, folder, path, [found[where] for where in repair])
+                if held is not None:
+                    try:
+                        print("[network] %s lets others write and so does the adapter note %s in it: not repaired, "
+                              "so that note stays refused; %s is read as it is" % (" and ".join(repair), held, path))
+                    except Exception:       # noqa: BLE001 - a log line must not fail the read
+                        pass
+                else:
+                    ops.secure_dirs(repair)
+                    try:
+                        print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
+                              % " and ".join(repair))
+                    except Exception:       # noqa: BLE001 - a log line must not fail the read
+                        pass
+                    if ask_note:
+                        again = ops.path_security([path])[0]        # only: is it still there, and still no link
+                        if again["reparse"]:
+                            raise _link("the note", path)
+                        if not again["exists"]:
+                            raise UntrustedNote("the note %s changed while it was checked" % path)
+                    dirs.add(folder)
+            else:
+                dirs.add(folder)
     if before is None:
         return None
     with open(path, "r", encoding="utf-8") as f:
@@ -739,13 +758,20 @@ def secure_note_dir(ops: Any, path: str) -> None:
     """Before a note is first written: make its folder and the one above (``...\\TDC\\network`` and ``...\\TDC``)
     folders only SYSTEM and Administrators may write (``secure_dirs``, which refuses a link and a folder someone else
     owns). A note outside that layout (a test's own path) is written where it is, as before. Once per folder and
-    machine."""
+    machine. Not while the adapter note beside it is one the repair would make pass (``_held_by_adapter_note``): the
+    note is then written where it is, into a loose folder, and is not believed at its next read."""
     folder = os.path.dirname(path)
     if not _in_note_layout(folder):
         return
     dirs = _trusted_dirs.setdefault(ops, set())
     if folder in dirs:
         return
+    if path != os.path.join(folder, NOTE_NAMES[0]) and os.path.lexists(os.path.join(folder, NOTE_NAMES[0])):
+        loose = [entry for entry in ops.path_security([os.path.dirname(folder), folder])
+                 if entry["exists"] and not entry["reparse"] and entry["owner"] in TRUSTED_SIDS
+                 and _untrusted(entry, "the folder") is not None]
+        if loose and _held_by_adapter_note(ops, folder, path, loose) is not None:
+            return      # written where it is: the repair would make the refused adapter note beside it pass
     ops.secure_dirs([os.path.dirname(folder), folder])
     dirs.add(folder)
 

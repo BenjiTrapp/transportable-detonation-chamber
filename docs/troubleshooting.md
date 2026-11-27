@@ -197,13 +197,15 @@ link as a link (never what it points at), removes a folder someone else owns wit
 `"cleaned": false` means that adapter may still be static), and when it could not
 secure the folders it says so in a warning at its end but installs and starts the
 web UI as usual (network sessions stay refused until the folders are secure). A
-planted folder whose access list denies even Administrators cannot be removed so:
-in an elevated prompt run `takeown /f C:\ProgramData\TDC /r /skipsl` (or
-`icacls C:\ProgramData\TDC /setowner *S-1-5-32-544 /t /l` where `/skipsl` is
-missing), then `icacls C:\ProgramData\TDC /reset /t /l`, then
-`rmdir /s /q C:\ProgramData\TDC`, and redeploy. A note that changes while it is
+planted folder whose access list denies even Administrators cannot be removed so;
+empty it without changing any access list and without following a junction in it
+(one to `C:\Windows` would otherwise take system files along), in an elevated
+prompt: `mkdir %TEMP%\tdc-empty`, `robocopy %TEMP%\tdc-empty C:\ProgramData\TDC
+/MIR /B /XJ` (`/B`: backup rights, past the access list; `/XJ`: junctions are
+skipped), `rmdir /s /q C:\ProgramData\TDC`, `rmdir %TEMP%\tdc-empty`, and redeploy. A note that changes while it is
 checked is refused as well, and so is a note that others could write before TDC
-set its folder's access list back. A noted thumbprint whose certificate is not a
+set its folder's access list back (the folder is then left as found, and the
+CA note beside it is still read: only TDC session CAs are ever removed). A noted thumbprint whose certificate is not a
 TDC session CA is never removed from the store; it is named and dropped from the
 note. So the
 simplest fix is to restart the web UI, or to start a session and stop it. A

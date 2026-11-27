@@ -57,7 +57,8 @@ Start-Sleep -Seconds 2
 #
 # A note in a folder that is removed is shown as it is, never parsed: a planted one
 # may hold anything, and under Set-StrictMode reading a property a note of {} or []
-# lacks throws. Its first 4 KB, control characters as '?'; a link is not read.
+# lacks throws. Its first 4 KB, control characters (C0, C1) and bidi overrides as
+# '?' (nothing in it may steer the console); a link is not read.
 function Show-RemovedNote {
     param([string]$Note)
     try {
@@ -75,7 +76,7 @@ function Show-RemovedNote {
             $count = $stream.Read($buffer, 0, $limit)
             $length = $stream.Length
         } finally { $stream.Dispose() }
-        $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $count) -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '?'
+        $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $count) -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]', '?'
         $cut = ''
         if ($length -gt $count) { $cut = " (its first $count of $length bytes)" }
         Write-Host "[!] $Note is removed with its folder; it held$cut, as it is:" -ForegroundColor Red

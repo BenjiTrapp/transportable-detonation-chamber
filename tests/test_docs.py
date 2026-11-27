@@ -141,8 +141,15 @@ def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
 
 
 def test_troubleshooting_says_how_to_delete_a_planted_folder_that_denies_administrators():
+    """Fix round 5: a sample can put a junction to C:\\Windows in the folder it planted; a recursive takeown or
+    icacls /t could follow it and change system files. robocopy /MIR of an empty folder with /B (backup rights, past
+    the access list) and /XJ (junctions skipped) empties it without changing any access list, then rmdir /s /q."""
     page = _doc("troubleshooting.md")
-    assert "takeown" in page and "icacls" in page and "/reset" in page and "*S-1-5-32-544" in page
+    step = page[page.index("denies even Administrators"):]
+    step = step[:step.index("redeploy")]
+    assert "robocopy" in step and "/MIR" in step and "/B" in step and "/XJ" in step and "rmdir /s /q" in step
+    assert step.index("robocopy") < step.index("rmdir /s /q C:\\ProgramData\\TDC")
+    assert not re.search(r"takeown[^`]*/r\b", page, re.I) and not re.search(r"icacls[^`]*/t\b", page, re.I)
     assert "exit 1" not in page
 
 
@@ -1957,6 +1964,7 @@ def test_the_deploy_script_parses_and_shows_any_note_under_strict_mode_without_t
     proc = subprocess.run([pwsh, "-NoProfile", "-Command", parse], capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     notes = {"empty.json": b"{}", "array.json": b"[]", "garbage.json": b"\xff\xfe not json \x1b[31m{{{",
+             "controls.json": "{\u0085\u009b31m \u202aA\u202e \u2066B\u2069}".encode("utf-8"),
              "big.json": b'{"cleaned": false, "index": 7, "pad": "' + b"A" * 200000 + b'"}', "none.json": b""}
     for name, data in notes.items():
         with open(str(tmp_path / name), "wb") as f:
@@ -1970,4 +1978,6 @@ def test_the_deploy_script_parses_and_shows_any_note_under_strict_mode_without_t
     proc = subprocess.run([pwsh, "-NoProfile", "-File", str(runner)], capture_output=True, text=True, timeout=120)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0 and out.rstrip().endswith("DONE"), out
-    assert "\x1b" not in out and '"index": 7' in out and "of 200" in out and len(out) < 20000
+    for c in "\x1b\x85\x9b\u202a\u202e\u2066\u2069":
+        assert c not in out, repr(c)
+    assert '"index": 7' in out and "of 200" in out and len(out) < 20000
