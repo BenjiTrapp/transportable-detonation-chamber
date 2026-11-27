@@ -23,12 +23,16 @@ reads back. What is different here:
     (the capture has it). There is no parser for IMAP and POP3 in the analysis, so what they carry inside TLS gives no
     event. A TLS setup that fails ends the connection, without raising.
   * An FTP transfer takes a second connection. ``PASV``/``EPSV`` name a port on our address and list it as an open
-    data endpoint (``FtpServer.data_endpoints``); the runner listens there and hands the connection that arrives to
-    ``FtpServer.accept_data``. ``PORT``/``EPRT`` name a port on the guest, which the runner dials and hands to
-    ``FtpServer.connect_data`` (Windows' ftp.exe and WinINet without the passive flag speak active FTP). A ``PORT``
-    to another host than the guest is refused, so the runner is never asked to dial anywhere else. Each data
-    connection is a connection of its own in the capture. ``226`` at the end of a transfer is said on the control
-    connection without the guest having written to it, so the runner takes it from ``drain()``.
+    data endpoint (``FtpServer.data_endpoints``); the runner listens there (through the server's ``bind``, before
+    the reply naming the port is sent, so a port that cannot be bound is a ``425`` and not a port nobody listens on)
+    and hands the connection that arrives to ``FtpServer.accept_data``. ``PORT``/``EPRT`` name a port on the guest,
+    which the runner dials and hands to ``FtpServer.connect_data`` (Windows' ftp.exe and WinINet without the
+    passive flag speak active FTP). A ``PORT`` to another host than the guest is refused, so the runner is never
+    asked to dial anywhere else. Each data connection is a connection of its own in the capture, written in the
+    direction it was opened: an active one as our address connecting to the guest's port. ``226`` at the end of a
+    transfer is said on the control connection without the guest having written to it, so the runner takes it from
+    ``drain()``; it must never call ``drain()`` between a ``feed()`` returning and the bytes it returned being sent,
+    or a ``226`` could overtake the ``150`` it follows.
 
 What a sample uploads (an FTP ``STOR`` or ``APPE``, a message given to SMTP's ``DATA``, an IMAP ``APPEND``) is kept in
 the session's ``files_dir`` as ``<sha256>.bin``: the bytes as they came, never opened, never parsed, only hashed. A
@@ -875,6 +879,8 @@ class FtpDataConnection(Connection):
         self.endpoint = endpoint
         self._upload = None
         self._listing = False
+        if endpoint.mode == "active":
+            self._opened_by = "s"       # our server dialled the guest's port: the capture shows it so
 
     def _finish_listing(self, private):
         """The transfer is a listing, which is empty: the connection is done. Under ``PROT P`` the client speaks TLS
@@ -1179,6 +1185,10 @@ class FtpServer(_MailServer):
 
     For the runner:
 
+      * ``bind``, if given, is called as ``bind(port) -> bool`` when a PASV or EPSV has chosen a port, before the
+        reply naming it is written: the runner listens on that port (on the control connection's address, or on
+        every address) and says whether it could. False (or an exception) makes the reply ``425`` and lists no
+        endpoint. Without ``bind`` the runner has to bind from ``data_endpoints()`` before it sends the reply.
       * ``data_endpoints()`` lists the data connections asked for and not made yet (``DataEndpoint``). A passive one
         is to be listened on, an active one dialled. An endpoint that is no longer listed (a new PASV replaced it, the
         control connection closed) is not wanted any more: its listener can be closed.
@@ -1193,11 +1203,13 @@ class FtpServer(_MailServer):
     connection_class = FtpConnection
     implicit_tls = (990,)
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, bind=None):
         super().__init__(ctx)
+        self._bind = bind
         self._data_lock = threading.Lock()
         self._open = []                 # the endpoints asked for and not connected yet
         self._current = {}              # id(control) -> the endpoint its next transfer uses
+        self._reserved = set()          # passive ports chosen and being bound
         self._next_port = 0
 
     def data_endpoints(self):
@@ -1240,21 +1252,32 @@ class FtpServer(_MailServer):
             self._current[id(control)] = endpoint
 
     def _passive(self, control):
+        """A passive endpoint for ``control``, or None (the reply is ``425``). With a ``bind`` callable the port is
+        bound before the ``227``/``229`` naming it is written, so the guest never connects to a port nobody listens
+        on; a port that cannot be bound gives ``425`` and no endpoint."""
         low, high = PASSIVE_PORTS
         span = high - low + 1
         with self._data_lock:
-            used = {e.local_port for e in self._open if e.mode == "passive" and e.local_ip == control.local_ip
-                    and e.control is not control}
+            # A port is not handed out twice while it is open, on any address: the runner may bind every address.
+            used = {e.local_port for e in self._open if e.mode == "passive"} | self._reserved
             port = None
             for _ in range(span):
                 candidate = low + self._next_port % span
                 self._next_port += 1
                 if candidate not in used:
                     port = candidate
+                    self._reserved.add(port)
                     break
         if port is None:
+            self._replace(control, None)
             return None
-        endpoint = DataEndpoint("passive", control, port)
+        try:
+            bound = self._bind is None or bool(self._bind(port))
+        except Exception:               # noqa: BLE001 - a binder that raises is a port that could not be bound
+            bound = False
+        endpoint = DataEndpoint("passive", control, port) if bound else None
+        with self._data_lock:
+            self._reserved.discard(port)
         self._replace(control, endpoint)
         return endpoint
 

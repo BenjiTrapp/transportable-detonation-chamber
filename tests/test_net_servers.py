@@ -792,7 +792,13 @@ def test_ftp_in_active_mode_names_the_guest_port_to_dial_and_refuses_another_hos
     conn.close()
     assert server.data_endpoints() == []                # a closed control connection takes its endpoints along
     assert s.kept() == [hashlib.sha256(b"active upload").hexdigest() + ".bin"]
-    assert not s.report()["errors"]
+    report = s.report()
+    assert not report["errors"]
+    # the data connection is written as it was opened: our address dialling the guest's port, not the guest
+    # dialling port 20
+    [data_conn] = [c for c in _conns(report) if c["port"] != 21]
+    assert (data_conn["src"], data_conn["sport"], data_conn["dest"], data_conn["port"]) == (ip, 20, GUEST, 50001)
+    assert data_conn["server_bytes"] == len(b"active upload") and not data_conn["client_guessed"]
 
 
 def test_without_a_files_dir_nothing_is_written_but_the_upload_is_hashed(tmp_path):
@@ -1167,5 +1173,82 @@ def test_a_private_listing_ends_with_close_notify_after_the_handshake(mail):
     data.close()
     control.incoming.write(conn.drain())
     assert control.pump(conn).startswith(b"226 ")
+    conn.close()
+    assert not s.report()["errors"]
+
+
+# --- the shipped rules over what the servers record ----------------------------------------------------------------
+
+def _credential_hits(events):
+    import net_rules
+    rules = net_rules.load_rules([os.path.join(os.path.dirname(__file__), "..", "rules", "network", "default.yaml")])
+    assert rules.errors == []
+    return sorted(h["rule_id"] for h in rules.evaluate(events) if h.get("kind") == "credential_in_transit")
+
+
+def test_a_login_read_inside_tls_is_not_a_clear_text_credential_but_one_on_the_wire_is(mail):
+    s = mail
+    plain = base64.b64encode(b"\x00bot\x00pw") + b"\r\n"
+    smtp = net_servers.SmtpServer(s.ctx)
+    conn = smtp.begin_exchange((s.address("smtp.evil"), 465), (GUEST, 49540), ts=TS)
+    client = _TlsPeer(s.ctx.ca.pem, "smtp.evil")
+    client.handshake(conn)
+    client.pump(conn)
+    assert client.say(conn, b"EHLO x\r\nAUTH PLAIN " + plain).split(b"\r\n")[-2].startswith(b"235 ")
+    conn.close()
+    ftp = net_servers.FtpServer(s.ctx)
+    conn = ftp.begin_exchange((s.address("ftp.evil"), 990), (GUEST, 49541), ts=TS)
+    client = _TlsPeer(s.ctx.ca.pem, "ftp.evil")
+    client.handshake(conn)
+    client.pump(conn)
+    assert client.say(conn, b"USER stealer\r\nPASS s3cret\r\n").endswith(b"230 Login successful.\r\n")
+    conn.close()
+    recorded = list(s.events)
+    assert sorted(e["type"] for e in recorded) == ["ftp", "smtp"]
+    assert all(e["tls"] is True and e["password_captured"] for e in recorded)
+    assert _credential_hits(recorded) == []
+    # on the wire: a plaintext login, and an AUTH sent before STARTTLS, which is clear text too
+    conn = smtp.begin_exchange((s.address("smtp.evil"), 25), (GUEST, 49542), ts=TS)
+    _talk(conn, b"EHLO x\r\n", b"AUTH PLAIN " + plain, b"STARTTLS\r\n")
+    conn.close()
+    conn = ftp.begin_exchange((s.address("ftp.evil"), 21), (GUEST, 49543), ts=TS)
+    _talk(conn, b"USER stealer\r\n", b"PASS s3cret\r\n", b"QUIT\r\n")
+    conn.close()
+    wire = [e for e in s.report()["events"] if e["type"] in ("smtp", "ftp")]
+    assert len(wire) == 2 and "tls" not in wire[0] and "tls" not in wire[1]
+    assert _credential_hits(wire) == ["net.ftp_cleartext_credentials", "net.smtp_cleartext_credentials"]
+
+
+def test_a_passive_port_is_bound_before_the_reply_names_it(plain_mail):
+    s = plain_mail
+    ip = s.address("ftp.evil")
+    asked = []
+
+    def bind(port):
+        asked.append(port)
+        return True
+
+    server = net_servers.FtpServer(s.ctx, bind=bind)
+    conn = server.begin_exchange((ip, 21), (GUEST, 49550), ts=TS)
+    _talk(conn, b"USER u\r\n", b"PASS p\r\n")
+    port = _pasv_port(conn.feed(b"PASV\r\n"))
+    assert asked == [port] and [e.local_port for e in server.data_endpoints()] == [port]
+    reply = conn.feed(b"EPSV\r\n")
+    assert reply.startswith(b"229 ") and asked[-1] == int(reply.split(b"|||")[1].split(b"|")[0])
+    assert asked[-1] != port                            # a port is not handed out while it may still be bound
+    conn.close()
+
+
+@pytest.mark.parametrize("refuse", [lambda port: False, lambda port: 1 / 0])
+def test_a_passive_port_that_cannot_be_bound_is_a_425_and_no_endpoint(plain_mail, refuse):
+    s = plain_mail
+    ip = s.address("ftp.evil")
+    server = net_servers.FtpServer(s.ctx, bind=refuse)
+    conn = server.begin_exchange((ip, 21), (GUEST, 49551), ts=TS)
+    _talk(conn, b"USER u\r\n", b"PASS p\r\n")
+    assert conn.feed(b"PASV\r\n").startswith(b"425 ")
+    assert conn.feed(b"EPSV\r\n").startswith(b"425 ")
+    assert server.data_endpoints() == []
+    assert conn.feed(b"STOR x\r\n").startswith(b"425 ")    # no data connection to send it on
     conn.close()
     assert not s.report()["errors"]

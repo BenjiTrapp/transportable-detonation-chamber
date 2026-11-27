@@ -186,7 +186,7 @@ class CaptureWriter:
                   self._udp_frame(t0 + _THINK, remote, dport, sport, response, False)]
         return self._write(frames, size, 0, exchanges=1, datagrams=2)
 
-    def conversation(self, ts, dest, dport, sport, turns):
+    def conversation(self, ts, dest, dport, sport, turns, opened_by="c"):
         """Record a TCP conversation as the turns it took, in order; True when it was written.
 
         ``turns`` is a sequence of ``(direction, payload)``: ``"c"`` when the guest spoke, ``"s"`` when the server
@@ -194,7 +194,15 @@ class CaptureWriter:
         they are given in is the order they go on the wire, with the numbers a real conversation would have: a server
         that speaks first (a banner) is written server first, and a TLS handshake followed by the plaintext of what
         it carried is one connection, not two. A conversation with no turns is a handshake and a close.
+
+        ``opened_by`` says who sent the SYN: ``"c"``, the guest (every connection a sample makes), or ``"s"``, the
+        remote side, for a connection our server dialled to the guest (an active-mode FTP data connection, which the
+        guest listened for). The reader takes whoever sent the SYN for the client, so the capture then shows the
+        remote address connecting to the guest's port, as it happened. The side that did not open closes first.
         """
+        if opened_by not in ("c", "s"):
+            raise ValueError("opened_by is 'c' (the guest opened the connection) or 's' (the remote side did), "
+                             "not %r" % (opened_by,))
         remote = _address(dest, "dest")
         _port(dport, "dport")
         _port(sport, "sport")
@@ -205,7 +213,7 @@ class CaptureWriter:
         use = self._admit(("tcp", remote, dport, sport), size)
         if use is None:
             return False
-        frames = self._conversation(t0, remote, dport, sport, turns, use)
+        frames = self._conversation(t0, remote, dport, sport, turns, use, opened_by)
         return self._write(frames, size, cut, exchanges=1)
 
     def datagram(self, ts, dest, dport, sport, payload, inbound=False):
@@ -335,8 +343,9 @@ class CaptureWriter:
         l4 = dpkt.udp.UDP(sport=sport if outbound else dport, dport=dport if outbound else sport, data=payload)
         return self._record(us, src, dst, dpkt.ip.IP_PROTO_UDP, l4, outbound, us ^ sport)
 
-    def _conversation(self, t0, remote, dport, sport, turns, use):
-        """The packets of one TCP connection: handshake, the turns, close (the server closes first).
+    def _conversation(self, t0, remote, dport, sport, turns, use, opened_by="c"):
+        """The packets of one TCP connection: handshake, the turns, close (the side that did not open closes first;
+        for the usual connection, opened by the guest, that is the server).
 
         Numbers: the client's first data byte is ``c + 1`` and the server's ``s + 1`` (the SYN takes one each); an
         acknowledgement is always the next byte expected from the other side, so the whole conversation is
@@ -357,9 +366,14 @@ class CaptureWriter:
                               seq=seq & _MASK32, ack=ack & _MASK32, win=_WINDOW, data=payload)
             frames.append(self._record(clock[0], src, dst, dpkt.ip.IP_PROTO_TCP, l4, outbound, c + len(frames)))
 
-        send(0, True, SYN, c, 0)
-        send(_RTT, False, SYN | ACK, s, c + 1)
-        send(_RTT, True, ACK, c + 1, s + 1)
+        if opened_by == "c":
+            send(0, True, SYN, c, 0)
+            send(_RTT, False, SYN | ACK, s, c + 1)
+            send(_RTT, True, ACK, c + 1, s + 1)
+        else:
+            send(0, False, SYN, s, 0)
+            send(_RTT, True, SYN | ACK, c, s + 1)
+            send(_RTT, False, ACK, s + 1, c + 1)
         sent, got = c + 1, s + 1        # the next byte each side will send
         speaker = None
         step = _RTT
@@ -376,11 +390,18 @@ class CaptureWriter:
                     send(step, False, ACK | PSH, got, sent, chunk)
                     got += len(chunk)
                 step = _SEGMENT
-        if speaker == "c":
-            send(_THINK, False, ACK, got, sent)
-        send(_RTT, False, FIN | ACK, got, sent)
-        send(_RTT, True, FIN | ACK, sent, got + 1)
-        send(_RTT, False, ACK, got + 1, sent + 1)
+        if opened_by == "c":
+            if speaker == "c":
+                send(_THINK, False, ACK, got, sent)
+            send(_RTT, False, FIN | ACK, got, sent)
+            send(_RTT, True, FIN | ACK, sent, got + 1)
+            send(_RTT, False, ACK, got + 1, sent + 1)
+        else:
+            if speaker == "s":
+                send(_THINK, True, ACK, sent, got)
+            send(_RTT, True, FIN | ACK, sent, got)
+            send(_RTT, False, FIN | ACK, got, sent + 1)
+            send(_RTT, True, ACK, sent + 1, got + 1)
         return frames
 
 

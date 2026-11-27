@@ -326,13 +326,15 @@ rules:
       A user name and password sent over an FTP control connection that was not upgraded to
       TLS. Stealers upload what they collect to an FTP server with an account built into the
       sample. An anonymous login (user anonymous or ftp) does not count: its "password" is an
-      e-mail address given as a courtesy. The password itself is never shown: the event keeps
-      it as a Secret.
+      e-mail address given as a courtesy. Nor does a login the fake FTP server read inside TLS
+      (tls true: FTPS, or after AUTH TLS), which was encrypted on the wire. The password itself
+      is never shown: the event keeps it as a Secret.
     event: ftp
     match:
       password_captured: true
       not:
-        user: [anonymous, ftp]
+        - user: [anonymous, ftp]
+        - tls: true
     severity: high
     role: exfil
     behavior: >-
@@ -345,11 +347,15 @@ rules:
     name: SMTP login in clear text
     description: >-
       An AUTH exchange (PLAIN or LOGIN) on a mail connection that was not upgraded with
-      STARTTLS. Stealers mail their harvest through an account built into the sample. The
-      password itself is never shown: the event keeps it as a Secret.
+      STARTTLS. Stealers mail their harvest through an account built into the sample. A login
+      the fake mail server read inside TLS (tls true: SMTPS, or after STARTTLS) does not count:
+      it was encrypted on the wire. An AUTH sent before STARTTLS still does. The password itself
+      is never shown: the event keeps it as a Secret.
     event: smtp
     match:
       password_captured: true
+      not:
+        tls: true
     severity: high
     role: exfil
     behavior: The sample logged in to a mail server with a password sent in clear text.

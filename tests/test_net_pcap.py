@@ -639,6 +639,41 @@ def test_a_capture_that_has_reached_its_budget_drops_what_comes_after_and_says_s
     assert len(_flows(path)) == 2
 
 
+def test_a_conversation_the_remote_side_opened_is_read_with_the_remote_side_as_client(tmp_path):
+    w, path = _writer(tmp_path)
+    w.conversation(1700000000.0, "198.18.0.9", 20, 50001, [("c", b"uploaded by the guest")], opened_by="s")
+    w.close()
+    packets = _packets(path)
+    syn = packets[0][1].data
+    assert syn.data.flags & dpkt.tcp.TH_SYN and not syn.data.flags & dpkt.tcp.TH_ACK
+    assert (syn.src, syn.data.sport, syn.dst, syn.data.dport) == (bytes([198, 18, 0, 9]), 20,
+                                                                 bytes([10, 0, 2, 15]), 50001)
+    first_fin = next(p[1].data for p in packets if p[1].data.data.flags & dpkt.tcp.TH_FIN)
+    assert first_fin.src == bytes([10, 0, 2, 15])       # the side that did not open closes first
+    [flow] = _flows(path)
+    assert (flow.src, flow.sport, flow.dst, flow.dport) == ("198.18.0.9", 20, GUEST, 50001)
+    assert not flow.client_guessed and not flow.gaps
+    assert flow.server_stream() == b"uploaded by the guest" and flow.client_stream() == b""
+    report = net_analyze.analyze_pcap(path, mode="isolated")
+    [conn] = [e for e in report["events"] if e["type"] == "conn"]
+    assert (conn["src"], conn["sport"], conn["dest"], conn["port"]) == ("198.18.0.9", 20, GUEST, 50001)
+    assert not report["errors"]
+
+
+def test_a_conversation_the_guest_opened_is_written_as_before(tmp_path):
+    turns = [("s", b"220 banner\r\n"), ("c", b"QUIT\r\n"), ("s", b"221 bye\r\n")]
+    a, path_a = _writer(tmp_path, "a.pcap")
+    b, path_b = _writer(tmp_path, "b.pcap")
+    a.conversation(1700000000.0, "198.18.0.9", 25, 49000, turns)
+    b.conversation(1700000000.0, "198.18.0.9", 25, 49000, turns, opened_by="c")
+    a.close()
+    b.close()
+    with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
+        assert fa.read() == fb.read()
+    with pytest.raises(ValueError):
+        b.conversation(1700000000.0, "198.18.0.9", 25, 49000, turns, opened_by="x")
+
+
 # --- the context every server is given ------------------------------------------------------------------------------
 
 

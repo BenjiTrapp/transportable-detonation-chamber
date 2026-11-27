@@ -217,6 +217,7 @@ class Connection:
         self._plain_room = {"c": net_flows.MAX_STREAM_BYTES, "s": net_flows.MAX_STREAM_BYTES}
         self._plain_capped = False
         self._outbox = []
+        self._opened_by = "c"           # who sent the SYN; "s" for a connection a server dialled to the guest
         self._lock = threading.Lock()
 
     @property
@@ -251,7 +252,8 @@ class Connection:
                 self.server._forget(self._tls.obj)
         writer = self.server.ctx.writer
         if writer is not None:
-            writer.conversation(self.ts, self.local_ip, self.local_port, self.peer_port, self._turns)
+            writer.conversation(self.ts, self.local_ip, self.local_port, self.peer_port, self._turns,
+                                opened_by=self._opened_by)
         recorder = self.server.ctx.recorder
         if recorder is not None and self._plain:
             for event in self._plain_events():
