@@ -33,6 +33,7 @@ import base64
 import io
 import json
 import os
+import types
 
 import pytest
 
@@ -1289,8 +1290,8 @@ def test_the_sysmon_reader_gives_the_runner_network_connects_between_two_times(t
     asked = []
 
     def query(log, query=None, count=None, newest_first=True, timeout=30):
-        asked.append((log, query, count))
-        return _EID3, None
+        asked.append((log, query, count, newest_first))
+        return _EID3, types.SimpleNamespace(returncode=0, stderr=b"")
 
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
     monkeypatch.setattr(tdc, "_wevtutil_query", query)
@@ -1299,9 +1300,30 @@ def test_the_sysmon_reader_gives_the_runner_network_connects_between_two_times(t
     assert record == {"ts": start + 1.25, "pid": 4242, "image": "C:\\Users\\a\\evil.exe", "protocol": "tcp",
                       "initiated": True, "src_ip": "192.168.64.4", "src_port": 49300, "dest_ip": "198.18.0.5",
                       "dest_port": 443, "dest_hostname": "c2.evil"}
-    [(log, xpath, count)] = asked
+    [(log, xpath, count, newest_first)] = asked
     assert log == "Microsoft-Windows-Sysmon/Operational" and "EventID=3" in xpath
     assert "2026-11-27T10:00:00.000Z" in xpath and "2026-11-27T10:01:00.000Z" in xpath and count
+    assert newest_first is False        # a cut loses the session's end, not its first contact
+
+
+def test_a_wevtutil_that_fails_is_an_error_not_an_empty_read(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **kw: (
+        "", types.SimpleNamespace(returncode=15007, stderr="The specified channel could not be found.".encode(
+            "utf-16-le"))))
+    with pytest.raises(RuntimeError, match="15007.*channel could not be found"):
+        tdc._net_sysmon_connections(0.0, 1.0)
+
+
+def test_a_read_that_reaches_the_cap_says_where_it_was_cut(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_NET_SYSMON_MAX", 1)
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **kw: (_EID3, types.SimpleNamespace(returncode=0,
+                                                                                                stderr=b"")))
+    start = 1795773600.0
+    read = tdc._net_sysmon_connections(start, start + 60)
+    assert read["cut_at"] == 1 and read["complete_until"] == start + 1.25
+    assert [r["pid"] for r in read["records"]] == [4242]
 
 
 def test_the_sysmon_reader_says_when_sysmon_is_not_running(tdc, monkeypatch):

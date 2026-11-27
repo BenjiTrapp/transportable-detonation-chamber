@@ -4630,10 +4630,12 @@ def _net_sysmon_connections(start_ts, end_ts):
     """Sysmon NetworkConnect events (EID 3) logged between two Unix times, for the network session's correlation
     of connections whose owner the TCP table did not name (``net_session.Attribution``, which owns the contract).
 
-    One wevtutil query with the time range in the XPath, newest first and at most ``_NET_SYSMON_MAX`` records.
-    Each record: ``ts`` (Sysmon's UtcTime as Unix seconds), ``pid``, ``image``, ``protocol``, ``initiated``,
-    ``src_ip``, ``src_port``, ``dest_ip``, ``dest_port``, ``dest_hostname``; a record without a readable time,
-    pid or port is left out. Raises when Sysmon is not running, so the events can say why nothing was correlated.
+    One wevtutil query with the time range in the XPath, oldest first and at most ``_NET_SYSMON_MAX`` records, so
+    that a cut loses the end of the session and not its first contact. Each record: ``ts`` (Sysmon's UtcTime as
+    Unix seconds), ``pid``, ``image``, ``protocol``, ``initiated``, ``src_ip``, ``src_port``, ``dest_ip``,
+    ``dest_port``, ``dest_hostname``; a record without a readable time, pid or port is left out. Returns the list,
+    or, when the cap was reached, ``{"records", "cut_at", "complete_until"}`` (the time of the last record read).
+    Raises when Sysmon is not running or wevtutil fails, so the events can say why nothing was correlated.
     """
     import datetime as _dt
     import xml.etree.ElementTree as ET
@@ -4645,13 +4647,20 @@ def _net_sysmon_connections(start_ts, end_ts):
 
     query = ("*[System[(EventID=3) and TimeCreated[@SystemTime>='%s' and @SystemTime<='%s']]]"
              % (iso(start_ts), iso(end_ts)))
-    raw, _ = _wevtutil_query("Microsoft-Windows-Sysmon/Operational", query, count=_NET_SYSMON_MAX, timeout=30)
+    raw, proc = _wevtutil_query("Microsoft-Windows-Sysmon/Operational", query, count=_NET_SYSMON_MAX,
+                                newest_first=False, timeout=30)
+    if proc is not None and proc.returncode != 0:
+        err = proc.stderr or b""
+        err = err.decode("utf-16-le" if err[1:2] == b"\x00" else "utf-8", errors="replace").strip()
+        raise RuntimeError("wevtutil failed (%s): %s" % (proc.returncode, err[:300] or "no message"))
     ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
     records = []
+    read = 0
     for chunk in raw.split("</Event>"):
         start = chunk.find("<Event")
         if start < 0:
             continue
+        read += 1
         try:
             ev = ET.fromstring(chunk[start:] + "</Event>")
         except ET.ParseError:
@@ -4670,6 +4679,9 @@ def _net_sysmon_connections(start_ts, end_ts):
                         "src_ip": data.get("SourceIp", ""), "src_port": sport,
                         "dest_ip": data.get("DestinationIp", ""), "dest_port": dport,
                         "dest_hostname": data.get("DestinationHostname", "")})
+    if read >= _NET_SYSMON_MAX:
+        return {"records": records, "cut_at": _NET_SYSMON_MAX,
+                "complete_until": max([r["ts"] for r in records] or [float(start_ts)])}
     return records
 
 
