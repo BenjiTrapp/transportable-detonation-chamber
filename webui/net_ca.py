@@ -13,7 +13,8 @@ has to happen and why a leftover is cleared at the next start.
 Leftovers. ``SystemOps`` can install and remove a certificate by thumbprint but cannot list the store, so the CA of a
 session that died could not be found again by anything but a note of its thumbprint. The note is a small JSON file
 (``state_path``) written *before* the certificate goes into the store, so that no crash leaves a CA that nothing knows
-about, and dropped when the certificate has been removed. ``install()`` clears what the note lists first. A removal
+about, and dropped when the certificate has been removed. ``install()`` clears what the note lists first, by the
+same ``clear_leftovers`` the web UI runs at its own start for a session that was killed. A removal
 that fails is an error, not something to step over: installing a second CA on top of a first that could not be taken
 out would leave two keys' worth of trust behind, and the note keeps the entry for the attempt after.
 
@@ -262,75 +263,98 @@ class SessionCA:
         self._note(drop=self.thumbprint)
 
     def _clear_leftovers(self) -> None:
-        for thumbprint in self._read_note():
-            if thumbprint == self.thumbprint:
-                continue
-            self._ops.remove_ca(thumbprint)         # an absent one answers False; a failure propagates, note kept
-            self._note(drop=thumbprint)
+        clear_leftovers(self._ops, self._state_path, keep=self.thumbprint)
 
     # -- the note of what may be in the store --
 
     def _read_note(self) -> List[str]:
-        """The thumbprints that may be in the store. No file is "none". A file that is there and cannot be read as
-        a note is an error: it may be the note of a session that died, and reading it as empty would have the next
-        write replace it, leaving a CA in the machine store that nothing names any more. A zero-length file is what
-        a hard kill of the VM can leave behind, so that case is not rare."""
-        try:
-            with open(self._state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (FileNotFoundError, NotADirectoryError):      # no file, or no directory it could be in
-            return []
-        except (OSError, ValueError) as e:
-            raise self._unreadable(f"{type(e).__name__}: {e}") from e
-        items = data.get("thumbprints") if isinstance(data, dict) else None
-        if not isinstance(items, list) or not all(isinstance(t, str) and _THUMBPRINT.fullmatch(t) for t in items):
-            raise self._unreadable("it is not a list of thumbprints")
-        return [t.upper() for t in items]
-
-    def _unreadable(self, why: str) -> SystemOpsError:
-        return SystemOpsError(
-            f"the note of the session CA ({self._state_path}) cannot be read: {why}. A CA of an earlier session may "
-            f"still be in the machine's trusted roots: look for 'TDC fake internet, session CA' with "
-            f"'certutil -store Root', delete it with 'certutil -delstore Root <thumbprint>', then delete the note. "
-            f"Nothing was installed.")
+        return _read_note(self._state_path)
 
     def _note(self, add: Optional[str] = None, drop: Optional[str] = None) -> None:
-        current = self._read_note()
-        wanted = [t for t in current if t != drop]
-        if add and add not in wanted:
-            wanted.append(add)
-        if wanted != current or (add and not os.path.exists(self._state_path)):
-            if wanted:
-                try:
-                    self._write_note(wanted)
-                except OSError as e:
-                    raise SystemOpsError(f"cannot write the note of the session CA ({self._state_path}): "
-                                         f"{type(e).__name__}: {e}") from e
-            else:
-                try:
-                    os.unlink(self._state_path)
-                except OSError:
-                    pass
+        _update_note(self._state_path, add=add, drop=drop)
         if add:
             self._noted = True
         if drop == self.thumbprint:
             self._noted = False
 
-    def _write_note(self, thumbprints: List[str]) -> None:
-        """Replace the note whole, and on disk before this returns: the note is written because a crash may follow
-        at once, and after a hard kill NTFS can keep a rename without the data behind it."""
-        directory = os.path.dirname(self._state_path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        temporary = self._state_path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as f:
-            json.dump({"thumbprints": thumbprints}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, self._state_path)
-        if os.name != "nt":                 # a directory cannot be opened on Windows; there the rename is the journal's
-            fd = os.open(directory or ".", os.O_RDONLY)
+
+def clear_leftovers(ops, state_path: Optional[str] = None, keep: Optional[str] = None) -> List[str]:
+    """Take out of the machine store every CA the note at ``state_path`` (``session_ca.json`` beside this module when
+    None) lists, but ``keep``, and drop each from the note once it is out: what ``install()`` does first, and what the
+    web UI does at its start for a session that died (``net_runner.SessionRunner.recover``). Returns the thumbprints
+    taken out (an absent one counts: it is not in the store any more). No note is nothing to do and reads only the
+    file. A note that cannot be read, or a removal that fails, is raised; the note keeps what is still to go."""
+    state_path = state_path or _default_state_path()
+    cleared = []
+    for thumbprint in _read_note(state_path):
+        if thumbprint == keep:
+            continue
+        ops.remove_ca(thumbprint)                   # an absent one answers False; a failure propagates, note kept
+        _update_note(state_path, drop=thumbprint)
+        cleared.append(thumbprint)
+    return cleared
+
+
+def _read_note(state_path: str) -> List[str]:
+    """The thumbprints that may be in the store. No file is "none". A file that is there and cannot be read as
+    a note is an error: it may be the note of a session that died, and reading it as empty would have the next
+    write replace it, leaving a CA in the machine store that nothing names any more. A zero-length file is what
+    a hard kill of the VM can leave behind, so that case is not rare."""
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, NotADirectoryError):      # no file, or no directory it could be in
+        return []
+    except (OSError, ValueError) as e:
+        raise _unreadable(state_path, f"{type(e).__name__}: {e}") from e
+    items = data.get("thumbprints") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not all(isinstance(t, str) and _THUMBPRINT.fullmatch(t) for t in items):
+        raise _unreadable(state_path, "it is not a list of thumbprints")
+    return [t.upper() for t in items]
+
+
+def _unreadable(state_path: str, why: str) -> SystemOpsError:
+    return SystemOpsError(
+        f"the note of the session CA ({state_path}) cannot be read: {why}. A CA of an earlier session may "
+        f"still be in the machine's trusted roots: look for 'TDC fake internet, session CA' with "
+        f"'certutil -store Root', delete it with 'certutil -delstore Root <thumbprint>', then delete the note. "
+        f"Nothing was installed.")
+
+
+def _update_note(state_path: str, add: Optional[str] = None, drop: Optional[str] = None) -> None:
+    current = _read_note(state_path)
+    wanted = [t for t in current if t != drop]
+    if add and add not in wanted:
+        wanted.append(add)
+    if wanted != current or (add and not os.path.exists(state_path)):
+        if wanted:
             try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+                _write_note(state_path, wanted)
+            except OSError as e:
+                raise SystemOpsError(f"cannot write the note of the session CA ({state_path}): "
+                                     f"{type(e).__name__}: {e}") from e
+        else:
+            try:
+                os.unlink(state_path)
+            except OSError:
+                pass
+
+
+def _write_note(state_path: str, thumbprints: List[str]) -> None:
+    """Replace the note whole, and on disk before this returns: the note is written because a crash may follow
+    at once, and after a hard kill NTFS can keep a rename without the data behind it."""
+    directory = os.path.dirname(state_path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = state_path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump({"thumbprints": thumbprints}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, state_path)
+    if os.name != "nt":                 # a directory cannot be opened on Windows; there the rename is the journal's
+        fd = os.open(directory or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)

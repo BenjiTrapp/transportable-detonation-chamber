@@ -172,12 +172,17 @@ or the 30 min cap):
   `C:\DetonationChamberUI\session_ca.json` before it goes in.
 
 **A session that was aborted** (the web UI was killed, the VM rebooted, a stop that
-reported `failed` steps) can leave any of these. The next start cleans up
-first: it removes the rule and the leftover addresses, takes the original
-addressing from the note, and removes the CA the note names. So the simplest fix
-is to start a session and stop it. `GET /api/network/session` says in `last`
-what the end of the last one could not do (`failed`). By hand, in an elevated
-PowerShell on the VM:
+reported `failed` steps) can leave any of these. The web UI takes them back
+when it starts (in the background; a session start meanwhile is refused with
+409 until it is done), and the next start of a session cleans up first as well: the
+rule and the leftover addresses are removed, the original addressing is taken
+from the note, and the CA the note names is removed. `GET /api/network/session`
+says in `recovery` what the start of the web UI took back and which step failed,
+and in `last` what the end of the last session could not do (`failed`). A note
+that cannot be read leaves the adapter as it is (it is named in
+`recovery.failed`, and a session start refuses until it is fixed). So the
+simplest fix is to restart the web UI, or to start a session and stop it. By
+hand, in an elevated PowerShell on the VM:
 
 ```powershell
 Remove-NetFirewallRule -Name TDC-NET-ISOLATE                    # the isolation rule

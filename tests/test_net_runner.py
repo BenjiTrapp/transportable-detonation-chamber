@@ -147,6 +147,142 @@ def test_the_adapter_note_and_its_temporary_are_ignored_by_git():
     assert net_runner.DEFAULT_STATE_PATH.endswith(os.path.join("webui", "session_adapter.json"))
 
 
+# --- what a dead session left is taken back when TDC starts (Task 19, Ruling 173) -----------------------------------
+
+_READING = ("read_addressing", "network_profile")
+
+
+def _killed_session(tmp_path, ops):
+    """A session started and never stopped, as a killed web UI leaves it: the adapter static with our DNS and the
+    fake internet's addresses on it, the rule written, the CA in the store, both notes on disk. The machine is then
+    read as Windows would read it after the kill."""
+    dead = _runner(tmp_path, ops=ops)
+    _start(dead)
+    added = [dead.address_for("c2.evil"), dead.address_for("cdn.evil")]
+    ops.addressing = dict(LEFT_STATIC, addresses=LEFT_STATIC["addresses"] + [
+        {"address": a, "mask": "255.255.0.0", "skip_as_source": True} for a in ["198.18.0.1"] + added])
+    assert ops.rules and ops.cas and _note(tmp_path)["cleaned"] is False
+    return added
+
+
+def test_a_start_of_tdc_takes_back_what_a_killed_session_left(tmp_path, capsys):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    added = _killed_session(tmp_path, ops)
+    before = len(ops.calls)
+    r = _runner(tmp_path, ops=ops)
+    recovery = r.recover()
+    calls = ops.calls[before:]
+    assert ops.rules == {} and ops.cas == {}
+    removed = {c[2] for c in calls if c[0] == "remove_address"}
+    assert removed == {"198.18.0.1"} | set(added) and GUEST not in removed
+    assert [c[1:] for c in calls if c[0] == "restore_addressing"] == [(7, DHCP)]     # the note's, not LEFT_STATIC
+    assert _note(tmp_path)["cleaned"] is True and _note(tmp_path)["addressing"] == DHCP
+    assert not (tmp_path / "session_ca.json").exists()
+    assert recovery["ran"] is True and recovery["failed"] == [] and recovery["at"] is not None
+    steps = {t["step"] for t in recovery["taken_back"]}
+    assert steps == {"addresses", "rule", "adapter", "ca"}
+    assert r.status()["recovery"] == recovery and r.status()["phase"] == "idle"
+    assert "[network] recovery" in capsys.readouterr().out
+    _start(r)                                       # and a session starts on what was given back
+    assert r.status()["running"] is True and _calls(ops, "set_static")[-1][2] == GUEST
+
+
+def test_a_start_of_tdc_with_nothing_left_changes_nothing(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    assert r.status()["recovery"] == {"ran": False, "at": None, "taken_back": [], "failed": []}
+    recovery = r.recover()
+    assert [c for c in ops.calls if c[0] not in _READING] == []
+    assert recovery["ran"] is True and recovery["taken_back"] == [] and recovery["failed"] == []
+    assert sorted(os.listdir(str(tmp_path))) == []                  # no note written either
+    # a note marked cleaned is nothing left either
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": True}, f)
+    r.recover()
+    assert [c for c in ops.calls if c[0] not in _READING] == []
+
+
+def test_a_session_cannot_start_while_the_recovery_runs(tmp_path):
+    seen = []
+    release = threading.Event()
+
+    class Ops(net_system.FakeSystemOps):
+        def read_addressing(self, index):
+            if not seen:
+                try:
+                    _start(r)
+                except net_session.SessionBusy as e:
+                    seen.append(e)
+                seen.append(r.status())
+                release.wait(10)
+            return super().read_addressing(index)
+
+    r = _runner(tmp_path, ops=Ops(addressing=DHCP))
+    thread = r.recover(background=True)
+    assert r.status()["busy"] is True                       # taken before recover() returned, not in the thread
+    with pytest.raises(net_session.SessionBusy) as e:
+        _start(r)
+    assert "recover" in str(e.value)
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert isinstance(seen[0], net_session.SessionBusy) and "recover" in str(seen[0])
+    assert seen[1]["phase"] == "recovering" and seen[1]["busy"] is True
+    assert _calls(r.ops, "set_static") == []                # nothing of a session ran during the recovery
+    assert r.status()["recovery"]["ran"] is True and r.status()["phase"] == "idle"
+    _start(r)
+    assert r.status()["running"] is True
+
+
+@pytest.mark.parametrize("failing", ["remove_address", "remove_firewall_rules", "restore_addressing", "remove_ca"])
+def test_a_failed_step_of_the_recovery_does_not_skip_the_others(tmp_path, capsys, failing):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    ops.fail[failing] = net_system.SystemOpsError("%s: access denied" % failing)
+    before = len(ops.calls)
+    recovery = _runner(tmp_path, ops=ops).recover()
+    calls = [c[0] for c in ops.calls[before:]]
+    step = {"remove_address": "addresses", "remove_firewall_rules": "rule", "restore_addressing": "adapter",
+            "remove_ca": "ca"}[failing]
+    assert [f["step"] for f in recovery["failed"]] == [step]
+    assert "%s: access denied" % failing in recovery["failed"][0]["error"]
+    for method in ("remove_address", "remove_firewall_rules", "restore_addressing", "remove_ca"):
+        assert method in calls, method                      # every step was attempted
+    if failing != "remove_firewall_rules":
+        assert ops.rules == {}
+    if failing != "remove_ca":
+        assert ops.cas == {}
+    else:
+        assert (tmp_path / "session_ca.json").exists()      # kept for the next start
+    assert _note(tmp_path)["cleaned"] is (failing != "restore_addressing")
+    out = capsys.readouterr().out
+    assert "[network] recovery" in out and "%s: access denied" % failing in out
+
+
+def test_an_unreadable_note_at_the_start_of_tdc_leaves_the_adapter_and_says_so_and_the_rest_is_taken_back(
+        tmp_path, capsys):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    (tmp_path / "session_adapter.json").write_text("{")
+    before = len(ops.calls)
+    r = _runner(tmp_path, ops=ops)
+    recovery = r.recover()
+    calls = [c[0] for c in ops.calls[before:]]
+    assert "restore_addressing" not in calls and (tmp_path / "session_adapter.json").read_text() == "{"
+    assert ops.rules == {} and ops.cas == {}
+    [failure] = recovery["failed"]
+    assert failure["step"] == "adapter" and str(tmp_path / "session_adapter.json") in failure["error"]
+    assert "WARNING" in capsys.readouterr().out
+    with pytest.raises(net_system.SystemOpsError):          # a start still refuses, as it did
+        _start(r)
+
+
+def test_a_static_adapter_without_a_note_is_not_touched_by_the_recovery(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=LEFT_STATIC)
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert [c for c in ops.calls if c[0] not in _READING] == [] and recovery["failed"] == []
+
+
 # --- one session (R99) ----------------------------------------------------------------------------------------------
 
 def test_two_threads_starting_at_once_make_one_session_and_one_session_busy(tmp_path):

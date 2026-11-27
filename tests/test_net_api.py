@@ -955,6 +955,7 @@ def test_a_report_a_session_stores_is_kept_listed_and_polled_as_an_imported_one(
 
 # --- the routes of a fake-internet session (Task 12) ---------------------------------------------
 
+import threading
 import time
 
 import net_runner
@@ -1105,6 +1106,47 @@ def test_without_a_session_the_status_says_so(client, machine):
     got = r.get_json()
     assert got["phase"] == "idle" and got["running"] is False and got["busy"] is False
     assert "no network session" in got["message"] and got["last"] is None
+
+
+def test_the_status_shows_what_the_recovery_at_the_start_of_tdc_took_back_and_what_failed(client, machine, tdc):
+    assert client.get(SESSION).get_json()["recovery"] == {"ran": False, "at": None, "taken_back": [], "failed": []}
+    machine.ops_.add_firewall_rule("TDC-NET-ISOLATE", {"direction": "out", "action": "block",
+                                                       "remote_address": ["8.8.8.8"]})
+    with open(machine.ca_state_path, "w") as f:
+        json.dump({"thumbprints": ["AB" * 20]}, f)
+    machine.ops_.fail["remove_ca"] = net_system.SystemOpsError("certutil: access denied")
+    assert tdc._start_net_recovery(windows=False) is None         # off Windows nothing is recovered
+    assert client.get(SESSION).get_json()["recovery"]["ran"] is False
+    thread = tdc._start_net_recovery(windows=True)
+    thread.join(10)
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and got["recovery"]["ran"] is True
+    assert [t["step"] for t in got["recovery"]["taken_back"]] == ["rule"]
+    assert got["recovery"]["failed"] == [{"step": "ca", "error": "certutil: access denied"}]
+    assert machine.ops_.rules == {}
+
+
+def test_a_start_while_the_recovery_runs_answers_409_naming_it(client, machine):
+    release = threading.Event()
+    reading = threading.Event()
+    real = machine.ops_.read_addressing
+
+    def slow(index):
+        reading.set()
+        release.wait(10)
+        return real(index)
+
+    machine.ops_.read_addressing = slow
+    thread = machine.recover(background=True)
+    try:
+        reading.wait(10)
+        r = _start(client)
+        assert r.status_code == 409 and "recover" in r.get_json()["error"] and r.get_json()["busy"] is True
+        assert client.get(SESSION).get_json()["phase"] == "recovering"
+    finally:
+        release.set()
+        thread.join(10)
+    assert _start(client).status_code == 200
 
 
 def test_stopping_or_extending_without_a_session_is_404(client, machine):

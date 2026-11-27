@@ -8928,6 +8928,22 @@ def _net_session_runner():
         return _net_runner
 
 
+def _start_net_recovery(windows=None):
+    """At the start of the web UI: take back what a session of a killed web UI left on the guest (the adapter static
+    with our DNS, the isolation rule, the fake internet's addresses, the session CA), in a background thread so that
+    the UI is up at once; a session start meanwhile is a 409 naming the recovery. Only on Windows (``windows``: None
+    asks ``os.name``), where the machine is; returns the thread, or None when nothing was started."""
+    if windows is None:
+        windows = os.name == "nt"
+    if net_runner is None or not windows:
+        return None
+    try:
+        return _net_session_runner().recover(background=True)
+    except Exception as e:
+        print(f"[network] the recovery of what a session left could not be started: {type(e).__name__}: {e}")
+        return None
+
+
 def _net_session_unavailable():
     """The 503 that names the fix when the session's packages are missing, else None."""
     if net_runner is None:
@@ -16122,6 +16138,7 @@ if not _background_disabled and (_is_reloader_child or not _reloader_active):
     _start_update_check_thread()
     _start_log_collector_thread()
     _start_firewall()
+    _start_net_recovery()
 
 if __name__ == "__main__":
     print(f"[*] Detonation Chamber UI starting on http://0.0.0.0:{WEBUI_PORT}")

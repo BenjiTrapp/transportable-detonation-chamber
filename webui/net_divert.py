@@ -132,6 +132,47 @@ def isolation_spec() -> Dict[str, Any]:
             "remote_address": _complement(allowed, 4) + _complement(allowed, 6)}
 
 
+def is_leftover(entry: Any, shared: Optional[str] = None) -> bool:
+    """An entry of the adapter's address list that may be removed as a leftover: ``skip_as_source`` and inside the
+    fake internet. The first condition is what keeps the adapter's own address out of it, which can itself lie in that
+    range (a fake-IP VPN uses it); ``shared``, an address that was passed in rather than made here, is never one."""
+    try:
+        if not entry.get("skip_as_source"):
+            return False
+        address = ipaddress.IPv4Address(entry.get("address"))
+    except (AttributeError, ValueError):
+        return False
+    return address in FAKE_INTERNET and str(address) != shared
+
+
+def own_address_inside(index: Any, entries: List[Any]) -> None:
+    """Raise when the adapter's own address (not ``skip_as_source``) lies in the fake internet's range: then no address
+    of that range can be told apart from it by what is added or removed, and nothing of it is ours to remove."""
+    inside = [e["address"] for e in entries
+              if not e.get("skip_as_source") and ipaddress.IPv4Address(e["address"]) in FAKE_INTERNET]
+    if inside:
+        raise SystemOpsError("adapter %s has its own address %s inside %s, the range of the fake internet: "
+                             "it cannot be told apart from what is added" % (index, inside[0], FAKE_INTERNET))
+
+
+def remove_leftovers(ops: Any, index: Any, entries: List[Any], shared: Optional[str] = None
+                     ) -> Tuple[List[str], Dict[str, str]]:
+    """Remove from adapter ``index`` every address of ``entries`` (its address list as read) that ``is_leftover``,
+    each whatever the others do: what ``GuestDiverter.start`` does first and what the web UI does at its start for a
+    session that was killed (``net_runner.SessionRunner.recover``). Returns the addresses removed and, by address, the
+    error of each that would not go."""
+    removed, failed = [], {}
+    for entry in entries:
+        if is_leftover(entry, shared):
+            try:
+                ops.remove_address(index, entry["address"])
+            except Exception as e:
+                failed[entry["address"]] = str(e)[:300]
+                continue
+            removed.append(entry["address"])
+    return removed, failed
+
+
 class Diverter:
     """Protocol of whatever points a sample's traffic at the fake servers.
 
@@ -323,16 +364,9 @@ class GuestDiverter(Diverter):
     # -- the session --
 
     def _ours(self, entry: Any) -> bool:
-        """An entry of the adapter's address list that this module may remove as a leftover: ``skip_as_source`` and
-        inside the fake internet. The first condition is what keeps the adapter's own address out of it, which can
-        itself lie in that range (a fake-IP VPN uses it); a ``shared`` that was passed in is never touched."""
-        try:
-            if not entry.get("skip_as_source"):
-                return False
-            address = ipaddress.IPv4Address(entry.get("address"))
-        except (AttributeError, ValueError):
-            return False
-        return address in FAKE_INTERNET and (self._own_shared or str(address) != self.shared)
+        """An entry of the adapter's address list that this module may remove as a leftover (``is_leftover``): a
+        ``shared`` that was passed in is never touched."""
+        return is_leftover(entry, None if self._own_shared else self.shared)
 
     def start(self):
         """Take the machine's addressing for the session, in this order: what an earlier session left (the rule and
@@ -359,17 +393,10 @@ class GuestDiverter(Diverter):
         current = self.ops.read_addressing(self.index)
         # Before anything of the adapter is changed: its own address may lie in the fake internet's range, and then
         # no address of that range can be told apart from it by what we add or remove.
-        inside = [e["address"] for e in current["addresses"]
-                  if not e.get("skip_as_source") and ipaddress.IPv4Address(e["address"]) in FAKE_INTERNET]
-        if inside:
-            raise SystemOpsError("adapter %s has its own address %s inside %s, the range of the fake internet: "
-                                 "it cannot be told apart from what is added" % (self.index, inside[0], FAKE_INTERNET))
-        for entry in current["addresses"]:
-            if self._ours(entry):
-                try:
-                    self.ops.remove_address(self.index, entry["address"])
-                except Exception as e:      # stop tries it again and says so if it still stays
-                    self._remove_failed[entry["address"]] = str(e)[:300]
+        own_address_inside(self.index, current["addresses"])
+        _, failed = remove_leftovers(self.ops, self.index, current["addresses"],
+                                     None if self._own_shared else self.shared)
+        self._remove_failed.update(failed)          # stop tries them again and says so if they still stay
         state = dict(current, addresses=[e for e in current["addresses"] if not self._ours(e)])
         primary = next((e for e in state["addresses"] if not e.get("skip_as_source")), None)
         if primary is None:

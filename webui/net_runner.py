@@ -19,6 +19,9 @@ goes wrong is the order between them and what is left behind when one of them fa
     names the commands that repair it; it is raised unchanged and written unchanged into ``session.log``.
   * **A start that fails takes back what it did**: the diverter its own part, this module the CA, the capture and
     the note, through the same steps a stop runs.
+  * **What a killed web UI left is taken back when the web UI starts** (``recover``): a stop has a ``finally``, a
+    killed process has none. It runs the leftover steps of a start (``net_divert.remove_leftovers``, the rule,
+    ``_load_note``, ``net_ca.clear_leftovers``), each whatever another does, and only reads when nothing is left.
   * **The stop runs every step whatever one does** (the pattern of ``_exit_capture_watch`` in ``webui/app.py``):
     the connections still open, the capture, the diverter (addresses, rule, addressing and DNS), the CA, the note,
     then the analysis, the artifacts, the store and the pruning. Each failure is named in ``cleanup["failed"]`` and in
@@ -55,6 +58,7 @@ import uuid
 
 import memory_evidence
 import net_analyze
+import net_ca
 import net_catchall
 import net_divert
 import net_mail
@@ -100,7 +104,7 @@ IPV6_GAP = ("IPv6 connection attempts are not seen: the SYN-SENT rows are read f
 ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: something removed it during the detonation"
                   % net_divert.ISOLATION_RULE)
 
-IDLE, STARTING, RUNNING, STOPPING = "idle", "starting", "running", "stopping"
+IDLE, STARTING, RUNNING, STOPPING, RECOVERING = "idle", "starting", "running", "stopping", "recovering"
 
 
 class SessionBusy(RuntimeError):
@@ -220,6 +224,7 @@ class SessionRunner:
         self._last = None
         self._last_start_error = None
         self._last_start_dir = None
+        self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
         self._reset()
 
     def _reset(self):
@@ -245,6 +250,9 @@ class SessionRunner:
     # --- the phases ---------------------------------------------------------------------------------------------------
 
     def _busy(self, what):
+        if self._phase == RECOVERING:
+            return SessionBusy("the recovery of what a network session that died left behind is running (the web UI "
+                               "has just started); a session cannot be %s until it has finished" % what)
         info = dict(self._info or {})
         return SessionBusy("a network session is %s: %s (mode %s, sample %s, started %s)"
                            % (self._phase, info.get("id"), info.get("mode"), info.get("sha256") or "none",
@@ -321,12 +329,16 @@ class SessionRunner:
         ``id``, ``mode``, ``process``, ``sha256``, ``passthrough``, ``dir`` and ``started``, and once it runs what
         ``Session.state()`` says (``remaining``, ``deadline``, ``events``, ``log``, ``incomplete`` ...).
         ``last`` is the last session that ended (``id``, ``report_id``, ``dir``, ``reason``, ``failed``), and
-        ``last_start_error`` / ``last_start_dir`` say why the last start failed and where its log is."""
+        ``last_start_error`` / ``last_start_dir`` say why the last start failed and where its log is. ``recovery`` is
+        what ``recover()`` did when the web UI started (``ran``, ``at``, ``taken_back``, ``failed``); while it runs
+        the phase is ``recovering``."""
         with self._lock:
             phase, info, session = self._phase, dict(self._info or {}), self.session
             out = {"phase": phase, "running": phase == RUNNING, "busy": phase != IDLE,
                    "last": dict(self._last) if self._last else None,
-                   "last_start_error": self._last_start_error, "last_start_dir": self._last_start_dir}
+                   "last_start_error": self._last_start_error, "last_start_dir": self._last_start_dir,
+                   "recovery": dict(self._recovery, taken_back=[dict(t) for t in self._recovery["taken_back"]],
+                                    failed=[dict(f) for f in self._recovery["failed"]])}
             directory = self._dir
         if info:
             out.update(info)
@@ -396,6 +408,128 @@ class SessionRunner:
         if session is None or self._phase != RUNNING:
             return False, None
         return session.should_end(now)
+
+    # --- what a session that died left, taken back when the web UI starts --------------------------------------------
+
+    def recover(self, background=False):
+        """Take back what a session that died left on the machine, by the steps a start takes for it: every
+        ``skip_as_source`` address of the fake internet on the adapter (``net_divert.remove_leftovers``), the
+        isolation rule, the adapter's original addressing from a note not marked cleaned (``_load_note``; never from
+        what the adapter reads now), the session CAs the CA's note names (``net_ca.clear_leftovers``). A session that
+        stops runs them in its ``finally``, but a killed web UI has none, and until the next isolated session started
+        the guest stayed static with our DNS, outbound blocked and the CA trusted.
+
+        Each step is attempted whatever another does; what fails is said in the web UI's log and in ``status()``'s
+        ``recovery`` (``ran``, ``at``, ``taken_back`` as ``{"step", "what"}``, ``failed`` as ``{"step", "error"}``).
+        With nothing left it only reads: the notes, the adapter's address list and the rule's state. A note that
+        cannot be read leaves the adapter as it is (nothing is guessed), and the start refuses as it always has.
+        Without an adapter index (the runner's or the note's) no session can have changed an adapter, so none is
+        read. The phase is ``recovering`` from before this returns to its end, and a start meanwhile is
+        ``SessionBusy``. ``background``: run in a daemon thread, which is returned; else the recovery is."""
+        with self._lock:
+            if self._phase != IDLE:
+                raise self._busy("recovered")
+            self._phase = RECOVERING
+        if not background:
+            return self._recover_then_idle()
+        thread = threading.Thread(target=self._recover_then_idle, name="net-recovery", daemon=True)
+        thread.start()
+        return thread
+
+    def _recover_then_idle(self):
+        interrupt = None
+        try:
+            taken, failed, interrupt = self._recover()
+        except BaseException as exc:    # noqa: BLE001 - _recover catches its steps; this is what is left
+            taken, failed = [], [{"step": "recovery", "error": _error_text(exc)[:500]}]
+            _say("[network] recovery failed: %s" % failed[0]["error"])
+            if not isinstance(exc, Exception):
+                interrupt = exc
+        recovery = {"ran": True, "at": float(self.clock()), "taken_back": taken, "failed": failed}
+        with self._lock:
+            self._recovery = recovery
+            self._phase = IDLE
+        if interrupt is not None:
+            raise interrupt
+        return self.status()["recovery"]
+
+    def _recover(self):
+        taken, failed, interrupt = [], [], []
+
+        def attempt(step, action):
+            try:
+                action()
+            except BaseException as exc:
+                error = _error_text(exc)[:500]
+                failed.append({"step": step, "error": error})
+                _say("[network] recovery: %s failed: %s" % (step, error))
+                if not isinstance(exc, Exception):
+                    interrupt.append(exc)
+
+        def took(step, what):
+            taken.append({"step": step, "what": what})
+            _say("[network] recovery: %s" % what)
+
+        if self.ops is None:
+            self.ops = net_system.WindowsSystemOps()
+        ops = self.ops
+        try:
+            note, unreadable = self._load_note(), None
+        except SystemOpsError as exc:
+            note, unreadable = None, exc
+            _say("[network] WARNING: recovery: %s The adapter is left as it is." % _error_text(exc))
+        index = self.index if self.index is not None else (note or {}).get("index")
+
+        def addresses():
+            entries = list(ops.read_addressing(index).get("addresses") or [])
+            try:
+                net_divert.own_address_inside(index, entries)
+            except SystemOpsError:
+                return              # the machine uses the range itself: a start refuses, so nothing there is ours
+            removed, refused = net_divert.remove_leftovers(ops, index, entries)
+            for address in removed:
+                took("addresses", "address %s of the fake internet removed from adapter %s" % (address, index))
+            if refused:
+                first = sorted(refused.items())[:5]
+                raise SystemOpsError("could not remove %d of the fake internet's addresses from adapter %s: %s"
+                                     % (len(refused), index, "; ".join("%s (%s)" % kv for kv in first)))
+
+        def rule():
+            try:
+                present = ops.firewall_rule_state(net_divert.ISOLATION_RULE, index).get("present")
+            except Exception:       # noqa: BLE001 - unread is not absent: removing a rule that is not there is harmless
+                present = True
+            if present:
+                if ops.remove_firewall_rules(net_divert.ISOLATION_RULE):
+                    took("rule", "isolation rule %s removed" % net_divert.ISOLATION_RULE)
+
+        def adapter():
+            if unreadable is not None:
+                raise unreadable
+            if note is None or note["cleaned"]:
+                return              # no note: a static adapter is not known to be ours, and is not touched
+            if note["index"] != index:
+                raise self._other_adapter(note)
+            ops.restore_addressing(index, note["addressing"])
+            self._clean_note()
+            took("adapter", "adapter %s given back the addressing its note recorded before the session changed it"
+                 % index)
+
+        def ca():
+            for thumbprint in net_ca.clear_leftovers(ops, self.ca_state_path):
+                took("ca", "session CA %s taken out of the machine's trusted roots" % thumbprint)
+
+        if index is not None:
+            attempt("addresses", addresses)
+            attempt("rule", rule)
+        attempt("adapter", adapter)
+        attempt("ca", ca)
+        if failed:
+            _say("[network] recovery at the start of the web UI: %d step(s) failed (%s); see above"
+                 % (len(failed), ", ".join(f["step"] for f in failed)))
+        elif taken:
+            _say("[network] recovery at the start of the web UI: what a session that died left was taken back")
+        return taken, failed, (interrupt[0] if interrupt else None)
 
     # --- the start ------------------------------------------------------------------------------------------------
 
@@ -576,10 +710,9 @@ class SessionRunner:
             "note. Nothing was changed." % (self.state_path, why, self.index, self.index, self.index, self.index,
                                             self.index))
 
-    def _read_note(self):
-        """The original addressing a session that died recorded, or None. No file, or a file marked cleaned, is
-        None. A file that cannot be read as a note is an error: read as "nothing", the next write would replace the
-        only record of the lease the adapter had."""
+    def _load_note(self):
+        """The note as it is on disk, checked, or None when there is none. A file that cannot be read as a note is an
+        error: read as "nothing", the next write would replace the only record of the lease the adapter had."""
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -591,16 +724,27 @@ class SessionRunner:
                 or not isinstance(data.get("index"), int):
             raise self._unreadable("it is not a note of an adapter's addressing")
         if data["cleaned"]:
-            return None
+            return data
         try:
             net_system._checked_state(data["index"], data.get("addressing"))
         except ValueError as exc:
             raise self._unreadable("its addressing is not one the adapter can be given back (%s)" % exc) from exc
+        return data
+
+    def _other_adapter(self, data):
+        return SystemOpsError(
+            "the note %s says a session that died left adapter %s changed, and this session is for adapter %s: "
+            "give adapter %s back its addressing by hand (it is in the note), then delete the note. Nothing was "
+            "changed." % (self.state_path, data["index"], self.index, data["index"]))
+
+    def _read_note(self):
+        """The original addressing a session that died recorded, or None. No file, or a file marked cleaned, is
+        None; one that cannot be read is an error (``_load_note``)."""
+        data = self._load_note()
+        if data is None or data["cleaned"]:
+            return None
         if data["index"] != self.index:
-            raise SystemOpsError(
-                "the note %s says a session that died left adapter %s changed, and this session is for adapter %s: "
-                "give adapter %s back its addressing by hand (it is in the note), then delete the note. Nothing was "
-                "changed." % (self.state_path, data["index"], self.index, data["index"]))
+            raise self._other_adapter(data)
         self._log("the last session did not finish cleaning up: the adapter is given back what that session "
                   "recorded before it changed anything, not what it reads now")
         return data["addressing"]
