@@ -738,6 +738,9 @@ class SessionRunner:
         passthrough = {"configured": list(info["passthrough"]), "declined": list(dns["passthrough"]),
                        "note": PASSTHROUGH_NOTE if info["mode"] == "isolated+passthrough" else None,
                        "addresses": sorted(addresses), "address_note": PASSTHROUGH_ADDRESS_NOTE if addresses else None}
+        network = self.net.summary() if self.net is not None else None
+        if network is not None:
+            incomplete.extend(network["incomplete"])
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
@@ -752,13 +755,13 @@ class SessionRunner:
             "blocked": {"attempts": attempts, "overflow": state["blocked_overflow"],
                         "note": BLOCKED_SOURCE if attempts else BLOCKED_NONE,
                         "polls": self._polls, "poll_errors": self._poll_errors},
-            "gaps": [IPV6_GAP, net_catchall.UDP_GAP],
+            "gaps": [IPV6_GAP, net_catchall.UDP_GAP] + (network["gaps"] if network is not None else []),
             "isolation": isolation,
             "ports": self.ports.summary(), "udp": self.servers["udp"].summary(),
             "catchall": [s.profile() for name, s in sorted(self.servers.items())
                          if name.startswith("catchall_") and s.profile()["connections"]],
             "uploads": net_mail.uploads(self.ctx),
-            "network": self.net.summary() if self.net is not None else None,
+            "network": network,
             "cleanup": cleanup,
         }
 

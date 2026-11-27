@@ -8,11 +8,13 @@ on Windows only (binding 0.0.0.0 next to the secondary addresses, SO_EXCLUSIVEAD
 Client) is not proven by a green run here.
 """
 
+import errno
 import ftplib
 import hashlib
 import io
 import os
 import socket
+import struct
 import threading
 import time
 
@@ -64,6 +66,8 @@ def _recv_all(sock, until=None, limit=3.0):
         try:
             chunk = sock.recv(65536)
         except socket.timeout:
+            break
+        except ConnectionResetError:        # an abortive close (Ruling of I1): the end, like a FIN
             break
         if not chunk:
             break
@@ -418,7 +422,7 @@ def test_the_isolation_rule_found_missing_makes_the_session_incomplete(tmp_path)
 
 
 def test_a_rule_poll_that_fails_is_counted_and_the_loop_goes_on(tmp_path):
-    ops = net_system.FakeSystemOps(fail={"firewall_rule_enabled": net_system.SystemOpsError("powershell died")})
+    ops = net_system.FakeSystemOps(fail={"firewall_rule_state": net_system.SystemOpsError("powershell died")})
     r = _session(tmp_path, ops=ops, background=True, rule_poll_s=0.01, syn_poll_s=60, reaper_s=60)
     assert _wait(lambda: r.net.summary()["errors"].get("rule_poll", 0) >= 3)
     assert r.session.incomplete() == []                 # a poll that could not tell is not a rule that is gone
@@ -480,3 +484,204 @@ def test_contacts_through_the_sockets_are_coalesced_and_housekeeping_does_not_co
     finally:
         c.close()
     assert r.status()["events"] == 1
+
+
+# --- fix round 1: I1 abortive close and the retry of a busy port --------------------------------------------------------
+
+class _Aborts(net_listen.Network):
+    aborted = []
+
+    def _abort(self, sock):
+        super()._abort(sock)
+        _Aborts.aborted.append(struct.unpack("ii", sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)))
+
+
+def test_what_the_stop_closes_is_closed_abortively_so_the_port_is_free_for_the_next_session(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts)
+    c = _connect(r, 25)
+    try:
+        assert _recv_all(c, until=b"\r\n").startswith(b"220 ")
+        r.stop()
+        assert _recv_all(c) == b""
+    finally:
+        c.close()
+    assert _Aborts.aborted == [(1, 0)]           # SO_LINGER on, 0 s: RST, no TIME_WAIT, unsent data dropped
+
+
+def test_what_the_idle_timeout_closes_is_closed_abortively(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts, idle_timeout=0.2)
+    c = _connect(r, 80)
+    try:
+        assert _recv_all(c, limit=3) == b""
+    finally:
+        c.close()
+    assert _wait(lambda: _Aborts.aborted == [(1, 0)])
+
+
+def test_a_connection_the_guest_ends_is_closed_gracefully(tmp_path):
+    _Aborts.aborted = []
+    r = _session(tmp_path, cls=_Aborts)
+    c = _connect(r, 80)
+    try:
+        c.sendall(GET)
+        assert _recv_all(c, until=net_servers.NO_TASK) == net_servers.NO_TASK
+    finally:
+        c.close()
+    assert _wait(lambda: r.net.summary()["connections"]["active"] == 0)
+    assert _Aborts.aborted == []
+
+
+def test_a_prebound_port_busy_at_start_is_bound_once_it_is_free(tmp_path):
+    holder = socket.socket()
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    busy = holder.getsockname()[1]
+    try:
+        r = _session(tmp_path, port_map=lambda port: busy if port == 80 else 0, retry_s=0.05)
+        assert [f["port"] for f in r.net.summary()["failed"]] == [80]
+    finally:
+        holder.close()                          # nobody listened on it (no LISTEN row): it is retried
+    assert _wait(lambda: r.net.port_of(80) == busy)
+    summary = r.net.summary()
+    assert summary["failed"] == [] and [e["port"] for e in summary["rebound"]] == [80]
+    c = _connect(r, 80)
+    try:
+        c.sendall(GET)
+        assert _recv_all(c, until=net_servers.NO_TASK) == net_servers.NO_TASK
+    finally:
+        c.close()
+    out = r.stop()
+    with open(os.path.join(out["dir"], "session.log"), encoding="utf-8") as f:
+        assert "80/tcp bound after" in f.read()
+
+
+# --- fix round 1: I2 a port a local service holds (Ruling 154) ----------------------------------------------------------
+# The host has no 198.18 addresses, so the specific binds of these tests are injected: a bind on a 198.18 address
+# opens a real listener on 127.0.0.1 with a port the system picks, and the test connects to that one. The decision
+# (which port, which addresses, when, how many, what the report says) is the code's own.
+
+class _Specific(net_listen.Network):
+    opened = []
+    refuse = False
+
+    def _open_tcp(self, address, port):
+        if address.startswith("198.18."):
+            _Specific.opened.append((address, port))
+            if _Specific.refuse:
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            return super()._open_tcp("127.0.0.1", 0)
+        return super()._open_tcp(address, port)
+
+
+def _held_session(tmp_path, **kw):
+    _Specific.opened = []
+    holder = socket.socket()
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    held = holder.getsockname()[1]
+    ops = net_system.FakeSystemOps(listeners=[("127.0.0.1", held, 4321)])       # the DetonatorAgent, say
+    r = _session(tmp_path, ops=ops, cls=_Specific, port_map=lambda port: held if port == 80 else 0, **kw)
+    return r, holder, held
+
+
+def test_a_port_a_local_service_holds_gets_a_listener_on_each_address_a_name_is_given(tmp_path):
+    r, holder, held = _held_session(tmp_path)
+    try:
+        [entry] = r.net.summary()["held"]
+        assert entry["port"] == 80 and entry["owner_pid"] == 4321
+        address = _ask(r, "c2.evil").an[0].ip
+        address = socket.inet_ntoa(address)
+        assert (address, held) in _Specific.opened           # bound inside address_for, before the answer went out
+        c = socket.create_connection(("127.0.0.1", r.net.port_of(80, address=address)), timeout=3)
+        try:
+            c.sendall(GET)
+            assert _recv_all(c, until=net_servers.NO_TASK) == net_servers.NO_TASK
+        finally:
+            c.close()
+        out = r.stop()
+    finally:
+        holder.close()
+    assert out["report"]["session"]["network"]["held"][0]["specific"] >= 1
+    assert not any("reach" in reason for reason in out["report"]["session"]["incomplete"])
+
+
+def test_a_held_port_that_cannot_be_bound_on_an_address_is_an_incomplete_reason_naming_its_owner(tmp_path):
+    _Specific.refuse = True
+    try:
+        r, holder, _held = _held_session(tmp_path)
+        try:
+            _ask(r, "c2.evil")
+            out = r.stop()
+        finally:
+            holder.close()
+    finally:
+        _Specific.refuse = False
+    [reason] = [x for x in out["report"]["session"]["incomplete"] if "port 80" in x]
+    assert "pid 4321" in reason and "not the fake servers" in reason
+
+
+def test_specific_listeners_are_bounded_and_the_rest_counted(tmp_path):
+    r, holder, _held = _held_session(tmp_path, max_specific=1)
+    try:
+        _ask(r, "a.evil")
+        _ask(r, "b.evil")
+        [entry] = r.net.summary()["held"]
+        assert entry["specific"] == 1 and entry["over_cap"] >= 1
+        out = r.stop()
+    finally:
+        holder.close()
+    assert any("port 80" in reason for reason in out["report"]["session"]["incomplete"])
+
+
+# --- fix round 1: I3 the isolation is more than the rule being there (Ruling 155) ---------------------------------------
+
+def _break_rule(ops):
+    ops.rules_disabled.add(net_runner.net_divert.ISOLATION_RULE)
+
+
+def _allow_rule(ops):
+    rule = net_runner.net_divert.ISOLATION_RULE
+    ops.rules[rule] = dict(ops.rules[rule], action="allow")
+
+
+def _profile_off(ops):
+    ops.profiles_off = ["Private"]                                  # the fake adapter is on Private
+
+
+def _all_off(ops):
+    ops.profile = None
+    ops.profiles_off = ["Domain", "Private", "Public"]
+
+
+@pytest.mark.parametrize("change,text", [(_break_rule, "switched off"), (_allow_rule, "Allow, not Block"),
+                                         (_profile_off, "profile Private"), (_all_off, "every firewall profile")])
+def test_a_rule_that_no_longer_bites_is_isolation_lost_with_the_reason_which(tmp_path, change, text):
+    ops = net_system.FakeSystemOps()
+    r = _session(tmp_path, ops=ops, background=True, rule_poll_s=0.01, syn_poll_s=60, reaper_s=60)
+    time.sleep(0.05)
+    assert r.session.incomplete() == []
+    change(ops)
+    assert _wait(lambda: r.session.incomplete() != [])
+    assert text in r.session.incomplete()[0]
+
+
+def test_the_isolation_problem_is_judged_from_one_state():
+    good = {"present": True, "enabled": True, "action": "Block", "profiles_off": [], "profile": "Private"}
+    assert net_listen.isolation_problem(good) is None
+    assert net_listen.isolation_problem(dict(good, profiles_off=["Public"])) is None     # not the adapter's
+    assert net_listen.isolation_problem(dict(good, present=False)) == net_listen.RULE_MISSING
+    assert net_listen.isolation_problem(dict(good, profile=None, profiles_off=["Public"])) is not None
+
+
+# --- fix round 1: Ruling 156 the UDP destination is a named gap -----------------------------------------------------------
+
+def test_the_udp_destination_gap_is_named_in_the_report_and_the_log(tmp_path):
+    out = _session(tmp_path).stop()
+    assert net_listen.UDP_ADDRESS_NOTE in out["report"]["session"]["gaps"]
+    assert "not the address the sample sent it to" in net_listen.UDP_ADDRESS_NOTE
+    with open(os.path.join(out["dir"], "session.log"), encoding="utf-8") as f:
+        assert net_listen.UDP_ADDRESS_NOTE in f.read()

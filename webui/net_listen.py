@@ -10,7 +10,12 @@ say what to send. This module is the part that reads and sends, and what it must
     not in ``accept_range`` (198.18.0.0/15) is closed at once without a byte: on the machine's real address the fake
     servers must not answer, or a host on the LAN would be talking to them. A server that speaks first gets its
     ``greeting`` sent before anything is read (Ruling 125). Ports the machine itself serves (WinRM, SMB, RDP, the web
-    UI) are never bound, whatever the SYN-SENT rows ask for.
+    UI) are never bound, whatever the SYN-SENT rows ask for. A prebound port that a service of the machine listens
+    on (TDC's Detonator API on 8000, its agent on 8080, LitterBox on 1337) gets a listener on each 198.18 address
+    instead, bound as the diverter hands the address out and before the answer naming it goes out, so that the
+    sample reaches the fake servers and not that service (Ruling 154); an address that cannot get one, or is past
+    ``max_specific``, is a reason the report is incomplete, naming the port and its owner. A prebound port that is
+    held but not listened on (connections of the last session still closing) is tried again every ``retry_s``.
   * **One thread per connection, bounded.** At most ``max_connections`` at once; past that a connection is accepted,
     closed and counted, so that a sample opening thousands cannot take the machine's threads. Every socket waits in
     steps of ``tick``, so a connection that is idle for ``idle_timeout`` is closed, ``drain()`` is asked while the
@@ -26,9 +31,10 @@ say what to send. This module is the part that reads and sends, and what it must
     Windows has no ``recvmsg``), so those datagrams are recorded as sent to the shared address, and the report says so
     (``UDP_ADDRESS_NOTE``). Datagrams from a peer that is not this machine are dropped and counted.
   * **The polls and the reaper** (not under ``TDC_NO_BACKGROUND``): the SYN-SENT rows about every 200 ms (Ruling 141),
-    whether the isolation rule is still in force every few seconds (Review Focus 5: a sample with admin rights can
-    remove it, and the report must then not claim that nothing went out), and the reaper, which asks ``should_end``
-    and stops the session with the reason it gave (Ruling 147).
+    whether the isolation rule still bites every few seconds (Review Focus 5, Ruling 155: a sample with admin rights
+    can remove the rule, switch it off, make it an Allow or switch the firewall profile off, and the report must
+    then not claim that nothing went out; ``isolation_problem`` says which), and the reaper, which asks
+    ``should_end`` and stops the session with the reason it gave (Ruling 147).
   * **Contacts** (Rulings 148, 150): the session's quiet end and deadline count contacts, not packets. A lookup, its
     connection and its request within ``contact_window`` seconds are one contact; names Windows looks up on its own
     (``net_resolve.HOUSEKEEPING``) are none, or its noise would reset every quiet window. Per destination the contacts
@@ -36,9 +42,11 @@ say what to send. This module is the part that reads and sends, and what it must
   * **Errors never end a loop silently**: whatever one iteration of a loop or one connection raises is caught,
     counted by kind in ``summary()["errors"]`` and written to ``session.log`` (the first ``MAX_LOGGED_ERRORS`` of each
     kind).
-  * **The stop is bounded** and takes the session's threads with it: the listeners stop accepting, every client
-    socket is shut down (which wakes a thread blocked in ``recv``; a ``send`` to a client that never reads gives up
-    at the next ``tick``), and every thread is joined within ``join_s``. The runner stops this before it closes the
+  * **The stop is bounded** and takes the session's threads with it: every connection thread sees it within one
+    ``tick`` (a ``send`` to a client that never reads gives up there too) and closes its socket abortively, with a
+    reset and without TIME_WAIT, as does the idle timeout: on Windows a port bound with SO_EXCLUSIVEADDRUSE cannot be
+    bound again while a connection of it is still active, and the next session would lose it. Every thread is
+    joined within ``join_s``. The runner stops this before it closes the
     capture and resets, so no thread of one session writes into the next; a thread that does not end in time is
     counted in ``threads_left`` and in the log.
 
@@ -47,10 +55,12 @@ the defaults are the guest's.
 """
 
 import collections
+import errno
 import ipaddress
 import os
 import selectors
 import socket
+import struct
 import threading
 import time
 
@@ -81,17 +91,34 @@ MAX_DESTINATIONS = 1024                 # destinations whose contacts are measur
 MAX_CONTACTS = 64                       # contacts kept per destination (periodicity measures the first 50 intervals)
 MAX_LOGGED_ERRORS = 20                  # per kind; the rest are counted
 BACKLOG = 64
+RETRY_BIND_S = 5.0                      # a prebound port nobody listens on, but still closing, is tried again this often
+# Listeners on single 198.18 addresses, for prebound ports a service of the machine holds on every address (Ruling
+# 154). Python's select() on Windows takes at most 512 sockets; this leaves room for the prebound, on-demand and
+# passive listeners beside it.
+MAX_SPECIFIC = 256
+MAX_LISTED = 50                         # addresses listed per held port whose own bind failed; the rest are counted
 # Ports the machine serves itself: SMB and RPC, RDP, WinRM. A listener on every address would take them from the
 # machine (and the accept range would then close every connection to them). The web UI's port is added at runtime.
 RESERVED_PORTS = (135, 139, 445, 3389, 5985, 5986)
 # UDP the machine sends on its own (the clock, NetBIOS, SSDP, mDNS): not a contact of the sample's.
 HOUSEKEEPING_UDP_PORTS = (123, 137, 1900, 5353)
 
-RULE_MISSING = ("the isolation rule %s was found missing or switched off while the session ran"
-                % net_divert.ISOLATION_RULE)
-UDP_ADDRESS_NOTE = ("UDP on the ports other than DNS is received on a socket bound to every address, which is not "
-                    "told which address a datagram was sent to: the capture shows those datagrams as sent to the "
-                    "shared address.")
+RULE_MISSING = "the isolation rule %s was found missing while the session ran" % net_divert.ISOLATION_RULE
+RULE_DISABLED = "the isolation rule %s was found switched off while the session ran" % net_divert.ISOLATION_RULE
+RULE_NOT_BLOCK = ("the isolation rule " + net_divert.ISOLATION_RULE + " was found with the action %s, not Block, "
+                  "while the session ran")
+PROFILE_OFF = ("the firewall profile %s of the adapter was found switched off while the session ran: the isolation "
+               "rule bit nothing there")
+PROFILES_OFF_UNKNOWN = ("the firewall profile(s) %s were found switched off while the session ran, and the adapter's "
+                        "profile could not be told: the isolation rule may have bitten nothing")
+ALL_PROFILES_OFF = ("every firewall profile was found switched off while the session ran: the isolation rule bit "
+                    "nothing")
+UDP_ADDRESS_NOTE = ("UDP to the ports other than DNS is received on a socket bound to every address, and Windows does "
+                    "not tell it which address a datagram was sent to: in the capture every such datagram has the "
+                    "shared address as its destination, which is not the address the sample sent it to.")
+HELD = ("port %d of the fake internet is held on this machine by %s, and %s of the fake internet could not get a "
+        "listener of its own there: connections to it reach that service, not the fake servers, and are not "
+        "recorded")
 
 _TCP, _UDP = "tcp", "udp"
 
@@ -122,7 +149,33 @@ def _shutdown(sock):
 
 
 class _Stopping(Exception):
-    """The session stops: a connection's send gives up."""
+    """The session stops, or the connection was idle too long: it is given up and closed abortively."""
+
+
+def _in_use(exc):
+    """A bind that failed because someone holds the port (WSAEADDRINUSE 10048, WSAEACCES 10013 on Windows)."""
+    codes = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
+    return exc.errno in codes or getattr(exc, "winerror", None) in codes
+
+
+def isolation_problem(state):
+    """What makes the isolation rule bite nothing, from ``SystemOps.firewall_rule_state``, or None while it holds
+    (Ruling 155): the rule gone, switched off or not a Block, the adapter's firewall profile switched off, or every
+    profile. When the adapter's profile cannot be told, any profile switched off counts, as the diverter judges it
+    at the start."""
+    if not state.get("present"):
+        return RULE_MISSING
+    if not state.get("enabled"):
+        return RULE_DISABLED
+    if state.get("action") != "Block":
+        return RULE_NOT_BLOCK % state.get("action")
+    off = set(state.get("profiles_off") or [])
+    if off >= net_divert.FIREWALL_PROFILES:
+        return ALL_PROFILES_OFF
+    profile = state.get("profile")
+    if profile is None:
+        return PROFILES_OFF_UNKNOWN % ", ".join(sorted(off)) if off else None
+    return PROFILE_OFF % profile if profile in off else None
 
 
 class _Listener:
@@ -225,7 +278,8 @@ class Network:
                  udp_ports=None, max_connections=MAX_CONNECTIONS, max_passive=MAX_PASSIVE,
                  passive_wait_s=PASSIVE_WAIT_S, idle_timeout=IDLE_TIMEOUT_S, recv_size=RECV_SIZE, tick=TICK_S,
                  dial_timeout=DIAL_TIMEOUT_S, syn_poll_s=SYN_POLL_S, rule_poll_s=RULE_POLL_S, reaper_s=REAPER_S,
-                 join_s=JOIN_S, contact_window=CONTACT_WINDOW_S, background=None, reserved=RESERVED_PORTS):
+                 join_s=JOIN_S, contact_window=CONTACT_WINDOW_S, background=None, reserved=RESERVED_PORTS,
+                 retry_s=RETRY_BIND_S, max_specific=MAX_SPECIFIC):
         self._runner = runner
         # What belongs to this session is taken now: the runner's attributes are the next session's after a stop.
         self._session = runner.session
@@ -255,6 +309,8 @@ class Network:
         self.rule_poll_s = rule_poll_s
         self.reaper_s = reaper_s
         self.join_s = join_s
+        self.retry_s = retry_s
+        self.max_specific = max_specific
         self.webui_port = _webui_port()
         self.reserved = frozenset(reserved) | {self.webui_port}
         if background is None:
@@ -266,7 +322,13 @@ class Network:
         self._lock = threading.Lock()
         self._listeners = {}                # (protocol, port) -> _Listener
         self._pending = []                  # TCP listeners the accept thread has not taken up yet
-        self._failed = []
+        self._failed = collections.OrderedDict()   # (protocol, port) -> what failed, while it still does
+        self._retry = {}                    # prebound port -> when to try its bind again (I1: still closing)
+        self._rebound = []
+        self._held = collections.OrderedDict()     # prebound port a service holds -> its entry (Ruling 154)
+        self._specific = {}                 # (port, address) -> _Listener
+        self._specific_trying = set()
+        self._specific_count = 0
         self._clients = set()
         self._threads = set()
         self._active = 0
@@ -274,9 +336,10 @@ class Network:
         self._dialled = {}                  # active endpoint -> True, while FtpServer lists it
         self._counts = collections.Counter()
         self._errors = collections.Counter()
-        self._rule_missing = False
+        self._isolation_problem = None
         self._threads_left = 0
         self._started = False
+        self._udp_gap_logged = False
 
     # --- start and stop ---------------------------------------------------------------------------------------------
 
@@ -285,13 +348,15 @@ class Network:
         session runs without it), then start the accept and UDP loops and, unless under ``TDC_NO_BACKGROUND``, the
         polls and the reaper. The diverter has started: DNS on its address is bound now (Ruling 114)."""
         self._started = True
+        self._watch_addresses()
         for port in self._tcp_prebound:
             self._bind_tcp(port, "prebound")
         for port in self._udp_prebound:
             if port == net_resolve.DNS_PORT:
                 self._bind_udp(self._diverter.dns_address, port, "dns")
-            else:
-                self._bind_udp(self.bind_address, port, "udp")
+            elif self._bind_udp(self.bind_address, port, "udp") and not self._udp_gap_logged:
+                self._udp_gap_logged = True
+                self._log("gap: %s" % UDP_ADDRESS_NOTE)
         self._spawn("tdc-net-accept", self._accept_loop)
         self._spawn("tdc-net-udp", self._udp_loop)
         if self.background:
@@ -306,11 +371,9 @@ class Network:
 
     def stop(self):
         """End every thread of this session within ``join_s`` and close every socket. Returns ``summary()``."""
+        # The connection threads see this within one tick and close their sockets abortively (I1): a shutdown from
+        # here would send a FIN first and leave the connection closing.
         self._stopping.set()
-        with self._lock:
-            clients = list(self._clients)
-        for sock in clients:
-            _shutdown(sock)
         me = threading.current_thread()
         end = time.monotonic() + self.join_s
         while True:
@@ -320,8 +383,9 @@ class Network:
                 break
             waiting[0].join(max(0.0, min(self.tick, end - time.monotonic())))
         with self._lock:
-            listeners = list(self._listeners.values())
+            listeners = list(self._listeners.values()) + list(self._specific.values())
             self._listeners.clear()
+            self._specific.clear()
             self._pending = []
             left = [t for t in self._threads if t is not me and t.is_alive()]
             self._threads_left = len(left)
@@ -353,10 +417,14 @@ class Network:
 
     # --- binding ----------------------------------------------------------------------------------------------------
 
-    def port_of(self, port, protocol=_TCP):
-        """The port really bound for ``port`` (as the guest dials it), or None."""
+    def port_of(self, port, protocol=_TCP, address=None):
+        """The port really bound for ``port`` (as the guest dials it), or None; with ``address``, that of the listener
+        on that single address (a port a service of the machine holds, Ruling 154)."""
         with self._lock:
-            listener = self._listeners.get((protocol, port))
+            if address is not None:
+                listener = self._specific.get((port, address))
+            else:
+                listener = self._listeners.get((protocol, port))
             return listener.real_port if listener else None
 
     def listen(self, port):
@@ -376,7 +444,7 @@ class Network:
                 self._passive_open += 1
         return ok
 
-    def _bind_tcp(self, port, kind):
+    def _bind_tcp(self, port, kind, again=False):
         if self._stopping.is_set():
             return False
         if port in self.reserved:
@@ -389,7 +457,10 @@ class Network:
         try:
             sock = self._open_tcp(self.bind_address, real)
         except OSError as exc:
-            self._bind_failed(_TCP, port, _error_text(exc), kind)
+            if not again:
+                self._bind_failed(_TCP, port, _error_text(exc), kind)
+            if kind == "prebound" and _in_use(exc):
+                self._busy(port, real)
             return False
         listener = _Listener(sock, _TCP, port, kind, self.bind_address)
         with self._lock:
@@ -401,6 +472,121 @@ class Network:
         if kind == "on_demand":
             self._log("listening on %d/tcp on demand" % port)
         return True
+
+    def _busy(self, port, real):
+        """A prebound port that is held. When a socket of the machine listens on it (a service: TDC's own API, agent
+        or LitterBox), every address of the fake internet gets a listener of its own on it, because a listener on one
+        address is preferred to one on every address and the sample must not talk to that service (Ruling 154).
+        When none listens, the port is held by connections still closing (a session that ended a moment ago, I1):
+        its bind is tried again every ``retry_s``."""
+        try:
+            rows = [row for row in self._ops.tcp_listeners() if row[1] == real]
+            known = True
+        except Exception as exc:            # noqa: BLE001 - an owner that cannot be told is still an owner
+            self._error("owner", exc)
+            rows, known = [], False
+        if known and not rows:
+            with self._lock:
+                self._retry[port] = time.monotonic() + self.retry_s
+            return
+        rows.sort(key=lambda row: row[0] != "0.0.0.0")
+        pid = rows[0][2] if rows else None
+        owner = ("pid %d" % pid) if pid is not None else (
+            "a process the TCP table names no pid for" if known else "a process that could not be told")
+        with self._lock:
+            self._held[port] = {"port": port, "real_port": real, "owner_pid": pid, "owner": owner,
+                                "owner_address": rows[0][0] if rows else None, "specific": 0, "specific_failed": [],
+                                "specific_failed_more": 0, "over_cap": 0, "_refused": set()}
+        self._log("%d/tcp is held by %s: listening on each address of the fake internet instead" % (port, owner))
+        for address in self._assigned():
+            self._bind_specific(port, address)
+
+    def _assigned(self):
+        state = self._diverter.state()
+        addresses = list(state["names"].values())
+        if state["shared_on_adapter"]:
+            addresses.append(state["shared"])
+        return addresses
+
+    def _watch_addresses(self):
+        """Every address the diverter hands out from now on gets its listeners on the held ports before the answer
+        that names it goes out (``address_for`` is what the DNS and DoH answers ask)."""
+        handed_out = self._diverter.address_for
+
+        def address_for(name):
+            address = handed_out(name)
+            if self._held and not self._stopping.is_set():
+                for port in list(self._held):
+                    self._bind_specific(port, address)
+            return address
+
+        self._diverter.address_for = address_for
+
+    def _bind_specific(self, port, address):
+        key = (port, address)
+        with self._lock:
+            entry = self._held[port]
+            if key in self._specific or key in self._specific_trying or address in entry["_refused"]:
+                return
+            if self._specific_count >= self.max_specific:
+                entry["_refused"].add(address)
+                entry["over_cap"] += 1
+                first = entry["over_cap"] == 1
+                if first:
+                    self._counts["specific_over_cap"] += 1
+            else:
+                first = None
+                self._specific_count += 1
+                self._specific_trying.add(key)
+        if first is not None:
+            if first:
+                self._log("%d/tcp on %s: no listener, the cap of %d listeners on single addresses is reached"
+                          % (port, address, self.max_specific))
+            return
+        try:
+            sock = self._open_tcp(address, entry["real_port"])
+        except OSError as exc:
+            with self._lock:
+                self._specific_count -= 1
+                self._specific_trying.discard(key)
+                entry["_refused"].add(address)
+                if len(entry["specific_failed"]) < MAX_LISTED:
+                    entry["specific_failed"].append({"address": address, "error": _error_text(exc)})
+                else:
+                    entry["specific_failed_more"] += 1
+            self._log("%d/tcp could not be bound on %s either: %s" % (port, address, _error_text(exc)))
+            return
+        listener = _Listener(sock, _TCP, port, "specific", address)
+        with self._lock:
+            self._specific_trying.discard(key)
+            if self._stopping.is_set():
+                self._specific_count -= 1
+                _quiet_close(sock)
+                return
+            self._specific[key] = listener
+            self._pending.append(listener)
+            entry["specific"] += 1
+
+    def _retry_binds(self):
+        now = time.monotonic()
+        with self._lock:
+            due = [port for port, when in self._retry.items() if now >= when]
+            for port in due:
+                del self._retry[port]
+        for port in due:
+            with self._lock:
+                entry = self._failed.get((_TCP, port))
+                if entry is not None:
+                    entry["attempts"] += 1
+            if self._bind_tcp(port, "prebound", again=True):
+                with self._lock:
+                    entry = self._failed.pop((_TCP, port), None) or {"attempts": 1}
+                    self._rebound.append({"port": port, "at": self._clock(), "attempts": entry["attempts"]})
+                self._log("%d/tcp bound after %d attempt(s)" % (port, entry["attempts"]))
+            else:
+                with self._lock:
+                    if port not in self._held and not self._stopping.is_set():
+                        self._retry.setdefault(port, time.monotonic() + self.retry_s)
 
     def _bind_udp(self, address, port, kind):
         try:
@@ -414,7 +600,8 @@ class Network:
 
     def _bind_failed(self, protocol, port, error, kind):
         with self._lock:
-            self._failed.append({"protocol": protocol, "port": port, "kind": kind, "error": error})
+            self._failed[(protocol, port)] = {"protocol": protocol, "port": port, "kind": kind, "error": error,
+                                              "attempts": 1}
         self._log("%d/%s could not be bound (%s): %s" % (port, protocol, kind, error))
 
     @staticmethod
@@ -468,6 +655,8 @@ class Network:
             selector.close()
 
     def _take_up(self, selector):
+        if self._retry:
+            self._retry_binds()
         with self._lock:
             pending, self._pending = self._pending, []
         for listener in pending:
@@ -538,6 +727,7 @@ class Network:
         with self._lock:
             self._clients.add(sock)
         conn = None
+        abort = False
         try:
             local_addr = (local[0], listener.port)
             if listener.kind == "passive":
@@ -552,13 +742,13 @@ class Network:
             self.contacts.note(conn.name or local[0], self._clock())
             self._serve(sock, conn, conn.greeting)
         except _Stopping:
-            pass
+            abort = True
         except Exception as exc:            # noqa: BLE001 - one connection, not the session
             self._error("connection", exc)
         finally:
-            self._finish(sock, conn)
+            self._finish(sock, conn, abort)
 
-    def _finish(self, sock, conn):
+    def _finish(self, sock, conn, abort=False):
         try:
             if conn is not None:
                 conn.close()
@@ -567,11 +757,26 @@ class Network:
         finally:
             with self._lock:
                 self._clients.discard(sock)
-            _shutdown(sock)
+            if abort:
+                try:
+                    self._abort(sock)
+                except OSError:
+                    pass
+            else:
+                _shutdown(sock)
             _quiet_close(sock)
             self._release()
             with self._lock:
                 self._threads.discard(threading.current_thread())
+
+    @staticmethod
+    def _abort(sock):
+        """Close with a reset, not a FIN (I1): SO_LINGER on with 0 s drops what is unsent and leaves no TIME_WAIT.
+        A connection the stop or the idle timeout gives up may have a client that never reads; closed gracefully it
+        would stay active, and Windows keeps a port bound with SO_EXCLUSIVEADDRUSE from being bound again "until the
+        original connection becomes inactive" - the next session would lose 80 and 443. ``struct linger`` is two
+        u_shorts on Windows and two ints elsewhere."""
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
 
     def _serve(self, sock, conn, greeting):
         """Feed what the guest sends, send what the server says, until either side is done. Ruling 125: the
@@ -582,7 +787,7 @@ class Network:
             self._send(sock, greeting)
         while not conn.done:
             if self._stopping.is_set():
-                return
+                raise _Stopping()
             try:
                 data = sock.recv(self.recv_size)
             except socket.timeout:
@@ -592,7 +797,7 @@ class Network:
                     idle_since = time.monotonic()
                 elif time.monotonic() - idle_since > self.idle_timeout:
                     self._count("idle_closed")
-                    return
+                    raise _Stopping()
                 continue
             except OSError:
                 return
@@ -649,6 +854,7 @@ class Network:
         with self._lock:
             self._clients.add(sock)
         conn = None
+        abort = False
         try:
             sock.settimeout(self.dial_timeout)
             sock.bind((endpoint.local_ip, 0))
@@ -659,7 +865,7 @@ class Network:
             self._count("dials_made")
             self._serve(sock, conn, b"")
         except _Stopping:
-            pass
+            abort = True
         except OSError as exc:
             self._count("dials_failed")
             self._log("the FTP data connection to %s:%s could not be made: %s"
@@ -667,7 +873,7 @@ class Network:
         except Exception as exc:            # noqa: BLE001
             self._error("connection", exc)
         finally:
-            self._finish(sock, conn)
+            self._finish(sock, conn, abort)
 
     # --- UDP ------------------------------------------------------------------------------------------------------------
 
@@ -740,16 +946,17 @@ class Network:
     def _rule_loop(self):
         while not self._stopping.wait(self.rule_poll_s):
             try:
-                enabled = self._ops.firewall_rule_enabled(net_divert.ISOLATION_RULE)
+                state = self._ops.firewall_rule_state(net_divert.ISOLATION_RULE, self._diverter.index)
             except Exception as exc:            # noqa: BLE001 - a poll that cannot tell is not a missing rule
                 self._error("rule_poll", exc)
                 continue
             self._count("rule_polls")
-            if not enabled and not self._stopping.is_set():
-                self._session.note_isolation_lost(self._clock(), RULE_MISSING)
-                if not self._rule_missing:
-                    self._log("isolation lost: %s" % RULE_MISSING)
-            self._rule_missing = not enabled
+            problem = isolation_problem(state)
+            if problem is not None and not self._stopping.is_set():
+                self._session.note_isolation_lost(self._clock(), problem)
+                if problem != self._isolation_problem:
+                    self._log("isolation lost: %s" % problem)
+            self._isolation_problem = problem
 
     def _reaper_loop(self):
         while not self._stopping.wait(self.reaper_s):
@@ -795,10 +1002,21 @@ class Network:
             c = dict(self._counts)
             listening = sorted(({"protocol": l.protocol, "port": l.port, "kind": l.kind}
                                 for l in self._listeners.values()), key=lambda e: (e["protocol"], e["port"]))
-            failed = [dict(f) for f in self._failed]
+            failed = [dict(f) for f in self._failed.values()]
+            rebound = [dict(e) for e in self._rebound]
+            held = [{k: (list(v) if isinstance(v, list) else v) for k, v in e.items() if not k.startswith("_")}
+                    for e in self._held.values()]
             active, errors = self._active, dict(self._errors)
+            udp_bound = any(l.kind == "udp" for l in self._listeners.values()) or self._udp_gap_logged
+        incomplete = []
+        for entry in held:
+            missing = len(entry["specific_failed"]) + entry["specific_failed_more"] + entry["over_cap"]
+            if missing:
+                incomplete.append(HELD % (entry["port"], entry["owner"], "%d address(es)" % missing))
         return {"bind_address": self.bind_address, "accept_range": str(self.accept_range), "listening": listening,
-                "failed": failed,
+                "failed": failed, "rebound": rebound, "held": held, "incomplete": incomplete,
+                "specific": {"bound": sum(e["specific"] for e in held), "cap": self.max_specific},
+                "gaps": [UDP_ADDRESS_NOTE] if udp_bound else [],
                 "connections": {"accepted": c.get("accepted", 0), "served": c.get("served", 0),
                                 "outside_range": c.get("outside_range", 0), "over_cap": c.get("over_cap", 0),
                                 "idle_closed": c.get("idle_closed", 0), "unrouted": c.get("unrouted", 0),
@@ -809,7 +1027,7 @@ class Network:
                 "udp": {"received": c.get("datagrams", 0), "answered": c.get("datagrams_answered", 0),
                         "from_outside": c.get("datagrams_from_outside", 0), "address_note": UDP_ADDRESS_NOTE},
                 "contacts": self.contacts.summary(),
-                "polls": {"rule": c.get("rule_polls", 0), "rule_missing": self._rule_missing,
+                "polls": {"rule": c.get("rule_polls", 0), "isolation_problem": self._isolation_problem,
                           "syn_unread": c.get("syn_poll_unread", 0)},
                 "errors": errors, "background": self.background, "threads_left": self._threads_left}
 
