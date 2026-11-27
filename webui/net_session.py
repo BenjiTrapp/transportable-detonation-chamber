@@ -287,15 +287,23 @@ OBSERVED = "observed"           # the TCP table named the owner while the connec
 CORRELATED = "correlated"       # a Sysmon NetworkConnect record of the same connection names it, after the fact
 UNATTRIBUTED = "none"
 CORRELATION_WINDOW_S = 5.0      # a Sysmon record this far from a connection's first event may be that connection's
-CONNECTION_SLACK_S = 1.0        # a connection's events begin at its accept, give or take the capture's spacing
+SAME_START_S = 0.001            # an accept and the capture's first packet of it: the capture keeps microseconds
+DNS_PORT = 53
+_CONNECTION_EVENTS = frozenset(("conn", "conn_failed", "udp"))
 MAX_ATTRIBUTION_ERRORS = 20     # reasons of failed table reads kept for the report; the rest are counted
 
 NO_READER = "no Sysmon reader was given to the session, so nothing was correlated"
 NO_CONNECTION = "the event belongs to no connection the session could name"
 NOT_ASKED_UDP = "the TCP table knows no UDP"
 NOT_ASKED = "no connection of the fake internet was accepted for it, so the TCP table was not asked"
+DNS_CLIENT = ("a lookup goes through the DNS Client service, so the process that asked is not in the packet and "
+              "Sysmon would name the service; not correlated (Ruling 164)")
 OWN_PID_NOTE = ("the TCP table named this program's own pid for a guest's end: it was asked from the wrong end "
                 "(Ruling 88), and those connections were not attributed by the table")
+
+
+def _utc(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
 class Attribution:
@@ -308,7 +316,9 @@ class Attribution:
 
     **At the stop** (``apply``, ``net_analyze.analyze_pcap``'s ``attribute``): every event of the capture and of the
     recorder is matched to its connection by its four numbers, the guest's port and our address and port (the
-    guest's address is the capture's, not the socket's, so it is not part of the key). An event of a connection the
+    guest's address is the capture's, not the socket's, so it is not part of the key), and among the connections of
+one four-tuple (the guest's port comes round again) by its time: a connection's events run from its accept to the
+next one's. An event of a connection the
     table answered gets that owner (``attribution: "observed"``). The others are correlated against Sysmon
     NetworkConnect records (EID 3), read once through ``reader(start_ts, end_ts) -> [record]`` around the connections
     that need it: a record of the same protocol, source port, destination port and destination (its address, or its
@@ -320,8 +330,14 @@ class Attribution:
 
     A record is a dict: ``ts`` (Unix seconds), ``pid`` (int), ``image`` (path), ``protocol`` ("tcp"/"udp"),
     ``initiated`` (bool, or absent), ``src_ip``, ``src_port`` (int), ``dest_ip``, ``dest_port`` (int) and
-    ``dest_hostname`` ("" when unknown). A reader that raises, or returns something else than a list, correlates
-    nothing, and its error is on the events and in ``summary``.
+    ``dest_hostname`` ("" when unknown). A reader whose read reached its cap returns ``{"records": [...],
+    "cut_at": cap, "complete_until": ts}`` instead (records oldest first, whole up to ``ts``): a connection whose
+    window reaches past ``ts`` is not correlated, and says the read was cut. A reader that raises, or returns
+    something else, correlates nothing, and its error is on the events and in ``summary``.
+
+    A UDP lookup to port 53 is never correlated (Ruling 164): Windows resolves through the DNS Client service,
+    whose process Sysmon would name, so the event stays without a process (the evidence then falls back to the
+    sample's, as before) and says why (``DNS_CLIENT``).
     """
 
     def __init__(self, ops, own_pids=(), guest_ip=None, reader=None, window=CORRELATION_WINDOW_S, log=None):
@@ -340,6 +356,8 @@ class Attribution:
         self._records = None
         self._read_error = None
         self._read_span = None
+        self._cut_at = None             # the reader's cap, when it was reached
+        self._complete_until = None     # the time up to which the read is whole, when it was cut
         self._skipped = 0
         self._outcome = {OBSERVED: 0, CORRELATED: 0, "ambiguous": 0, UNATTRIBUTED: 0}
         self._unconnected = 0
@@ -391,22 +409,50 @@ class Attribution:
                 continue
             groups.setdefault(key, []).append(event)
         pending = []
-        for key, members in groups.items():
-            start = min(float(e.get("ts") or 0.0) for e in members)
-            conn = self._conn(key, start)
-            if conn is not None and conn.pid is not None:
-                self._stamp(members, conn.pid, conn.process, OBSERVED, conn.attribution_reason)
+        for key, keyed in groups.items():
+            if key[0] == "udp" and key[3] == DNS_PORT:
+                self._none(keyed, DNS_CLIENT)       # Ruling 164: never correlated
                 continue
-            carried = next((e for e in members if e.get("pid") is not None), None)
-            if carried is not None:     # a recorder event that came with its owner
-                self._stamp(members, carried["pid"], carried.get("process") or "", OBSERVED,
-                            carried.get("attribution_reason") or "")
-                continue
-            pending.append((key, members, start, conn))
+            for start, conn, members in self._connections(key, keyed):
+                if conn is not None and conn.pid is not None:
+                    self._stamp(members, conn.pid, conn.process, OBSERVED, conn.attribution_reason)
+                    continue
+                carried = next((e for e in members if e.get("pid") is not None), None)
+                if carried is not None:     # a recorder event that came with its owner
+                    self._stamp(members, carried["pid"], carried.get("process") or "", OBSERVED,
+                                carried.get("attribution_reason") or "")
+                    continue
+                pending.append((key, members, start, conn))
         if pending:
             self._read(min(p[2] for p in pending), max(p[2] for p in pending))
         for key, members, start, conn in pending:
             self._correlate(key, members, start, conn)
+
+    def _connections(self, key, keyed):
+        """``[(start, conn or None, events)]``: the events of one four-tuple split into its connections. The guest's
+        port comes round again, so one tuple can be several connections, each with an owner of its own. One of the
+        same tuple cannot be open twice, so a connection begins where the next one's events begin: at an accepted
+        connection's time, or at a connection event of the capture (a flow's first packet is its accept)."""
+        with self._lock:
+            known = sorted(self._conns.get(key, ()), key=lambda item: item[0])
+        starts = [(ts, conn) for ts, conn in known]
+        for event in keyed:
+            if event.get("type") in _CONNECTION_EVENTS:
+                ts = float(event.get("ts") or 0.0)
+                if not any(abs(ts - t) <= SAME_START_S for t, _ in starts):
+                    starts.append((ts, None))
+        starts.sort(key=lambda item: item[0])
+        if not starts:
+            starts = [(min(float(e.get("ts") or 0.0) for e in keyed), None)]
+        split = [[] for _ in starts]
+        for event in keyed:
+            ts = float(event.get("ts") or 0.0)
+            at = 0
+            for i, (start, _) in enumerate(starts):
+                if start <= ts + SAME_START_S:
+                    at = i
+            split[at].append(event)
+        return [(start, conn, members) for (start, conn), members in zip(starts, split) if members]
 
     def summary(self):
         with self._lock:
@@ -417,7 +463,8 @@ class Attribution:
                 "sysmon": {"reader": self.reader is not None, "read": self._read_span is not None,
                            "span": list(self._read_span) if self._read_span else None,
                            "records": len(self._records or ()), "skipped": self._skipped,
-                           "error": self._read_error, "window_s": self.window},
+                           "error": self._read_error, "window_s": self.window, "cut_at": self._cut_at,
+                           "complete_until": self._complete_until},
                 "connections": dict(self._outcome),
                 "events_without_connection": self._unconnected,
             }
@@ -438,15 +485,6 @@ class Attribution:
             return None
         return (proto, sport, dst, dport)
 
-    def _conn(self, key, start):
-        """The connection accepted for ``key`` whose events begin at ``start``: the last one accepted by then."""
-        with self._lock:
-            known = sorted(self._conns.get(key, ()), key=lambda item: item[0])
-        if not known:
-            return None
-        before = [conn for ts, conn in known if ts <= start + CONNECTION_SLACK_S]
-        return before[-1] if before else known[0][1]
-
     def _read(self, first, last):
         if self.reader is None or self._read_span is not None:
             return
@@ -457,6 +495,14 @@ class Attribution:
         except Exception as exc:        # noqa: BLE001 - a reader of the event log, which may fail in many ways
             self._read_error = "Sysmon could not be read: %s" % (str(exc) or exc.__class__.__name__)
             return
+        if isinstance(records, dict):
+            try:
+                self._cut_at = int(records["cut_at"])
+                self._complete_until = float(records["complete_until"])
+                records = records["records"]
+            except (KeyError, TypeError, ValueError):
+                self._read_error = "Sysmon could not be read: the reader said it was cut, but not where"
+                return
         if not isinstance(records, list):
             self._read_error = "Sysmon could not be read: the reader gave %s, not a list" % type(records).__name__
             return
@@ -490,6 +536,12 @@ class Attribution:
             return
         if self._records is None:
             self._none(members, "%s; %s" % (table, self._read_error or "Sysmon was not read"))
+            return
+        if self._cut_at is not None and start + self.window > self._complete_until:
+            # past the end of what was read: a missing record could be its owner, or a second candidate
+            self._none(members, "%s; the Sysmon read was cut at %d records and covers only up to %s, before this "
+                       "connection's window ends, so it was not correlated"
+                       % (table, self._cut_at, _utc(self._complete_until)))
             return
         proto, sport, address, port = key
         names = {str(e.get("dest")).lower().rstrip(".") for e in members

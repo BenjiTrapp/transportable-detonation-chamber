@@ -1521,3 +1521,35 @@ def test_without_extra_events_the_report_is_what_it_was(tmp_path):
     assert json.dumps(net_analyze.analyze_pcap(path), sort_keys=True) == \
         json.dumps(net_analyze.analyze_pcap(path, extra_events=None), sort_keys=True) == \
         json.dumps(net_analyze.analyze_pcap(path, extra_events=[]), sort_keys=True)
+
+
+# --- who asked a DNS question (Ruling 164) ------------------------------------------------------------------------
+
+def _nxdomain(cap, ts, name):
+    q = dpkt.dns.DNS(id=9, qr=dpkt.dns.DNS_Q, qd=[dpkt.dns.DNS.Q(name=name, type=1, cls=1)])
+    a = dpkt.dns.DNS(id=9, qr=dpkt.dns.DNS_R, rcode=dpkt.dns.DNS_RCODE_NXDOMAIN,
+                     qd=[dpkt.dns.DNS.Q(name=name, type=1, cls=1)])
+    cap.udp(ts, RESOLVER, 53, bytes(q), bytes(a))
+
+
+def test_a_dns_lookup_is_not_correlated_to_the_dns_client_and_its_evidence_stays_the_samples(tmp_path):
+    import net_session
+    import net_system
+    cap = Capture()
+    for i in range(15):
+        _nxdomain(cap, 100.0 + i, "q%dzxkvbn.top" % i)
+    path = _write(tmp_path, cap)
+    svchost = [{"ts": 100.0 + i, "pid": 1234, "image": r"C:\Windows\System32\svchost.exe", "protocol": "udp",
+                "initiated": True, "src_ip": CLIENT, "src_port": port, "dest_ip": RESOLVER, "dest_port": 53,
+                "dest_hostname": ""} for i in range(15) for port in range(49150, 49200)]
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=CLIENT,
+                                          reader=lambda start, end: svchost)
+    report = net_analyze.analyze_pcap(path, mode="isolated", process="x.exe", attribute=attribution.apply)
+    dns = [e for e in report["events"] if e["type"] == "dns"]
+    assert len(dns) == 15
+    for event in dns:
+        assert event["pid"] is None and event["process"] == "" and event["attribution"] == "none"
+        assert "DNS Client" in event["attribution_reason"]
+    [dga] = [f for f in report["evidence_findings"] if f["kind"] == "dga_pattern"]
+    assert dga["process"] == "x.exe"
+    assert attribution.summary()["sysmon"]["read"] is False      # nothing needed Sysmon

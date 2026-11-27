@@ -1409,3 +1409,53 @@ def test_a_sysmon_record_outside_the_window_or_of_another_port_is_not_the_connec
     _plain_get(s, "c2.evil", 49370, attribution)
     [http] = _http_events(_attributed(s, attribution))
     assert http["pid"] is None and http["attribution"] == "none"
+
+
+def _get_at(s, name, sport, ts, attribution):
+    conn = s.server.begin_exchange((s.address(name), 80), (GUEST, sport), ts=ts)
+    attribution.ask(conn)
+    assert conn.feed(_get(name, "/gate.php")) == net_servers.NO_TASK
+    conn.close()
+
+
+@pytest.mark.parametrize("second", ["correlated", "none"])
+def test_two_connections_on_one_four_tuple_each_get_their_own_owner(session, second):
+    # port reuse: the guest's port comes round again to the same address and port, minutes later
+    s = session
+    address = s.address("c2.evil")
+    ops = net_system.FakeSystemOps(tcp_owners={(GUEST, 49600, address, 80): 100}, images={100: r"C:\x\a.exe"})
+    records = [_sysmon(200, r"C:\x\b.exe", 49600, address, 80, ts=TS + 1000)] if second == "correlated" else []
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=lambda start, end: records)
+    _get_at(s, "c2.evil", 49600, TS, attribution)
+    del ops.tcp_owners[(GUEST, 49600, address, 80)]       # the first connection is gone from the table
+    _get_at(s, "c2.evil", 49600, TS + 1000, attribution)
+    report = _attributed(s, attribution)
+    events = [e for e in report["events"] if e["type"] in ("http", "conn")]
+    first = [e for e in events if e["ts"] < TS + 500]
+    later = [e for e in events if e["ts"] >= TS + 500]
+    assert len(first) == len(later) == 2
+    assert all((e["pid"], e["process"], e["attribution"]) == (100, "a.exe", "observed") for e in first)
+    if second == "correlated":
+        assert all((e["pid"], e["process"], e["attribution"]) == (200, "b.exe", "correlated") for e in later)
+    else:
+        assert all(e["pid"] is None and e["attribution"] == "none" for e in later)
+        assert all("no row" in e["attribution_reason"] for e in later)
+
+
+def test_a_sysmon_read_cut_at_its_cap_says_so_for_the_connections_it_does_not_cover(session):
+    s = session
+    early, late = s.address("early.evil"), s.address("late.evil")
+    read = {"records": [_sysmon(300, r"C:\x\early.exe", 49610, early, 80, ts=TS)], "complete_until": TS + 100,
+            "cut_at": 5000}
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=lambda start, end: read)
+    _get_at(s, "early.evil", 49610, TS, attribution)
+    _get_at(s, "late.evil", 49611, TS + 600, attribution)
+    by_dest = {e["dest"]: e for e in _http_events(_attributed(s, attribution))}
+    assert (by_dest["early.evil"]["pid"], by_dest["early.evil"]["attribution"]) == (300, "correlated")
+    late_event = by_dest["late.evil"]
+    assert late_event["pid"] is None and late_event["attribution"] == "none"
+    assert "cut at 5000 records" in late_event["attribution_reason"]
+    assert "Sysmon logged no connection" not in late_event["attribution_reason"]
+    assert attribution.summary()["sysmon"]["cut_at"] == 5000
