@@ -72,7 +72,8 @@ CALLS = [
     ("install_ca", ("pem",)),
     ("remove_ca", ("A" * 40,)),
     ("tcp_owner", ("10.0.0.5", 51000, "198.18.1.1", 80)),
-    ("firewall_rule_enabled", ("TDC-NET-ISOLATE",)),
+    ("firewall_rule_state", ("TDC-NET-ISOLATE", 7)),
+    ("tcp_listeners", ()),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -111,9 +112,10 @@ REFUSED = [
     ("tcp_owner", ("not-an-ip", 51000, "198.18.1.1", 80)),
     ("tcp_owner", ("10.0.0.5", "51000", "198.18.1.1", 80)),
     ("tcp_owner", ("10.0.0.5", 70000, "198.18.1.1", 80)),
-    ("firewall_rule_enabled", ("TDC-FW-abc",)),
-    ("firewall_rule_enabled", ("isolate",)),
-    ("firewall_rule_enabled", ("TDC-NET-*",)),
+    ("firewall_rule_state", ("TDC-FW-abc", 7)),
+    ("firewall_rule_state", ("isolate", 7)),
+    ("firewall_rule_state", ("TDC-NET-*", 7)),
+    ("firewall_rule_state", ("TDC-NET-ISOLATE", 0)),
 ]
 
 
@@ -133,7 +135,7 @@ def test_the_fake_refuses_what_the_windows_ops_refuse(method, args):
     assert ops.rules == {} and ops.cas == {}
 
 
-@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_enabled")],
+@pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state")],
                          ids=lambda v: v if isinstance(v, str) else "")
 def test_a_call_the_fake_refuses_is_recorded_first_so_a_test_can_see_what_was_attempted(method, args):
     ops = net_system.FakeSystemOps()
@@ -798,33 +800,70 @@ def test_rules_are_removed_by_prefix_and_the_number_removed_is_returned(win):
     assert _payload_of(run.calls[0]) == {"op": "remove_rules", "prefix": "TDC-NET-"}
 
 
-@pytest.mark.parametrize("answer,enabled", [({"enabled": True}, True), ({"enabled": False}, False)])
-def test_whether_a_rule_is_in_force_is_asked_by_its_exact_name(win, answer, enabled):
+STATE = {"present": True, "enabled": True, "action": "Block", "profiles_off": [], "category": "Private"}
+
+
+@pytest.mark.parametrize("answer,state", [
+    (STATE, {"present": True, "enabled": True, "action": "Block", "profiles_off": [], "profile": "Private"}),
+    (dict(STATE, enabled=False, action="Allow", profiles_off="Public", category="DomainAuthenticated"),
+     {"present": True, "enabled": False, "action": "Allow", "profiles_off": ["Public"], "profile": "Domain"}),
+    ({"present": False, "enabled": False, "action": None, "profiles_off": ["Domain", "Private", "Public"],
+      "category": None},
+     {"present": False, "enabled": False, "action": None, "profiles_off": ["Domain", "Private", "Public"],
+      "profile": None}),
+])
+def test_the_state_of_a_rule_its_action_and_the_profiles_that_are_off_come_from_one_call(win, answer, state):
     ops, run = _ops({"powershell.exe": [(0, json.dumps(answer), "")]})
-    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is enabled
-    assert _payload_of(run.calls[0]) == {"op": "rule_enabled", "name": "TDC-NET-ISOLATE"}
-    assert "'rule_enabled'" in _script_of(run.calls[0]) and "Get-NetFirewallRule -Name" in _script_of(run.calls[0])
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE", 7) == state
+    assert len(run.calls) == 1
+    assert _payload_of(run.calls[0]) == {"op": "rule_state", "name": "TDC-NET-ISOLATE", "index": 7}
+    script = _script_of(run.calls[0])
+    assert "'rule_state'" in script and "Get-NetFirewallRule -Name" in script
+    assert "Get-NetFirewallProfile -All" in script and "Get-NetConnectionProfile -InterfaceIndex" in script
 
 
-@pytest.mark.parametrize("out", ["{}", json.dumps({"enabled": "yes"}), "[]", "not json"])
+@pytest.mark.parametrize("out", ["{}", json.dumps(dict(STATE, enabled="yes")), json.dumps(dict(STATE, action=None)),
+                                 json.dumps(dict(STATE, profiles_off=3)), "[]", "not json"])
 def test_an_answer_about_a_rule_that_cannot_be_read_is_an_error_and_not_a_missing_rule(win, out):
     ops, _run = _ops({"powershell.exe": [(0, out, "")]})
     with pytest.raises(net_system.SystemOpsError):
-        ops.firewall_rule_enabled("TDC-NET-ISOLATE")
+        ops.firewall_rule_state("TDC-NET-ISOLATE", 7)
 
 
-def test_the_fake_says_a_rule_is_in_force_while_it_is_written_and_does_not_record_the_poll():
+def test_the_fake_says_what_windows_would_of_a_rule_and_does_not_record_the_poll():
     ops = net_system.FakeSystemOps()
-    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is False
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE", 7)["present"] is False
     ops.add_firewall_rule("TDC-NET-ISOLATE", RULE)
-    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is True
-    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE2") is False       # the exact name, not a prefix
-    del ops.rules["TDC-NET-ISOLATE"]                                     # what a sample that removes it does
-    assert ops.firewall_rule_enabled("TDC-NET-ISOLATE") is False
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE", 7) == {
+        "present": True, "enabled": True, "action": "Block", "profiles_off": [], "profile": "Private"}
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE2", 7)["present"] is False   # the exact name, not a prefix
+    ops.rules_disabled.add("TDC-NET-ISOLATE")
+    ops.profiles_off = ["Private"]
+    state = ops.firewall_rule_state("TDC-NET-ISOLATE", 7)
+    assert state["enabled"] is False and state["profiles_off"] == ["Private"]
+    ops.rules["TDC-NET-ISOLATE"] = dict(RULE, action="allow")
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE", 7)["action"] == "Allow"
+    del ops.rules["TDC-NET-ISOLATE"]
+    assert ops.firewall_rule_state("TDC-NET-ISOLATE", 7)["present"] is False
     assert [c[0] for c in ops.calls] == ["add_firewall_rule"]
-    ops.fail["firewall_rule_enabled"] = net_system.SystemOpsError("powershell failed")
+    ops.fail["firewall_rule_state"] = net_system.SystemOpsError("powershell failed")
     with pytest.raises(net_system.SystemOpsError):
-        ops.firewall_rule_enabled("TDC-NET-ISOLATE")
+        ops.firewall_rule_state("TDC-NET-ISOLATE", 7)
+
+
+def test_the_listeners_are_the_listen_rows_of_the_table_with_their_process(win):
+    raw = _table(_row(LISTEN, "0.0.0.0", 8080, "0.0.0.0", 0, 4321),
+                 _row(ESTABLISHED, "10.0.0.5", 51000, "198.18.1.1", 80, 4242),
+                 _row(LISTEN, "127.0.0.1", 1337, "0.0.0.0", 0, 0))
+    assert _windows_ops(read_tcp_table=lambda: raw).tcp_listeners() == [("0.0.0.0", 8080, 4321),
+                                                                        ("127.0.0.1", 1337, None)]
+
+
+@pytest.mark.parametrize("row", [("::", 80, 1), ("0.0.0.0", 70000, 1), ("0.0.0.0", "80", 1), ("0.0.0.0", 80, -1)])
+def test_the_fake_refuses_a_listener_row_windows_could_not_have(row):
+    ops = net_system.FakeSystemOps(listeners=[row])
+    with pytest.raises(ValueError):
+        ops.tcp_listeners()
 
 
 @pytest.mark.parametrize("prefix", ["", "T", "TDC", "*", "TDC-*", "Core", "TDC-NET-\n", "TDC-NET-?", "[x]"])

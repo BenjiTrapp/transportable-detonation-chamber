@@ -69,6 +69,7 @@ AF_INET = 2
 TCP_TABLE_OWNER_PID_ALL = 5
 TCP_TABLE_RETRIES = 8
 TCP_TABLE_SLACK = 24 * 64      # rows that may appear between asking for the size and reading the table
+MIB_TCP_STATE_LISTEN = 2
 MIB_TCP_STATE_SYN_SENT = 3     # tcpmib.h, MIB_TCP_STATE: CLOSED 1, LISTEN 2, SYN_SENT 3, SYN_RCVD 4, ESTAB 5, ...
 
 IDLE_PID = 0
@@ -128,10 +129,18 @@ class SystemOps:
         """Remove every rule whose name starts with ``prefix``; returns how many there were."""
         raise NotImplementedError
 
-    def firewall_rule_enabled(self, name):
-        """True when a rule of exactly ``name`` (``TDC-...``) exists and is enabled, False when there is none or it is
-        switched off. A sample with admin rights can remove the isolation rule during a detonation, and the session
-        polls this to find out; an answer that cannot be read is a ``SystemOpsError``, never False."""
+    def firewall_rule_state(self, name, index):
+        """Whether the rule of exactly ``name`` (``TDC-...``) still bites on adapter ``index``, read at once:
+        ``{"present", "enabled", "action" ("Block", "Allow" or None when absent), "profiles_off" (the firewall
+        profiles switched off), "profile" (the adapter's, as ``network_profile`` says it, or None)}``. A sample with
+        admin rights can remove the isolation rule, switch it off, turn it into an Allow or switch the firewall off
+        during a detonation, and the session polls this to find out; an answer that cannot be read is a
+        ``SystemOpsError``, never "absent"."""
+        raise NotImplementedError
+
+    def tcp_listeners(self):
+        """``[(local_ip, local_port, pid)]`` of the IPv4 sockets listening on this machine (the TCP table's LISTEN rows),
+        ``pid`` None where the table names none: who holds a port the fake internet could not bind."""
         raise NotImplementedError
 
     def install_ca(self, pem):
@@ -200,10 +209,13 @@ class FakeSystemOps(SystemOps):
     def __init__(self, tcp_owners: Optional[Dict[Tuple[str, int, str, int], int]] = None,
                  addressing: Optional[Dict[str, Any]] = None, fail: Optional[Dict[str, BaseException]] = None,
                  profiles_off: Optional[List[str]] = None, profile: Optional[str] = "Private",
-                 syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None):
+                 syn_sent: Optional[List[Tuple[str, int, str, int, Optional[int]]]] = None,
+                 listeners: Optional[List[Tuple[str, int, Optional[int]]]] = None):
         self.calls: List[tuple] = []
         self.tcp_owners = dict(tcp_owners or {})
         self.syn_sent_rows = list(syn_sent or [])
+        self.listener_rows = list(listeners or [])
+        self.rules_disabled = set()         # names of written rules a test has switched off
         self.addressing = addressing
         self.fail = dict(fail or {})
         self.profiles_off = list(profiles_off or [])
@@ -265,12 +277,24 @@ class FakeSystemOps(SystemOps):
             del self.rules[name]
         return len(gone)
 
-    def firewall_rule_enabled(self, name):
-        # Not recorded, like syn_sent: it is polled. The name is checked as Windows checks it.
-        failure = self.fail.get("firewall_rule_enabled")
+    def firewall_rule_state(self, name, index):
+        # Not recorded, like syn_sent: it is polled. The name and index are checked as Windows checks them.
+        failure = self.fail.get("firewall_rule_state")
         if failure is not None:
             raise failure
-        return _rule_name(name) in self.rules
+        name, _ = _rule_name(name), _index(index)
+        spec = self.rules.get(name)
+        present = spec is not None
+        return {"present": present, "enabled": present and name not in self.rules_disabled,
+                "action": _rule_spec(spec)["action"] if present else None,
+                "profiles_off": list(self.profiles_off), "profile": self.profile}
+
+    def tcp_listeners(self):
+        # Not recorded, like tcp_owner. A row Windows could not have is refused.
+        failure = self.fail.get("tcp_listeners")
+        if failure is not None:
+            raise failure
+        return [_listener_row(*row) for row in self.listener_rows]
 
     def install_ca(self, pem):
         self._did("install_ca", pem)
@@ -354,6 +378,15 @@ def _syn_sent_row(local_ip: Any, local_port: Any, remote_ip: Any, remote_port: A
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or not 0 <= pid <= 0xFFFFFFFF):
         raise ValueError(f"not a pid: {str(pid)[:20]!r}")
     return (local_ip, local_port, remote_ip, remote_port, None if pid == IDLE_PID else pid)
+
+
+def _listener_row(local_ip: Any, local_port: Any, pid: Any) -> Tuple[str, int, Optional[int]]:
+    _ipv4(local_ip)
+    if isinstance(local_port, bool) or not isinstance(local_port, int) or not 0 <= local_port <= 65535:
+        raise ValueError(f"not a port: {str(local_port)[:20]!r}")
+    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or not 0 <= pid <= 0xFFFFFFFF):
+        raise ValueError(f"not a pid: {str(pid)[:20]!r}")
+    return (local_ip, local_port, None if pid == IDLE_PID else pid)
 
 
 def _mask(value: Any) -> str:
@@ -658,11 +691,18 @@ try {
             if ($c) { $category = [string]$c.NetworkCategory }
             ConvertTo-Json -Compress -InputObject ([ordered]@{ category = $category })
         }
-        'rule_enabled' {
+        'rule_state' {
             $rule = @(Get-NetFirewallRule -Name ([string]$p.name) -ErrorAction SilentlyContinue) | Select-Object -First 1
-            $enabled = $false
-            if ($rule) { $enabled = ([string]$rule.Enabled -eq 'True') }
-            ConvertTo-Json -Compress -InputObject ([ordered]@{ enabled = $enabled })
+            $present = $false; $enabled = $false; $action = $null
+            if ($rule) { $present = $true; $enabled = ([string]$rule.Enabled -eq 'True'); $action = [string]$rule.Action }
+            $off = @(Get-NetFirewallProfile -All | Where-Object { [string]$_.Enabled -ne 'True' } |
+                ForEach-Object { [string]$_.Name })
+            $c = @(Get-NetConnectionProfile -InterfaceIndex ([int]$p.index) -ErrorAction SilentlyContinue) |
+                Select-Object -First 1
+            $category = $null
+            if ($c) { $category = [string]$c.NetworkCategory }
+            ConvertTo-Json -Compress -InputObject ([ordered]@{ present = $present; enabled = $enabled
+                action = $action; profiles_off = $off; category = $category })
         }
         'remove_rules' {
             $found = @(Get-NetFirewallRule -Name (([string]$p.prefix) + '*') -ErrorAction SilentlyContinue)
@@ -960,16 +1000,32 @@ class WindowsSystemOps(SystemOps):
         except (KeyError, TypeError, ValueError):
             raise SystemOpsError("cannot read the answer for removing the rules: no count") from None
 
-    def firewall_rule_enabled(self, name):
+    def firewall_rule_state(self, name, index):
+        # One PowerShell run for all of it: each run costs a second of CPU, and the poll comes every few seconds.
         # Get-NetFirewallRule -Name reads the persistent store, where New-NetFirewallRule wrote the rule and from
         # which netsh advfirewall or Remove-NetFirewallRule take it away. The name is exact: _rule_name admits no
-        # wildcard character.
-        name = _rule_name(name)
-        answer = self._powershell({"op": "rule_enabled", "name": name}, f"reading the rule {name}")
-        enabled = answer.get("enabled")
-        if not isinstance(enabled, bool):
-            raise SystemOpsError(f"cannot read the answer for reading the rule {name}: no enabled state")
-        return enabled
+        # wildcard character. Get-NetFirewallProfile says which profiles are off ("netsh advfirewall set allprofiles
+        # state off" leaves the rule present and enabled), Get-NetConnectionProfile which one the adapter is on.
+        name, index = _rule_name(name), _index(index)
+        what = f"reading the rule {name}"
+        answer = self._powershell({"op": "rule_state", "name": name, "index": index}, what)
+        present, enabled, action = answer.get("present"), answer.get("enabled"), answer.get("action")
+        if not isinstance(present, bool) or not isinstance(enabled, bool) \
+                or not (action is None or isinstance(action, str)) or (present and not action):
+            raise SystemOpsError(f"cannot read the answer for {what}: no presence, enabled state or action")
+        off = answer.get("profiles_off")
+        if not (off is None or isinstance(off, (str, list))):
+            raise SystemOpsError(f"cannot read the answer for {what}: the profiles that are off")
+        names = {"Public": "Public", "Private": "Private", "DomainAuthenticated": "Domain"}
+        category = answer.get("category")
+        return {"present": present, "enabled": enabled, "action": action, "profiles_off": _text_list(off),
+                "profile": names.get(category) if isinstance(category, str) else None}
+
+    def tcp_listeners(self):
+        # The LISTEN rows (MIB_TCP_STATE_LISTEN, 2) of the same table tcp_owner and syn_sent read.
+        return [_listener_row(laddr, lport, pid)
+                for state, laddr, lport, _raddr, _rport, pid in parse_tcp_table(self._read_table())
+                if state == MIB_TCP_STATE_LISTEN]
 
     # -- the certificate --
 
