@@ -41,6 +41,7 @@ import ntpath
 import os
 import re
 import ssl
+import stat
 import struct
 import sys
 import tempfile
@@ -75,7 +76,7 @@ MIB_TCP_STATE_SYN_SENT = 3     # tcpmib.h, MIB_TCP_STATE: CLOSED 1, LISTEN 2, SY
 
 IDLE_PID = 0
 
-# Who may own and write the notes of the fake internet (``note_untrusted``): the web UI runs as SYSTEM (the scheduled
+# Who may own and write the notes of the fake internet (``read_note``): the web UI runs as SYSTEM (the scheduled
 # task of scripts/configure-services.ps1), and an administrator may look after them. Anyone else - a sample above all,
 # which ProgramData lets create files - is not to be believed.
 SID_SYSTEM = "S-1-5-18"
@@ -194,7 +195,7 @@ class SystemOps:
         ``[{"path", "exists", "owner" (a SID, None when absent), "writers" (the SIDs an Allow entry gives any right
         to write, delete, change the permissions or take the ownership)}]``, in the order asked. The notes of the fake
         internet are trusted only when SYSTEM or Administrators own them and no one else may write them
-        (``note_untrusted``). An answer that cannot be read is a ``SystemOpsError``, never "secure"."""
+        (``read_note``). An answer that cannot be read is a ``SystemOpsError``, never "secure"."""
         raise NotImplementedError
 
     def secure_dirs(self, paths):
@@ -379,11 +380,16 @@ class FakeSystemOps(SystemOps):
             raise failure
         out = []
         for path in _abs_paths(paths):
-            if not os.path.exists(path):
-                out.append({"path": path, "exists": False, "owner": None, "writers": []})
+            entry = self.security.get(path) or {}
+            reparse = bool(entry.get("reparse")) or os.path.islink(path)
+            if not reparse and not os.path.exists(path):
+                out.append({"path": path, "exists": False, "reparse": False, "owner": None, "writers": []})
                 continue
-            entry = self.security.get(path) or {"owner": SID_SYSTEM, "writers": [SID_SYSTEM, SID_ADMINISTRATORS]}
-            out.append({"path": path, "exists": True, "owner": entry["owner"], "writers": list(entry["writers"])})
+            if reparse:
+                out.append({"path": path, "exists": True, "reparse": True, "owner": None, "writers": []})
+                continue
+            out.append({"path": path, "exists": True, "reparse": False, "owner": entry.get("owner", SID_SYSTEM),
+                        "writers": list(entry.get("writers", [SID_SYSTEM, SID_ADMINISTRATORS]))})
         return out
 
     def secure_dirs(self, paths):
@@ -394,6 +400,8 @@ class FakeSystemOps(SystemOps):
             raise failure
         paths = _note_dirs(paths)
         for path in paths:
+            if (self.security.get(path) or {}).get("reparse") or os.path.islink(path):
+                raise SystemOpsError("%s is a link (a reparse point), not a folder TDC made" % path)
             owner = (self.security.get(path) or {}).get("owner")
             if os.path.exists(path) and owner is not None and owner not in TRUSTED_SIDS:
                 raise SystemOpsError("%s is owned by %s, not by SYSTEM or Administrators" % (path, owner))
@@ -598,79 +606,136 @@ def _in_note_layout(folder: str) -> bool:
 
 
 _trusted_notes: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
-_secured_dirs: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
+_trusted_dirs: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
+_REPARSE_POINT = 0x400              # FILE_ATTRIBUTE_REPARSE_POINT: a junction or a symbolic link
 
 
-def note_untrusted(ops: Any, path: str) -> Optional[str]:
-    """Why the note at ``path`` must not be believed, or None (no note, or one that may be). A note is read only when
-    it, its folder and the folder above are owned by SYSTEM or Administrators and no one else may write them: a sample
-    that plants an adapter note gets its addressing (its DNS) restored, and one that plants a CA note gets a trusted
-    root of its choosing deleted. A folder of the notes (``...\\TDC\\network`` or the ``TDC`` above it) that is ours
-    but lets others write was made with a wrong access list, and is repaired (``secure_dirs``) instead of being refused
-    for ever; the note itself is then still checked. A note found trusted is not asked about again until it changes
-    (the read costs a PowerShell run). An error of the read is raised."""
+class UntrustedNote(SystemOpsError):
+    """A note that must not be believed (``read_note``); the text says why."""
+
+
+def _is_link(path: str) -> Optional[bool]:
+    """Whether ``path`` itself is a link (a junction, a symbolic link: any reparse point), not following it; None
+    when there is nothing there."""
     try:
-        st = os.stat(path)
-    except OSError:
-        return None                     # absent, or unreadable: the read of the note says so
-    key = (st.st_mtime_ns, st.st_size, st.st_ino)
-    known = _trusted_notes.setdefault(ops, {})
-    if known.get(path) == key:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def _link(what: str, path: str) -> UntrustedNote:
+    return UntrustedNote("%s %s is a link (a reparse point), not one TDC made: it is not followed" % (what, path))
+
+
+def _identity(st: Any) -> Tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def read_note(ops: Any, path: str) -> Optional[str]:
+    """The text of the note at ``path``, or None when there is none, read only when it may be believed: it, its folder
+    and the folder above are no links (junctions, symbolic links - a user may make one in ProgramData, and both
+    Python's own look, ``lstat``, and ``path_security`` say so without following it), are owned by SYSTEM or
+    Administrators, and no one else may write them. A sample that plants an adapter note gets its addressing (its DNS)
+    restored, and one that plants a CA note gets a trusted root of its choosing deleted.
+
+    The folders are checked whether or not a note is there, and a folder of the notes (``...\\TDC\\network`` or the
+    ``TDC`` above it) that TDC owns but lets others write is repaired at once (``secure_dirs``) instead of being refused
+    for ever; its note is then asked about again, after the repair. The file read is the file checked: its identity
+    when it was found (``lstat``) must be that of the handle that is read (``fstat``), or it changed while it was
+    checked and is refused. Found trusted, the folders are not asked about again (only SYSTEM and Administrators can
+    change them), nor the note until it changes (each ask costs a PowerShell run).
+
+    ``UntrustedNote`` for a note or folder that must not be believed; ``SystemOpsError`` when who owns and may write
+    them cannot be read; ``OSError`` or ``ValueError`` when the note cannot be read."""
     folder = os.path.dirname(path)
     parent = os.path.dirname(folder)
-    above, own, note = ops.path_security([parent, folder, path])
-    repair = []
-    for entry, what in ((above, "the folder"), (own, "the folder")):
-        if not entry["exists"]:
-            continue
-        if entry["owner"] not in TRUSTED_SIDS:
-            return _untrusted(entry, what)
-        if _untrusted(entry, what) is not None:
-            if not _in_note_layout(own["path"]):
-                return _untrusted(entry, what)
-            repair.append(entry["path"])
-    if not note["exists"]:
+    for where in (parent, folder):
+        if _is_link(where):
+            raise _link("the folder", where)
+    try:
+        before = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        before = None
+    if before is not None and (stat.S_ISLNK(before.st_mode)
+                               or getattr(before, "st_file_attributes", 0) & _REPARSE_POINT):
+        raise _link("the note", path)
+    dirs = _trusted_dirs.setdefault(ops, set())
+    notes = _trusted_notes.setdefault(ops, {})
+    dirs_known = folder in dirs
+    note_known = before is not None and notes.get(path) == _identity(before)
+    if not dirs_known or (before is not None and not note_known):
+        asked = ([] if dirs_known else [parent, folder]) + ([path] if before is not None and not note_known else [])
+        found = {entry["path"]: entry for entry in ops.path_security(asked)}
+        if not dirs_known:
+            repair = []
+            for where in (parent, folder):
+                entry = found[where]
+                if not entry["exists"]:
+                    return None         # no folder of the notes yet: nothing in it to believe
+                if entry["reparse"]:
+                    raise _link("the folder", where)
+                why = _untrusted(entry, "the folder")
+                if why is None:
+                    continue
+                if entry["owner"] not in TRUSTED_SIDS or not _in_note_layout(folder):
+                    raise UntrustedNote(why)
+                repair.append(where)
+            if repair:
+                ops.secure_dirs(repair)
+                try:
+                    print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
+                          % " and ".join(repair))
+                except Exception:       # noqa: BLE001 - a log line must not fail the read
+                    pass
+                if before is not None and not note_known:
+                    found[path] = ops.path_security([path])[0]     # asked again: before the repair others could write
+            dirs.add(folder)
+        if before is not None and not note_known:
+            entry = found[path]
+            if entry["reparse"]:
+                raise _link("the note", path)
+            if not entry["exists"]:
+                raise UntrustedNote("the note %s changed while it was checked" % path)
+            why = _untrusted(entry, "the note")
+            if why is not None:
+                raise UntrustedNote(why)
+    if before is None:
         return None
-    why = _untrusted(note, "the note")
-    if why is not None:
-        return why
-    if repair:
-        ops.secure_dirs(repair)
-        try:
-            print("[network] %s let others write: its access list is SYSTEM's and Administrators' again"
-                  % " and ".join(repair))
-        except Exception:               # noqa: BLE001 - a log line must not fail the read
-            pass
-    known[path] = key
-    return None
+    with open(path, "r", encoding="utf-8") as f:
+        if _identity(os.fstat(f.fileno())) != _identity(before):
+            raise UntrustedNote("the note %s changed while it was checked: the file opened is not the one checked"
+                                % path)
+        text = f.read()
+    notes[path] = _identity(before)
+    return text
 
 
 def secure_note_dir(ops: Any, path: str) -> None:
     """Before a note is first written: make its folder and the one above (``...\\TDC\\network`` and ``...\\TDC``)
-    folders only SYSTEM and Administrators may write (``secure_dirs``). A note outside that layout (a test's own
-    path) is written where it is, as before. Once per folder and machine."""
+    folders only SYSTEM and Administrators may write (``secure_dirs``, which refuses a link and a folder someone else
+    owns). A note outside that layout (a test's own path) is written where it is, as before. Once per folder and
+    machine."""
     folder = os.path.dirname(path)
     if not _in_note_layout(folder):
         return
-    done = _secured_dirs.setdefault(ops, set())
-    if folder in done:
+    dirs = _trusted_dirs.setdefault(ops, set())
+    if folder in dirs:
         return
-    parent = os.path.dirname(folder)
-    ops.secure_dirs([parent, folder])
-    done.add(folder)
+    ops.secure_dirs([os.path.dirname(folder), folder])
+    dirs.add(folder)
 
 
 def note_written(ops: Any, path: str) -> None:
-    """The note at ``path`` was just written by TDC into a folder ``secure_note_dir`` secured: it is trusted as it is
-    now, without asking again."""
-    if os.path.dirname(path) not in _secured_dirs.get(ops, ()):
+    """The note at ``path`` was just written by TDC into a folder found or made secure: it is trusted as it is now,
+    without asking again."""
+    if os.path.dirname(path) not in _trusted_dirs.get(ops, ()):
         return
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
         return
-    _trusted_notes.setdefault(ops, {})[path] = (st.st_mtime_ns, st.st_size, st.st_ino)
+    _trusted_notes.setdefault(ops, {})[path] = _identity(st)
 
 
 def _mask(value: Any) -> str:
@@ -1049,19 +1114,25 @@ try {
             # The owner and every SID an Allow entry gives a right to write data, append, write attributes, delete
             # (the object or what is in it), change the permissions or take the ownership, generic rights included:
             # 0x500D0156. Inherited entries count as much as explicit ones.
+            # A link (a junction or a symbolic link: a reparse point) is said to be one, and its ACL is not read:
+            # Get-Acl follows it and would answer for the target, which a sample may have chosen.
             $sid = [System.Security.Principal.SecurityIdentifier]
             $out = @(foreach ($path in @($p.paths)) {
                 $path = [string]$path
-                if (-not (Test-Path -LiteralPath $path)) {
-                    [ordered]@{ path = $path; exists = $false; owner = $null; writers = @() }
+                $item = $null
+                if (Test-Path -LiteralPath $path) { $item = Get-Item -LiteralPath $path -Force }
+                if (-not $item) {
+                    [ordered]@{ path = $path; exists = $false; reparse = $false; owner = $null; writers = @() }
+                } elseif (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    [ordered]@{ path = $path; exists = $true; reparse = $true; owner = $null; writers = @() }
                 } else {
                     $acl = Get-Acl -LiteralPath $path
                     $writers = @($acl.GetAccessRules($true, $true, $sid) | Where-Object {
                             [string]$_.AccessControlType -eq 'Allow' -and
                             (([int64][int]$_.FileSystemRights) -band 0x500D0156) -ne 0 } |
                         ForEach-Object { [string]$_.IdentityReference.Value } | Sort-Object -Unique)
-                    [ordered]@{ path = $path; exists = $true; owner = [string]$acl.GetOwner($sid).Value
-                                writers = $writers }
+                    [ordered]@{ path = $path; exists = $true; reparse = $false
+                                owner = [string]$acl.GetOwner($sid).Value; writers = $writers }
                 }
             })
             ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ paths = $out })
@@ -1069,13 +1140,18 @@ try {
         'secure_dirs' {
             # A folder someone else owns is not taken: a sample may have made it first, with a note inside. The access
             # list is a new one, protected (nothing inherited), of SYSTEM and Administrators with Full Control that
-            # what is in the folder inherits; SetAccessControl writes only the access list, not the owner.
+            # what is in the folder inherits; it is written alone, not the owner.
             $sid = [System.Security.Principal.SecurityIdentifier]
             $trusted = @('S-1-5-18', 'S-1-5-32-544')
             foreach ($path in @($p.paths)) {
                 $path = [string]$path
                 if (-not (Test-Path -LiteralPath $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
                 $item = Get-Item -LiteralPath $path -Force
+                # A link is refused before anything reads or writes through it: reading and setting an ACL follow
+                # it, and a sample's junction to a service's folder would have that folder locked to everyone else.
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "$path is a link (a reparse point), not a folder TDC made: delete the link itself (rmdir, without /s) in an elevated prompt and start again"
+                }
                 if (-not $item.PSIsContainer) { throw "$path is not a folder" }
                 $owner = [string](Get-Acl -LiteralPath $path).GetOwner($sid).Value
                 if ($trusted -notcontains $owner) {
@@ -1449,13 +1525,16 @@ class WindowsSystemOps(SystemOps):
         out = []
         for path, entry in zip(paths, raw):
             exists = entry.get("exists") if isinstance(entry, dict) else None
+            reparse = entry.get("reparse") if isinstance(entry, dict) else None
             owner, writers = (entry.get("owner"), entry.get("writers")) if isinstance(entry, dict) else (None, None)
             writers = [] if writers is None else ([writers] if isinstance(writers, str) else writers)
-            if not isinstance(exists, bool) or (exists and not (isinstance(owner, str) and owner)) \
+            if not isinstance(exists, bool) or not isinstance(reparse, bool) \
+                    or (exists and not reparse and not (isinstance(owner, str) and owner)) \
                     or not isinstance(writers, list) or not all(isinstance(w, str) and w for w in writers):
                 raise SystemOpsError(f"cannot read the answer for {what}: no owner, presence or writers of {path}")
-            out.append({"path": path, "exists": exists, "owner": owner if exists else None,
-                        "writers": list(writers) if exists else []})
+            plain = exists and not reparse
+            out.append({"path": path, "exists": exists, "reparse": exists and reparse,
+                        "owner": owner if plain else None, "writers": list(writers) if plain else []})
         return out
 
     def secure_dirs(self, paths):

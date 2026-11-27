@@ -190,7 +190,13 @@ its own DNS restored or a trusted root of its choosing deleted. Both folders are
 made with an access list of SYSTEM and Administrators only (by the deploy and
 before the first note is written); a folder of TDC's own whose list lets others
 write is set back, a folder someone else made first is refused — delete it in an
-elevated PowerShell and redeploy. A noted thumbprint whose certificate is not a
+elevated PowerShell and redeploy. A link (a junction or symbolic link) in place of
+either folder or of a note is refused and never followed; the deploy removes such a
+link as a link (never what it points at), removes a folder someone else owns with
+`rmdir /s /q` after showing any adapter note in it that is not marked cleaned
+(that adapter may still be static), and ends with exit 1 when it could not secure
+the folders, after installing the rest. A note that changes while it is checked is
+refused as well. A noted thumbprint whose certificate is not a
 TDC session CA is never removed from the store; it is named and dropped from the
 note. So the
 simplest fix is to restart the web UI, or to start a session and stop it. A

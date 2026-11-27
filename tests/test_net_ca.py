@@ -464,3 +464,14 @@ def test_the_folder_of_the_ca_note_is_secured_before_the_note_is_first_written(t
     net_ca.SessionCA(ops, state_path=state).install()
     assert ops.secured == [[str(tmp_path / "TDC"), str(tmp_path / "TDC" / "network")]]
     assert os.path.exists(state)
+
+
+def test_a_ca_note_that_is_a_link_is_refused_and_its_target_is_not_read(tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps({"thumbprints": ["CD" * 20]}))
+    state = tmp_path / "session_ca.json"
+    os.symlink(str(target), str(state))
+    ops = net_system.FakeSystemOps(roots={"CD" * 20: 'CN="TDC fake internet, session CA 0a1b2c3d", O=Detonation Chamber'})
+    with pytest.raises(net_system.SystemOpsError, match="link"):
+        net_ca.clear_leftovers(ops, str(state))
+    assert ops.calls == [] and "CD" * 20 in ops.roots

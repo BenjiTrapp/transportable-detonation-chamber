@@ -8,7 +8,7 @@ goes wrong is the order between them and what is left behind when one of them fa
     ``session_adapter.json`` in ``%ProgramData%\\TDC\\network`` on Windows, outside the web UI's folder that a
     redeploy deletes, and beside this module elsewhere, git-ignored; ``net_system.note_path``), by the same pattern as
     ``session_ca.json``: written before acting, atomically and on disk, read at the next start, and an unreadable note
-    (or one someone other than SYSTEM or Administrators owns or may write, ``net_system.note_untrusted``) refuses the
+    (or one someone other than SYSTEM or Administrators owns or may write, ``net_system.read_note``) refuses the
     start loudly instead of being read as "nothing". A session that dies on a static adapter leaves it static with
     our DNS; the
     next start would read that as the adapter's configuration and give it back at its end, and the machine would
@@ -783,20 +783,15 @@ class SessionRunner:
     def _load_note(self):
         """The note as it is on disk, checked, or None when there is none. A file that cannot be read as a note is an
         error: read as "nothing", the next write would replace the only record of the lease the adapter had. So is a
-        note someone other than SYSTEM or Administrators owns or may write (``net_system.note_untrusted``): a planted
-        one would have its addressing, its DNS, restored."""
-        try:
-            why = net_system.note_untrusted(self.ops, self.state_path)
-        except SystemOpsError as exc:
-            raise self._unreadable("who owns and may write it cannot be read (%s)" % _error_text(exc)) from exc
-        if why is not None:
-            raise self._unreadable(why)
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (FileNotFoundError, NotADirectoryError):
+        note that is a link, or in a folder that is one, or that someone other than SYSTEM or Administrators owns or
+        may write, or that changed while it was checked (``net_system.read_note``): a planted one would have its
+        addressing, its DNS, restored."""
+        text = self._note_text()
+        if text is None:
             return None
-        except (OSError, ValueError) as exc:
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
             raise self._unreadable("%s: %s" % (exc.__class__.__name__, exc)) from exc
         if not isinstance(data, dict) or not isinstance(data.get("cleaned"), bool) \
                 or not isinstance(data.get("index"), int):
@@ -808,6 +803,16 @@ class SessionRunner:
         except ValueError as exc:
             raise self._unreadable("its addressing is not one the adapter can be given back (%s)" % exc) from exc
         return data
+
+    def _note_text(self):
+        try:
+            return net_system.read_note(self.ops, self.state_path)
+        except net_system.UntrustedNote as exc:
+            raise self._unreadable(_error_text(exc)) from exc
+        except SystemOpsError as exc:
+            raise self._unreadable("who owns and may write it cannot be read (%s)" % _error_text(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise self._unreadable("%s: %s" % (exc.__class__.__name__, exc)) from exc
 
     def _other_adapter(self, data, recovering=False):
         here = ("the default route is on adapter %s" if recovering else "this session is for adapter %s") % self.index
@@ -840,11 +845,10 @@ class SessionRunner:
         self._note_written = True
 
     def _clean_note(self):
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (FileNotFoundError, NotADirectoryError):
+        text = self._note_text()
+        if text is None:
             return
+        data = json.loads(text)
         data["cleaned"] = True
         _write_json(self.state_path, data)
         net_system.note_written(self.ops, self.state_path)

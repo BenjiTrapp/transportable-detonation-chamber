@@ -1128,27 +1128,31 @@ NOTES = "C:\\ProgramData\\TDC\\network"
 
 def test_the_security_of_the_paths_is_read_in_one_call_with_its_owner_and_everyone_who_may_write(win):
     answer = {"paths": [
-        {"path": "C:\\ProgramData\\TDC", "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
-        {"path": NOTES, "exists": True, "owner": ADMINS, "writers": USERS},
-        {"path": NOTES + "\\session_ca.json", "exists": False, "owner": None, "writers": None}]}
+        {"path": "C:\\ProgramData\\TDC", "exists": True, "reparse": False, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
+        {"path": NOTES, "exists": True, "reparse": True, "owner": None, "writers": None},
+        {"path": NOTES + "\\session_ca.json", "exists": False, "reparse": False, "owner": None, "writers": None}]}
     ops, run = _ops({"powershell.exe": [(0, json.dumps(answer), "")]})
     got = ops.path_security(["C:\\ProgramData\\TDC", NOTES, NOTES + "\\session_ca.json"])
     assert got == [
-        {"path": "C:\\ProgramData\\TDC", "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
-        {"path": NOTES, "exists": True, "owner": ADMINS, "writers": [USERS]},
-        {"path": NOTES + "\\session_ca.json", "exists": False, "owner": None, "writers": []}]
+        {"path": "C:\\ProgramData\\TDC", "exists": True, "reparse": False, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]},
+        {"path": NOTES, "exists": True, "reparse": True, "owner": None, "writers": []},     # a link: not followed
+        {"path": NOTES + "\\session_ca.json", "exists": False, "reparse": False, "owner": None, "writers": []}]
     assert len(run.calls) == 1
     assert _payload_of(run.calls[0]) == {"op": "path_security",
                                          "paths": ["C:\\ProgramData\\TDC", NOTES, NOTES + "\\session_ca.json"]}
     script = _script_of(run.calls[0])
     assert "'path_security'" in script and "Get-Acl -LiteralPath" in script and "GetOwner" in script
     assert "GetAccessRules($true, $true" in script and "0x500D0156" in script
+    block = _op_block("path_security")
+    assert "[IO.FileAttributes]::ReparsePoint" in block
+    assert block.index("ReparsePoint") < block.index("Get-Acl -LiteralPath")    # never the ACL of a link's target
 
 
 @pytest.mark.parametrize("out", [
-    "{}", json.dumps({"paths": [{"path": NOTES, "exists": True, "owner": None, "writers": []}]}),
-    json.dumps({"paths": [{"path": NOTES, "exists": "yes", "owner": SYSTEM, "writers": []}]}),
-    json.dumps({"paths": [{"path": NOTES, "exists": True, "owner": SYSTEM, "writers": [3]}]}),
+    "{}", json.dumps({"paths": [{"path": NOTES, "exists": True, "reparse": False, "owner": None, "writers": []}]}),
+    json.dumps({"paths": [{"path": NOTES, "exists": True, "owner": SYSTEM, "writers": []}]}),
+    json.dumps({"paths": [{"path": NOTES, "exists": "yes", "reparse": False, "owner": SYSTEM, "writers": []}]}),
+    json.dumps({"paths": [{"path": NOTES, "exists": True, "reparse": False, "owner": SYSTEM, "writers": [3]}]}),
     json.dumps({"paths": []}),
 ])
 def test_an_answer_about_the_security_that_cannot_be_read_is_an_error_and_never_secure(win, out):
@@ -1165,6 +1169,9 @@ def test_the_folders_are_made_with_a_protected_acl_of_system_and_administrators_
     assert "'secure_dirs'" in script and "SetAccessRuleProtection($true, $false)" in script
     assert "'S-1-5-18'" in script and "'S-1-5-32-544'" in script and "owned by" in script
     assert "SetAccessControl" in script and "New-Item -ItemType Directory" in script
+    block = _op_block("secure_dirs")
+    assert "[IO.FileAttributes]::ReparsePoint" in block and "throw" in block
+    assert block.index("ReparsePoint") < block.index("Get-Acl") < block.index("SetAccessControl")
 
 
 @pytest.mark.parametrize("answer,subject", [
@@ -1191,14 +1198,15 @@ def test_the_fake_models_owners_and_writers_secure_by_default_and_insecure_on_de
     folder = str(tmp_path / "TDC" / "network")
     ops = net_system.FakeSystemOps(security={folder: {"owner": SYSTEM, "writers": [SYSTEM, USERS]}})
     parent, note = str(tmp_path / "TDC"), os.path.join(folder, "n.json")
-    assert ops.path_security([parent])[0] == {"path": parent, "exists": False, "owner": None, "writers": []}
+    assert ops.path_security([parent])[0] == {"path": parent, "exists": False, "reparse": False, "owner": None,
+                                              "writers": []}
     os.makedirs(folder)
     got = ops.path_security([parent, folder, note])
-    assert got[0] == {"path": parent, "exists": True, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]}
+    assert got[0] == {"path": parent, "exists": True, "reparse": False, "owner": SYSTEM, "writers": [SYSTEM, ADMINS]}
     assert got[1]["writers"] == [SYSTEM, USERS] and got[2]["exists"] is False
     ops.secure_dirs([parent, folder])
     assert os.path.isdir(folder) and ops.secured == [[parent, folder]]
-    assert ops.path_security([folder])[0] == {"path": folder, "exists": True, "owner": SYSTEM,
+    assert ops.path_security([folder])[0] == {"path": folder, "exists": True, "reparse": False, "owner": SYSTEM,
                                               "writers": [SYSTEM, ADMINS]}
     assert ops.calls == []                                  # TDC's own files: not what was done to the network
     taken = net_system.FakeSystemOps(security={parent: {"owner": SAMPLE_USER, "writers": [SAMPLE_USER]}})
@@ -1228,3 +1236,25 @@ def test_no_default_route_is_the_one_error_the_route_read_lets_through_and_a_mis
     assert "SilentlyContinue" not in block
     assert "No matching MSFT_NetRoute" in block and "ObjectNotFound" in block and "throw" in block
     assert "Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop" in block
+
+
+
+def _op_block(op):
+    script = net_system._SCRIPT
+    block = script[script.index("'%s' {" % op):]
+    return block[:block.index("\n        }\n")]
+
+
+def test_the_fake_says_a_link_is_a_link_and_never_secures_one(tmp_path):
+    target = tmp_path / "service-data"
+    target.mkdir()
+    tdc = tmp_path / "TDC"
+    os.symlink(str(target), str(tdc))
+    ops = net_system.FakeSystemOps()
+    [entry] = ops.path_security([str(tdc)])
+    assert entry["reparse"] is True and entry["owner"] is None
+    with pytest.raises(net_system.SystemOpsError, match="link"):
+        ops.secure_dirs([str(tdc), str(tdc / "network")])
+    assert not (target / "network").exists() and ops.secured == []
+    planted = net_system.FakeSystemOps(security={str(target): {"reparse": True}})
+    assert planted.path_security([str(target)])[0]["reparse"] is True

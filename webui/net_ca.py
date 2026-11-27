@@ -302,7 +302,7 @@ def clear_leftovers(ops, state_path: Optional[str] = None, keep: Optional[str] =
     certutil. **Only a session CA is taken out** (``is_session_ca`` of its subject in the store): a thumbprint of any
     other root - a note someone planted - is left in the store, dropped from the note, and named in the
     ``SystemOpsError`` raised once all are dealt with. No note is nothing to do and reads only the file. A note that
-    cannot be read or must not be believed (``net_system.note_untrusted``), or a removal that fails, is raised; the
+    cannot be read or must not be believed (``net_system.read_note``), or a removal that fails, is raised; the
     note keeps what is still to go."""
     state_path = state_path or _default_state_path()
     cleared, foreign = [], []
@@ -328,21 +328,28 @@ def _read_note(state_path: str, ops: Any = None) -> List[str]:
     """The thumbprints that may be in the store. No file is "none". A file that is there and cannot be read as
     a note is an error: it may be the note of a session that died, and reading it as empty would have the next
     write replace it, leaving a CA in the machine store that nothing names any more. A zero-length file is what
-    a hard kill of the VM can leave behind, so that case is not rare. With ``ops``, a note that someone other than
-    SYSTEM or Administrators owns or may write is refused the same way (``net_system.note_untrusted``)."""
-    if ops is not None:
-        try:
-            why = net_system.note_untrusted(ops, state_path)
-        except SystemOpsError as e:
-            raise _unreadable(state_path, f"who owns and may write it cannot be read ({e})") from e
-        if why is not None:
-            raise _unreadable(state_path, why)
+    a hard kill of the VM can leave behind, so that case is not rare. With ``ops``, a note that is a link, or in a
+    folder that is one, or that someone other than SYSTEM or Administrators owns or may write, or that changed while it
+    was checked, is refused the same way (``net_system.read_note``)."""
     try:
-        with open(state_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        if ops is None:
+            with open(state_path, "r", encoding="utf-8") as f:
+                text = f.read()
+        else:
+            text = net_system.read_note(ops, state_path)
     except (FileNotFoundError, NotADirectoryError):      # no file, or no directory it could be in
         return []
+    except net_system.UntrustedNote as e:
+        raise _unreadable(state_path, str(e)) from e
+    except SystemOpsError as e:
+        raise _unreadable(state_path, f"who owns and may write it cannot be read ({e})") from e
     except (OSError, ValueError) as e:
+        raise _unreadable(state_path, f"{type(e).__name__}: {e}") from e
+    if text is None:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError as e:
         raise _unreadable(state_path, f"{type(e).__name__}: {e}") from e
     items = data.get("thumbprints") if isinstance(data, dict) else None
     if not isinstance(items, list) or not all(isinstance(t, str) and _THUMBPRINT.fullmatch(t) for t in items):

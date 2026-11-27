@@ -1457,7 +1457,8 @@ def test_a_planted_adapter_note_is_refused_like_an_unreadable_one_by_the_start_a
     assert adapter in text and "Nothing was changed" in text and ("owned by" in text or "may be written" in text)
     assert ops.calls == []
     recovery = r.recover()
-    assert [f["step"] for f in recovery["failed"]] == ["adapter"]
+    # a folder that must not be believed refuses the CA's note beside it too, whether or not one is there (fix 3)
+    assert [f["step"] for f in recovery["failed"]] == (["adapter"] if where == "note" else ["adapter", "ca"])
     assert _calls(ops, "restore_addressing") == [] and "WARNING" in capsys.readouterr().out
     with open(adapter) as f:
         assert json.load(f) == FORGED                       # left as it is, for whoever looks into it
@@ -1476,7 +1477,8 @@ def test_a_folder_tdc_made_with_a_wrong_acl_is_repaired_and_its_own_note_is_trus
 
 
 def test_the_folders_of_the_notes_are_secured_before_a_note_is_first_written(tmp_path):
-    parent, folder, adapter, ca = _notes(tmp_path)
+    parent, folder = str(tmp_path / "TDC"), str(tmp_path / "TDC" / "network")     # not there yet: made secure
+    adapter, ca = os.path.join(folder, "session_adapter.json"), os.path.join(folder, "session_ca.json")
     seen = []
 
     class Ops(net_system.FakeSystemOps):
@@ -1497,3 +1499,60 @@ def test_a_folder_someone_else_made_first_is_not_taken_over_and_the_start_says_s
         _start(r)
     assert "owned by" in str(e.value) and SAMPLE_USER in str(e.value)
     assert _calls(ops, "set_static") == [] and ops.cas == {}
+
+
+# --- links planted for TDC's folders, and a note changed while it is checked (Task 19 fix 3) --------------------------
+
+def test_a_link_planted_for_the_folder_of_the_notes_is_refused_and_never_followed(tmp_path, capsys):
+    elsewhere = tmp_path / "service-data"
+    elsewhere.mkdir()
+    with open(str(elsewhere / "session_adapter.json"), "w") as f:
+        json.dump(FORGED, f)
+    (tmp_path / "TDC").mkdir()
+    os.symlink(str(elsewhere), str(tmp_path / "TDC" / "network"))
+    adapter = str(tmp_path / "TDC" / "network" / "session_adapter.json")
+    ca = str(tmp_path / "TDC" / "network" / "session_ca.json")
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r)
+    assert "link" in str(e.value) and "Nothing was changed" in str(e.value)
+    recovery = r.recover()
+    assert sorted(f["step"] for f in recovery["failed"]) == ["adapter", "ca"]
+    assert [c for c in ops.calls if c[0] not in _READING] == [] and ops.secured == []
+    assert sorted(os.listdir(str(elsewhere))) == ["session_adapter.json"]      # nothing written into the target
+
+
+def test_the_folders_are_checked_even_without_a_note_and_a_loose_one_of_tdcs_own_is_repaired_at_once(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    ops = net_system.FakeSystemOps(addressing=DHCP,
+                                   security={folder: {"owner": SYSTEM, "writers": [SYSTEM, ADMINS, USERS]}})
+    recovery = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca).recover()
+    assert recovery["failed"] == [] and [folder] in ops.secured      # repaired at the read, before any write
+    taken = net_system.FakeSystemOps(addressing=DHCP, security={folder: {"owner": SAMPLE_USER, "writers": [USERS]}})
+    recovery = _runner(tmp_path, ops=taken, state_path=adapter, ca_state_path=ca).recover()
+    assert sorted(f["step"] for f in recovery["failed"]) == ["adapter", "ca"]
+    assert all(SAMPLE_USER in f["error"] for f in recovery["failed"])
+
+
+def test_a_note_replaced_while_it_is_checked_is_refused(tmp_path):
+    parent, folder, adapter, ca = _notes(tmp_path)
+    with open(adapter, "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False}, f)
+    forged = os.path.join(str(tmp_path), "forged.json")
+
+    class Ops(net_system.FakeSystemOps):
+        def path_security(self, paths):
+            answer = super().path_security(paths)
+            if adapter in paths and not os.path.exists(forged + ".used"):
+                with open(forged, "w") as f:
+                    json.dump(FORGED, f)
+                os.replace(forged, adapter)          # after the check said "ours", before the read
+                open(forged + ".used", "w").close()
+            return answer
+
+    ops = Ops(addressing=LEFT_STATIC)
+    recovery = _runner(tmp_path, ops=ops, state_path=adapter, ca_state_path=ca).recover()
+    [failure] = recovery["failed"]
+    assert failure["step"] == "adapter" and "changed while" in failure["error"]
+    assert _calls(ops, "restore_addressing") == []

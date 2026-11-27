@@ -1883,9 +1883,36 @@ def test_a_redeploy_stops_the_network_session_before_it_kills_the_web_ui():
 def test_a_deploy_makes_the_folder_of_the_notes_with_an_acl_only_system_and_administrators_may_write():
     """Task 19 fix 2 (Ruling 176): the notes in %ProgramData%\\TDC\\network are trusted only when no one else may
     write them; a folder a sample made first is not TDC's and is removed before it is made again."""
-    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    script, part = _notes_block()
     at = script.index("TDC\\network")
-    part = script[at - 600:at + 1400]
     assert "/inheritance:r" in part and "*S-1-5-18:(OI)(CI)F" in part and "*S-1-5-32-544:(OI)(CI)F" in part
-    assert "GetOwner" in part and "Remove-Item" in part and "New-Item -ItemType Directory" in part
-    assert at < script.index("Copy-Item $sourceDir")
+    # a folder someone else made is removed (fix 3: with rmdir, which does not follow the links in it)
+    assert "GetOwner" in part and "rmdir /s /q" in part and "New-Item -ItemType Directory" in part
+    assert at < script.index("$tdcDir = ") < script.index("Copy-Item $sourceDir")
+
+
+def _notes_block():
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    start = script.index("$tdcDir = ")
+    return script, script[start:script.index("# Copy web UI files", start)]
+
+
+def test_the_deploy_refuses_a_link_for_the_folders_of_the_notes_and_never_deletes_recursively_through_one():
+    """Task 19 fix 3: a user can make TDC or TDC\\network a junction. icacls would follow it and lock a service's
+    folder; Remove-Item -Recurse in PowerShell 5.1 descends into a junction and deletes the target's contents."""
+    script, block = _notes_block()
+    assert "[IO.FileAttributes]::ReparsePoint" in block
+    assert "[IO.Directory]::Delete($dir, $false)" in block       # a link: only the link goes
+    assert "rmdir /s /q" in block                                # a planted real folder: rmdir does not follow links
+    assert "Remove-Item" not in block and "-Recurse" not in block
+    assert "/L" in block[block.index("icacls"):]
+    assert block.index("ReparsePoint") < block.index("GetOwner") < block.index("icacls")
+
+
+def test_the_deploy_says_what_an_adapter_note_in_a_removed_folder_held_and_fails_loudly_at_its_end():
+    script, block = _notes_block()
+    assert "session_adapter.json" in block and "cleaned" in block and "static" in block
+    assert "$notesFailed = $true" in block and "$LASTEXITCODE" in block
+    tail = script[script.index("# Copy web UI files"):]
+    assert "if ($notesFailed)" in tail and "exit 1" in tail[tail.index("if ($notesFailed)"):]
+    assert tail.index("if ($notesFailed)") > tail.index("Copy-Item $sourceDir")    # after the rest, not mid-way
