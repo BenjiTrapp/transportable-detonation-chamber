@@ -226,6 +226,24 @@ ein Beacon mit 300 s Sleep erkannt, dehnt die Session sich auf etwa 20 Minuten
 statt mit zwei Datenpunkten aufzuhören. Jede Verlängerung wird geloggt und
 steht im Report, damit nachvollziehbar ist, warum ein Lauf so lang war.
 
+> **Nachtrag (27.11., Umsetzung Phase 2):** Die Tabelle, wörtlich umgesetzt,
+> erreicht ihr eigenes Beispiel nicht: ein Intervall braucht mindestens zwei
+> Kontakte, und das Ruhe-Ende nach 60 s beendete einen Beacon mit 300 s Sleep
+> vor dem zweiten (nachgewiesen an einer Zeitleiste). Das Ruhe-Ende gilt
+> deshalb je nach Lage verschieden (`webui/net_session.py`):
+>
+> | Lage | Regel |
+> |---|---|
+> | noch kein Netz-Ereignis | wie oben: 60 s Ruhe, frühestens nach 90 s |
+> | genau ein Kontakt | kein Ruhe-Ende; Frist mindestens erster Kontakt + 360 s (300 s Startbudget plus 60 s, also 20 % Jitter) |
+> | zwei oder mehr Kontakte, kein Intervall | Ruhefenster das Doppelte der größten Lücke; jede Lücke über 60 s hebt die Frist auf letzter Kontakt + Lücke + 60 s |
+> | Intervall erkannt | Ruhefenster das Doppelte des Intervalls; Frist erster Kontakt + vier Intervalle + 60 s |
+>
+> Eine Verlängerung durch den Operator setzt das Ruhe-Ende bis zu ihrer Frist
+> aus. Ein Beacon, dessen zweiter Kontakt mehr als 360 s nach dem ersten kommt,
+> liegt außerhalb der Automatik; der Operator verlängert. Die harte Obergrenze
+> von 30 min gilt unverändert.
+
 **Festgelegt:** Es läuft **immer nur eine** Netzwerk-Session. Ein DNS-Port 53,
 eine Firewall-Regel, eine Session-CA — das lässt sich nicht für `online` und
 `isolated` gleichzeitig halten. Eine zweite Einreichung wird abgelehnt,
