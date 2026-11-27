@@ -48,6 +48,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -151,7 +152,20 @@ def _passthrough_addresses(entries):
 
 
 def _error_text(exc):
-    return str(exc) or exc.__class__.__name__
+    try:
+        return str(exc) or exc.__class__.__name__
+    except Exception:                   # an exception whose own text cannot be made
+        return exc.__class__.__name__
+
+
+def _say(line):
+    """One line to the web UI's log (stdout), written so that its encoding cannot fail (a redirected stdout on Windows
+    has the locale's codepage and strict errors) and so that nothing it raises is the caller's."""
+    try:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(line.encode(encoding, "replace").decode(encoding, "replace"))
+    except Exception:
+        pass
 
 
 class SessionRunner:
@@ -246,13 +260,18 @@ class SessionRunner:
         try:
             self._begin()
         except BaseException as exc:
-            kept = self._discard_empty_folder()
-            with self._lock:
-                self._last_start_error = _error_text(exc)
-                self._last_start_dir = self._dir if kept else None
-                self._phase = IDLE
-                self._info = None
-                self._reset()
+            kept = True
+            try:
+                kept = self._discard_empty_folder()
+            except Exception:           # the clean-up of a failed start must not replace its error or keep the phase
+                pass
+            finally:
+                with self._lock:
+                    self._last_start_error = _error_text(exc)
+                    self._last_start_dir = self._dir if kept else None
+                    self._phase = IDLE
+                    self._info = None
+                    self._reset()
             raise
         with self._lock:
             self._phase = RUNNING
@@ -392,7 +411,10 @@ class SessionRunner:
                 self.net = self.network(self)
                 self.net.start()
         except BaseException as exc:
-            self._log("start failed: %s" % _error_text(exc))
+            try:
+                self._log("start failed: %s" % _error_text(exc))
+            except Exception:           # the take-back below must run whatever the log does
+                pass
             cleanup = self._take_back()
             for failure in cleanup["failed"]:
                 self._log("taking back after the failed start, %s failed: %s" % (failure["step"], failure["error"]))
@@ -814,12 +836,12 @@ class SessionRunner:
             lines = []
             log = os.path.join(directory, "session.log")
             if os.path.isfile(log):
-                with open(log, encoding="utf-8") as f:
+                with open(log, encoding="utf-8", errors="replace") as f:
                     lines = f.read().splitlines()
             for line in lines:
-                print("[network] session start failed: " + line)
+                _say("[network] session start failed: " + line)
             shutil.rmtree(directory)
-        except OSError:
+        except (OSError, ValueError):
             return True
         return False
 
@@ -854,7 +876,7 @@ class SessionRunner:
                             str(text).replace("\r", " ").replace("\n", " "))
         with self._log_lock:
             try:
-                with open(os.path.join(directory, "session.log"), "a", encoding="utf-8") as f:
+                with open(os.path.join(directory, "session.log"), "a", encoding="utf-8", errors="replace") as f:
                     f.write(line)
-            except OSError:
+            except (OSError, ValueError):
                 pass                    # a log that cannot be written must not stop a cleanup

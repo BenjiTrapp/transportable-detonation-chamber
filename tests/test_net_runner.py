@@ -660,6 +660,88 @@ def test_a_failed_start_leaves_no_folder_and_says_why_in_the_web_ui_log(tmp_path
     assert r.status()["last_start_error"] == "Access is denied" and r.status()["last_start_dir"] is None
 
 
+def _strict_stdout(monkeypatch, encoding="cp1252"):
+    import io
+    import sys
+    out = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+    monkeypatch.setattr(sys, "stdout", out)
+    return out
+
+
+def test_a_failed_start_whose_log_cannot_be_encoded_still_raises_its_own_error_and_leaves_the_runner_idle(
+        tmp_path, monkeypatch):
+    """Regressions covered (re-review): the web UI log lines were printed before the phase was reset, and a stdout
+    with the Windows codepage and strict errors raised UnicodeEncodeError from inside the except branch: the real
+    error was masked, the phase stayed ``starting`` and every later start was a SessionBusy."""
+    out = _strict_stdout(monkeypatch)
+    ops = net_system.FakeSystemOps()
+    ops.fail["install_ca"] = net_system.SystemOpsError("Access is denied")
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        _start(r, process="\u6076\u610f.exe")
+    assert str(e.value) == "Access is denied"
+    status = r.status()
+    assert status["phase"] == "idle" and status["busy"] is False
+    assert status["last_start_error"] == "Access is denied" and status["last_start_dir"] is None
+    out.flush()
+    assert b"start failed: Access is denied" in out.buffer.getvalue()
+    assert os.listdir(str(tmp_path / "network")) == []
+    del ops.fail["install_ca"]
+    _start(r)
+    assert r.status()["running"] is True
+
+
+def test_a_failed_start_whose_cleanup_raises_still_raises_its_own_error_and_leaves_the_runner_idle(tmp_path,
+                                                                                                    monkeypatch):
+    ops = net_system.FakeSystemOps()
+    ops.fail["install_ca"] = net_system.SystemOpsError("Access is denied")
+    r = _runner(tmp_path, ops=ops)
+    monkeypatch.setattr(r, "_discard_empty_folder", lambda: (_ for _ in ()).throw(ValueError("odd")))
+    with pytest.raises(net_system.SystemOpsError):
+        _start(r)
+    assert r.status()["phase"] == "idle" and r.status()["last_start_error"] == "Access is denied"
+    del ops.fail["install_ca"]
+    monkeypatch.undo()
+    _start(r)
+    assert r.status()["running"] is True
+
+
+def test_a_stdout_that_fails_is_no_reason_for_a_start_to_fail_differently(tmp_path, monkeypatch):
+    import sys
+
+    class Broken:
+        encoding = "ascii"
+
+        def write(self, text):
+            raise OSError("closed")
+
+        def flush(self):
+            raise OSError("closed")
+    monkeypatch.setattr(sys, "stdout", Broken())
+    ops = net_system.FakeSystemOps()
+    ops.fail["install_ca"] = net_system.SystemOpsError("Access is denied")
+    r = _runner(tmp_path, ops=ops)
+    with pytest.raises(net_system.SystemOpsError):
+        _start(r)
+    assert r.status()["phase"] == "idle"
+
+
+def test_a_process_name_that_cannot_be_written_as_text_is_logged_and_the_start_goes_on(tmp_path):
+    """A lone surrogate (JSON ``"\\ud800"``) cannot be encoded as UTF-8: the log writes what it can, and the take-back
+    of a failed start is not skipped because the log raised."""
+    ops = net_system.FakeSystemOps()
+    r = _runner(tmp_path, ops=ops)
+    _start(r, process="x\ud800.exe")
+    assert r.status()["running"] is True
+    out = r.stop()
+    with open(os.path.join(out["dir"], "session.log"), encoding="utf-8") as f:
+        assert "session " in f.read()
+    ops.fail["add_firewall_rule"] = net_system.SystemOpsError("no rule")
+    with pytest.raises(net_system.SystemOpsError):
+        _start(r, process="x\ud800.exe")
+    assert ops.cas == {} and ops.rules == {} and r.status()["phase"] == "idle"
+
+
 def test_a_failed_start_after_the_capture_began_keeps_what_it_wrote(tmp_path):
     ops = net_system.FakeSystemOps()
     r = _runner(tmp_path, ops=ops)
