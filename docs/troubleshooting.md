@@ -266,7 +266,7 @@ transportable-detonation-chamber/
 │   ├── net_dns.py                 # NETWORK tab: DNS messages to dns events
 │   ├── net_http.py                # NETWORK tab: HTTP streams to http, download, upload and websocket events
 │   ├── net_tls.py                 # NETWORK tab: TLS handshakes to tls events, with JA3 and JA4
-│   ├── net_mail_ftp.py            # NETWORK tab: FTP and SMTP control streams to ftp and smtp events
+│   ├── net_mail_ftp.py            # NETWORK tab: FTP, SMTP, IMAP and POP3 control streams to events
 │   ├── net_pcap.py                # Fake internet: the capture the fake servers write, and the context they are given
 │   ├── net_raw.py                 # NETWORK tab: traffic no other parser could name, profiled into raw events
 │   ├── net_resolve.py             # Fake internet: the DNS server, where a faked name gets its address

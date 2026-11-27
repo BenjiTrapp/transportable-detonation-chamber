@@ -15411,7 +15411,7 @@ function verdictReasonsText(v) {
 const NETWORK_SUBS = ['overview', 'connections', 'dns', 'http', 'tls', 'files', 'iocs'];
 const NETWORK_ROWS_MAX = 1000;
 const NETWORK_ERRORS_SHOWN = 10;
-const NETWORK_CONNECTION_TYPES = ['conn', 'conn_failed', 'udp', 'raw', 'ftp', 'smtp', 'websocket', 'beacon', 'retry', 'fanout'];
+const NETWORK_CONNECTION_TYPES = ['conn', 'conn_failed', 'udp', 'raw', 'ftp', 'smtp', 'imap', 'pop3', 'websocket', 'beacon', 'retry', 'fanout'];
 // want: the report asked for last, pending while its response is on the way; seq numbers the
 // requests of networkSelectReport so that only the latest answer is shown
 const networkState = { loaded: false, reports: [], id: '', report: null, sub: 'overview', busy: false, want: '', pending: false, seq: 0 };
@@ -15474,6 +15474,9 @@ function networkDetail(e) {
             return `${networkText(e.direction)} · ${networkText(e.framing)} · ${networkText(e.message_count)} message(s) · entropy ${networkText(e.entropy)}`;
         case 'ftp':
             return `user ${networkText(e.user) || '?'} · ${count(e.commands)} command(s) · ${count(e.files)} file(s)`;
+        case 'imap':
+        case 'pop3':
+            return `user ${networkText(e.user) || '?'} · ${count(e.commands)} command(s)`;
         case 'smtp':
             return `${networkText(e.mail_from)} → ${networkText(e.rcpt_to)}${e.subject ? ' · ' + networkText(e.subject) : ''}`;
         case 'websocket':

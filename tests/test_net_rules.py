@@ -235,7 +235,7 @@ MAX_BOMB = 6
 SOMETIMES = {"download": {"wire_sha256", "wire_size", "hash_budget_spent"},
              "http": {"text_budget_spent"},
              # set by the fake servers on what they decrypted (net_mail), never by a parser of a capture
-             "ftp": {"tls"}, "smtp": {"tls"}}
+             "ftp": {"tls"}, "smtp": {"tls"}, "imap": {"tls"}, "pop3": {"tls"}}
 
 
 def _fields_of(events):
@@ -277,6 +277,10 @@ def test_the_documented_fields_are_what_the_parsers_emit():
     events += net_mail_ftp.events_from_flow(
         test_net_mail_ftp._line_flow(25, b"EHLO x\r\nMAIL FROM:<a@e.top>\r\nRCPT TO:<b@d.top>\r\n"
                                          b"DATA\r\nSubject: s\r\n\r\nb\r\n.\r\n"))
+    events += net_mail_ftp.events_from_flow(
+        test_net_mail_ftp._line_flow(143, b"a1 LOGIN bot s3cret\r\na2 LOGOUT\r\n"))
+    events += net_mail_ftp.events_from_flow(
+        test_net_mail_ftp._line_flow(110, b"USER bot\r\nPASS s3cret\r\nQUIT\r\n", b"+OK hi\r\n"))
     events += net_decode.decode_event_fields(
         net_events.NetEvent("http", 1.0, dest="x.top", body_text="data=aGVsbG8gd29ybGQ="))
     events += net_behavior.analyze(
@@ -301,7 +305,7 @@ def test_the_documented_fields_are_what_the_parsers_emit():
         events += net_analyze.collect_events(path)[0]
     emitted = _fields_of(events)
     assert {"dns", "http", "upload", "download", "websocket", "tls", "raw", "ftp", "smtp",
-            "decoded", "beacon", "retry", "fanout", "conn", "conn_failed", "udp"} <= set(emitted)
+            "imap", "pop3", "decoded", "beacon", "retry", "fanout", "conn", "conn_failed", "udp"} <= set(emitted)
     for etype, keys in emitted.items():
         unlisted = keys - net_rules.FIELDS[etype] - net_rules.UNMATCHABLE
         assert not unlisted, "%s events carry fields the rules cannot name: %s" % (etype, sorted(unlisted))

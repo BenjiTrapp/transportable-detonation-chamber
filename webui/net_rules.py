@@ -172,10 +172,13 @@ FIELDS = {
                      "message_count", "entropy", "printable_ratio", "heartbeat", "interval",
                      "stream_bytes", "stream_capped", "client_guessed"},
     # tls: True on the events the fake servers' recorder makes of what they decrypted (SMTPS, FTPS,
-    # STARTTLS); a capture's own events do not have it
+    # IMAPS, POP3S, STARTTLS, STLS); a capture's own events do not have it
     "ftp": COMMON | {"commands", "files", "uploaded", "capped", "tls"} | set(_SESSION),
     "smtp": COMMON | {"mail_from", "rcpt_to", "subject", "body_bytes", "attachments",
                       "data_complete", "auth", "capped", "tls"} | set(_SESSION),
+    # one event per connection; commands are the verbs only, never an argument
+    "imap": COMMON | {"commands", "auth", "capped", "tls"} | set(_SESSION),
+    "pop3": COMMON | {"commands", "auth", "capped", "tls"} | set(_SESSION),
     "websocket": COMMON | {"url", "path", "messages_capped", "truncated", "stream_capped"},
     "download": COMMON | {"url", "path", "kind", "content_type", "content_encoding", "truncated",
                           "sha256", "size", "inflate_capped", "inflate_failed", "wire_sha256",

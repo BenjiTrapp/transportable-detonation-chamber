@@ -18,10 +18,9 @@ reads back. What is different here:
   * STARTTLS (SMTP), STLS (POP3), STARTTLS (IMAP) and AUTH TLS (FTP) are offered when the session has a CA, and the
     rest of the connection is TLS. What the client sent before the upgrade is forgotten, as RFC 3207 requires (a
     command smuggled in behind STARTTLS is not answered inside TLS). The capture has the plaintext up to the upgrade
-    and then the TLS records; the decrypted SMTP and FTP go to the session's recorder as the events
+    and then the TLS records; the decrypted SMTP, IMAP, POP3 and FTP go to the session's recorder as the events
     ``net_mail_ftp`` makes of a plaintext flow, with ``tls`` True, and the plaintext part is not given to the recorder
-    (the capture has it). There is no parser for IMAP and POP3 in the analysis, so what they carry inside TLS gives no
-    event. A TLS setup that fails ends the connection, without raising.
+    (the capture has it). A TLS setup that fails ends the connection, without raising.
   * An FTP transfer takes a second connection. ``PASV``/``EPSV`` name a port on our address and list it as an open
     data endpoint (``FtpServer.data_endpoints``); the runner listens there (through the server's ``bind``, before
     the reply naming the port is sent, so a port that cannot be bound is a ``425`` and not a port nobody listens on)
@@ -269,9 +268,12 @@ def _wire(text):
     return text.encode("utf-8", "surrogateescape")
 
 
-def _decrypted_events(conn):
-    """The ``smtp`` or ``ftp`` events of what a connection carried inside TLS, marked as such."""
-    events = net_mail_ftp.events_from_flow(_PlainFlow(conn, conn._plain, conn._plain_capped))
+def _decrypted_events(conn, greeted=True):
+    """The ``smtp``, ``imap``, ``pop3`` or ``ftp`` events of what a connection carried inside TLS, marked as such.
+    ``greeted`` is False when the server's greeting was said before the upgrade, so it is not in what was read."""
+    flow = _PlainFlow(conn, conn._plain, conn._plain_capped)
+    flow.greeted = greeted
+    events = net_mail_ftp.events_from_flow(flow)
     for event in events:
         event["tls"] = True
     return events
@@ -549,6 +551,9 @@ class Pop3Connection(_LineConnection):
     def _banner(self):
         return b"+OK POP3 server ready\r\n"
 
+    def _plain_events(self):
+        return _decrypted_events(self, greeted=self._implicit)
+
     def _too_long(self, rest):
         return b"-ERR Line too long\r\n"
 
@@ -660,6 +665,9 @@ class ImapConnection(_LineConnection):
     def _too_long(self, rest):
         self._parts, self._size = [], 0
         return b"* BAD Command line too long\r\n"
+
+    def _plain_events(self):
+        return _decrypted_events(self)
 
     def _line(self, line):
         text = line.rstrip(b"\r\n")

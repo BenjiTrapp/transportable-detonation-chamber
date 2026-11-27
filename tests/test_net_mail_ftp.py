@@ -582,3 +582,173 @@ def test_ftp_commands_and_file_names_keep_their_bytes():
     assert [_wire(c) for c in e["commands"]] == [b"USER b\x1bot\xe9", b"PASS ***", b"STOR \xff.txt"]
     assert [_wire(f) for f in e["files"]] == [b"\xff.txt"]
     assert e["password"].reveal() == "p\xe4ss"
+
+
+# --- IMAP and POP3 (Task 18) ---------------------------------------------------
+
+_IMAP_BANNER = b"* OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN] ready\r\n"
+_POP3_BANNER = b"+OK POP3 server ready\r\n"
+
+
+def test_an_imap_login_in_clear_text_is_an_event_with_the_credential_masked():
+    e = _one(143, b'a1 CAPABILITY\r\na2 LOGIN "bot@evil.top" "pa ss\\"w0rd"\r\na3 SELECT INBOX\r\n'
+                  b'a4 LOGOUT\r\n',
+             _IMAP_BANNER + b"* CAPABILITY IMAP4rev1\r\na1 OK done\r\na2 OK [CAPABILITY X] logged in\r\n"
+             b"* 0 EXISTS\r\na3 OK [READ-WRITE] done\r\n* BYE\r\na4 OK done\r\n")
+    assert e["type"] == "imap" and e["dest"] == SERVER and e["port"] == 143 and e["ts"] == 2.0
+    assert e["user"] == "bot@evil.top" and e["password"] == 'pa ss"w0rd'
+    assert e["password_captured"] is True and e["auth_attempts"] == 1 and e["auth_ok"] is True
+    assert e["starttls"] is False and e["encrypted"] is None and e["truncated"] is False
+    assert e["commands"] == ["CAPABILITY", "LOGIN", "SELECT", "LOGOUT"]
+    assert "pa ss" not in repr(e) and "pa ss" not in str(e) and "w0rd" not in " ".join(e["commands"])
+    assert net_mail_ftp.masked(e)["password"] == "***"
+    with pytest.raises(TypeError):
+        json.dumps(e)
+    json.dumps(net_mail_ftp.masked(e))
+    # a literal for either argument, and a refused login
+    lit = _one(143, b"1 LOGIN {3+}\r\nbot {4+}\r\nhush\r\n2 LOGOUT\r\n", _IMAP_BANNER + b"1 NO denied\r\n")
+    assert lit["user"] == "bot" and lit["password"] == "hush" and lit["auth_ok"] is False
+    # AUTHENTICATE PLAIN, with the initial response and on the next line
+    plain = _b64("\x00bot2\x00sesame")
+    for client in ("a1 AUTHENTICATE PLAIN %s\r\n" % plain, "a1 AUTHENTICATE PLAIN\r\n%s\r\n" % plain):
+        auth = _one(143, client.encode() + b"a2 LOGOUT\r\n", _IMAP_BANNER + b"+ \r\na1 OK in\r\n")
+        assert auth["user"] == "bot2" and auth["password"] == "sesame" and auth["auth"] == "PLAIN"
+        assert auth["auth_attempts"] == 1 and auth["auth_ok"] is True
+    login = _one(143, ("a1 AUTHENTICATE LOGIN\r\n%s\r\n%s\r\n" % (_b64("bot3"), _b64("pw3"))).encode(),
+                 _IMAP_BANNER)
+    assert login["user"] == "bot3" and login["password"] == "pw3" and login["auth_ok"] is None
+
+
+def test_a_pop3_user_pass_login_is_an_event_with_the_credential_masked():
+    e = _one(110, b"CAPA\r\nUSER bot@evil.top\r\nPASS hunter 2\r\nSTAT\r\nQUIT\r\n",
+             _POP3_BANNER + b"+OK caps\r\nUSER\r\nSTLS\r\n.\r\n+OK\r\n+OK logged in\r\n+OK 0 0\r\n+OK bye\r\n")
+    assert e["type"] == "pop3" and e["dest"] == SERVER and e["port"] == 110 and e["ts"] == 2.0
+    assert e["user"] == "bot@evil.top" and e["password"] == "hunter 2"
+    assert e["password_captured"] is True and e["auth_attempts"] == 1 and e["auth_ok"] is True
+    assert e["starttls"] is False and e["commands"] == ["CAPA", "USER", "PASS", "STAT", "QUIT"]
+    assert "hunter" not in repr(e) and "hunter" not in str(e) and "hunter" not in " ".join(e["commands"])
+    assert net_mail_ftp.masked(e)["password"] == "***"
+    with pytest.raises(TypeError):
+        json.dumps(e)
+    refused = _one(110, b"USER bot\r\nPASS nope\r\n", _POP3_BANNER + b"+OK\r\n-ERR bad password\r\n")
+    assert refused["auth_ok"] is False and refused["password"] == "nope"
+    # AUTH PLAIN, and the same commands are FTP's when the server speaks FTP
+    sasl = _one(110, ("AUTH PLAIN\r\n%s\r\n" % _b64("\x00bot2\x00sesame")).encode(),
+                _POP3_BANNER + b"+ \r\n+OK in\r\n")
+    assert sasl["user"] == "bot2" and sasl["password"] == "sesame" and sasl["auth_ok"] is True
+    assert _one(110, b"USER bot\r\nPASS s3cret\r\n", b"220 ok\r\n331 x\r\n230 y\r\n")["type"] == "ftp"
+
+
+@pytest.mark.parametrize("port,client,server,kind", [
+    (143, b"a1 LOGIN u p\r\n", b"", "imap"),
+    (7777, b"a1 LOGIN u p\r\n", _IMAP_BANNER, "imap"),
+    (7777, b"", _IMAP_BANNER, "imap"),
+    (7777, b"USER u\r\nPASS p\r\n", _POP3_BANNER, "pop3"),
+    (7777, b"", _POP3_BANNER, "pop3"),
+    (110, b"USER u\r\nPASS p\r\n", b"", "pop3"),
+    (110, b"QUIT\r\n", b"", "pop3"),
+    (21, b"USER u\r\nPASS p\r\n", b"", "ftp"),
+])
+def test_imap_and_pop3_are_told_from_ftp_and_smtp_by_content_and_port(port, client, server, kind):
+    assert _one(port, client, server)["type"] == kind
+
+
+def test_imap_and_pop3_after_starttls_are_not_parsed_as_commands():
+    imap = _one(143, b"a1 STARTTLS\r\n" + _TLS + b"\r\na2 LOGIN hidden hidden\r\n",
+                _IMAP_BANNER + b"a1 OK go\r\n")
+    assert imap["starttls"] is True and imap["encrypted"] is True and imap["user"] == ""
+    pop = _one(110, b"STLS\r\n" + _TLS + b"\r\nUSER hidden\r\n", _POP3_BANNER + b"+OK go\r\n")
+    assert pop["starttls"] is True and pop["encrypted"] is True and pop["user"] == ""
+    refused = _one(110, b"STLS\r\nUSER bot\r\nPASS pw\r\n", _POP3_BANNER + b"-ERR no\r\n")
+    assert refused["encrypted"] is False and refused["user"] == "bot" and refused["password"] == "pw"
+    before = _one(143, b"a1 LOGIN u p\r\na2 STARTTLS\r\n" + _TLS, _IMAP_BANNER)   # AUTH before the upgrade is clear text
+    assert before["starttls"] is True and before["password_captured"] is True
+
+
+@pytest.mark.parametrize("client", [
+    b"a1 LOGIN\r\n", b"a1 LOGIN {99999999999}\r\n", b"a1 LOGIN {10}\r\nshort", b'a1 LOGIN "unclosed pw',
+    b"a1 LOGIN u p", b"a1 AUTHENTICATE PLAIN !!!\r\n", b"a1 AUTHENTICATE\r\n*\r\n",
+    b"\x00\xff" * 500 + b"\r\n", b"{5}\r\n" * 50, b"a LOGIN " + b"x" * 200000 + b" y\r\n",
+    b"USER\r\nPASS\r\nAPOP\r\nAUTH PLAIN\r\n*\r\n", b"AUTH LOGIN\r\n!!\r\n??\r\n",
+])
+def test_hostile_imap_and_pop3_streams_give_events_and_never_raise(client):
+    for port, banner in ((143, _IMAP_BANNER), (110, _POP3_BANNER)):
+        for event in net_mail_ftp.events_from_flow(_line_flow(port, client, banner)):
+            assert event["type"] in ("imap", "pop3")
+            assert "password" in event and net_mail_ftp.masked(event)["password"] in ("", "***")
+
+
+def test_a_login_line_without_its_end_is_not_a_credential():
+    e = _one(143, b"a1 LOGIN bot half", _IMAP_BANNER)
+    assert e["password_captured"] is False and e["user"] == "" and e["truncated"] is True
+    p = _one(110, b"USER bot\r\nPASS half", _POP3_BANNER)
+    assert p["password_captured"] is False and p["truncated"] is True
+
+
+def test_an_apop_login_has_a_user_and_no_readable_password():
+    e = _one(110, b"APOP bot c4c9334bac560ecc979e58001b3e22fb\r\n", _POP3_BANNER + b"+OK\r\n")
+    assert e["user"] == "bot" and e["auth"] == "APOP" and e["auth_attempts"] == 1
+    assert e["password_captured"] is False and e["auth_ok"] is True
+
+
+def test_pop3_replies_are_matched_to_lines_in_order_after_the_greeting_and_past_multi_line_replies():
+    client = b"CAPA\r\nUSER a\r\nPASS b\r\n"
+    replies = b"+OK\r\nUSER\r\n.\r\n+OK\r\n-ERR bad\r\n"
+    assert _one(110, client, _POP3_BANNER + replies)["auth_ok"] is False
+    assert _one(110, client, _POP3_BANNER + b"+OK\r\n+OK\r\n.\r\n+OK\r\n+OK in\r\n")["auth_ok"] is True
+    assert _one(110, b"USER a\r\nPASS b\r\n", _POP3_BANNER + b"+OK\r\n")["auth_ok"] is None   # PASS not answered
+    # a stream without the greeting (a capture that begins later, what the fake server reads after STLS)
+    flow = _session(110, [(2.0, "c", client), (3.0, "s", replies)], syn=False)
+    flow.greeted = False
+    assert net_mail_ftp.events_from_flow(flow)[0]["auth_ok"] is False
+    assert _one(110, client, replies, syn=False)["auth_ok"] is False
+
+
+class _Imap:
+    """The IMAP server of Task 8, a real capture file, and what the analysis reads back from it."""
+
+    def __init__(self, tmp_path):
+        import net_divert
+        import net_pcap
+        import net_system
+        self.guest = "192.168.64.4"
+        self.diverter = net_divert.GuestDiverter(net_system.FakeSystemOps(), 7, shared=self.guest)
+        self.diverter.start()
+        self.path = str(tmp_path / "capture.pcap")
+        self.writer = net_pcap.CaptureWriter(self.path, self.guest)
+        self.ctx = net_pcap.SessionContext(diverter=self.diverter, ca=None, writer=self.writer,
+                                           ops=net_system.FakeSystemOps(), recorder=lambda event: None,
+                                           guest_ip=self.guest)
+
+
+def test_the_imap_server_of_task_8_is_read_back_as_an_imap_event(tmp_path):
+    import net_analyze
+    import net_servers
+    s = _Imap(tmp_path)
+    server = net_servers.ImapServer(s.ctx)
+    conn = server.begin_exchange((s.diverter.address_for("imap.evil.top"), 143), (s.guest, 49650), ts=1700000000.0)
+    assert conn.greeting.startswith(b"* OK ")
+    assert conn.feed(b"a1 CAPABILITY\r\n").endswith(b"a1 OK CAPABILITY completed\r\n")
+    assert conn.feed(b'a2 LOGIN "bot@evil.top" "s3cret pw"\r\n').startswith(b"a2 OK")
+    assert conn.feed(b"a3 SELECT INBOX\r\n").endswith(b"completed\r\n")
+    assert conn.feed(b"a4 LOGOUT\r\n").startswith(b"* BYE") and conn.done
+    conn.close()
+    pop = net_servers.Pop3Server(s.ctx)
+    conn = pop.begin_exchange((s.diverter.address_for("pop.evil.top"), 110), (s.guest, 49651), ts=1700000010.0)
+    assert conn.feed(b"USER drop@evil.top\r\n").startswith(b"+OK")
+    assert conn.feed(b"PASS letmein\r\n").startswith(b"+OK")
+    assert conn.feed(b"QUIT\r\n").startswith(b"+OK")
+    conn.close()
+    s.writer.close()
+    report = net_analyze.analyze_pcap(s.path, mode="isolated")
+    assert not report["errors"]
+    [imap] = [e for e in report["events"] if e["type"] == "imap"]
+    assert imap["user"] == "bot@evil.top" and imap["password_captured"] is True and imap["auth_ok"] is True
+    assert imap["password"] == "***" and imap["port"] == 143 and imap["commands"][:2] == ["CAPABILITY", "LOGIN"]
+    [pop3] = [e for e in report["events"] if e["type"] == "pop3"]
+    assert pop3["user"] == "drop@evil.top" and pop3["password_captured"] is True and pop3["auth_ok"] is True
+    assert {e["app"] for e in report["events"] if e["type"] == "conn"} == {"imap", "pop3"}
+    accounts = sorted(i["value"] for i in report["iocs"] if i["type"] == "account")
+    assert len(accounts) == 2 and accounts[0].startswith("imap://bot@evil.top@")
+    assert accounts[1].startswith("pop3://drop@evil.top@")
+    assert "s3cret" not in json.dumps(report) and "letmein" not in json.dumps(report)

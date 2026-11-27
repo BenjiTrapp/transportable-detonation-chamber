@@ -822,6 +822,52 @@ def test_an_smtp_session_without_a_login_does_not_fire():
     assert _fired(cap.read()) == []
 
 
+_IMAP_LOGIN = (b'a1 LOGIN "drop@evil.top" "hunter2-hunter2"\r\na2 LOGOUT\r\n',
+               b"* OK imap ready\r\na1 OK logged in\r\n* BYE\r\na2 OK done\r\n")
+_POP3_LOGIN = (b"USER drop@evil.top\r\nPASS hunter2-hunter2\r\nQUIT\r\n",
+               b"+OK ready\r\n+OK\r\n+OK logged in\r\n+OK bye\r\n")
+
+
+def test_an_imap_or_pop3_login_in_clear_text_fires_and_the_hit_carries_no_password():
+    for port, (client, reply), rule, etype in ((143, _IMAP_LOGIN, "net.imap_cleartext_credentials", "imap"),
+                                               (110, _POP3_LOGIN, "net.pop3_cleartext_credentials", "pop3")):
+        cap = Capture()
+        _session(cap, 5.0, "203.0.113.26", port, client, reply)
+        events = cap.read()
+        assert [e["type"] for e in events if e["type"] == etype] == [etype]
+        hits = _rules().evaluate(events)
+        assert [h["rule_id"] for h in hits] == [rule]
+        assert hits[0]["kind"] == "credential_in_transit" and hits[0]["severity"] == "high"
+        assert "hunter2" not in json.dumps(hits)
+
+
+def test_a_login_over_tls_is_not_a_cleartext_credential():
+    # what the fake servers' recorder makes of a login it read inside TLS (IMAPS, POP3S, after STARTTLS or STLS)
+    for port, (client, reply) in ((143, _IMAP_LOGIN), (110, _POP3_LOGIN)):
+        cap = Capture()
+        _session(cap, 5.0, "203.0.113.26", port, client, reply)
+        events = cap.read()
+        login = [e for e in events if e["type"] in ("imap", "pop3")]
+        assert len(login) == 1 and login[0]["password_captured"] is True
+        assert _fired(events) != []                         # on the wire, in clear text: it fires
+        login[0]["tls"] = True
+        assert _fired(events) == []                         # the same login read inside TLS: it does not
+    # an AUTH sent before STARTTLS or STLS is clear text, whatever followed
+    cap = Capture()
+    _session(cap, 5.0, "203.0.113.26", 143, b"a1 LOGIN bot hunter2\r\na2 STARTTLS\r\n" + b"\x16\x03\x01\x00\x30",
+             b"* OK imap ready\r\na1 OK in\r\na2 OK go\r\n")
+    _session(cap, 9.0, "203.0.113.27", 110, b"USER bot\r\nPASS hunter2\r\nSTLS\r\n" + b"\x16\x03\x01\x00\x30",
+             b"+OK ready\r\n+OK\r\n+OK in\r\n+OK go\r\n")
+    events = cap.read()
+    assert all(e["starttls"] is True for e in events if e["type"] in ("imap", "pop3"))
+    assert sorted(_fired(events)) == ["net.imap_cleartext_credentials", "net.pop3_cleartext_credentials"]
+    # no login, no credential
+    cap = Capture()
+    _session(cap, 5.0, "203.0.113.26", 143, b"a1 CAPABILITY\r\na2 LOGOUT\r\n",
+             b"* OK imap ready\r\na1 OK done\r\na2 OK done\r\n")
+    assert _fired(cap.read()) == []
+
+
 # --- all of it ------------------------------------------------------------------------------------
 
 def test_every_rule_fires_on_events_that_came_through_the_real_parsers():
@@ -834,6 +880,8 @@ def test_every_rule_fires_on_events_that_came_through_the_real_parsers():
     _session(cap, 60.0, "203.0.113.20", 21, b"USER s\r\nPASS pw\r\n", b"220 ok\r\n331 ok\r\n230 ok\r\n")
     _session(cap, 70.0, "203.0.113.25", 587,
              b"AUTH LOGIN\r\nYm90\r\nczNjcmV0\r\n", b"334 x\r\n334 y\r\n235 ok\r\n")
+    _session(cap, 75.0, "203.0.113.26", 143, *_IMAP_LOGIN)
+    _session(cap, 80.0, "203.0.113.27", 110, *_POP3_LOGIN)
     for i in range(14):
         cap.dns(200.0 + i, "zz%dqq.top" % i, rcode=3)
     _checkins(cap, start=300.0)

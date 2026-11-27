@@ -33,7 +33,7 @@ import ipaddress
 import unicodedata
 
 EVENT_TYPES = (
-    "dns", "conn", "conn_failed", "tls", "http", "udp", "raw", "ftp", "smtp",
+    "dns", "conn", "conn_failed", "tls", "http", "udp", "raw", "ftp", "smtp", "imap", "pop3",
     "websocket", "download", "upload", "decoded", "beacon", "retry", "fanout",
 )
 
@@ -86,7 +86,7 @@ class NetEvent(dict):
     values, so such an event goes through ``json.dumps`` as it is. The
     exception is deliberate: ``net_mail_ftp`` stores a captured password as a
     ``Secret``, which is not JSON-serializable and makes ``json.dumps`` (and
-    pickling) raise ``TypeError``. Events that may hold one (``ftp``, ``smtp``)
+    pickling) raise ``TypeError``. Events that may hold one (``ftp``, ``smtp``, ``imap``, ``pop3``)
     are serialized through ``net_mail_ftp.masked(...)``, which accepts one
     event, a list of them or any nesting and returns plain dicts. Using it on
     every event is always safe.

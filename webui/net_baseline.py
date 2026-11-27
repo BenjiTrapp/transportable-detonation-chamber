@@ -132,7 +132,7 @@ def _identity(event):
         return (etype, dest, _text(get("method")), _text(get("path")), _text(get("ua")))
     if etype == "raw":
         return (etype, dest, port, _text(get("direction")), _text(get("framing")))
-    if etype == "ftp":
+    if etype in ("ftp", "imap", "pop3"):
         return (etype, dest, port, _text(get("user")))
     if etype == "smtp":
         return (etype, dest, port, _text(get("user")), _name(get("mail_from")),

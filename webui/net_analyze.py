@@ -84,8 +84,8 @@ module is that order, in ``analyze_pcap``. The false assumptions it avoids:
     DNS server's answer for that name is no resolution (``net_dns.trusted_lookups``). The rhythm of a check-in is measured over every event first, so
     a beacon whose requests the baseline knows is still measured, and is
     suppressed only when the baseline knows that rhythm too.
-  * An event may be serialized as it is. ``ftp`` and ``smtp`` events hold a
-    ``net_mail_ftp.Secret`` that refuses JSON on purpose, a decoded credential
+  * An event may be serialized as it is. ``ftp``, ``smtp``, ``imap`` and ``pop3``
+    events hold a ``net_mail_ftp.Secret`` that refuses JSON on purpose, a decoded credential
     carries the plain text and its encoded form (``text``, ``encoded``), and a
     password also travels in plain text: a login form, a query string, URL
     userinfo, a cookie, an API-key header, a WebSocket message, a reply that
@@ -173,7 +173,7 @@ for _port in (443, 465, 563, 636, 853, 989, 990, 992, 993, 994, 995, 5061, 8443)
     _PORT_HINTS[_port] = "tls"
 for _port in (80, 591, 3128, 8000, 8008, 8080, 8888):
     _PORT_HINTS[_port] = "http"
-for _port in (21, 25, 587, 2121, 2525):
+for _port in (21, 25, 110, 143, 587, 2121, 2525):
     _PORT_HINTS[_port] = "mail"
 _ORDER = ("tls", "http", "mail")
 
@@ -186,7 +186,7 @@ def _looks_like_tls(stream):
 
 def _looks_like_lines(stream):
     head = bytes(stream[:64])
-    return bool(head) and (head[:1].isalpha() or head[:3].isdigit())
+    return bool(head) and (head[:1].isalnum() or head.startswith((b"+OK", b"-ERR", b"* ")))
 
 
 def _candidates(flow):
@@ -300,7 +300,7 @@ def connection_event(flow, app=""):
     """The ``conn``, ``conn_failed`` or ``udp`` event of a flow.
 
     ``app`` names the parser that claimed a TCP flow (``tls``, ``http``,
-    ``ftp``, ``smtp``, ``raw``, or "" for a flow without payload).
+    ``ftp``, ``smtp``, ``imap``, ``pop3``, ``raw``, or "" for a flow without payload).
     """
     duration = round(max(0.0, flow.last_ts - flow.first_ts), 6)
     common = dict(dest=flow.dst, port=flow.dport, src=flow.src, sport=flow.sport,
@@ -838,7 +838,7 @@ def _iocs(copies, known_good, quiet=frozenset()):
             for address in [e.get("mail_from")] + list(e.get("rcpt_to") or ()):
                 out.add("email", address, e)
         user = e.get("user")
-        if etype in ("ftp", "smtp") and isinstance(user, str) and user and not (
+        if etype in ("ftp", "smtp", "imap", "pop3") and isinstance(user, str) and user and not (
                 etype == "ftp" and user.lower() in _ANONYMOUS):
             out.add("account", "%s://%s@%s" % (etype, user, dest), e,
                     password_captured=bool(e.get("password_captured")))

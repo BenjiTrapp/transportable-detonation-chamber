@@ -1220,6 +1220,39 @@ def test_a_login_read_inside_tls_is_not_a_clear_text_credential_but_one_on_the_w
     assert _credential_hits(wire) == ["net.ftp_cleartext_credentials", "net.smtp_cleartext_credentials"]
 
 
+def test_an_imap_or_pop3_login_read_inside_tls_is_recorded_with_tls_and_is_no_clear_text_credential(mail):
+    s = mail
+    imaps = net_servers.ImapServer(s.ctx).begin_exchange((s.address("imap.evil"), 993), (GUEST, 49560), ts=TS)
+    client = _TlsPeer(s.ctx.ca.pem, "imap.evil")
+    client.handshake(imaps)
+    client.pump(imaps)
+    assert client.say(imaps, b'a1 LOGIN "tls-bot" "tls-pass"\r\n').startswith(b"a1 OK")
+    imaps.close()
+    pop = net_servers.Pop3Server(s.ctx).begin_exchange((s.address("pop.evil"), 110), (GUEST, 49561), ts=TS)
+    assert pop.feed(b"STLS\r\n").startswith(b"+OK")
+    client = _TlsPeer(s.ctx.ca.pem, "pop.evil")
+    client.handshake(pop)
+    assert client.say(pop, b"USER tls-bot\r\nPASS tls-pass\r\n").endswith(b"+OK Logged in.\r\n")
+    pop.close()
+    recorded = list(s.events)
+    assert sorted(e["type"] for e in recorded) == ["imap", "pop3"]
+    assert all(e["tls"] is True and e["password_captured"] and e["user"] == "tls-bot" for e in recorded)
+    assert all(e["password"] == "tls-pass" and e["auth_ok"] is True for e in recorded)
+    assert _credential_hits(recorded) == []
+    # on the wire: a plaintext login, and a LOGIN sent before STARTTLS, which is clear text too
+    conn = net_servers.ImapServer(s.ctx).begin_exchange((s.address("imap.evil"), 143), (GUEST, 49562), ts=TS)
+    _talk(conn, b"a1 LOGIN bot pw\r\n", b"a2 LOGOUT\r\n")
+    conn.close()
+    conn = net_servers.Pop3Server(s.ctx).begin_exchange((s.address("pop.evil"), 110), (GUEST, 49563), ts=TS)
+    _talk(conn, b"USER bot\r\n", b"PASS pw\r\n", b"STLS\r\n")
+    conn.close()
+    wire = [e for e in s.report()["events"] if e["type"] in ("imap", "pop3")]
+    assert [e["password_captured"] for e in wire if e["starttls"]] == [False, True]    # the STLS before it
+    clear = [e for e in wire if e["password_captured"]]
+    assert len(clear) == 2 and all("tls" not in e for e in clear)
+    assert _credential_hits(clear) == ["net.imap_cleartext_credentials", "net.pop3_cleartext_credentials"]
+
+
 def test_a_passive_port_is_bound_before_the_reply_names_it(plain_mail):
     s = plain_mail
     ip = s.address("ftp.evil")
