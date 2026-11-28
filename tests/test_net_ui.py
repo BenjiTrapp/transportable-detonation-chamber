@@ -1416,6 +1416,20 @@ def test_the_pid_the_agent_started_the_sample_as_is_ended_by_the_stop_before_the
         assert "the agent started the sample as pid 4812 (a.exe)" in f.read()
 
 
+def test_a_failed_isolated_submission_stops_its_session_even_when_its_error_cannot_be_printed(client, submit_world,
+                                                                                            monkeypatch):
+    """Final review M3: on the VM stdout has the codepage and strict errors; a print of a name it cannot encode
+    raised and skipped the stop, and the VM stayed isolated for nothing until the reaper ended it."""
+    def broken(*a, **kw):
+        raise RuntimeError("\u540d\u524d \u2603 sample.exe")
+
+    monkeypatch.setattr(sys.modules["app"], "_add_hash_to_ioc", broken)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict"))
+    _r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "network session was stopped" in submission["error"]
+    assert submit_world.machine.status()["phase"] == "idle" and submit_world.machine.ops_.rules == {}
+
+
 def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_world):
     r, submission = _submitted(client, netmode="isolated+passthrough",
                                passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")

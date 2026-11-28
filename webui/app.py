@@ -4122,7 +4122,7 @@ def _submit_agent_failed(results, network_session, file_bytes, filename, sha256)
         summary.update(stopped=True, report_id=stopped.get("report_id"), reason=stopped.get("reason"),
                        failed=cleanup.get("failed") or [])
     except Exception as e:
-        print(f"[network] the session of a failed submission could not be stopped: {type(e).__name__}: {e}")
+        net_runner._say(f"[network] the session of a failed submission could not be stopped: {type(e).__name__}: {e}")
         summary["stop_error"] = "%s: %s" % (type(e).__name__, e)
     agent = results.get("agent") or {}
     why = agent.get("error") or "the agent answered HTTP %s" % agent.get("status")
@@ -4217,7 +4217,7 @@ def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, s
     try:
         results, code = _submit_run(results, target, filename, file_bytes, sha256, network_session)
     except Exception as e:
-        print(f"[network] the isolated submission failed: {type(e).__name__}: {e}")
+        net_runner._say(f"[network] the isolated submission failed: {type(e).__name__}: {e}")
         error = "the submission failed (%s: %s)" % (type(e).__name__, e)
         if "agent" not in results:
             # the sample never ran: nothing is left to observe, and the machine is given back
@@ -9396,7 +9396,7 @@ def _start_net_recovery(windows=None):
                 runner.claim_recovery()
             runner.recover_claimed()
         except Exception as e:
-            print(f"[network] the recovery of what a session left could not run: {type(e).__name__}: {e}")
+            net_runner._say(f"[network] the recovery of what a session left could not run: {type(e).__name__}: {e}")
 
     thread = threading.Thread(target=run, name="net-recovery", daemon=True)
     thread.start()
@@ -9508,7 +9508,7 @@ def _net_run_start(runner):
     except net_system.SystemOpsError as e:
         return None, str(e)
     except Exception as e:
-        print(f"[network] session start failed: {type(e).__name__}: {e}")
+        net_runner._say(f"[network] session start failed: {type(e).__name__}: {e}")
         return None, "the session could not be started (%s: %s)" % (type(e).__name__, e)
 
 
@@ -9538,7 +9538,7 @@ def _net_accepted_or_release(runner, body, then, release=None):
         runner.release_claim()
         if release is not None:
             release()
-        print(f"[network] the background work could not be started: {type(e).__name__}: {e}")
+        net_runner._say(f"[network] the background work could not be started: {type(e).__name__}: {e}")
         return jsonify({"error": "the background work could not be started (%s: %s); nothing was changed"
                                  % (type(e).__name__, e)}), 500
 
@@ -9550,7 +9550,7 @@ def _net_background(work):
             with app.app_context():
                 work()
         except BaseException as e:      # noqa: BLE001 - nothing of this thread may die silently
-            print(f"[network] background work failed: {type(e).__name__}: {e}")
+            net_runner._say(f"[network] background work failed: {type(e).__name__}: {e}")
 
     thread = threading.Thread(target=run, name="net-session-work", daemon=True)
     with _net_jobs_lock:
