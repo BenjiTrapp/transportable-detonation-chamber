@@ -26,6 +26,12 @@ resource is loaded over the network) and the documentation website
 push (`.github/workflows/tests.yml`). `make test` is different: it submits a
 test sample to the running VM.
 
+To run test files with every warning as an error, keep the one warning
+`pytest.ini` filters out ignored as well: a `-W error` on the command line comes
+after the ini's filters and overrides them, and a Python built with LibreSSL
+(the macOS system one) makes urllib3 warn at import:
+`webui/.venv/bin/python -m pytest -o addopts="" -q -W error -W "ignore:urllib3 v2 only supports OpenSSL:Warning" tests/test_net_runner.py`.
+
 The wiki's markdown parser carries what the guide uses and no more — headings,
 paragraphs, lists, fenced code blocks with a language, inline code, bold,
 italic, links, images, tables, blockquotes, rules and fenced `mermaid` blocks.
