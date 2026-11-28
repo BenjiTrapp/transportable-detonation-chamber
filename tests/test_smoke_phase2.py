@@ -43,7 +43,8 @@ def _raw(**over):
            "wmi": {"dhcp_enabled": True, "lease_obtained": NOW - 600, "lease_expires": NOW + 3000,
                    "dhcp_server": "192.168.64.1", "ip": ["192.168.64.4", "fe80::1"], "dns": "192.168.64.1"},
            "profile": "Private", "fake": None, "rules": None, "cas": None,
-           "notes": {"exists": True, "files": None, "adapter_note": None}, "deadman": None, "webui_pids": 4242}
+           "notes": {"exists": True, "files": None, "adapter_note": None}, "deadman": None, "webui_pids": 4242,
+           "wfp_audit": 0}
     raw.update(over)
     return raw
 
@@ -93,7 +94,7 @@ def test_an_unchanged_guest_passes_every_check():
     after = _state(now=NOW + 300, wmi=dict(_raw()["wmi"], lease_obtained=NOW + 200, lease_expires=NOW + 3800))
     checks = smoke.compare_states(before, after, "AFTER")
     assert _failed(checks) == []
-    assert len(checks) == 11 and all(name.startswith("AFTER: ") for name, _, _ in checks)
+    assert len(checks) == 12 and all(name.startswith("AFTER: ") for name, _, _ in checks)
 
 
 @pytest.mark.parametrize("over, failing", [
@@ -109,6 +110,7 @@ def test_an_unchanged_guest_passes_every_check():
               "thumbprint": "AB" * 20}}, ["session CA"]),
     ({"index": 9, "route": {"index": 9, "next_hop": "10.0.0.1"}}, ["adapter is the one", "gateway"]),
     ({"errors": ["wmi: Ungueltige Klasse"]}, ["without errors"]),
+    ({"wfp_audit": 2}, ["audit setting"]),                   # Ruling 188: the setting is put back as it was
 ])
 def test_each_difference_fails_its_own_check(over, failing):
     checks = smoke.compare_states(_state(), _state(**over), "AFTER")
@@ -190,7 +192,11 @@ def test_an_outage_over_three_seconds_fails_unless_the_run_took_the_port_down_it
 
 # --- the report ---------------------------------------------------------------------------------------------------
 
-def _report(events=None, attempts=None, failed=None):
+AUDIT_READ = {"original": 0, "changed": True, "enabled": True, "read": True, "events": 2, "kept": 2, "cut_at": None,
+              "error": None}
+
+
+def _report(events=None, attempts=None, failed=None, audit=AUDIT_READ):
     events = events if events is not None else [
         {"type": "dns", "query": "updates.smoke-probe.example"},
         {"type": "http", "method": "GET", "path": "/smoke"},
@@ -201,7 +207,7 @@ def _report(events=None, attempts=None, failed=None):
     return {"events": events, "errors": [],
             "session": {"blocked": {"attempts": attempts if attempts is not None else
                                     [{"dest": "203.0.113.7", "port": 443, "count": 2, "process": "p.exe"}],
-                                    "note": "seen", "polls": 400, "poll_errors": 0},
+                                    "note": "seen", "polls": 400, "poll_errors": 0, "audit": dict(audit)},
                         "cleanup": {"failed": failed or []}}}
 
 
@@ -227,9 +233,58 @@ def test_https_counts_only_when_it_was_decrypted():
 
 
 def test_no_blocked_attempt_is_said_as_none_seen_with_the_reason_and_is_not_mandatory():
-    checks = _by_name(smoke.report_checks(_report(attempts=[])))
+    # without the WFP audit (it could not be switched on) the SYN-SENT rows alone cannot make it mandatory
+    checks = _by_name(smoke.report_checks(_report(attempts=[], audit={})))
     ok, value, mandatory = checks["the hard-coded 203.0.113.7:443 is in the blocked attempts"]
     assert not ok and not mandatory and value.startswith("none seen") and "polls 400" in value
+
+
+def test_with_the_wfp_audit_read_the_hard_coded_address_must_be_among_the_blocked_attempts():
+    """Ruling 188: the audit sees what the firewall blocks, so the probe's 203.0.113.7:443 missing is a failure."""
+    report = _report(attempts=[])
+    report["session"]["blocked"]["audit"] = {"read": True, "enabled": True, "events": 3, "kept": 0, "error": None}
+    checks = _by_name(smoke.report_checks(report))
+    ok, value, mandatory = checks["the hard-coded 203.0.113.7:443 is in the blocked attempts"]
+    assert not ok and mandatory
+    ok, value, mandatory = checks["the WFP audit (Security 5157) was switched on and read"]
+    assert ok and not mandatory
+    report = _report(attempts=[{"dest": "203.0.113.7", "port": 443, "count": 1, "process": "p.exe",
+                                "sources": ["wfp-audit"]}])
+    report["session"]["blocked"]["audit"] = {"read": False, "enabled": False, "error": "auditpol: denied"}
+    checks = _by_name(smoke.report_checks(report))
+    assert checks["the hard-coded 203.0.113.7:443 is in the blocked attempts"][0]
+    ok, value, _ = checks["the WFP audit (Security 5157) was switched on and read"]
+    assert not ok and "auditpol: denied" in str(value)
+
+
+def test_the_blocked_question_says_which_source_saw_the_hard_coded_address():
+    data = {"report": _report(attempts=[{"dest": "203.0.113.7", "port": 443, "count": 2, "process": "p.exe",
+                                         "sources": ["wfp-audit"]}])}
+    by = {a["question"]: a for a in smoke.answer_questions(data)}
+    value = by["(a) a firewall-blocked connect appears as a SYN_SENT row"]["value"]
+    assert value.startswith("no") and "WFP audit" in value
+    data["report"]["session"]["blocked"]["attempts"][0]["sources"] = ["syn-sent", "wfp-audit"]
+    value = {a["question"]: a for a in smoke.answer_questions(data)}[
+        "(a) a firewall-blocked connect appears as a SYN_SENT row"]["value"]
+    assert value.startswith("yes")
+
+
+def test_the_sysmon_answers_say_why_it_was_not_read():
+    """V5: the EID 3 questions need the read; when the session did not need it, the answer says why."""
+    data = _full_data()
+    data["report"]["session"]["attribution"]["sysmon"].update(read=False, span=None, records=0,
+                                                              not_read="not needed: the TCP table named every owner")
+    by = {a["question"]: a for a in smoke.answer_questions(data)}
+    assert "not needed: the TCP table named every owner" in by["Sysmon EID 3 is logged for the local 198.18 connections"]["value"]
+    write_delay = by["Sysmon's write delay of EID 3 against the read at the stop"]
+    assert write_delay["status"] == "NOT MEASURED" and "not needed" in write_delay["value"]
+
+
+def test_the_state_script_reads_the_wfp_audit_by_guid_and_number():
+    text = smoke.STATE_PS
+    assert "{0CCE9226-69AE-11D9-BED3-505054503030}" in text and "/backup" in text
+    assert "ConvertFrom-Csv -Header" in text and "$o.wfp_audit" in text
+    assert smoke.normalize_state(_raw(wfp_audit=3))["wfp_audit"] == 3
 
 
 def test_a_failed_take_back_step_fails():

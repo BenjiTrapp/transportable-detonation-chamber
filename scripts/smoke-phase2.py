@@ -182,6 +182,20 @@ try {
     $o.notes = $n
 } catch { Fail 'notes' $_ }
 try {
+    # the audit of Filtering Platform Connection (Ruling 188), by its GUID and as the number auditpol /backup
+    # writes: /get /r writes the setting in the machine's language
+    $af = Join-Path $env:TEMP ('tdc-smoke-audit-' + [guid]::NewGuid().ToString('N') + '.csv')
+    try {
+        & (Join-Path $env:SystemRoot 'System32\auditpol.exe') /backup ('/file:' + $af) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('auditpol /backup exited ' + $LASTEXITCODE) }
+        $o.wfp_audit = 0
+        $rows = @(Get-Content -LiteralPath $af | Select-Object -Skip 1 | ConvertFrom-Csv -Header m, t, s, g, i, e, v)
+        foreach ($row in $rows) {
+            if ([string]$row.g -eq '{0CCE9226-69AE-11D9-BED3-505054503030}') { $o.wfp_audit = [int]([string]$row.v).Trim() }
+        }
+    } finally { Remove-Item -LiteralPath $af -Force -ErrorAction SilentlyContinue }
+} catch { Fail 'wfp_audit' $_ }
+try {
     $t = Get-ScheduledTask -TaskName 'TDC-Smoke-DeadMan' -ErrorAction SilentlyContinue
     if ($t) { $o.deadman = [string]$t.State } else { $o.deadman = $null }
 } catch { Fail 'deadman' $_ }
@@ -564,6 +578,7 @@ def normalize_state(raw):
         "notes": notes,
         "deadman": raw.get("deadman"),
         "webui_pids": [int(p) for p in as_list(raw.get("webui_pids")) if str(p).isdigit()],
+        "wfp_audit": raw.get("wfp_audit"),
         "errors": [str(e) for e in as_list(raw.get("errors"))],
     }
 
@@ -641,6 +656,9 @@ def compare_states(before, after, label):
     out.append(("%s: no 198.18.0.0/15 address" % label, not left["fake"], left["fake"] or "none"))
     out.append(("%s: no %s* firewall rule" % (label, ISOLATION_RULE), not left["rules"], left["rules"] or "none"))
     out.append(("%s: no TDC session CA in LocalMachine\\Root" % label, not left["cas"], left["cas"] or "none"))
+    out.append(("%s: the audit setting of Filtering Platform Connection equals before" % label,
+                after.get("wfp_audit") == before.get("wfp_audit"),
+                "%s, before %s" % (after.get("wfp_audit"), before.get("wfp_audit"))))
     return out
 
 
@@ -717,9 +735,15 @@ def report_checks(report):
     blocked = session.get("blocked") or {}
     attempts = [a for a in blocked.get("attempts") or [] if isinstance(a, dict)]
     hard = [a for a in attempts if a.get("dest") == HARDCODED_IP and a.get("port") == HARDCODED_PORT]
+    audit = blocked.get("audit") if isinstance(blocked.get("audit"), dict) else {}
+    # with the WFP audit read (Ruling 188) the firewall's block is logged: the probe's address missing is a failure
     out.append(("the hard-coded %s:%d is in the blocked attempts" % (HARDCODED_IP, HARDCODED_PORT), bool(hard),
                 hard or "none seen: %s (polls %s, poll errors %s)" % (blocked.get("note"), blocked.get("polls"),
-                                                                        blocked.get("poll_errors")), False))
+                                                                        blocked.get("poll_errors")),
+                bool(audit.get("read"))))
+    out.append(("the WFP audit (Security 5157) was switched on and read", bool(audit.get("read")),
+                {k: audit.get(k) for k in ("original", "changed", "enabled", "read", "events", "kept", "cut_at",
+                                           "error")} if audit else "the report has no blocked.audit", False))
     beats = [e for e in events if e.get("type") == "http" and str(e.get("path") or "").startswith("/beat")]
     out.append(("the three periodic GETs are in the report", len(beats) >= 3, "%d" % len(beats), False))
     failed = (session.get("cleanup") or {}).get("failed")
@@ -878,10 +902,18 @@ def answer_questions(data):
     blocked = session.get("blocked") or {}
     if report:
         hard = [a for a in blocked.get("attempts") or [] if isinstance(a, dict) and a.get("dest") == HARDCODED_IP]
-        yes(q[5], ("yes: %s:%s seen %s time(s), process %s" % (HARDCODED_IP, hard[0].get("port"), hard[0].get("count"),
-                                                               hard[0].get("process")))
-            if hard else "no row seen in %s poll(s) (%s poll errors); note: %s"
-            % (blocked.get("polls"), blocked.get("poll_errors"), blocked.get("note")))
+        # an attempt of a report before Ruling 188 has no sources: the SYN-SENT rows were its only one
+        rows = [a for a in hard if "syn-sent" in (a.get("sources") or ["syn-sent"])]
+        if rows:
+            yes(q[5], "yes: %s:%s seen %s time(s), process %s" % (HARDCODED_IP, rows[0].get("port"),
+                                                                rows[0].get("count"), rows[0].get("process")))
+        elif hard:
+            yes(q[5], "no row seen in %s poll(s) (%s poll errors); the WFP audit saw it: %s:%s, process %s"
+                % (blocked.get("polls"), blocked.get("poll_errors"), HARDCODED_IP, hard[0].get("port"),
+                   hard[0].get("process")))
+        else:
+            yes(q[5], "no row seen in %s poll(s) (%s poll errors); note: %s"
+                % (blocked.get("polls"), blocked.get("poll_errors"), blocked.get("note")))
     else:
         no(q[5], no_report)
     no(q[6], "the probe dials no 198.18 port without a listener")
@@ -957,9 +989,10 @@ def answer_questions(data):
     sysmon = attribution.get("sysmon") or {}
     conns = attribution.get("connections") or {}
     if attribution:
-        yes(q[20], "records %s, read %s, error %s; connections observed %s, correlated %s, ambiguous %s, no owner %s"
+        yes(q[20], "records %s, read %s, error %s; connections observed %s, correlated %s, ambiguous %s, no owner %s%s"
             % (sysmon.get("records"), sysmon.get("read"), sysmon.get("error"), conns.get("observed"),
-               conns.get("correlated"), conns.get("ambiguous"), conns.get("none")))
+               conns.get("correlated"), conns.get("ambiguous"), conns.get("none"),
+               "; not read: %s" % sysmon.get("not_read") if sysmon.get("not_read") else ""))
     else:
         no(q[20], "the report has no session.attribution section")
     no(q[21], "the report's counts do not separate UDP to the local DNS from TCP")
@@ -975,7 +1008,8 @@ def answer_questions(data):
             value += "; the read was whole (%s record(s))" % sysmon.get("records")
         yes(q[22], value)
     else:
-        no(q[22], "Sysmon was not read in this run, or the report has no span or stop time")
+        no(q[22], "Sysmon was not read in this run (%s), or the report has no span or stop time"
+           % (sysmon.get("not_read") or "no reason in the report"))
     if attribution:
         yes(q[23], ("yes: %s connection(s) correlated by Sysmon records" % conns.get("correlated"))
             if conns.get("correlated") else "unconfirmed: no connection was correlated by a Sysmon record")
