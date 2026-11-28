@@ -1360,6 +1360,72 @@ def test_a_busy_session_refuses_the_isolated_submission_with_409_and_runs_nothin
     assert "arm" not in submit_world.order and "record" not in submit_world.order
 
 
+@pytest.mark.parametrize("target", ["agent", "both", "litterbox"])
+@pytest.mark.parametrize("fields", [{}, {"netmode": "online"}])
+def test_an_online_submission_while_a_session_runs_is_a_409_and_runs_nothing(client, submit_world, target, fields):
+    """G3 (Ruling 180, in the spirit of Ruling 160): the sample of an online submission would run inside the isolated
+    network of the session under way, a mode nobody chose for it; it is refused with the reason, whatever the target."""
+    first = client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"}).get_json()
+    calls = list(submit_world.machine.ops_.calls)
+    r = _submit(client, target=target, **fields)
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["id"] == first["id"] and got["session"]["phase"] == "running"
+    assert first["id"] in got["error"] and "online" in got["error"] and "isolated" in got["error"]
+    assert "Network tab" in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert submit_world.machine.ops_.calls == calls and submit_world.machine.status()["id"] == first["id"]
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+
+
+@pytest.mark.parametrize("phase", ["starting", "stopping"])
+def test_an_online_submission_while_a_session_starts_or_stops_is_a_409(client, submit_world, monkeypatch, phase):
+    status = {"phase": phase, "running": False, "busy": True, "id": "s1", "mode": "isolated", "process": "o.exe",
+              "sha256": "", "passthrough": [], "started": 5.0}
+    monkeypatch.setattr(submit_world.machine, "status", lambda: dict(status))
+    r = _submit(client)
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["phase"] == phase and phase in got["error"] and "s1" in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+
+
+def test_an_online_submission_while_the_recovery_runs_is_a_409_naming_it(client, submit_world):
+    submit_world.machine.claim_recovery()
+    try:
+        r = _submit(client, netmode="online")
+        assert r.status_code == 409
+        got = r.get_json()
+        assert got["busy"] is True and got["session"]["phase"] == "recovering" and "recovery" in got["error"]
+        assert submit_world.agent_calls == [] and submit_world.iocs == []
+    finally:
+        submit_world.machine.recover_claimed()
+    assert _submit(client).status_code == 200, "once the recovery is done, online runs again"
+
+
+def test_an_online_submission_after_the_session_ended_runs_as_before(client, submit_world):
+    client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"})
+    assert client.delete("/api/network/session").status_code == 200
+    r = _submit(client)
+    assert r.status_code == 200 and "network_session" not in r.get_json()
+    assert submit_world.order.count("agent") == 1
+
+
+def test_an_online_submission_never_makes_the_runner(client, tdc, monkeypatch):
+    """Online is unchanged: when no runner was ever made (no session, no recovery), asking whether one is busy makes
+    none, so nothing reads the machine."""
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    monkeypatch.setattr(tdc, "_net_new_runner", lambda: pytest.fail("an online submission made the runner"))
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: _Agent())
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (True, None))
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: None)
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: None)
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    assert _submit(client).status_code == 200
+    assert tdc._net_runner is None
+
+
 def test_a_failed_session_start_fails_the_submission_and_the_sample_never_runs(client, submit_world):
     submit_world.machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
     r = _submit(client, netmode="isolated")

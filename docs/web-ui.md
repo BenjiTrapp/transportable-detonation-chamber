@@ -207,7 +207,7 @@ The Submit tab's **Network** field says who answers the sample's network:
 
 | Mode | What happens |
 |------|--------------|
-| `online` (default) | Nothing changes: the VM talks to the real internet, no session starts. |
+| `online` (default) | Nothing changes: the VM talks to the real internet, no session starts. While a session is under way (or the recovery at the web UI's start runs) an online submission is refused (409): its sample would run in the isolated network. |
 | `isolated` | TDC answers every outgoing connection itself (DNS, HTTP, HTTPS, SMTP, FTP, IMAP, POP3, a catch-all for the rest), so an upload or a login is an attempt and not a success. |
 | `isolated+passthrough` | As `isolated`, with a free field of names (`host` or `ip:port`, separated by commas, spaces or new lines). In this phase the names are recorded in the report and nothing is forwarded: the lookup gets no answer and the isolation blocks every other way out. The report says so. |
 
@@ -269,7 +269,10 @@ aside, the capture or the recorder dropped something, or the capture was cut.
   answered. The address, port and process come from the SYN_SENT rows of the TCP
   table, read during the session; whether Windows shows a connection the firewall
   blocks as SYN_SENT is not verified, so an empty list says "none seen" and not
-  "none made". IPv6 attempts are blocked and not seen.
+  "none made". IPv6 attempts are blocked and not seen. The sample's attempts
+  are indicators of the report (`ip`, with the port, the process and the source
+  `blocked`), listed in IOCs and in the Submit panel; those of other processes
+  are listed in the session block of OVERVIEW only.
 - **A sample with administrator rights** can remove the isolation rule: the
   isolation is the guest's own firewall, not the hypervisor's, and the sample can
   also see the fake servers. The report is then `incomplete`. A hard isolation

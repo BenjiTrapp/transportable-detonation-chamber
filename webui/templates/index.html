@@ -1836,7 +1836,7 @@
                     <table class="help-api-table">
                         <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
                         <tbody>
-                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both), <code>netmode</code> (online, the default / isolated / isolated+passthrough; a session starts before the agent is called, 409 while another runs, 400 for an unknown mode), <code>passthrough</code> (names for isolated+passthrough)</td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both), <code>netmode</code> (online, the default / isolated / isolated+passthrough; a session starts before the agent is called, 409 while another runs; online is 409 too while a session is under way, 400 for an unknown mode), <code>passthrough</code> (names for isolated+passthrough)</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/detonation/results</code></td><td>Combined verdict and results. Params: <code>sha256</code>, <code>pid</code>, <code>filename</code>. Carries <code>network</code> (the sample's newest network report, without its events) when one was imported for the sample</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/process-graph</code></td><td>Process tree around a process. Params: <code>pid</code>, <code>at</code>, <code>down_depth</code>, <code>max_nodes</code></td></tr>
                         </tbody>

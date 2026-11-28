@@ -4059,6 +4059,9 @@ def _submit_network_mode(target, filename, sha256):
         if names:
             return None, None, (jsonify({"error": "passthrough names are for the netmode isolated+passthrough only"}),
                                 400)
+        busy = _submit_online_busy()
+        if busy:
+            return None, None, busy
         return netmode, None, None
     if target not in ("agent", "both"):
         return None, None, (jsonify({"error": "netmode %s is for a sample the DetonatorAgent runs: the target must be "
@@ -4071,6 +4074,30 @@ def _submit_network_mode(target, filename, sha256):
     if params is None:
         return None, None, (jsonify({"error": why}), 400)
     return netmode, params, None
+
+
+def _submit_online_busy():
+    """The 409 of an online submission while a network session is starting, running, stopping or the recovery runs,
+    else None (Ruling 180): its sample would run inside the isolated network, a mode nobody chose for it. Asks the
+    runner only when one was made: with none, no session can be under way, and online reads nothing of the machine."""
+    runner = _net_runner
+    if runner is None:
+        return None
+    status = runner.status()
+    phase = status.get("phase")
+    if not status.get("busy"):
+        return None
+    session = {k: status.get(k) for k in ("id", "mode", "process", "sha256", "passthrough", "started")
+               if status.get(k) is not None}
+    session["phase"] = phase
+    if phase == "recovering":
+        why = ("the web UI is taking back what a network session of a killed web UI left (the recovery at its start), "
+               "and the machine may still be isolated")
+    else:
+        why = "a network session is %s: %s (mode %s)" % (phase, status.get("id"), status.get("mode"))
+    error = ("%s; an online submission would run the sample inside the isolated network, a mode nobody chose for it. "
+             "Wait until it has ended, or stop it in the Network tab, and submit again" % why)
+    return _net_session_json({"error": error, "busy": True, "session": session}), 409
 
 
 def _submit_session_summary(status):
