@@ -2758,3 +2758,11 @@ def test_the_read_timeouts_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=173"' not in html, "app.js changed, its version did not"
+
+
+def test_the_merge_with_main_raised_the_versions_of_the_assets_both_sides_changed():
+    """main and this branch both changed style.css and app.js; the merge's versions are above both sides'."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    for old in ('style.css?v=100"', 'style.css?v=101"', 'app.js?v=170"', 'app.js?v=176"'):
+        assert old not in html, "%s is the version of one side of the merge" % old

@@ -39,6 +39,38 @@ def test_pid_entry_of_another_sample_is_ignored(tdc, tmp_path):
     assert store.lookup("aether", pid=4072, sha256="11" * 32) == {"sample": "old"}
 
 
+def test_the_hash_entry_of_another_run_does_not_speak_for_this_pid(tdc, tmp_path):
+    """The mirror of the test above. A result is stored under tool+PID and under tool+SHA256, so the hash key is
+    shared by every run of the same file and the newest run owns it. Detonate a file twice and, between the submit
+    and the moment the new run stores anything, the only entry under that hash is the previous run's - and the
+    detonation view asks for a specific pid.
+
+    Measured on the chamber: injectsim.exe was submitted as PID 5540 and the syscall stage answered "the
+    architecture of process 5092 is unknown", 5092 being the pid of the run before. It showed only because that
+    text happens to name a pid; a tool whose result names none would have read as this run's.
+
+    So a hash hit may not be used for a pid it does not belong to. An entry whose pid is unknown still counts, and
+    a lookup without a pid is unchanged: that is how a result is found from the submission history, where only the
+    hash is known."""
+    store = tdc._ResultStore(str(tmp_path / "s"))
+    store.put("syscalls", {"run": "first"}, pid=5092, sha256="ab" * 32)
+    assert store.lookup("syscalls", pid=5092, sha256="ab" * 32) == {"run": "first"}
+    assert store.lookup("syscalls", sha256="ab" * 32) == {"run": "first"}, \
+        "without a pid the hash still finds it: the submission history knows no pid"
+    assert store.lookup("syscalls", pid=5540, sha256="ab" * 32) is None, \
+        "the first run's result may not be handed out as the second run's"
+    store.put("syscalls", {"run": "second"}, pid=5540, sha256="ab" * 32)
+    assert store.lookup("syscalls", pid=5540, sha256="ab" * 32) == {"run": "second"}
+    assert store.lookup("syscalls", sha256="ab" * 32) == {"run": "second"}, "the newest run owns the hash"
+
+
+def test_a_hash_entry_without_a_pid_still_answers_a_pid_lookup(tdc, tmp_path):
+    """Not every result knows a pid - a file scan has none - and such an entry speaks for any run of that file."""
+    store = tdc._ResultStore(str(tmp_path / "s"))
+    store.put("capa", {"of": "the file"}, sha256="cd" * 32)
+    assert store.lookup("capa", pid=1234, sha256="cd" * 32) == {"of": "the file"}
+
+
 def test_old_pid_only_entries_expire(tdc, tmp_path, monkeypatch):
     store = tdc._ResultStore(str(tmp_path / "s"))
     store.put("hsb", {"x": 1}, pid=10)
@@ -641,3 +673,32 @@ def test_crossing_the_search_cap_with_one_more_component_does_not_lower_this_sha
     ten = _components_of(me, 10)
     eleven = _components_of(me, 11)
     assert me.score(eleven)["score"] >= me.score(ten)["score"]
+
+
+def test_a_recycled_pid_does_not_let_one_run_speak_for_another(tdc, tmp_path):
+    """Found in an adversarial review of the per-run guard. With a PID *and* a hash neither branch applied
+    max_pid_age, so the equality checks passed and a month-old result of the same file under the same, since
+    recycled, PID was handed to the new run - the very symptom the guard was written for. Adding the hash made the
+    lookup more permissive than leaving it out, which is the opposite of what it claimed.
+
+    Windows recycles PIDs freely, and the route that asks with both is the one this matters for
+    (/api/detonation/results). So the age applies whenever a PID was asked, by either key."""
+    import time
+    store = tdc._ResultStore(str(tmp_path))
+    real = time.time
+    try:                                           # stored a month ago, as a month of uptime would leave it
+        tdc.time.time = lambda: real() - 40 * 24 * 3600
+        store.put("syscalls", {"run": "a month ago"}, pid=5540, sha256="H")
+    finally:
+        tdc.time.time = real
+    assert store.lookup("syscalls", 5540, "H", max_pid_age=3600) is None, \
+        "the pid was recycled long ago: that run cannot speak for this one"
+    assert store.lookup("syscalls", 5540, max_pid_age=3600) is None, \
+        "and the weaker question already refused it"
+    assert store.lookup("syscalls", None, "H") == {"run": "a month ago"}, \
+        "without a pid there is no run to confuse: the file's own result is the file's"
+
+    # and a fresh entry of this run is still found, by either key
+    store.put("syscalls", {"run": "now"}, pid=7000, sha256="J")
+    assert store.lookup("syscalls", 7000, "J", max_pid_age=3600) == {"run": "now"}
+    assert store.lookup("syscalls", 7000, max_pid_age=3600) == {"run": "now"}
