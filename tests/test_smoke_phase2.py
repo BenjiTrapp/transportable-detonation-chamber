@@ -1096,6 +1096,39 @@ def test_a_winrm_call_is_tried_once_more_after_a_connection_error_and_only_then(
     assert calls.count(3) == 1, "only a connection error is tried again"
 
 
+def test_an_artifact_fetch_that_fails_is_tried_once_more_and_every_fetch_goes_through_it():
+    """Final review M8: the WinRM profile error of VM run 3 came back as an exception of `pull`, which `with_retry`
+    does not take (it is no connection error)."""
+    clock = _Clock()
+    calls = []
+
+    def pull(remote, local):
+        calls.append((remote, local))
+        if len(calls) == 1:
+            raise RuntimeError("Registrierungsschluessel ... unzulaessiger Vorgang")
+        return "winrm"
+
+    assert smoke.pull_retried(pull, "C:\\x", "/tmp/x", sleep=clock.sleep) == "winrm" and len(calls) == 2
+
+    def broken(remote, local):
+        calls.append(remote)
+        raise RuntimeError("still")
+
+    with pytest.raises(RuntimeError):
+        smoke.pull_retried(broken, "C:\\y", "/tmp/y", sleep=clock.sleep)
+    assert calls.count("C:\\y") == 2, "once more, and only once"
+    source = _script_source()
+    run = source[source.index("class SmokeRun"):]
+    assert "self.guest.pull(" not in run and run.count("pull_retried(self.guest.pull") >= 2
+
+
+def test_without_a_python_that_has_dpkt_the_analysis_says_which_it_needs(tmp_path, monkeypatch):
+    monkeypatch.setitem(__import__("sys").modules, "net_analyze", None)     # this interpreter without the packages
+    result = smoke.analyze_capture(str(tmp_path / "c.pcap"), python=str(tmp_path / "no-python"))
+    assert result["ran"] is False
+    assert "dpkt" in result["error"] and "webui/.venv" in result["error"] and "requirements.txt" in result["error"]
+
+
 def _script_source():
     with open(SCRIPT, encoding="utf-8") as f:
         return f.read()

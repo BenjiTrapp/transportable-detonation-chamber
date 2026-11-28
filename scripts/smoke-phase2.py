@@ -1377,6 +1377,17 @@ def with_retry(call, sleep=time.sleep, wait=3.0):
         return call()
 
 
+def pull_retried(pull, remote, local, sleep=time.sleep, wait=3.0):
+    """``pull(remote, local)``, tried once more after any failure: fetching an artifact over WinRM can fail for a
+    moment ("Registrierungsschluessel ... unzulaessiger Vorgang", the profile error of VM run 3) and then work."""
+    try:
+        return pull(remote, local)
+    except Exception as e:      # noqa: BLE001 - any failure of the fetch is worth a second try
+        print("[!] fetching %s failed (%s: %s); trying once more" % (remote, type(e).__name__, e))
+        sleep(wait)
+        return pull(remote, local)
+
+
 def wait_status(status_of, done, bound, sleep=time.sleep, clock=time.time, every=POLL_S):
     """The first answer of ``status_of()`` (GET /api/network/session) for which ``done(status)`` holds, read every
     ``every`` s for at most ``bound`` s; None when none did. A read that fails is read again."""
@@ -1600,10 +1611,15 @@ def analyze_capture(path, python=None):
                 "observed": report.get("observed"), "how": "in process"}
     except ImportError as e:
         missing = str(e)
-    python = python or os.path.join(webui, ".venv", "bin", "python")
+    if python is None:
+        candidates = [os.path.join(webui, ".venv", "bin", "python"), os.path.join(webui, ".venv", "Scripts", "python.exe")]
+        python = next((c for c in candidates if os.path.isfile(c)), candidates[0])
     if not os.path.isfile(python):
         return {"ran": False, "format": None, "errors": None,
-                "error": "net_analyze cannot be imported here (%s) and %s does not exist" % (missing, python)}
+                "error": "net_analyze cannot be imported here (%s) and %s does not exist: the analysis needs a Python "
+                         "with dpkt and the web UI's packages - make webui/.venv (python3 -m venv webui/.venv; "
+                         "webui/.venv/bin/pip install -r webui/requirements.txt) or run this script with such a Python"
+                         % (missing, python)}
     r = subprocess.run([python, "-c", ANALYZE_CHILD, webui, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        timeout=600)
     try:
@@ -1856,7 +1872,7 @@ class SmokeRun:
         fetched = {}
         for name in ARTIFACTS:
             try:
-                fetched[name] = self.guest.pull(directory + "\\" + name, os.path.join(self.out, name))
+                fetched[name] = pull_retried(self.guest.pull, directory + "\\" + name, os.path.join(self.out, name))
             except Exception as e:      # noqa: BLE001 - one artifact missing is a check, not the end of the run
                 fetched[name] = "FAILED: %s" % e
         self.check("the artifacts were fetched (%s)" % ", ".join(ARTIFACTS),
@@ -1941,7 +1957,8 @@ class SmokeRun:
                    dict(leftovers(state), webui_pids=state.get("webui_pids")), mandatory=False)
         if SESSION_DIR.match(abort.get("dir") or ""):
             try:
-                self.guest.pull(abort["dir"] + "\\session.log", os.path.join(self.out, "abort-session.log"))
+                pull_retried(self.guest.pull, abort["dir"] + "\\session.log",
+                             os.path.join(self.out, "abort-session.log"))
             except Exception as e:      # noqa: BLE001
                 abort["log_error"] = str(e)
         print("[*] restarting the web UI through the deploy path")
