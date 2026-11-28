@@ -149,6 +149,41 @@ def test_the_help_has_the_tab_and_the_five_routes():
         assert "<code>/api/network/%s</code>" % route in api, route
 
 
+SESSION_ROUTES = [("POST", "/api/network/session"), ("GET", "/api/network/session"),
+                  ("DELETE", "/api/network/session"), ("POST", "/api/network/session/extend")]
+
+
+def test_the_help_lists_each_session_route_once_with_its_method():
+    """G6 (S612-613): the four routes of a fake-internet session are in #help-api, each method once."""
+    html = _index_html()
+    api = html[html.index('id="help-api"'):]
+    rows = re.findall(r'<tr><td class="api-(get|post|delete)">([A-Z]+)</td><td><code>([^<]+)</code></td><td>(.*?)</td></tr>',
+                      api)
+    listed = [(method, path) for cls, method, path, _ in rows if path.startswith("/api/network/session")]
+    assert sorted(listed) == sorted(SESSION_ROUTES)
+    assert all(cls == method.lower() for cls, method, path, _ in rows if path.startswith("/api/network/session"))
+    text = {(m, p): d for _, m, p, d in rows}
+    assert "isolated" in text[("POST", "/api/network/session")] and "409" in text[("POST", "/api/network/session")]
+    assert "phase" in text[("GET", "/api/network/session")]
+    assert "report_id" in text[("DELETE", "/api/network/session")]
+    assert "seconds" in text[("POST", "/api/network/session/extend")]
+
+
+def test_the_mode_field_says_passthrough_names_are_recorded_not_forwarded():
+    """G7 (Rulings 113, 171): nothing goes out in this phase; the tooltip of the mode field said the names were let
+    through."""
+    tag = re.search(r'<select id="submit-netmode"[^>]*>', _submit_block()).group(0)
+    info = re.search(r'data-info="([^"]*)"', tag).group(1)
+    assert "lets the names you list through" not in info
+    assert "recorded" in info and "not forwarded" in info and "this phase" in info
+    group = _submit_block()
+    label = group[group.index('id="submit-passthrough-group"'):]
+    label = label[:label.index("</label>")]
+    assert "Allow through" not in label
+    field = re.search(r'<input type="text" id="submit-passthrough"[^>]*>', label).group(0)
+    assert "not forwarded" in re.search(r'title="([^"]*)"', field).group(1)
+
+
 def test_the_assets_carry_a_version_query():
     """Only that the four assets have a ?v= (a bump itself is not testable here: it is a diff)."""
     html = _index_html()

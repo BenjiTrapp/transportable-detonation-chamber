@@ -1576,15 +1576,15 @@
                         </label>
                         <label class="option-group">
                             <span class="option-label">Network:</span>
-                            <select id="submit-netmode" class="filter-select" onchange="submitNetmodeChanged()" data-info="Online lets the sample reach the real network, as before. Isolated starts a fake-internet session first (Network tab): TDC answers every outgoing connection, and passthrough also lets the names you list through.">
+                            <select id="submit-netmode" class="filter-select" onchange="submitNetmodeChanged()" data-info="Online lets the sample reach the real network, as before. Isolated starts a fake-internet session first (Network tab) and TDC answers every outgoing connection; passthrough names are recorded, not forwarded in this phase.">
                                 <option value="online" selected>Online (real network)</option>
                                 <option value="isolated">Isolated (fake internet)</option>
                                 <option value="isolated+passthrough">Isolated + passthrough</option>
                             </select>
                         </label>
                         <label class="option-group" id="submit-passthrough-group" hidden>
-                            <span class="option-label">Allow through:</span>
-                            <input type="text" id="submit-passthrough" class="filter-input filter-input-wide" placeholder="host or ip:port, separated by commas, spaces or new lines" autocomplete="off" spellcheck="false">
+                            <span class="option-label">Passthrough names:</span>
+                            <input type="text" id="submit-passthrough" class="filter-input filter-input-wide" placeholder="host or ip:port, separated by commas, spaces or new lines" title="Recorded in the report, not forwarded in this phase: nothing reaches the real network" autocomplete="off" spellcheck="false">
                         </label>
                         <button class="btn btn-primary" id="submit-btn" disabled>Detonate</button>
                     </div>
@@ -1915,6 +1915,10 @@
                             <tr><td class="api-get">GET</td><td><code>/api/network/reports</code></td><td>Stored reports, newest first, with a summary</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/network/baseline</code></td><td>What the network baseline of this VM holds</td></tr>
                             <tr><td class="api-post">POST</td><td><code>/api/network/baseline/capture</code></td><td>Learn a capture of the clean VM as the baseline. Param: <code>file</code></td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/network/session</code></td><td>Start a fake-internet session, one at a time. JSON: <code>mode</code> (required: isolated / isolated+passthrough), <code>process</code>, <code>sha256</code>, <code>passthrough</code> (names, recorded and not forwarded in this phase). 409 while another is under way or the recovery runs, 500 with the machine's text when it refuses, 503 without the network packages</td></tr>
+                            <tr><td class="api-get">GET</td><td><code>/api/network/session</code></td><td>The session under way: <code>phase</code> (idle/starting/running/stopping/recovering), <code>remaining</code>, <code>deadline</code>, <code>events</code>, <code>log</code> (every extension), <code>incomplete</code>; always <code>last</code> and <code>recovery</code></td></tr>
+                            <tr><td class="api-delete">DELETE</td><td><code>/api/network/session</code></td><td>Stop the session, take everything back and keep its report: <code>report_id</code>, <code>reason</code>, <code>dir</code>, <code>incomplete</code>, <code>cleanup</code>, <code>failed</code>. 404 without a session</td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/network/session/extend</code></td><td>Give the running session more time. JSON: <code>seconds</code>. Answers <code>granted</code>, <code>capped</code> (the 30 min hard cap came first), <code>remaining</code></td></tr>
                         </tbody>
                     </table>
 
