@@ -637,6 +637,23 @@ def test_specific_listeners_are_bounded_and_the_rest_counted(tmp_path):
     assert any("port 80" in reason for reason in out["report"]["session"]["incomplete"])
 
 
+def test_every_held_port_is_one_incomplete_reason_naming_each_port_and_its_owner():
+    """Ruling 189 (V3): LitterBox, the DetonatorAPI, the agent and theZoo hold 1337, 8000, 8080 and 8888 on 0.0.0.0 on
+    the VM, and every session said so four times. One reason, every port with its owner and what it could not bind."""
+    def entry(port, owner, failed):
+        return {"port": port, "owner": owner, "specific_failed": ["198.18.0.%d" % i for i in range(failed)],
+                "specific_failed_more": 0, "over_cap": 0}
+
+    held = [entry(1337, "pid 6140", 7), entry(8000, "pid 5236", 7), entry(8080, "pid 2192", 0),
+            entry(8888, "pid 2180", 3)]
+    [reason] = net_listen.held_incomplete(held)
+    assert "port 1337 by pid 6140 (7 address(es))" in reason and "port 8000 by pid 5236 (7 address(es))" in reason
+    assert "port 8888 by pid 2180 (3 address(es))" in reason and "8080" not in reason
+    assert "not the fake servers" in reason and "not recorded" in reason
+    assert net_listen.held_incomplete([entry(8080, "pid 2192", 0)]) == []
+    assert net_listen.held_incomplete([]) == []
+
+
 # --- fix round 1: I3 the isolation is more than the rule being there (Ruling 155) ---------------------------------------
 
 def _break_rule(ops):

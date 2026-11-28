@@ -1352,6 +1352,37 @@ def test_the_owner_from_the_tcp_table_is_on_the_event(tls_session):
     assert attribution.summary()["table"]["observed"] == 1
 
 
+def test_sysmon_is_not_read_when_the_table_named_every_owner_and_the_summary_says_why(tls_session):
+    """V5 (VM run 1): "Sysmon not read" in both sessions. By design: Sysmon is read only for the connections whose
+    owner the TCP table did not name, and a UDP lookup to port 53 is never correlated (Ruling 164). The summary says
+    which of the two it was, so that a report does not read as if the read had been forgotten."""
+    s = tls_session
+    address = s.address("c2.evil")
+    asked = []
+    ops = net_system.FakeSystemOps(tcp_owners={(GUEST, 49301, address, 80): 4242}, images={4242: EVIL})
+    attribution = net_session.Attribution(ops, own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=lambda start, end: asked.append((start, end)) or [])
+    _plain_get(s, "c2.evil", 49301, attribution)
+    dns = {"type": "dns", "ts": TS, "dest": "c2.evil"}
+    attribution.apply([dns], lambda e: ("udp", (GUEST, 51000), ("127.0.0.1", 53)) if e is dns else None)
+    _attributed(s, attribution)
+    sysmon = attribution.summary()["sysmon"]
+    assert asked == [] and sysmon["read"] is False and sysmon["reader"] is True
+    assert "not needed" in sysmon["not_read"] and "TCP table" in sysmon["not_read"]
+    assert "port 53" in sysmon["not_read"] and "1 lookup" in sysmon["not_read"]
+    unread = net_session.Attribution(ops, guest_ip=GUEST).summary()["sysmon"]
+    assert unread["read"] is False and "no reader" in unread["not_read"]
+
+
+def test_a_sysmon_read_that_ran_says_nothing_about_not_reading(session):
+    s = session
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=GUEST,
+                                          reader=lambda start, end: [])
+    _plain_get(s, "c2.evil", 49331, attribution)
+    _attributed(s, attribution)
+    assert attribution.summary()["sysmon"]["read"] is True and attribution.summary()["sysmon"]["not_read"] is None
+
+
 def test_a_table_that_does_not_answer_falls_back_to_sysmon_correlation(session):
     s = session
     address = s.address("c2.evil")

@@ -117,9 +117,20 @@ ALL_PROFILES_OFF = ("every firewall profile was found switched off while the ses
 UDP_ADDRESS_NOTE = ("UDP to the ports other than DNS is received on a socket bound to every address, and Windows does "
                     "not tell it which address a datagram was sent to: in the capture every such datagram has the "
                     "shared address as its destination, which is not the address the sample sent it to.")
-HELD = ("port %d of the fake internet is held on this machine by %s, and %s of the fake internet could not get a "
-        "listener of its own there: connections to it reach that service, not the fake servers, and are not "
-        "recorded")
+HELD = ("ports of the fake internet are held on this machine by other services, and addresses of the fake internet "
+        "could not get a listener of their own there: %s. Connections to them reach those services, not the fake "
+        "servers, and are not recorded")
+
+
+def held_incomplete(held):
+    """The one incomplete reason of every held port where an address of the fake internet could not get a listener
+    of its own (Ruling 189: LitterBox, the DetonatorAPI, the agent and theZoo hold four on the VM), or none."""
+    parts = []
+    for entry in sorted(held, key=lambda e: e["port"]):
+        missing = len(entry["specific_failed"]) + entry["specific_failed_more"] + entry["over_cap"]
+        if missing:
+            parts.append("port %d by %s (%d address(es))" % (entry["port"], entry["owner"], missing))
+    return [HELD % "; ".join(parts)] if parts else []
 
 _TCP, _UDP = "tcp", "udp"
 
@@ -1047,11 +1058,7 @@ class Network:
                     for e in self._held.values()]
             active, errors = self._active, dict(self._errors)
             udp_bound = any(l.kind == "udp" for l in self._listeners.values()) or self._udp_gap_logged
-        incomplete = []
-        for entry in held:
-            missing = len(entry["specific_failed"]) + entry["specific_failed_more"] + entry["over_cap"]
-            if missing:
-                incomplete.append(HELD % (entry["port"], entry["owner"], "%d address(es)" % missing))
+        incomplete = held_incomplete(held)
         return {"bind_address": self.bind_address, "accept_range": str(self.accept_range), "listening": listening,
                 "failed": failed, "rebound": rebound, "held": held, "incomplete": incomplete,
                 "specific": {"bound": sum(e["specific"] for e in held), "cap": self.max_specific},

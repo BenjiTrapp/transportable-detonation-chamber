@@ -389,6 +389,7 @@ next one's. An event of a connection the
         self._skipped = 0
         self._outcome = {OBSERVED: 0, CORRELATED: 0, "ambiguous": 0, UNATTRIBUTED: 0}
         self._unconnected = 0
+        self._dns_lookups = 0           # UDP lookups to port 53, never correlated (Ruling 164)
 
     # --- at the accept ---
 
@@ -440,6 +441,8 @@ next one's. An event of a connection the
         for key, keyed in groups.items():
             if key[0] == "udp" and key[3] == DNS_PORT:
                 self._none(keyed, DNS_CLIENT)       # Ruling 164: never correlated
+                with self._lock:
+                    self._dns_lookups += 1
                 continue
             for start, conn, members in self._connections(key, keyed):
                 if conn is not None and conn.pid is not None:
@@ -489,6 +492,7 @@ next one's. An event of a connection the
             return {
                 "table": table,
                 "sysmon": {"reader": self.reader is not None, "read": self._read_span is not None,
+                           "not_read": self._not_read(),
                            "span": list(self._read_span) if self._read_span else None,
                            "records": len(self._records or ()), "skipped": self._skipped,
                            "error": self._read_error, "window_s": self.window, "cut_at": self._cut_at,
@@ -498,6 +502,19 @@ next one's. An event of a connection the
             }
 
     # --- internals ---
+
+    def _not_read(self):
+        """Why Sysmon was not read (V5), or None when it was: it is read only for the connections whose owner the TCP
+        table did not name, and never for a lookup to port 53."""
+        if self._read_span is not None:
+            return None
+        if self.reader is None:
+            return "no reader: Sysmon is not asked in this session, and no connection is correlated"
+        why = "not needed: the TCP table named the owner of every connection (%d observed)" % self._outcome[OBSERVED]
+        if self._dns_lookups:
+            why += (", and the %d lookup(s) to port 53 over UDP are never correlated (Ruling 164): Windows resolves "
+                    "through the DNS Client service, whose process Sysmon would name" % self._dns_lookups)
+        return why
 
     def _key(self, ends):
         """``(proto, guest port, our address, our port)`` of an event's connection, whichever end opened it."""

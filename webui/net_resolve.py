@@ -80,6 +80,8 @@ HOUSEKEEPING = (
     "definitionupdates.microsoft.com",
     "crl.microsoft.com",
     "ocsp.msocsp.com",
+    "wns.windows.com",              # Windows Push Notification Services (client.wns.windows.com, svchost: V7)
+    "licensing.mp.microsoft.com",   # the Microsoft Store's licensing
 )
 
 _TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 10: "NULL", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV",

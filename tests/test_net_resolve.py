@@ -248,6 +248,16 @@ def test_what_a_clean_windows_asks_for_is_housekeeping():
     assert not net_resolve.is_housekeeping("c2.evil")
 
 
+def test_the_push_notifications_and_the_store_licensing_of_windows_are_housekeeping():
+    """V7 (VM run 1): svchost looked up client.wns.windows.com (Windows Push Notification Services) during a session
+    with no sample of its own; licensing.mp.microsoft.com is the Microsoft Store's licensing."""
+    for name in ("client.wns.windows.com", "wns.windows.com", "bn3p.wns.windows.com", "licensing.mp.microsoft.com"):
+        assert net_resolve.is_housekeeping(name), name
+    for name in ("wns.windows.com.evil", "evilwns.windows.com", "licensing.mp.microsoft.com.example",
+                 "mp.microsoft.com"):
+        assert not net_resolve.is_housekeeping(name), name
+
+
 # --- what the report needs ------------------------------------------------------------------------------------------
 
 

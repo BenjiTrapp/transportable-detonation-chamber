@@ -1327,7 +1327,7 @@ class SessionRunner:
                   "failed; Sysmon %s; connections %d observed, %d correlated, %d ambiguous, %d without an owner"
                   % (table["asked"], table["observed"], table["no_row"], table["own_pid"], table["failed"],
                      sysmon["error"] or ("%d record(s) read" % sysmon["records"] if sysmon["read"] else
-                                         "not read" if sysmon["reader"] else "no reader"),
+                                         sysmon.get("not_read") or "not read"),
                      outcome["observed"], outcome["correlated"], outcome["ambiguous"], outcome["none"]))
         traffic = section.get("traffic")
         if traffic is not None:

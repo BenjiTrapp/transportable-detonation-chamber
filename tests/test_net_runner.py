@@ -1950,3 +1950,13 @@ def test_a_wfp_read_that_fails_is_said_and_the_session_still_ends_cleanly(tmp_pa
     assert out["cleanup"]["failed"] == [] and ops.audit[AUDIT] == 0
     assert blocked["audit"]["read"] is False and "log full" in blocked["audit"]["error"]
     assert "not established" in blocked["note"]
+
+
+def test_the_log_says_why_sysmon_was_not_read(tmp_path):
+    """V5: "Sysmon not read" said nothing of why; the reason is the attribution's."""
+    r = _runner(tmp_path, sysmon_reader=lambda start, end: [])
+    _start(r)
+    out = r.stop()
+    sysmon = out["report"]["session"]["attribution"]["sysmon"]
+    assert sysmon["read"] is False and "not needed" in sysmon["not_read"]
+    assert "Sysmon not needed: the TCP table named the owner of every connection" in _log(out)
