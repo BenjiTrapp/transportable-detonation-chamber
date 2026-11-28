@@ -3837,6 +3837,7 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
             event["commandline"] = item.get("CommandLine", "")
             event["parent_image"] = item.get("ParentImage", "")
             event["parent_pid"] = item.get("ParentProcessId")
+            event["parent_commandline"] = item.get("ParentCommandLine", "")
             event["hashes"] = item.get("Hashes", "")
             event["integrity"] = item.get("IntegrityLevel", "")
         elif eid == 3:  # NetworkConnect
@@ -4816,6 +4817,46 @@ def _net_sysmon_connections(start_ts, end_ts):
 
 _NET_TREE_MAX = 5000            # ProcessCreate and CreateRemoteThread records one session's tree reads at most
 _NET_TREE_SLACK_S = 60          # the span read around the session's: a sample may start just before its first contact
+# A tree member's command line that has the Task Scheduler or WMI start a program (G8, Ruling 179).
+_NET_STARTS_A_TASK = re.compile(r"\bschtasks(?:\.exe)?\b.*?/(?:create|run|change)\b|register-scheduledtask|"
+                                r"start-scheduledtask|set-scheduledtask|new-scheduledtaskaction|registertaskdefinition|"
+                                r"schedule\.service", re.I | re.S)
+_NET_STARTS_BY_WMI = re.compile(r"\bprocess\s+call\s+create\b|win32_process|commandlineeventconsumer", re.I)
+_NET_ENCODED_ARG = re.compile(r"\s[-/]e[a-z]*\s+([A-Za-z0-9+/]{8,}={0,2})", re.I)
+
+
+def _net_command_text(commandline):
+    """A command line with the scripts of its PowerShell ``-EncodedCommand`` arguments (base64 of UTF-16LE) added."""
+    text = str(commandline or "")
+    for m in _NET_ENCODED_ARG.finditer(text):
+        try:
+            text += "\n" + base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-16-le", "ignore")
+        except (ValueError, TypeError):
+            continue
+    return text
+
+
+def _net_launcher_kind(image, commandline):
+    """"wmi" when a process of this image and command line is WMI's provider host, "task" when it is the Task
+    Scheduler (its svchost ``-s Schedule``, taskhostw, taskeng), else None. An svchost whose command line is not
+    known is not taken for the scheduler."""
+    name = _basename(str(image or "")).lower()
+    if name == "wmiprvse.exe":
+        return "wmi"
+    if name in ("taskhostw.exe", "taskhost.exe", "taskeng.exe"):
+        return "task"
+    if name == "svchost.exe" and re.search(r"-s\s+schedule\b", str(commandline or ""), re.I):
+        return "task"
+    return None
+
+
+def _net_names_program(image, text):
+    """Whether a command line's text names the program of ``image`` (its file name, with or without ``.exe``)."""
+    name = _basename(str(image or "")).lower()
+    stem = name[:-4] if name.endswith(".exe") else name
+    if not stem:
+        return False
+    return re.search(r"(?<![\w.-])%s(?:\.exe)?(?![\w.-])" % re.escape(stem), text.lower()) is not None
 
 
 def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
@@ -4830,7 +4871,13 @@ def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
     parent is the agent (``agent_pids``) or that a submission marked as the agent's detonation. Only when neither
     finds a process is the sample's name a root, a last resort the note says. Then their descendants (``why``
     "child"), and every process Sysmon saw one of them inject into (``why`` "injected") with that process's own
-    descendants, until nothing more is added.
+    descendants, until nothing more is added. A process whose parent is WMI's provider host (``why`` "wmi") or the
+    Task Scheduler (``why`` "task", ``_net_launcher_kind``) joins with its descendants only when a member started no
+    later than it had a command line that starts one that way (``schtasks /create``, ``Register-ScheduledTask``,
+    ``wmic process call create``, ``Win32_Process``..., also inside ``-EncodedCommand``) and names its program: the
+    scheduler's and WMI's other children are Windows' own (Ruling 179). A program the shell opened for a member (its
+    parent explorer.exe) is not linked: explorer's children are the user's, and no record names the member that
+    asked.
 
     ``complete`` is False when the read was cut (the note names the cap), when Sysmon is not running (the tree is
     then the alerts' only, and the note says so), when the roots are by name, or when there are none. A Sysmon
@@ -4887,9 +4934,39 @@ def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
     why = {key: "sample" for key in roots}
     keys = _subtree_keys(proc_map, roots)
     injections = [ev for ev in events if ev.get("event_id") == 8]
+    parent_lines = {(str(ev.get("pid")), ev.get("timestamp", "")): ev.get("parent_commandline") or ""
+                    for ev in events if ev.get("event_id") == 1}
+    launched = {}
+    for key, node in in_span.items():
+        parent = proc_map.get(node.get("parent_key") or "") or {}
+        kind = _net_launcher_kind(parent.get("image") or node.get("parent_name"),
+                                  parent.get("command_line") or parent_lines.get((str(node.get("pid")),
+                                                                                  node.get("started") or "")))
+        if kind:
+            launched[key] = kind
+    texts = {}
+
+    def started_it(key, kind):
+        began_at = _to_epoch(in_span[key].get("started") or in_span[key].get("first_seen")) or 0
+        starts = _NET_STARTS_BY_WMI if kind == "wmi" else _NET_STARTS_A_TASK
+        for member in keys:
+            node = proc_map.get(member) or {}
+            if (_to_epoch(node.get("started") or node.get("first_seen")) or 0) > began_at:
+                continue
+            if member not in texts:
+                texts[member] = _net_command_text(node.get("command_line"))
+            if starts.search(texts[member]) and _net_names_program(in_span[key].get("image"), texts[member]):
+                return True
+        return False
+
     grown = True
     while grown:
         grown = False
+        for key, kind in launched.items():
+            if key not in keys and started_it(key, kind):
+                why.setdefault(key, kind)
+                keys |= _subtree_keys(proc_map, [key])
+                grown = True
         for ev in injections:
             ts = ev.get("timestamp", "")
             source = ev.get("source_pid") if ev.get("source_pid") is not None else ev.get("pid")

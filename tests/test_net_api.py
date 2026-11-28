@@ -1574,6 +1574,151 @@ def test_a_tree_whose_sysmon_read_fails_raises_with_the_reason(tdc, monkeypatch)
         tdc._net_sample_tree("x.exe", "", 0.0, 60.0)
 
 
+# --- processes the sample started through WMI or a scheduled task (G8, Ruling 179, S304) ----------------------------
+
+_SCHEDULE_SVCHOST = r"C:\Windows\system32\svchost.exe -k netsvcs -p -s Schedule"
+_WMIPRVSE = r"C:\Windows\system32\wbem\wmiprvse.exe -secured -Embedding"
+
+
+def _eid1(pid, ts, image, commandline, ppid, parent_image, parent_commandline="", hashes=""):
+    """A ProcessCreate record the way ``_read_sysmon_events`` hands it over (Sysmon EID 1's fields)."""
+    return {"event_id": 1, "type": "ProcessCreate", "pid": str(pid), "timestamp": ts, "image": image,
+            "commandline": commandline, "parent_pid": str(ppid), "parent_image": parent_image,
+            "parent_commandline": parent_commandline, "user": r"DESKTOP\user", "integrity": "Medium",
+            "hashes": hashes}
+
+
+def _sample_events(start):
+    return [
+        _eid1(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", "DetonatorAgent.exe", 1,
+              r"C:\Windows\System32\services.exe"),
+        _eid1(1400, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST, 700,
+              r"C:\Windows\System32\services.exe", r"C:\Windows\system32\services.exe"),
+        _eid1(1500, _iso(start - 7200), r"C:\Windows\System32\svchost.exe",
+              r"C:\Windows\system32\svchost.exe -k DcomLaunch -p", 700, r"C:\Windows\System32\services.exe"),
+        _eid1(4072, _iso(start + 5), r"C:\Users\Public\x.exe", r'"C:\Users\Public\x.exe"', 2964,
+              r"C:\DetonatorAgent\DetonatorAgent.exe", "DetonatorAgent.exe"),
+    ]
+
+
+def _tree_of(tdc, monkeypatch, events, start):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 120, agent_pids=[2964])
+    return {m["pid"]: (m["process"], m["why"]) for m in tree["members"]}, tree
+
+
+def test_a_program_the_sample_scheduled_with_schtasks_is_in_its_tree_as_task_with_its_children(tdc, monkeypatch):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks.exe /create /tn "OneDrive Update" /tr "C:\Users\Public\Libraries\upd.exe -k" /sc minute '
+              r'/mo 1 /f', 4072, r"C:\Users\Public\x.exe", r'"C:\Users\Public\x.exe"'),
+        _eid1(4200, _iso(start + 61), r"C:\Users\Public\Libraries\upd.exe", r'"C:\Users\Public\Libraries\upd.exe" -k',
+              1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 62), r"C:\Windows\System32\cmd.exe", r"cmd.exe /c whoami", 4200,
+              r"C:\Users\Public\Libraries\upd.exe", r'"C:\Users\Public\Libraries\upd.exe" -k'),
+    ]
+    members, tree = _tree_of(tdc, monkeypatch, events, start)
+    assert members == {4072: ("x.exe", "sample"), 4110: ("schtasks.exe", "child"),
+                       4200: ("upd.exe", "task"), 4210: ("cmd.exe", "child")}
+    assert tree["complete"] is True
+
+
+def test_a_program_the_sample_started_through_wmic_or_win32_process_is_in_its_tree_as_wmi(tdc, monkeypatch):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\wbem\WMIC.exe",
+              r'wmic process call create "C:\ProgramData\svc\loader.exe /q"', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(3300, _iso(start + 8.5), r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE, 1500,
+              r"C:\Windows\System32\svchost.exe", r"C:\Windows\system32\svchost.exe -k DcomLaunch -p"),
+        _eid1(4300, _iso(start + 9), r"C:\ProgramData\svc\loader.exe", r"C:\ProgramData\svc\loader.exe /q", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        _eid1(4400, _iso(start + 20), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -nop -c \"Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+              "-Arguments @{CommandLine='rundll32.exe C:\\ProgramData\\svc\\k.dll,Start'}\"", 4300,
+              r"C:\ProgramData\svc\loader.exe"),
+        _eid1(4500, _iso(start + 21), r"C:\Windows\System32\rundll32.exe",
+              r"rundll32.exe C:\ProgramData\svc\k.dll,Start", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe",
+              _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("loader.exe", "wmi") and members[4500] == ("rundll32.exe", "wmi")
+    assert members[4400] == ("powershell.exe", "child")
+    assert 3300 not in members                                  # the WMI host itself is Windows', not the sample's
+
+
+def test_a_task_registered_in_an_encoded_powershell_command_links_its_program_started_by_taskhostw(tdc, monkeypatch):
+    start = 1795773600.0
+    script = ("$a = New-ScheduledTaskAction -Execute 'C:\\Users\\Public\\beacon.exe'; "
+              "Register-ScheduledTask -TaskName Sync -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn)")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand " + encoded, 4072,
+              r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -c Start-ScheduledTask -TaskName Sync", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 10), r"C:\Windows\System32\taskhostw.exe", "taskhostw.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4250, _iso(start + 10.2), r"C:\Users\Public\beacon.exe", r"C:\Users\Public\beacon.exe", 4200,
+              r"C:\Windows\System32\taskhostw.exe", "taskhostw.exe"),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4250] == ("beacon.exe", "task")
+    assert 4200 not in members                                  # taskhostw is the scheduler's
+
+
+def test_wmi_and_task_children_that_no_command_of_the_tree_created_are_not_the_samples(tdc, monkeypatch):
+    # Ruling 179: Windows' own tasks and WMI calls must never become the sample's
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks /create /tn U /tr "C:\Users\Public\upd.exe" /sc onlogon', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4115, _iso(start + 8.5), r"C:\Windows\System32\cmd.exe", r"cmd /c echo helper.exe > C:\t.txt", 4072,
+              r"C:\Users\Public\x.exe"),
+        # a Windows task the sample did not name
+        _eid1(4200, _iso(start + 30), r"C:\Windows\System32\MusNotification.exe", "MusNotification.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # named only by a command that schedules nothing
+        _eid1(4210, _iso(start + 31), r"C:\Users\Public\helper.exe", r"C:\Users\Public\helper.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # the scheduled program's name, but started by an svchost that is not the Task Scheduler
+        _eid1(4220, _iso(start + 32), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1500,
+              r"C:\Windows\System32\svchost.exe", r"C:\Windows\system32\svchost.exe -k DcomLaunch -p"),
+        # a WMI child no command of the tree asked for
+        _eid1(4230, _iso(start + 33), r"C:\Windows\System32\wbem\unsecapp.exe", "unsecapp.exe -Embedding", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        # a namesake of the scheduled program started by the scheduler BEFORE the sample scheduled it
+        _eid1(4240, _iso(start + 6), r"C:\Other\upd.exe", r"C:\Other\upd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # a name that only contains the scheduled program's name
+        _eid1(4250, _iso(start + 34), r"C:\Windows\System32\pd.exe", "pd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, tree = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4115}
+    assert tree["complete"] is True
+
+
+def test_a_scheduler_child_whose_svchost_started_before_the_read_is_known_by_its_parents_command_line(tdc, monkeypatch):
+    # the Schedule service's svchost runs since boot: its own ProcessCreate is not in the session's read
+    start = 1795773600.0
+    events = [e for e in _sample_events(start) if e["pid"] != "1400"] + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r"schtasks /run /tn Upd", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4111, _iso(start + 7), r"C:\Windows\System32\schtasks.exe",
+              r"schtasks /create /tn Upd /tr C:\Users\Public\upd.exe /sc once /st 23:59", 4072,
+              r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 9), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 9.5), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1501,
+              r"C:\Windows\System32\svchost.exe", ""),         # no parent command line: not known as the scheduler
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("upd.exe", "task") and 4210 not in members
+
+
 def test_the_module_runner_knows_the_hosts_tdcs_own_update_check_contacts(client, tdc, monkeypatch):
     monkeypatch.setattr(tdc, "_net_runner", None)
     hosts = tdc._net_session_runner().own_hosts
