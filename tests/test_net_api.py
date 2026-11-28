@@ -440,6 +440,30 @@ def test_a_baseline_is_not_learned_from_a_session_that_ran_a_sample(client, tdc,
     assert client.get("/api/network/baseline").get_json()["count"] == 0
 
 
+@pytest.mark.parametrize("ran", ["process", "session_process", "tree"])
+def test_a_baseline_is_not_learned_from_a_session_that_ran_a_process_without_a_hash(client, tdc, tmp_path,
+                                                                                   monkeypatch, ran):
+    # review I3: a session started with a process but no sha256 is a _nosample folder too
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    if ran == "process":
+        report["process"] = "x.exe"
+    elif ran == "session_process":
+        report["session"]["process"] = "x.exe"
+    else:
+        report["session"]["traffic"] = {"tree": {"members": [{"pid": 4072, "process": "y.exe", "why": "sample"}]}}
+    tdc._net_reports.put("netreport", report, sha256=report["id"])
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 409
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_report_id_may_come_in_the_query_of_a_json_request(client, tdc, tmp_path, monkeypatch):
+    # review M1
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    r = client.post("/api/network/baseline/capture?report=" + report["id"], json={})
+    assert r.status_code == 200 and r.get_json()["report"] == report["id"]
+
+
 def test_a_baseline_from_a_report_refuses_what_is_no_sessions_capture(client, tdc, tmp_path, monkeypatch):
     url = "/api/network/baseline/capture"
     assert client.post(url, json={"report": "../../x"}).status_code == 400
@@ -1788,6 +1812,98 @@ def test_a_scheduler_child_whose_svchost_started_before_the_read_is_known_by_its
     ]
     members, _ = _tree_of(tdc, monkeypatch, events, start)
     assert members[4200] == ("upd.exe", "task") and 4210 not in members
+
+
+def test_a_members_own_program_is_not_a_name_its_command_line_gives(tdc, monkeypatch):
+    # review I1: "cmd.exe /c schtasks ..." named cmd.exe, so every cmd.exe a Windows task started joined the tree
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\cmd.exe",
+              r'C:\Windows\System32\cmd.exe /c schtasks /create /tn U /tr C:\Users\Public\upd.exe /sc onlogon',
+              4072, r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "Register-ScheduledTask -TaskName V -Action (New-ScheduledTaskAction -Execute '
+              'C:\\Users\\Public\\v.exe)"', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 30), r"C:\Windows\System32\cmd.exe",
+              r"C:\Windows\system32\cmd.exe /d /c C:\Windows\system32\silcollector.cmd publish", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 31), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe -ExecutionPolicy Restricted -Command Write-Host 'Final result: 1';", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4120}
+
+
+def test_a_well_known_host_a_task_starts_is_the_samples_only_when_its_arguments_were_scheduled(tdc, monkeypatch):
+    # review I1: powershell.exe named in /tr is not enough, a Windows task runs powershell.exe too
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks /create /tn Upd /sc minute /tr "powershell.exe -nop -w hidden -c iex(gc C:\Users\Public\s.txt)"',
+              4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 60), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r'"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -nop -w hidden -c iex(gc C:\Users\Public\s.txt)',
+              1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 61), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe -ExecutionPolicy Restricted -Command Write-Host 'Final result: 1';", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4220, _iso(start + 62), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe", 1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("powershell.exe", "task")
+    assert 4210 not in members and 4220 not in members
+
+
+def test_a_wmi_query_of_win32_process_starts_nothing(tdc, monkeypatch):
+    # review I2: recon through Win32_Process is no start
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -c \"Get-CimInstance Win32_Process -Filter \\\"Name='notepad.exe'\\\" | "
+              "Select-Object ProcessId,CreationDate\"", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\wbem\WMIC.exe",
+              "wmic process where name='mmc.exe' get processid", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Windows\System32\notepad.exe", "notepad.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        _eid1(4310, _iso(start + 11), r"C:\Windows\System32\mmc.exe", "mmc.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4120}
+
+
+@pytest.mark.parametrize("call", [
+    "([wmiclass]'root\\cimv2:Win32_Process').Create('C:\\Users\\Public\\w.exe')",
+    "Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList C:\\Users\\Public\\w.exe",
+    "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='C:\\Users\\Public\\w.exe'}",
+])
+def test_each_way_of_creating_a_process_through_win32_process_links_it(tdc, monkeypatch, call):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("w.exe", "wmi")
+
+
+def test_a_quoted_encoded_command_is_decoded_too(tdc, monkeypatch):
+    # review M4
+    start = 1795773600.0
+    script = "Register-ScheduledTask -TaskName S -Action (New-ScheduledTaskAction -Execute 'C:\\Users\\Public\\q.exe')"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -enc "%s"' % encoded, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 10), r"C:\Users\Public\q.exe", r"C:\Users\Public\q.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("q.exe", "task")
 
 
 def test_the_module_runner_knows_the_hosts_tdcs_own_update_check_contacts(client, tdc, monkeypatch):

@@ -62,3 +62,22 @@ A form is read under the upload's size limit, so the existing tests for body siz
 2. G8: a Windows task that happens to start the same program a member scheduled (for example powershell.exe) after the member's command would be linked. Requiring the name and the time order narrows this, but cannot rule it out.
 3. G8: the svchost Schedule host is recognised by its command line. Windows versions where Schedule shares `-k netsvcs` without `-s Schedule` are not recognised (conservative), and on those only taskhostw/taskeng children are linked.
 4. No seam operations (net_system) were touched, so Ruling 191 is not affected.
+
+## Fix round 1
+
+Status: DONE. All tests were written failing first. Full suite: 8065 passed, 2 skipped (994 s).
+
+- **I1, G8 over-linking.**
+  - The program name is now looked up in a member's command line without its own argv[0] (`_net_split_program` / `_net_command_text`). So `cmd.exe /c schtasks …` no longer names cmd.exe, and `powershell.exe -c Register-ScheduledTask …` no longer names powershell.exe.
+  - The start pattern (schtasks, Win32_Process …) is still read in the whole command line, because schtasks.exe is its own argv[0].
+  - For the common hosts (`_NET_COMMON_HOSTS`: cmd, powershell, pwsh, rundll32, regsvr32, mshta, wscript, cscript, conhost), the child's own arguments must also appear in the member's text. Both are compared after lowercasing, removing quotes and collapsing whitespace. A host started with no arguments is never linked.
+  - Tests: a cmd.exe schtasks member and a powershell Register-ScheduledTask member, followed by a Windows task's cmd.exe and powershell.exe under the Schedule svchost: neither links. A scheduled `powershell.exe -nop -w hidden -c iex(…)` links, while a Windows powershell.exe with other arguments or none does not.
+- **I2, WMI recon counted as a start.** `_NET_STARTS_BY_WMI` now needs a create: `process call create`, `Win32_Process … Create` (which covers `[wmiclass]…Create(`), `Invoke-(Cim|Wmi)Method … Win32_Process`, or `CommandLineEventConsumer`. `\bcreate\b` does not match `CreationDate`.
+  - Tests: Get-CimInstance Win32_Process with a filter on notepad.exe, and `wmic process where name='mmc.exe' get`, link nothing. The three create forms, parametrized, each link.
+- **I3, G12.** The capture is also refused (409) when a `process` or `sha256` is set in the report or in its session block, or when `session.traffic.tree.members` is not empty. Tests cover all three cases.
+- **M1.** The JSON branch now also reads `?report=`. Test added.
+- **M2.** `_net_fw["seen"]` is an insertion-ordered dict capped at `_NET_FW_SEEN_MAX` (2000), oldest dropped first. The report's list stays capped at 200 plus a count. Test added.
+- **M3.** The `_net_fw_skip` docstring now says that a skip after the report was stored (session still `stopping`) goes to LOGS only.
+- **M4.** A quoted `-enc "…"` is decoded too, and so is an `-enc` that comes straight after argv[0]. At most `_NET_ENCODED_MAX` (4) arguments are decoded per command line. Test added.
+
+**Unmeasured:** whether the fake servers on the machine's own 198.18 addresses can be reached while the FIREWALL tab's CUT (catch-all Block `TDC-FW-ISO-cut`) or ISOLATED (DefaultOutboundAction Block) is on during a session. Nothing was added to `scripts/smoke-phase2.py`, as instructed. It belongs to the VM run (Task 20 / G16).

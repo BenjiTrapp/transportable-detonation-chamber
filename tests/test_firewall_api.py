@@ -2640,3 +2640,16 @@ def test_the_session_runner_stores_its_report_with_the_firewall_tabs_section(cli
     stored = tdc._net_reports.lookup("netreport", sha256=report["id"])
     assert stored["session"]["firewall"]["at_start"]["state"] == "isolated"
     assert "ISOLATED" in stored["note"]
+
+
+def test_the_findings_a_session_skipped_are_remembered_up_to_a_cap(client, fw, tdc, monkeypatch):
+    # review M2: the ids seen must not grow without end over a long session
+    monkeypatch.setattr(tdc, "_NET_FW_SEEN_MAX", 3)
+    monkeypatch.setattr(tdc, "_fw_log_action", lambda *a, **k: None)
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    tdc._net_claim_start("isolated", "x.exe", "", [])
+    for n in range(10):
+        tdc._net_fw_skip(dict(FINDING, id="dl-%d" % n, url=FAKE_URL, dst_ip="198.18.0.7"), time.time())
+    assert len(tdc._net_fw["seen"]) == 3
+    report = tdc._net_with_firewall(_session_report())
+    assert len(report["session"]["firewall"]["ask_skipped"]) == 10

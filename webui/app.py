@@ -4821,19 +4821,43 @@ _NET_TREE_SLACK_S = 60          # the span read around the session's: a sample m
 _NET_STARTS_A_TASK = re.compile(r"\bschtasks(?:\.exe)?\b.*?/(?:create|run|change)\b|register-scheduledtask|"
                                 r"start-scheduledtask|set-scheduledtask|new-scheduledtaskaction|registertaskdefinition|"
                                 r"schedule\.service", re.I | re.S)
-_NET_STARTS_BY_WMI = re.compile(r"\bprocess\s+call\s+create\b|win32_process|commandlineeventconsumer", re.I)
-_NET_ENCODED_ARG = re.compile(r"\s[-/]e[a-z]*\s+([A-Za-z0-9+/]{8,}={0,2})", re.I)
+# Only a create counts: a query of Win32_Process (recon) starts nothing.
+_NET_STARTS_BY_WMI = re.compile(r"\bprocess\s+call\s+create\b|win32_process\b.*?\bcreate\b|"
+                                r"invoke-(?:cim|wmi)method\b.*?\bwin32_process\b|commandlineeventconsumer", re.I | re.S)
+_NET_ENCODED_ARG = re.compile(r"(?:^|\s)[-/]e[a-z]*\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})", re.I)
+_NET_ENCODED_MAX = 4            # -EncodedCommand arguments decoded per command line
+# Programs Windows' own tasks and WMI calls start all the time: their name in a member's command line is not enough,
+# the arguments they were started with must be there too.
+_NET_COMMON_HOSTS = frozenset(("cmd", "powershell", "pwsh", "rundll32", "regsvr32", "mshta", "wscript", "cscript",
+                               "conhost"))
+
+
+def _net_split_program(commandline):
+    """(argv[0], the rest) of a Windows command line: a quoted program up to its closing quote, else up to the first
+    blank."""
+    text = str(commandline or "").strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        return (text[1:end], text[end + 1:]) if end > 0 else (text[1:], "")
+    parts = text.split(None, 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
 
 
 def _net_command_text(commandline):
-    """A command line with the scripts of its PowerShell ``-EncodedCommand`` arguments (base64 of UTF-16LE) added."""
-    text = str(commandline or "")
-    for m in _NET_ENCODED_ARG.finditer(text):
+    """A member's command line as the text that may name what it started: without its own program (argv[0]: a
+    ``cmd.exe /c schtasks ...`` names no cmd.exe), with the scripts of at most ``_NET_ENCODED_MAX`` PowerShell
+    ``-EncodedCommand`` arguments (base64 of UTF-16LE, quoted or not) added."""
+    text = _net_split_program(commandline)[1]
+    for m in itertools.islice(_NET_ENCODED_ARG.finditer(text), _NET_ENCODED_MAX):
         try:
             text += "\n" + base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-16-le", "ignore")
         except (ValueError, TypeError):
             continue
     return text
+
+
+def _net_plain(text):
+    return " ".join(str(text or "").replace('"', " ").replace("'", " ").lower().split())
 
 
 def _net_launcher_kind(image, commandline):
@@ -4850,13 +4874,20 @@ def _net_launcher_kind(image, commandline):
     return None
 
 
-def _net_names_program(image, text):
-    """Whether a command line's text names the program of ``image`` (its file name, with or without ``.exe``)."""
+def _net_names_program(image, text, commandline=None):
+    """Whether a member's command text (``_net_command_text``) names the program of ``image`` (its file name, with or
+    without ``.exe``). For one of ``_NET_COMMON_HOSTS`` the arguments of the process's own ``commandline`` must be in
+    the text as well; one started with none is never named."""
     name = _basename(str(image or "")).lower()
     stem = name[:-4] if name.endswith(".exe") else name
     if not stem:
         return False
-    return re.search(r"(?<![\w.-])%s(?:\.exe)?(?![\w.-])" % re.escape(stem), text.lower()) is not None
+    if re.search(r"(?<![\w.-])%s(?:\.exe)?(?![\w.-])" % re.escape(stem), text.lower()) is None:
+        return False
+    if stem not in _NET_COMMON_HOSTS:
+        return True
+    arguments = _net_plain(_net_split_program(commandline)[1])
+    return bool(arguments) and arguments in _net_plain(text)
 
 
 def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
@@ -4954,8 +4985,12 @@ def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
             if (_to_epoch(node.get("started") or node.get("first_seen")) or 0) > began_at:
                 continue
             if member not in texts:
-                texts[member] = _net_command_text(node.get("command_line"))
-            if starts.search(texts[member]) and _net_names_program(in_span[key].get("image"), texts[member]):
+                named = _net_command_text(node.get("command_line"))
+                texts[member] = (str(node.get("command_line") or "") + "\n" + named, named)
+            # the way it starts is read in the whole command line (schtasks.exe is its own argv[0]), the name in
+            # what it was given
+            if starts.search(texts[member][0]) and _net_names_program(in_span[key].get("image"), texts[member][1],
+                                                                      in_span[key].get("command_line")):
                 return True
         return False
 
@@ -9078,7 +9113,7 @@ def api_network_baseline_capture():
     stored session's report, whose artifacts folder's capture.pcap is learned (G12)"""
     if request.is_json:
         data = request.get_json(silent=True)
-        report_id = data.get("report") if isinstance(data, dict) else None
+        report_id = (data.get("report") if isinstance(data, dict) else None) or request.args.get("report")
     else:
         # the form is read under the upload's limit, as _net_analyze_upload reads it
         limit = NET_UPLOAD_MAX + _NET_FORM_ALLOWANCE
@@ -9120,7 +9155,8 @@ def _net_analyze_session_capture(report_id):
     a clean isolated session (no sample) becomes the baseline of the VM (G12, Ruling 182). Returns (report, error
     response): 400 for an id that is none, a file uploaded as well, a report that is no session's or a folder outside
     the artifact root; 404 for a report or capture.pcap no longer kept; 409 for a session that ran a sample (its
-    traffic would be learned as the clean VM's)."""
+    traffic would be learned as the clean VM's): one with a sha256 or a process, in the report or its session, or
+    with members in its tree."""
     if net_analyze is None or net_runner is None:
         return None, (jsonify({"error": NET_ANALYZE_ERROR or NET_SESSION_ERROR}), 503)
     if not isinstance(report_id, str) or not _NET_REPORT_ID.fullmatch(report_id):
@@ -9135,9 +9171,13 @@ def _net_analyze_session_capture(report_id):
     if not folder:
         return None, (jsonify({"error": "the report is not a fake-internet session's: it has no artifacts folder"}),
                       400)
-    if stored.get("sample_sha256"):
+    traffic = session.get("traffic") if isinstance(session.get("traffic"), dict) else {}
+    tree = traffic.get("tree") if isinstance(traffic.get("tree"), dict) else {}
+    ran = (stored.get("sample_sha256") or stored.get("process") or session.get("sha256") or session.get("process")
+           or ("%d process(es) of its tree" % len(tree["members"]) if tree.get("members") else None))
+    if ran:
         return None, (jsonify({"error": "the session ran a sample (%s): only a session without one can be the "
-                                        "baseline" % stored["sample_sha256"]}), 409)
+                                        "baseline" % ran}), 409)
     root = _net_runner.artifact_root if _net_runner is not None else net_runner.ARTIFACT_ROOT
     name = os.path.basename(folder.rstrip("\\/"))
     if not net_runner._FOLDER.fullmatch(name) or \
@@ -9200,6 +9240,8 @@ def _net_new_runner():
 # blocks its loader, and the report names every one it skipped.
 _NET_FAKE_INTERNET = _ipaddress.ip_network("198.18.0.0/15")
 _NET_FW_SKIPPED_MAX = 200           # skipped ASK decisions a report lists; the rest are counted
+_NET_FW_SEEN_MAX = 2000             # finding ids remembered as skipped, oldest forgotten first (a finding recurs for a
+                                    # few sweeps only)
 _NET_FW_WHAT = {"isolated": ("ISOLATED", "the default outbound action Block on every profile"),
                 "cut": ("CUT", "the catch-all outbound Block rule %s")}
 _NET_FW_NOTE = ("the FIREWALL tab's %s was on %s (%s): the session ran, and everything outbound but this machine's own "
@@ -9210,7 +9252,7 @@ _NET_FW_SKIP_NOTE = ("%d ASK decision(s) of the FIREWALL tab for the fake intern
                      "answered them: %s")
 _net_fw_lock = threading.Lock()
 _net_fw = {"session": None, "mode": None, "at_start": None, "ask_skipped": [], "ask_skipped_more": 0,
-           "seen": set()}
+           "seen": {}}
 
 
 def _net_firewall_state():
@@ -9239,7 +9281,7 @@ def _net_fw_record_start(status):
     mode = status.get("mode")
     state = _net_firewall_state()
     with _net_fw_lock:
-        _net_fw.update(session=status.get("id"), mode=mode, ask_skipped=[], ask_skipped_more=0, seen=set(),
+        _net_fw.update(session=status.get("id"), mode=mode, ask_skipped=[], ask_skipped_more=0, seen={},
                        at_start={"state": state, "note": _net_firewall_note(state, "when the session started", mode)})
 
 
@@ -9260,11 +9302,15 @@ def _net_fake_address(address):
 
 def _net_fw_skip(finding, now):
     """An ASK decision the FIREWALL tab does not open (a download from the fake internet while a session runs): kept
-    for the session's report and written to the log once per finding."""
+    for the session's report and written to the log once per finding. One skipped after the report was stored (the
+    session still ``stopping``) is in the log only."""
     with _net_fw_lock:
-        if finding.get("id") in _net_fw["seen"]:
+        seen = _net_fw["seen"]
+        if finding.get("id") in seen:
             return
-        _net_fw["seen"].add(finding.get("id"))
+        seen[finding.get("id")] = now
+        while len(seen) > _NET_FW_SEEN_MAX:
+            del seen[next(iter(seen))]
         if len(_net_fw["ask_skipped"]) < _NET_FW_SKIPPED_MAX:
             _net_fw["ask_skipped"].append({k: finding.get(k) for k in ("url", "dst_ip", "dst_port", "pid", "image",
                                                                        "source", "observed_at")})
