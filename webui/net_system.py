@@ -1076,12 +1076,57 @@ def _windows_path(value: Any) -> str:
     return ntpath.normcase(ntpath.normpath(text)) if text else ""
 
 
+PROGRAM_DATA = os.environ.get("ProgramData") or r"C:\ProgramData"
+PROGRAM_FILES = os.environ.get("ProgramFiles") or r"C:\Program Files"
+# Where each of Windows' own programs lives: (folder, levels) - the image's folder is that folder itself (0), or one
+# folder inside it (1: a package of SystemApps, a component of WinSxS, a version of Defender's platform). Nothing else
+# counts: %SystemRoot%\Temp, \Tasks, \tracing, System32\Tasks or System32\spool\drivers\color are writable by users
+# (the re-check of N1).
+_SYSTEM = (("%SystemRoot%\\System32", 0), ("%SystemRoot%\\SysWOW64", 0))
+_SYSTEM_APPS = (("%SystemRoot%\\SystemApps", 1),)
+_DEFENDER = (("%ProgramData%\\Microsoft\\Windows Defender\\Platform", 1), ("%ProgramFiles%\\Windows Defender", 0))
+WINDOWS_FOLDERS = dict(
+    {name: _SYSTEM for name in (
+        "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe",
+        "svchost.exe", "dwm.exe", "fontdrvhost.exe", "sihost.exe", "taskhostw.exe", "taskhost.exe", "taskeng.exe",
+        "ctfmon.exe", "spoolsv.exe", "dllhost.exe", "runtimebroker.exe", "searchindexer.exe", "conhost.exe",
+        "audiodg.exe", "wudfhost.exe", "securityhealthservice.exe", "smartscreen.exe", "winrshost.exe",
+        "wsmprovhost.exe")},
+    **{"explorer.exe": (("%SystemRoot%", 0),) + _SYSTEM,
+       "wmiprvse.exe": (("%SystemRoot%\\System32\\wbem", 0), ("%SystemRoot%\\SysWOW64\\wbem", 0)),
+       "sysmon.exe": (("%SystemRoot%", 0),), "sysmon64.exe": (("%SystemRoot%", 0),),
+       "trustedinstaller.exe": (("%SystemRoot%\\servicing", 0),),
+       "tiworker.exe": (("%SystemRoot%\\WinSxS", 1),),
+       "startmenuexperiencehost.exe": _SYSTEM_APPS, "shellexperiencehost.exe": _SYSTEM_APPS,
+       "textinputhost.exe": _SYSTEM_APPS, "searchhost.exe": _SYSTEM_APPS, "searchapp.exe": _SYSTEM_APPS,
+       "msmpeng.exe": _DEFENDER, "nissrv.exe": _DEFENDER, "mpdefendercoreservice.exe": _DEFENDER})
+# Processes without an image file: QueryFullProcessImageNameW names them by a bare name.
+_PSEUDO_PROCESSES = frozenset(("system", "registry", "memory compression", "secure system"))
+
+
+def _folder(template: str) -> str:
+    return _windows_path(template.replace("%SystemRoot%", SYSTEM_ROOT).replace("%ProgramData%", PROGRAM_DATA)
+                         .replace("%ProgramFiles%", PROGRAM_FILES))
+
+
 def windows_own(image: Any) -> bool:
-    """Whether a process of the full image path ``image`` is one of Windows' own: one of ``WINDOWS_PROCESSES`` whose
-    image is under %SystemRoot% (System32, SysWOW64, WinSxS, the folder itself). The same name anywhere else is not."""
+    """Whether a process of the full image path ``image`` is one of Windows' own: one of ``WINDOWS_PROCESSES`` in
+    exactly the folder it lives in (``WINDOWS_FOLDERS``: System32 and SysWOW64, %SystemRoot% itself for explorer.exe,
+    a package of SystemApps, a component of WinSxS, Defender's platform), or a process without an image file (System,
+    Registry). The same name anywhere else - a subfolder of System32 included - is not Windows' own (Ruling 198)."""
     path = _windows_path(image)
-    root = _windows_path(SYSTEM_ROOT)
-    return bool(path) and path.startswith(root + "\\") and ntpath.basename(path) in WINDOWS_PROCESSES
+    if not path:
+        return False
+    if "\\" not in path and ":" not in path:
+        return path in _PSEUDO_PROCESSES
+    parent, name = ntpath.split(path)
+    for template, levels in WINDOWS_FOLDERS.get(name, ()):
+        folder = _folder(template)
+        if levels == 0 and parent == folder:
+            return True
+        if levels == 1 and ntpath.dirname(parent) == folder and ntpath.basename(parent):
+            return True
+    return False
 
 
 def _image_name(value: Any) -> str:
@@ -1698,22 +1743,33 @@ if _kernel32 is not None:
 
 
 class _Kernel32Processes:
-    """The five kernel32 calls ``end_process`` makes, one method each (a test gives its own object)."""
+    """The kernel32 calls ``end_process`` makes, one method each (a test gives its own object)."""
 
     def __init__(self):
         if _kernel32 is None:
             raise SystemOpsError("ending a process needs Windows (kernel32)")
 
-    def open(self, pid):
-        """A handle that may read, end and wait for ``pid``; None when no process has the pid."""
-        handle = _kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False,
-                                       pid)
+    @staticmethod
+    def _open(pid, access):
+        handle = _kernel32.OpenProcess(access, False, pid)
         if handle:
             return handle
         code = ctypes.get_last_error()
         if code == ERROR_INVALID_PARAMETER:
             return None
         raise _win_error(code, "OpenProcess(%d)" % pid)
+
+    def open(self, pid):
+        """A handle that may only read and wait for ``pid`` (which a protected process grants); None when no process
+        has the pid."""
+        return self._open(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)
+
+    def open_terminate(self, pid):
+        """A handle that may end and wait for ``pid``, asked only once it was found to be the sample's."""
+        handle = self._open(pid, PROCESS_TERMINATE | SYNCHRONIZE)
+        if handle is None:
+            raise SystemOpsError("OpenProcess(%d) for ending it found no process" % pid)
+        return handle
 
     def exited(self, handle):
         return _kernel32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
@@ -1745,9 +1801,10 @@ class _Kernel32Processes:
 
 def end_process(pid: int, image: str, since: float, api: Any = None) -> Dict[str, Any]:
     """``SystemOps.terminate_process`` on Windows, for what ``_terminable`` let through: the process opened by its
-    pid, its image and start time read from that handle and checked (``termination_check``), and only then ended
-    and waited for, all on one handle, so the pid cannot change hands between the check and the end. No program is
-    started and no command line is made."""
+    pid with a handle that only reads (which a protected service host grants), its image and start time read from
+    it and checked (``termination_check``: Windows' own, another program's now), and only then a second handle asked
+    for ending it, while the first is held, so the pid cannot change hands between the check and the end (Windows
+    does not reuse a pid while a handle to its process is open). No program is started and no command line is made."""
     api = api if api is not None else _Kernel32Processes()
     handle = api.open(pid)
     if handle is None:
@@ -1759,9 +1816,14 @@ def end_process(pid: int, image: str, since: float, api: Any = None) -> Dict[str
         outcome = termination_check(found, started, image, since)
         if outcome is not None:
             return _ended(pid, outcome, found, started)
-        api.terminate(handle)
-        if not api.wait(handle, TERMINATE_WAIT_MS):
-            raise SystemOpsError("pid %d (%s) still runs %d ms after it was ended" % (pid, image, TERMINATE_WAIT_MS))
+        ending = api.open_terminate(pid)
+        try:
+            api.terminate(ending)
+            if not api.wait(ending, TERMINATE_WAIT_MS):
+                raise SystemOpsError("pid %d (%s) still runs %d ms after it was ended"
+                                     % (pid, image, TERMINATE_WAIT_MS))
+        finally:
+            api.close(ending)
         return _ended(pid, TERMINATED, found, started)
     finally:
         api.close(handle)

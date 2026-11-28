@@ -295,8 +295,10 @@ Sample mit Adminrechten entfernbar.
 > Internet. Darum beendet der Stop **vor** der Rücknahme der Isolation die
 > Prozesse des Samples: die pid, die der Agent meldet, und die Baum-Mitglieder
 > mit pid — nie TDCs eigene Prozesse, nie Windows' eigene (nach dem vollen
-> Pfad des Images unter `%SystemRoot%`, `net_system.windows_own`; ein
-> `svchost.exe` anderswo ist das Samples, Ruling 198), nie einen Prozess, in den das Sample nur
+> Pfad des Images, genau im Ordner des Programms: System32/SysWOW64,
+> `%SystemRoot%` für `explorer.exe`, ein Paket unter SystemApps, Defenders
+> Plattform-Ordner — `net_system.windows_own`; ein `svchost.exe` anderswo,
+> auch in `C:\Windows\Temp` oder `System32\Tasks`, ist das Samples, Ruling 198), nie einen Prozess, in den das Sample nur
 > injiziert hat; eine pid, die inzwischen einem anderen Programm gehört (anderes
 > Image oder älter als die Session), bleibt stehen. Der Report nennt jeden
 > (`session.sample_processes`). Jedes Baum-Mitglied, das weiterläuft

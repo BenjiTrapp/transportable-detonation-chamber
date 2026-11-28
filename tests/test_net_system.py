@@ -1756,16 +1756,25 @@ def test_a_failure_asked_for_at_terminate_process_is_raised_after_the_call_is_re
 
 
 class _Processes:
-    """kernel32's process calls as ``end_process`` makes them, from a table: pid to [image, started, running]."""
+    """kernel32's process calls as ``end_process`` makes them, from a table: pid to [image, started, running]. The
+    handle that reads is the pid; the one that ends is ("t", pid). ``refuse`` is raised by the first open,
+    ``refuse_terminate`` by the open for ending (a protected service host refuses PROCESS_TERMINATE)."""
 
-    def __init__(self, table, refuse=None, stays=False):
+    def __init__(self, table, refuse=None, stays=False, refuse_terminate=None):
         self.table, self.refuse, self.stays, self.asked = table, refuse, stays, []
+        self.refuse_terminate = refuse_terminate
 
     def open(self, pid):
         self.asked.append(("open", pid))
         if self.refuse is not None:
             raise self.refuse
         return pid if pid in self.table else None
+
+    def open_terminate(self, pid):
+        self.asked.append(("open_terminate", pid))
+        if self.refuse_terminate is not None:
+            raise self.refuse_terminate
+        return ("t", pid)
 
     def exited(self, handle):
         return not self.table[handle][2]
@@ -1779,11 +1788,11 @@ class _Processes:
     def terminate(self, handle):
         self.asked.append(("terminate", handle))
         if not self.stays:
-            self.table[handle][2] = False
+            self.table[handle[1]][2] = False
 
     def wait(self, handle, ms):
         self.asked.append(("wait", handle, ms))
-        return not self.table[handle][2]
+        return not self.table[handle[1]][2]
 
     def close(self, handle):
         self.asked.append(("close", handle))
@@ -1795,8 +1804,8 @@ def test_the_windows_ops_end_a_process_on_one_handle_after_checking_its_image_an
     ops._processes = api
     out = ops.terminate_process(4242, "X.exe", 990.0)
     assert out["outcome"] == "terminated" and out["started"] == 1000.0
-    assert api.asked == [("open", 4242), ("terminate", 4242), ("wait", 4242, net_system.TERMINATE_WAIT_MS),
-                         ("close", 4242)]
+    assert api.asked == [("open", 4242), ("open_terminate", 4242), ("terminate", ("t", 4242)),
+                         ("wait", ("t", 4242), net_system.TERMINATE_WAIT_MS), ("close", ("t", 4242)), ("close", 4242)]
     assert run.calls == []              # no program, no command line (Ruling 191 has nothing to measure here)
 
 
@@ -1808,7 +1817,7 @@ def test_the_windows_ops_leave_a_process_that_is_not_the_one_asked_for(win, entr
     ops, run = _ops()
     ops._processes = api
     assert ops.terminate_process(4242, "x.exe", 990.0)["outcome"] == outcome
-    assert ("terminate", 4242) not in api.asked and api.asked[-1] == ("close", 4242)
+    assert ("open_terminate", 4242) not in api.asked and api.asked[-1] == ("close", 4242)
     assert ops.terminate_process(4243, "x.exe", 990.0)["outcome"] == "not_running"
 
 
@@ -1840,6 +1849,30 @@ def test_ending_a_process_off_windows_is_an_error_and_never_no_process(win):
     (r"C:\Windows.old\System32\svchost.exe", "terminated"),
     (r"C:\Windows\Temp\..\..\Users\svchost.exe", "terminated"),
     (r"C:\Windows\System32\cmd.exe", "terminated"),             # a cmd.exe the sample started is the sample's
+    # only the folders each program lives in count: the writable ones under %SystemRoot% do not (re-check of N1)
+    (r"C:\Windows\Temp\svchost.exe", "terminated"),
+    (r"C:\Windows\Tasks\svchost.exe", "terminated"),
+    (r"C:\Windows\System32\Tasks\svchost.exe", "terminated"),
+    (r"C:\Windows\tracing\explorer.exe", "terminated"),
+    (r"C:\Windows\System32\spool\drivers\color\svchost.exe", "terminated"),
+    (r"C:\Windows\svchost.exe", "terminated"),
+    (r"C:\Windows\explorer.exe", "windows_own"),
+    (r"C:\Windows\SysWOW64\explorer.exe", "windows_own"),
+    (r"C:\Windows\System32\wbem\WmiPrvSE.exe", "windows_own"),
+    (r"C:\Windows\System32\Tasks\wbem\WmiPrvSE.exe", "terminated"),
+    (r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+     "windows_own"),
+    (r"C:\Windows\SystemApps\a\b\StartMenuExperienceHost.exe", "terminated"),
+    (r"C:\Windows\SystemApps\StartMenuExperienceHost.exe", "terminated"),
+    (r"C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.1_none_x\TiWorker.exe",
+     "windows_own"),
+    (r"C:\Windows\servicing\TrustedInstaller.exe", "windows_own"),
+    (r"C:\Windows\Sysmon64.exe", "windows_own"),
+    (r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090.11-0\MsMpEng.exe", "windows_own"),
+    (r"C:\Program Files\Windows Defender\MsMpEng.exe", "windows_own"),
+    (r"C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe", "terminated"),
+    (r"C:\Users\Public\Windows Defender\NisSrv.exe", "terminated"),
+    (r"C:\Windows\System32\MsMpEng.exe", "terminated"),
 ])
 def test_windows_own_is_decided_by_the_path_of_the_image_not_its_name(win, path, outcome):
     name = path.rsplit("\\", 1)[1]
@@ -1850,10 +1883,34 @@ def test_windows_own_is_decided_by_the_path_of_the_image_not_its_name(win, path,
     ops, _run = _ops()
     ops._processes = api
     assert ops.terminate_process(4242, name, 990.0)["outcome"] == outcome
-    assert (("terminate", 4242) in api.asked) is (outcome == "terminated")
+    assert (("terminate", ("t", 4242)) in api.asked) is (outcome == "terminated")
+    assert (("open_terminate", 4242) in api.asked) is (outcome == "terminated")
 
 
 def test_explorer_in_the_windows_folder_itself_is_windows_own():
     assert net_system.windows_own(r"C:\Windows\explorer.exe") is True
     assert net_system.windows_own(r"C:\Windows\notepad.exe") is False         # not one of Windows' own processes
     assert net_system.windows_own("") is False and net_system.windows_own(None) is False
+
+
+def test_a_windows_own_host_that_refuses_to_be_ended_is_left_alone_not_failed(win):
+    """Re-check of N1, Minor 1: the path is read on a handle that only reads, so a protected service host that
+    refuses PROCESS_TERMINATE is Windows' own, not "could not be ended"."""
+    api = _Processes({900: [r"C:\Windows\System32\svchost.exe", 1000.0, True]},
+                     refuse_terminate=net_system.SystemOpsError("OpenProcess(900) failed (5): denied"))
+    ops, _run = _ops()
+    ops._processes = api
+    assert ops.terminate_process(900, "svchost.exe", 990.0)["outcome"] == "windows_own"
+    assert api.asked == [("open", 900), ("close", 900)]
+    api = _Processes({4242: [r"C:\Users\Public\x.exe", 1000.0, True]},
+                     refuse_terminate=net_system.SystemOpsError("OpenProcess(4242) failed (5): denied"))
+    ops._processes = api
+    with pytest.raises(net_system.SystemOpsError, match="denied"):
+        ops.terminate_process(4242, "x.exe", 990.0)
+    assert api.asked[-1] == ("close", 4242)
+
+
+def test_every_one_of_windows_own_processes_has_its_folders_or_has_no_image_file():
+    named = set(net_system.WINDOWS_FOLDERS) | net_system._PSEUDO_PROCESSES
+    assert named == set(net_system.WINDOWS_PROCESSES)
+    assert net_system.windows_own("Registry") is True and net_system.windows_own("svchost.exe") is False

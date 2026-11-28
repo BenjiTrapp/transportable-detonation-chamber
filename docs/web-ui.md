@@ -273,9 +273,11 @@ isolation back, it ends the sample's processes: the pid the agent said it
 started the sample as, and every member of the sample's process tree that has a
 pid. It never ends one of TDC's own processes (the web UI, the agent and the
 other services found at the start), one of Windows' own (`svchost.exe`,
-`explorer.exe`, `lsass.exe` and the like, by the path of the running program
-under `%SystemRoot%`: a `svchost.exe` in `C:\Users\Public` is the sample's and
-is ended), or a process the sample only injected into; a pid that belongs to
+`explorer.exe`, `lsass.exe` and the like, by the exact folder the running
+program is in: System32 or SysWOW64, `%SystemRoot%` itself for `explorer.exe`, a
+package of SystemApps, Defender's platform folder; a `svchost.exe` in
+`C:\Users\Public`, `C:\Windows\Temp` or `System32\Tasks` is the sample's and is
+ended), or a process the sample only injected into; a pid that belongs to
 another program by now (another image, or started before the session) is left
 alone. The report lists each one under `session.sample_processes` (ended, no
 longer running, not the sample's, spared, failed). Every member of the tree that

@@ -309,7 +309,7 @@ marking; stop from the host's browser to avoid it.
 
 **The sample's processes at the end.** Before the stop gives the network back
 it ends the sample's processes (the agent's pid for it and its tree's), never
-TDC's own, Windows' own (by its path under `%SystemRoot%`) or one the sample
+TDC's own, Windows' own (by the exact folder its program is in) or one the sample
 only injected into; the report lists them in `session.sample_processes`. Every
 one left running makes the report `incomplete` ("may still run, now with the
 real network"); one that could not be ended is also the failed step `sample`. End it by hand (`Stop-Process -Id <pid> -Force`) or revert the VM.

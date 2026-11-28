@@ -33,7 +33,7 @@ goes wrong is the order between them and what is left behind when one of them fa
   * **The sample does not outlive the isolation** (Ruling 196): before anything is taken back, the stop reads the
     sample's tree and ends its processes (``_end_sample``): the pid the agent said it started (``note_sample_process``)
     and the tree's members with a pid, never TDC's own (``net_session.own_processes``), Windows' own (by the full
-    path of its image, ``net_system.windows_own``: a svchost.exe outside %SystemRoot% is the sample's, Ruling 198) or
+    path of its image, ``net_system.windows_own``: a svchost.exe outside its own folder is the sample's, Ruling 198) or
     a process the sample only injected into, each through ``SystemOps.terminate_process``, which leaves a pid alone
     that is another program's now. The report names each (``session["sample_processes"]``); every member of the tree
     left running (spared, Windows' own, not the sample's any more, or one that could not be ended) makes the report
