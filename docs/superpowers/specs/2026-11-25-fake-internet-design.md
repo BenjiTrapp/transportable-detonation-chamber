@@ -262,6 +262,33 @@ umschaltbar. Sie wird als Härtung dokumentiert, nicht als Mechanismus
 benutzt. **Das ist bewusst ein Kompromiss:** die Firewall-Regel ist von einem
 Sample mit Adminrechten entfernbar.
 
+> **Nachtrag (28.11., VM-Lauf 1):** Zwei Dinge dieser Konstruktion haben sich
+> auf der VM anders gezeigt als angenommen.
+>
+> *Start und Stop laufen im Hintergrund (Ruling 187, V1).* Eine HTTP-Anfrage,
+> die offen ist, während die Regel geschrieben oder der Adapter umgestellt
+> wird, bekommt nie eine Antwort (gemessen: POST und DELETE
+> `/api/network/session` und `/api/submit` liefen in ihre Timeouts, obwohl
+> der Gast nach 24–41 s fertig war; neue Verbindungen davor und danach gingen).
+> Darum antworten POST und DELETE `/api/network/session` sofort mit 202 und
+> der Phase (`starting`/`stopping`), eine isolierte Einreichung mit 202 und
+> einer Kennung; Start, Agent und Rest laufen erst los, wenn die Antwort
+> draußen ist. Der Klient fragt `GET /api/network/session` ab (dort steht
+> auch `submission`); Fehler stehen in `last_start_error`,
+> `last_stop_error` und der Einreichung. `online` bleibt synchron.
+>
+> *Blockierte Versuche kommen aus dem WFP-Audit (Ruling 188, V2).* Die feste
+> Adresse des Probes erschien in 607 SYN-SENT-Abfragen nie: ein von der
+> Firewall geblockter Connect ist auf Windows kein `SYN_SENT`-Eintrag. Für die
+> Dauer der Session wird deshalb das Fehler-Audit der Unterkategorie
+> Filterplattformverbindung (`{0CCE9226-69AE-11D9-BED3-505054503030}`, per
+> GUID, Wert aus `auditpol /backup`) eingeschaltet, das Original in der
+> Adapter-Notiz gehalten und bei Stop, fehlgeschlagenem Start und Recovery
+> zurückgesetzt. Beim Stop werden die Security-Ereignisse 5157 der Session
+> gelesen (ausgehend, Ziel außerhalb `198.18.0.0/15`, Loopback, Multicast,
+> Broadcast und Link-Local), mit den SYN-SENT-Zeilen zusammengeführt und sind
+> die Indikatoren der blockierten Adressen.
+
 ### Die Fake-Server
 
 Ein Thread-Pool im UI-Prozess, Fake-Server für HTTP, HTTPS, SMTP, FTP, IMAP,

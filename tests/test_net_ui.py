@@ -1621,8 +1621,10 @@ SESSION_FNS = [
     "networkSessionApply", "networkSessionExtend", "networkSessionStopSession", "networkSessionPause",
     "networkSessionShown", "networkSessionKick", "networkSessionExtendWords", "networkSessionStopWords",
     "networkSessionCall", "networkSessionSeconds", "networkSessionLastHtml", "networkJson", "networkText", "networkTime", "escapeHtml", "jsArg", "cssToken",
+    "networkFetchTimed",
 ]
-SESSION_CONSTS = ["NETWORK_SESSION_POLL_MS", "NETWORK_SESSION_EXTEND_CHOICES", "networkSessionState"]
+SESSION_CONSTS = ["NETWORK_SESSION_POLL_MS", "NETWORK_SESSION_READ_MS", "NETWORK_SESSION_EXTEND_CHOICES",
+                  "networkSessionState"]
 SESSION_PRELUDE = "\n".join(_const(c) for c in SESSION_CONSTS)
 
 RUNNING = {
@@ -1883,10 +1885,13 @@ def test_without_a_session_the_panel_says_so_and_does_not_poll():
     out = _session(r"""
         answers = [ok(%s)];
         await networkSessionPoll();
-        console.log(JSON.stringify({ live: live(), ctl: ctl(), timers: timers.length, calls: calls.length }));
+        // every timer ever set, but the read's own timeout (cleared when the answer came): no poll is scheduled
+        console.log(JSON.stringify({ live: live(), ctl: ctl(), calls: calls.length,
+                                     timers: timers.filter(t => t.ms !== NETWORK_SESSION_READ_MS).length,
+                                     reads: timers.filter(t => t.ms === NETWORK_SESSION_READ_MS && t.live).length }));
     """ % json.dumps(IDLE))
     assert "No network session is running" in _tags_removed(out["live"])
-    assert out["ctl"] == "" and out["timers"] == 0 and out["calls"] == 1
+    assert out["ctl"] == "" and out["timers"] == 0 and out["calls"] == 1 and out["reads"] == 0
     assert "STOP" not in out["live"] and "EXTEND" not in out["live"]
 
 
@@ -2502,7 +2507,7 @@ def _submit_page(script, answers):
         globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); fn(); return 0; };
     """.replace("ANSWERS", json.dumps(answers))
     return _run_node(SUBMIT_FNS, head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });",
-                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000;")
+                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000; const SUBMIT_READ_MS = 10000;")
 
 
 ACCEPTED = {"submission": {"id": "S1", "phase": "pending"}, "network_session": {"id": "N1", "mode": "isolated"},
@@ -2556,3 +2561,120 @@ def test_the_202_handling_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=172"' not in html, "app.js changed, its version did not"
+
+
+# --- fix round 1: a read that hangs during the switch is given up and read again (Important 1, Minor 3) ---------
+
+@needs_node
+def test_a_status_read_that_hangs_is_given_up_after_its_timeout_and_the_panel_polls_again():
+    """V1: a request open while the adapter is switched never gets an answer. The panel's GET gives up after
+    NETWORK_SESSION_READ_MS (an abort is a failed read), so inFlight is released and the next poll is scheduled."""
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const hang = (url, opts) => new Promise((resolve, reject) => {
+            calls.push({ url, method: (opts && opts.method) || 'GET' });
+            opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+        globalThis.fetch = hang;
+        const poll = fire();                                  // the scheduled poll: it hangs
+        await Promise.resolve();
+        const readTimer = pending().find(t => t.ms === NETWORK_SESSION_READ_MS);
+        const stuck = networkSessionState.inFlight;
+        readTimer.live = false; readTimer.fn();               // the timeout
+        await poll;
+        console.log(JSON.stringify({ stuck, inFlight: networkSessionState.inFlight, live: live(),
+                                     next: pending().map(t => t.ms), timeout: !!readTimer }));
+    """ % json.dumps(RUNNING))
+    assert out["timeout"] and out["stuck"] is True and out["inFlight"] is False
+    assert "did not answer" in out["live"] and "4:32" in out["live"], "the last status stays, the failure is said"
+    assert out["next"] == [2000], "a running session is polled again"
+
+
+SUBMIT_FNS.append("networkFetchTimed")
+
+
+@needs_node
+def test_a_submission_follow_whose_read_hangs_gives_it_up_and_reads_again():
+    results = {"agent": {"status": 200}, "file_info": {"name": "a.exe"}}
+    out = _submit_page(r"""
+        let n = 0;
+        const answered = globalThis.fetch;
+        globalThis.fetch = (url, opts) => {
+            n++;
+            if (n === 2) return new Promise((resolve, reject) => {     // the first status read hangs
+                calls.push(['GET', url, 'hung']);
+                opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+            });
+            return answered(url, opts);
+        };
+        globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); if (ms === SUBMIT_FOLLOW_MS) fn(); else Promise.resolve().then(fn); return 0; };
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls }));
+    """, [{"status": 202, "body": ACCEPTED},
+          {"status": 200, "body": dict(RUNNING, submission={"id": "S1", "phase": "done", "results": results})}])
+    assert ["GET", "/api/network/session", "hung"] in out["calls"]
+    assert out["seen"]["rendered"] == results
+    assert "did not answer" in " ".join(out["seen"]["html"])
+
+
+@needs_node
+def test_a_submission_the_status_no_longer_knows_ends_the_follow_with_the_restart_named():
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, calls: calls.length }));
+    """, [{"status": 202, "body": ACCEPTED}, {"status": 200, "body": dict(IDLE, submission=None)}])
+    assert out["seen"]["rendered"] is None and "web UI restarted" in out["text"] and "history" in out["text"]
+    assert out["calls"] == 2
+
+
+def test_a_failure_before_the_background_work_started_gives_the_claim_back(client, submit_world, tdc, monkeypatch):
+    """Minor 1: the claim was taken, then the thread could not be started: the runner must not stay starting."""
+    def no_thread(work):
+        raise RuntimeError("can't start new thread")
+
+    real = tdc._net_background
+    monkeypatch.setattr(tdc, "_net_background", no_thread)
+    r = client.post("/api/network/session", json={"mode": "isolated"})
+    assert r.status_code == 500 and "can't start new thread" in r.get_json()["error"]
+    assert submit_world.machine.status()["phase"] == "idle"
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 500 and submit_world.machine.status()["phase"] == "idle"
+    assert client.get("/api/network/session").get_json()["submission"] is None
+    assert submit_world.agent_calls == []
+    monkeypatch.setattr(tdc, "_net_background", real)
+    _session_started(client)
+    monkeypatch.setattr(tdc, "_net_background", no_thread)
+    r = client.delete("/api/network/session")
+    assert r.status_code == 500 and submit_world.machine.status()["phase"] == "running"
+
+
+def test_a_submission_whose_background_work_dies_is_marked_failed(client, submit_world, tdc, monkeypatch):
+    """Minor 2: whatever ends the thread, the submission does not stay pending for good."""
+    real = tdc._submit_finish
+
+    def broken(submission_id, phase, *a, **kw):
+        if phase == "done":
+            raise RuntimeError("the history file is locked")
+        return real(submission_id, phase, *a, **kw)
+
+    monkeypatch.setattr(tdc, "_submit_finish", broken)
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "ended without a result" in submission["error"]
+    assert "the history file is locked" in submission["error"]
+
+
+def test_an_online_submission_during_the_recovery_is_told_to_wait_for_it_and_not_to_stop_it(client, submit_world):
+    submit_world.machine.claim_recovery()
+    try:
+        error = _submit(client, netmode="online").get_json()["error"]
+    finally:
+        submit_world.machine.recover_claimed()
+    assert "wait until the recovery has ended" in error.lower() and "Network tab" not in error
+
+
+def test_the_read_timeouts_raised_the_asset_version():
+    """Wave V fix round 1 changed app.js (the reads give up, a restarted web UI ends the follow)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=173"' not in html, "app.js changed, its version did not"

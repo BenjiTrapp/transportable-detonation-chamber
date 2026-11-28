@@ -4096,8 +4096,12 @@ def _submit_online_busy():
                "and the machine may still be isolated")
     else:
         why = "a network session is %s: %s (mode %s)" % (phase, status.get("id"), status.get("mode"))
+    if phase == "recovering":
+        then = "Wait until the recovery has ended, and submit again"
+    else:
+        then = "Wait until it has ended, or stop it in the Network tab, and submit again"
     error = ("%s; an online submission would run the sample inside the isolated network, a mode nobody chose for it. "
-             "Wait until it has ended, or stop it in the Network tab, and submit again" % why)
+             "%s" % (why, then))
     return _net_session_json({"error": error, "busy": True, "session": session}), 409
 
 
@@ -4146,8 +4150,16 @@ def _submit_isolated(params, target, filename, file_bytes, sha256):
         _net_submission = submission
     body = {"submission": dict(submission), "network_session": _submit_session_summary(status),
             "file_info": dict(file_info)}
-    return _net_accepted(body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes,
-                                                            sha256))
+
+    def forget():
+        global _net_submission
+        with _net_submission_lock:
+            if _net_submission is submission:
+                _net_submission = None
+
+    return _net_accepted_or_release(
+        runner, body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes, sha256),
+        release=forget)
 
 
 def _submit_finish(submission_id, phase, results, status, error=None):
@@ -4161,8 +4173,27 @@ def _submit_finish(submission_id, phase, results, status, error=None):
 
 
 def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sha256):
-    """The background half of an isolated submission. The session first: one that fails to start ends the
-    submission and the sample is never run (Ruling 160); an agent that fails stops the session (502, as before)."""
+    """The background half of an isolated submission (see `_submit_isolated_work`). Whatever ends it, the submission
+    does not stay pending: one the work did not finish is marked failed with what ended it."""
+    ended = None
+    try:
+        _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256)
+    except BaseException as e:      # noqa: BLE001 - said in the submission, then raised for the thread's log
+        ended = e
+        raise
+    finally:
+        with _net_submission_lock:
+            current = _net_submission
+            if current is not None and current.get("id") == submission_id and current.get("phase") == "pending":
+                why = "%s: %s" % (type(ended).__name__, ended) if ended is not None else "no reason"
+                current.update(phase="failed", status=500, ended=time.time(),
+                               error="the submission's background work ended without a result (%s); see the "
+                                     "Network tab and the submission history" % why)
+
+
+def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256):
+    """The session first: one that fails to start ends the submission and the sample is never run (Ruling 160); an
+    agent that fails stops the session (502, as before)."""
     status, error = _net_run_start(runner)
     if error is not None:
         error = "the network session could not be started: %s; the sample was not run" % error
@@ -9188,6 +9219,20 @@ def _net_accepted(body, then):
     return response
 
 
+def _net_accepted_or_release(runner, body, then, release=None):
+    """`_net_accepted`, or, when the answer or its thread cannot be made, the claim given back (`release_claim`, and
+    `release()` for the caller's own) and a 500 that says so: a claim nobody runs would keep the runner busy for good."""
+    try:
+        return _net_accepted(body, then)
+    except Exception as e:
+        runner.release_claim()
+        if release is not None:
+            release()
+        print(f"[network] the background work could not be started: {type(e).__name__}: {e}")
+        return jsonify({"error": "the background work could not be started (%s: %s); nothing was changed"
+                                 % (type(e).__name__, e)}), 500
+
+
 def _net_background(work):
     """Run `work()` in a daemon thread in the app's context; what it raises is said in the web UI's log."""
     def run():
@@ -9236,7 +9281,7 @@ def api_network_session_start():
     runner, status, failure = _net_claim_start(*params)
     if failure:
         return failure
-    return _net_accepted(status, lambda: _net_run_start(runner))
+    return _net_accepted_or_release(runner, status, lambda: _net_run_start(runner))
 
 
 @app.route("/api/network/session", methods=["GET"])
@@ -9319,7 +9364,7 @@ def api_network_session_stop():
         return jsonify({"error": _NET_NO_SESSION}), 404
     except net_runner.SessionBusy as e:
         return _net_session_busy(e, runner)
-    return _net_accepted(dict(status, session_id=status.get("id")), lambda: _net_run_stop(runner))
+    return _net_accepted_or_release(runner, dict(status, session_id=status.get("id")), lambda: _net_run_stop(runner))
 
 
 def _net_run_stop(runner):

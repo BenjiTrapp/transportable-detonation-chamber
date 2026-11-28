@@ -9459,6 +9459,8 @@ function submitNetmodeChanged() {
 // submission ({phase: 'done', results} or {phase: 'failed', error, results}).
 const SUBMIT_FOLLOW_MS = 2000;
 const SUBMIT_FOLLOW_MAX_MS = 20 * 60 * 1000;     // the session's start budget, the agent and LitterBox's analyses
+// a status read that hangs across the adapter switch is given up after this long
+const SUBMIT_READ_MS = 10000;
 
 function submitFollowHtml(accepted, status, note) {
     const ns = accepted.network_session || {};
@@ -9481,10 +9483,14 @@ async function submitFollow(accepted, container) {
     for (;;) {
         await new Promise(resolve => setTimeout(resolve, SUBMIT_FOLLOW_MS));
         try {
-            const resp = await fetch('/api/network/session');
+            const resp = await networkFetchTimed('/api/network/session', { method: 'GET' }, SUBMIT_READ_MS);
             status = await resp.json();
             note = '';
             const submission = status && status.submission;
+            if (resp.ok && status && typeof status === 'object' && status.phase && !submission) {
+                // the web UI keeps the submission in memory: one that started again knows none
+                return { phase: 'failed', error: 'the web UI restarted while the submission ran: see the submission history and the Network tab' };
+            }
             if (submission && networkText(submission.id) === id && submission.phase !== 'pending') return submission;
             if (submission && networkText(submission.id) !== id) {
                 return { phase: 'failed', error: 'another submission took the place of this one in the status' };
@@ -16481,6 +16487,8 @@ function networkTabShown() {
 // started from the Submit tab, whose submission also calls networkSessionKick), it stops when the tab is left,
 // and it ends by itself with the first answer that says idle (the reaper ended the session).
 const NETWORK_SESSION_POLL_MS = 2000;
+// a status read that hangs (V1: open across the adapter switch) is given up after this long
+const NETWORK_SESSION_READ_MS = 10000;
 const NETWORK_SESSION_EXTEND_CHOICES = [60, 300, 600];
 const networkSessionState = { status: null, error: '', timer: null, inFlight: false, again: false, busy: false, seconds: 300, note: null, controls: null, stopping: '' };
 
@@ -16629,13 +16637,30 @@ function networkSessionPick(value) {
     s.controls = networkSessionControlsHtml(s.status, s);   // the select already shows it: nothing to draw again
 }
 
+// fetch() that gives up after `ms`: a request open while the session switches the adapter or writes its rule never
+// gets an answer (V1), and a read waiting for it would hold the polling for good. The abort is a failed read.
+async function networkFetchTimed(url, options, ms) {
+    if (!ms || typeof AbortController !== 'function') return fetch(url, options);
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), ms);
+    try {
+        return await fetch(url, Object.assign({}, options, { signal: abort.signal }));
+    } catch (e) {
+        if (abort.signal.aborted) throw new Error(`the web UI did not answer within ${Math.round(ms / 1000)} s; asking again`);
+        throw e;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function networkSessionCall(method, url, body) {
     const options = { method };
     if (body !== undefined) {
         options.headers = { 'Content-Type': 'application/json' };
         options.body = JSON.stringify(body);
     }
-    const resp = await fetch(url, options);
+    // only the reads are given up: a STOP or an EXTEND that was sent is answered at once (202, Ruling 187)
+    const resp = await networkFetchTimed(url, options, method === 'GET' ? NETWORK_SESSION_READ_MS : 0);
     return networkJson(resp);
 }
 
