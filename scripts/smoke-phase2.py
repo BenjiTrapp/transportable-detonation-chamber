@@ -79,6 +79,7 @@ LISTEN_PORTS = (9000, 8000, 8080, 1337, 8888)        # the web UI, Detonator, th
 RESERVED_PORTS = (5985, 5986, 135, 139, 445, 3389, 9000)   # what a session must never bind (Task 11b, fact 3)
 ERROR_EVT_CHANNEL_NOT_FOUND = 15007
 QUESTIONS_TASK = "TDC-Smoke-Questions"
+DEFAULT_PROBE_IMAGE = "C:\\Users\\Public\\Downloads\\" + PROBE_NAME     # where DetonatorAgent writes samples
 HARDCODED_IP, HARDCODED_PORT = "203.0.113.7", 443
 FAKE_RANGE = re.compile(r"^198\.(18|19)\.")
 APIPA = re.compile(r"^169\.254\.")
@@ -255,6 +256,10 @@ try {
         } catch { Say ('CA ' + $c.Thumbprint + ': ' + $_.Exception.Message) }
     }
 } catch { Say ('cas: ' + $_.Exception.Message) }
+try {
+    Stop-ScheduledTask -TaskName '@@QTASK@@' -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName '@@QTASK@@' -Confirm:$false -ErrorAction SilentlyContinue
+} catch { Say ('questions task: ' + $_.Exception.Message) }
 Say 'dead man switch: done, unregistering'
 Unregister-ScheduledTask -TaskName '@@TASK@@' -Confirm:$false -ErrorAction SilentlyContinue
 """
@@ -281,7 +286,7 @@ if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | 
 """
 
 # Removes the folder only while no dead man's switch is registered: its script lives there.
-REMOVE_DIR_PS = r"""if (Get-ScheduledTask -TaskName '@@TASK@@' -ErrorAction SilentlyContinue) { 'kept' }
+REMOVE_DIR_PS = r"""if ((Get-ScheduledTask -TaskName '@@TASK@@' -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName '@@QTASK@@' -ErrorAction SilentlyContinue)) { 'kept' }
 else { Remove-Item -LiteralPath '@@DIR@@' -Recurse -Force -ErrorAction SilentlyContinue; 'removed' }"""
 
 # Cheap reads that answer VM questions directly. wevtutil runs through Start-Process with its streams redirected to
@@ -293,16 +298,36 @@ $ProgressPreference = 'SilentlyContinue'
 $o = [ordered]@{ errors = @() }
 function Fail($what, $err) { $script:o.errors += ($what + ': ' + [string]$err.Exception.Message) }
 function Head($bytes) { return (($bytes | Select-Object -First 4 | ForEach-Object { $_.ToString('x2') }) -join '') }
+# Get-WinEvent's "no event matched" is the one error that means nothing was found; any other (a missing channel,
+# access denied) goes into errors, named by its FullyQualifiedErrorId, which is not translated.
+function EventErrors($what, $errs) {
+    foreach ($x in @($errs)) {
+        if ($x -and -not ([string]$x.FullyQualifiedErrorId).StartsWith('NoMatchingEventsFound')) {
+            $script:o.errors += ($what + ': ' + [string]$x.FullyQualifiedErrorId + ': ' + [string]$x.Exception.Message)
+        }
+    }
+}
+# wevtutil through cmd /c with its streams redirected to files: the bytes are what it wrote (a BOM, UTF-16), no pipe
+# can fill up and block it, and Process.Start gives a reliable ExitCode for a fast exit. A timeout kills wevtutil
+# (cmd's child) and cmd.
 function Wevtutil($argline) {
     $base = Join-Path '@@DIR@@' ('wev-' + [guid]::NewGuid().ToString('N'))
     try {
-        $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\wevtutil.exe') -ArgumentList $argline `
-            -NoNewWindow -PassThru -RedirectStandardOutput ($base + '.out') -RedirectStandardError ($base + '.err') `
-            -ErrorAction Stop
-        $null = $p.Handle
+        $wev = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $psi.Arguments = '/d /s /c ""' + $wev + '" ' + $argline + ' 1>"' + $base + '.out" 2>"' + $base + '.err""'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
         $timedOut = -not $p.WaitForExit(60000)
         $exit = $null
-        if ($timedOut) { try { $p.Kill() } catch { } ; Start-Sleep -Milliseconds 500 } else { $exit = $p.ExitCode }
+        if ($timedOut) {
+            Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId = ' + $p.Id) -ErrorAction SilentlyContinue |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            try { $p.Kill() } catch { }
+            Start-Sleep -Milliseconds 500
+        } else { $exit = $p.ExitCode }
         $so = @(); $se = @()
         try { $so = [IO.File]::ReadAllBytes($base + '.out'); $se = [IO.File]::ReadAllBytes($base + '.err') } catch { }
         return [ordered]@{ exit = $exit; timed_out = $timedOut; stdout_bytes = $so.Length; stderr_bytes = $se.Length
@@ -340,25 +365,48 @@ try {
                         process = $name } })
 } catch { Fail 'listen' $_ }
 try {
+    # the probe's ProcessCreate by an XPath on its image (the paths the agent may have written it to); the newest
+    # 500 of the last 3 h are searched only when that finds nothing
     $o.eid1 = $null
-    $since = (Get-Date).AddHours(-3)
-    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 1; StartTime = $since } -MaxEvents 500 -ErrorAction SilentlyContinue)) {
-        $d = Fields $e
-        if ($d['Image'] -like '*\@@PROBE@@') {
-            $o.eid1 = [ordered]@{ image = $d['Image']; pid = $d['ProcessId']; hashes = $d['Hashes']; utc = $d['UtcTime'] }
-            break
+    $images = @(@@IMAGES@@)
+    if ($images.Count -gt 0) {
+        $match = ($images | ForEach-Object { "Data[@Name='Image']='" + $_ + "'" }) -join ' or '
+        $xp = '*[System[EventID=1] and EventData[' + $match + ']]'
+        $found = @(Get-WinEvent -LogName $log -FilterXPath $xp -MaxEvents 1 -ErrorAction SilentlyContinue -ErrorVariable err1)
+        EventErrors 'eid1' $err1
+        if ($found.Count -gt 0) {
+            $d = Fields $found[0]
+            $o.eid1 = [ordered]@{ image = $d['Image']; pid = $d['ProcessId']; hashes = $d['Hashes']; utc = $d['UtcTime']
+                                  found_by = 'xpath' }
+        }
+    }
+    if (-not $o.eid1) {
+        $since = (Get-Date).AddHours(-3)
+        $scan = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 1; StartTime = $since } -MaxEvents 500 -ErrorAction SilentlyContinue -ErrorVariable err2)
+        EventErrors 'eid1 scan' $err2
+        foreach ($e in $scan) {
+            $d = Fields $e
+            if ($d['Image'] -like '*\@@PROBE@@') {
+                $o.eid1 = [ordered]@{ image = $d['Image']; pid = $d['ProcessId']; hashes = $d['Hashes']; utc = $d['UtcTime']
+                                      found_by = 'scan' }
+                break
+            }
         }
     }
 } catch { Fail 'eid1' $_ }
 try {
     $o.eid8 = $null
-    $e = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 8 } -MaxEvents 1 -ErrorAction SilentlyContinue) | Select-Object -First 1
+    $e = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 8 } -MaxEvents 1 -ErrorAction SilentlyContinue -ErrorVariable err8) | Select-Object -First 1
+    EventErrors 'eid8' $err8
     if ($e) {
         $d = Fields $e
         $o.eid8 = [ordered]@{ source_pid = $d['SourceProcessId']; target_pid = $d['TargetProcessId']; utc = $d['UtcTime'] }
     }
 } catch { Fail 'eid8' $_ }
-[IO.File]::WriteAllText('@@OUT@@', (ConvertTo-Json -Compress -Depth 5 -InputObject $o), (New-Object System.Text.UTF8Encoding($false)))
+# written under another name and renamed: the host never reads half a file
+[IO.File]::WriteAllText('@@OUT@@.tmp', (ConvertTo-Json -Compress -Depth 5 -InputObject $o), (New-Object System.Text.UTF8Encoding($false)))
+if (Test-Path -LiteralPath '@@OUT@@') { Remove-Item -LiteralPath '@@OUT@@' -Force }
+[IO.File]::Move('@@OUT@@.tmp', '@@OUT@@')
 """
 
 # Runs a script once as SYSTEM (by SID), now: what may take longer than a WinRM read survives it.
@@ -401,7 +449,7 @@ def render(template, **values):
 
 def deadman_script(index, before_dhcp, task=DEADMAN_TASK, log=DEADMAN_LOG):
     return render(DEADMAN_PS, INDEX=int(index or 0), BEFORE_DHCP="$true" if before_dhcp else "$false", TASK=task,
-                  LOG=log)
+                  LOG=log, QTASK=QUESTIONS_TASK)
 
 
 def register_script(minutes=DEADMAN_MINUTES, task=DEADMAN_TASK, script=DEADMAN_SCRIPT):
@@ -413,11 +461,28 @@ def guest_dir_script(directory=GUEST_DIR):
 
 
 def remove_dir_script(directory=GUEST_DIR, task=DEADMAN_TASK):
-    return render(REMOVE_DIR_PS, DIR=directory, TASK=task)
+    return render(REMOVE_DIR_PS, DIR=directory, TASK=task, QTASK=QUESTIONS_TASK)
 
 
-def questions_script(directory=GUEST_DIR, out=QUESTIONS_OUT, probe=PROBE_NAME):
-    return render(QUESTIONS_PS, DIR=directory, OUT=out, PROBE=probe)
+def questions_script(directory=GUEST_DIR, out=QUESTIONS_OUT, probe=PROBE_NAME, images=None):
+    images = images if images is not None else [DEFAULT_PROBE_IMAGE]
+    return render(QUESTIONS_PS, DIR=directory, OUT=out, PROBE=probe,
+                  IMAGES=", ".join(ps_quote(i) for i in images if "'" not in i))
+
+
+def probe_images(submit_body):
+    """The paths the probe may have run from: what the agent answered (``file_path`` or ``path``), then where it
+    writes samples. A path with a single quote is left out, since it would end the XPath's literal."""
+    agent = (submit_body or {}).get("agent") if isinstance(submit_body, dict) else None
+    data = (agent or {}).get("data") if isinstance(agent, dict) else None
+    found = []
+    if isinstance(data, dict):
+        for key in ("file_path", "path"):
+            value = data.get(key)
+            if isinstance(value, str) and re.match(r"^[A-Za-z]:\\", value) and "'" not in value:
+                found.append(value)
+    found.append(DEFAULT_PROBE_IMAGE)
+    return list(dict.fromkeys(found))
 
 
 def oneshot_task_script(task, script):
@@ -1007,10 +1072,10 @@ def answer_questions(data):
 
     # 41-48: the rest of the ledger
     if isolation:
-        yes(q[41], "yes: the rule was written and read back enabled" if isolation.get("written") else
-            "NO: the rule was not written (%s)" % session.get("incomplete"))
+        no(q[41], "not exercised: the isolation rule this run wrote (written %s) is not a spec with ports and no "
+           "protocol; that case needs a rule of its own" % isolation.get("written"))
     else:
-        no(q[41], "the report has no session.isolation section")
+        no(q[41], "not exercised, and the report has no session.isolation section")
     cleanup = session.get("cleanup") or {}
     if report:
         yes(q[42], "the session started (profile read, rule written %s) and took back: firewall rule %s, CA %s, "
@@ -1686,8 +1751,11 @@ class SmokeRun:
         """The cheap guest reads that answer VM questions (QUESTIONS_PS); a failure is recorded, never raised."""
         # As a one-shot scheduled task (SYSTEM): three wevtutil runs of up to 60 s each outlast a WinRM read.
         try:
-            self.guest.push(QUESTIONS_SCRIPT, questions_script())
-            self.guest.ps("Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue" % ps_quote(QUESTIONS_OUT))
+            images = probe_images((self.data.get("submit") or {}).get("body"))
+            self.data["probe_images"] = images
+            self.guest.push(QUESTIONS_SCRIPT, questions_script(images=images))
+            self.guest.ps("Remove-Item -LiteralPath %s, %s -Force -ErrorAction SilentlyContinue"
+                          % (ps_quote(QUESTIONS_OUT), ps_quote(QUESTIONS_OUT + ".tmp")))
             self.guest.ps_ok(oneshot_task_script(QUESTIONS_TASK, QUESTIONS_SCRIPT), "starting the guest reads")
             deadline = time.time() + 300
             out = ""
@@ -1703,11 +1771,17 @@ class SmokeRun:
         except Exception as e:      # noqa: BLE001 - answers, not checks
             self.data["guest_questions"] = {"errors": ["the guest reads failed: %s" % e]}
         finally:
+            state = "unknown"
             try:
+                self.guest.ps("Stop-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue" % ps_quote(QUESTIONS_TASK))
                 self.guest.ps("Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue"
                               % ps_quote(QUESTIONS_TASK))
-            except Exception:       # noqa: BLE001
-                pass
+                state = self.guest.ps("if (Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue) "
+                                      "{ 'present' } else { 'gone' }" % ps_quote(QUESTIONS_TASK))[1].strip()
+            except Exception as e:      # noqa: BLE001
+                state = "unknown: %s" % e
+            self.data["questions_task"] = state
+            self.check("the guest-reads task is unregistered (%s)" % QUESTIONS_TASK, state == "gone", state)
         self.save("guest-questions.json", self.data["guest_questions"])
 
     def finish(self):

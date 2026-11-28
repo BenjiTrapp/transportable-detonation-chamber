@@ -830,9 +830,6 @@ def test_the_hashes_and_eid8_questions_are_answered_from_the_guest_reads():
 
 def test_the_new_ledger_questions_are_answered_from_the_report():
     data = _full_data()
-    data["report"]["session"]["isolation"]["written"] = True
-    assert _answer(data, "the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule"
-                   )["value"].startswith("yes")
     own = "the machine's own ports (WinRM, SMB/RPC, RDP, the web UI) are never bound by a session"
     assert _answer(data, own)["value"].startswith("yes")
     data["report"]["session"]["network"]["listening"].append({"protocol": "tcp", "port": 5985})
@@ -860,3 +857,99 @@ def test_run_json_is_saved_even_when_the_answers_fail(monkeypatch):
     assert run.run() is False
     saved = json.load(open(os.path.join(run.out, "run.json"), encoding="utf-8"))
     assert saved["vm_questions"] == [] and any("boom" in e for e in saved["errors"])
+
+
+# --- minors before the VM run ---------------------------------------------------------------------------------------
+
+def test_the_dead_mans_switch_also_stops_and_unregisters_the_questions_task():
+    text = smoke.deadman_script(7, True)
+    stop = "Stop-ScheduledTask -TaskName 'TDC-Smoke-Questions'"
+    unregister = "Unregister-ScheduledTask -TaskName 'TDC-Smoke-Questions'"
+    assert stop in text and unregister in text and text.index(stop) < text.index(unregister)
+    assert text.index(unregister) < text.index("Unregister-ScheduledTask -TaskName 'TDC-Smoke-DeadMan'")
+
+
+def test_the_folder_is_kept_while_either_task_is_registered():
+    text = smoke.remove_dir_script()
+    condition = text[:text.index("{ 'kept' }")]
+    assert "TDC-Smoke-DeadMan" in condition and "TDC-Smoke-Questions" in condition and "-or" in condition
+
+
+class _QuestionsGuest:
+    def __init__(self, answer, task_left=False):
+        self.calls, self.answer, self.task_left = [], answer, task_left
+
+    def push(self, path, text):
+        self.calls.append("push " + path)
+
+    def ps_ok(self, script, what):
+        self.calls.append(script)
+        return "started"
+
+    def ps(self, script):
+        self.calls.append(script)
+        if "Get-Content" in script:
+            return 0, self.answer, ""
+        if script.startswith("if (Get-ScheduledTask"):
+            return 0, "present" if self.task_left else "gone", ""
+        return 0, "", ""
+
+
+def test_the_questions_task_is_stopped_unregistered_and_checked_gone(monkeypatch):
+    monkeypatch.setattr(smoke.time, "sleep", lambda s: None)
+    guest = _QuestionsGuest(json.dumps({"errors": [], "eid1": None}))
+    run = _run_with(guest, created=True)
+    run.read_guest_questions()
+    stop = next(i for i, c in enumerate(guest.calls) if c.startswith("Stop-ScheduledTask -TaskName 'TDC-Smoke-Questions'"))
+    unregister = next(i for i, c in enumerate(guest.calls) if "Unregister-ScheduledTask -TaskName 'TDC-Smoke-Questions'" in c)
+    check = next(i for i, c in enumerate(guest.calls) if c.startswith("if (Get-ScheduledTask -TaskName 'TDC-Smoke-Questions'"))
+    assert stop < unregister < check
+    assert run.data["questions_task"] == "gone" and run.data["guest_questions"]["eid1"] is None
+    assert any(i["name"].startswith("the guest-reads task is unregistered") and i["ok"] for i in run.checks.items)
+    # only the final name is read, never the .tmp the task writes first
+    reads = [c for c in guest.calls if "Get-Content" in c]
+    assert reads and all(".tmp" not in c and smoke.QUESTIONS_OUT in c for c in reads)
+    guest = _QuestionsGuest(json.dumps({"errors": []}), task_left=True)
+    run = _run_with(guest, created=True)
+    run.read_guest_questions()
+    assert run.data["questions_task"] == "present"
+    assert any(i["name"].startswith("the guest-reads task is unregistered") and not i["ok"] for i in run.checks.items)
+
+
+def test_wevtutil_runs_through_process_start_with_file_redirects():
+    text = smoke.questions_script()
+    assert "[System.Diagnostics.Process]::Start($psi)" in text and "UseShellExecute = $false" in text
+    assert "cmd.exe" in text and "1>" in text and "2>" in text and "WaitForExit(60000)" in text
+    assert "Start-Process" not in text and "$p.Handle" not in text
+    assert "ParentProcessId" in text                # a timeout kills wevtutil too, not only cmd
+
+
+def test_questions_json_is_written_through_a_tmp_and_renamed():
+    text = smoke.questions_script()
+    tmp = smoke.QUESTIONS_OUT + ".tmp"
+    assert "WriteAllText('%s'" % tmp in text and "[IO.File]::Move('%s', '%s')" % (tmp, smoke.QUESTIONS_OUT) in text
+    assert "WriteAllText('%s'" % smoke.QUESTIONS_OUT not in text
+
+
+def test_a_missing_sysmon_channel_is_an_error_not_no_record():
+    text = smoke.questions_script()
+    assert text.count("-ErrorVariable") >= 2 and "NoMatchingEventsFound" in text and "FullyQualifiedErrorId" in text
+
+
+def test_the_probes_process_create_is_found_by_an_xpath_on_image():
+    text = smoke.questions_script(images=[r"C:\Users\Public\Downloads\tdc-smoke-probe.exe", r"D:\x\tdc-smoke-probe.exe"])
+    assert "-FilterXPath" in text and "Data[@Name='Image']" in text
+    assert r"'C:\Users\Public\Downloads\tdc-smoke-probe.exe'" in text and r"'D:\x\tdc-smoke-probe.exe'" in text
+    assert "found_by" in text
+    assert smoke.probe_images({"agent": {"data": {"file_path": r"C:\tmp\tdc-smoke-probe.exe"}}}) == [
+        r"C:\tmp\tdc-smoke-probe.exe", r"C:\Users\Public\Downloads\tdc-smoke-probe.exe"]
+    # a path that would leave the XPath literal is not used
+    assert smoke.probe_images({"agent": {"data": {"file_path": "C:\\a'b\\tdc-smoke-probe.exe"}}}) == [
+        r"C:\Users\Public\Downloads\tdc-smoke-probe.exe"]
+
+
+def test_the_ports_without_protocol_case_is_not_measured():
+    data = _full_data()
+    data["report"]["session"]["isolation"]["written"] = True
+    answer = _answer(data, "the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule")
+    assert answer["status"] == "NOT MEASURED" and "not exercised" in answer["value"]
