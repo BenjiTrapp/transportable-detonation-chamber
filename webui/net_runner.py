@@ -111,8 +111,8 @@ BLOCKED_SOURCE_AUDIT = ("Seen through " + SYN_SENT_SOURCE + ", and through " + W
                         "the fake internet (198.18.0.0/15), the loopback, the machine's own address and this program's "
                         "own are not listed.")
 BLOCKED_NONE_AUDIT = ("none seen. The sources are " + SYN_SENT_SOURCE + ", and " + WFP_AUDIT_SOURCE + ": no "
-                      "process of this machine connected to an address outside the fake internet and the loopback "
-                      "while the session ran.")
+                      "blocked connection of a process of this machine to an address outside the fake internet and "
+                      "the loopback was logged; none was logged while the audit was on (from %s UTC to the stop).")
 WFP_AUDIT_UNUSED = " The WFP audit (Security 5157) could not be used: %s."
 WFP_AUDIT_CUT = ("the WFP audit read (Security 5157) reached its cap of %d event(s): blocked connections after %s are "
                  "not listed")
@@ -177,22 +177,53 @@ def _passthrough_addresses(entries):
 
 def blocked_iocs(attempts):
     """The report's indicators of the attempts the isolation blocked (Review Focus 1): an address the sample chose
-    with no DNS and no proxy is an ``ip`` indicator with its ``port``, ``pid``, ``process``, ``source`` "blocked"
-    and whether it was on the passthrough allowlist. Only the sample's attempts (and unclassified ones, which are
-    scored as in the analysis); the others stay listed in ``session.blocked``."""
-    out = []
+    with no DNS and no proxy is an ``ip`` indicator, one per address, with ``source`` "blocked", ``count`` (all its
+    attempts), ``first_ts`` (the first), ``ports``, ``pids`` and ``processes`` (every one, in the order seen; ``port``,
+    ``pid`` and ``process`` are the first's) and whether it was on the passthrough allowlist. Only the sample's
+    attempts (and unclassified ones, which are scored as in the analysis), and only addresses the analysis names as
+    indicators (``net_analyze._address``: no loopback, link-local, multicast, broadcast or fake-internet address);
+    the others stay listed in ``session.blocked``."""
+    out, by_value = [], {}
     for attempt in attempts:
         if attempt.get("origin") not in (None, net_analyze.SCORED_ORIGIN):
             continue
-        try:
-            public = ipaddress.ip_address(attempt["dest"]).is_global
-        except ValueError:
+        ip = net_analyze._address(attempt.get("dest"))
+        if ip is None:
             continue
-        out.append({"type": "ip", "value": attempt["dest"], "count": attempt.get("count", 1),
-                    "first_ts": attempt.get("first"), "sources": ["blocked"], "public": public,
-                    "source": "blocked", "port": attempt.get("port"), "pid": attempt.get("pid"),
-                    "process": attempt.get("process"), "passthrough": bool(attempt.get("passthrough")),
-                    "origin_reason": attempt.get("origin_reason")})
+        value = str(ip)
+        ioc = by_value.get(value)
+        if ioc is None:
+            ioc = by_value[value] = {
+                "type": "ip", "value": value, "count": 0, "first_ts": attempt.get("first"), "sources": ["blocked"],
+                "public": ip.is_global, "source": "blocked", "port": attempt.get("port"), "pid": attempt.get("pid"),
+                "process": attempt.get("process"), "ports": [], "pids": [], "processes": [], "passthrough": False,
+                "origin_reason": attempt.get("origin_reason")}
+            out.append(ioc)
+        ioc["count"] += attempt.get("count", 1) or 0
+        first = attempt.get("first")
+        if first is not None and (ioc["first_ts"] is None or first < ioc["first_ts"]):
+            ioc["first_ts"] = first
+        for key, field in (("ports", "port"), ("pids", "pid"), ("processes", "process")):
+            if attempt.get(field) is not None and attempt[field] not in ioc[key]:
+                ioc[key].append(attempt[field])
+        ioc["passthrough"] = ioc["passthrough"] or bool(attempt.get("passthrough"))
+    return out
+
+
+def merge_blocked_iocs(iocs, blocked):
+    """``iocs`` with the blocked ones added: an address that is an indicator already (a name resolved to it, a
+    connection the capture holds) is not listed twice, it gets ``blocked`` in its ``sources`` and what the isolation
+    saw as ``blocked`` (``count``, ``first_ts``, ``ports``, ``pids``, ``processes``, ``passthrough``)."""
+    known = {i.get("value"): i for i in iocs if isinstance(i, dict) and i.get("type") == "ip"}
+    out = list(iocs)
+    for ioc in blocked:
+        same = known.get(ioc["value"])
+        if same is None:
+            out.append(ioc)
+            continue
+        if "blocked" not in same.setdefault("sources", []):
+            same["sources"].append("blocked")
+        same["blocked"] = {k: ioc[k] for k in ("count", "first_ts", "ports", "pids", "processes", "passthrough")}
     return out
 
 
@@ -282,6 +313,7 @@ class SessionRunner:
         self._last_start_error = None
         self._last_start_dir = None
         self._last_stop_error = None
+        self._claim_running = False     # the second half of a claim is under way
         self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
         self._adapter_error = None
         self._reset()
@@ -355,9 +387,26 @@ class SessionRunner:
             self._last_start_error = None
         return self.status()
 
+    def release_claim(self):
+        """Give back a claim whose second half never ran (the caller failed between the claim and the work): a
+        ``starting`` claim goes back to idle, a ``stopping`` one to running. True when a claim was released; a claim
+        whose work runs, or none, is left as it is."""
+        with self._lock:
+            if self._claim_running:
+                return False
+            if self._phase == STARTING:
+                self._phase, self._info = IDLE, None
+                return True
+            if self._phase == STOPPING:
+                self._phase = RUNNING
+                return True
+            return False
+
     def run_start(self):
         """The second half of ``start``, after ``claim_start``: the machine taken over. Returns ``status()``; raises
         what ``start`` raises, the phase back to idle and the error in ``last_start_error``."""
+        with self._lock:
+            self._claim_running = True
         try:
             self._begin()
         except BaseException as exc:
@@ -372,10 +421,12 @@ class SessionRunner:
                     self._last_start_dir = self._dir if kept else None
                     self._phase = IDLE
                     self._info = None
+                    self._claim_running = False
                     self._reset()
             raise
         with self._lock:
             self._phase = RUNNING
+            self._claim_running = False
         return self.status()
 
     def stop(self, reason=net_session.END_OPERATOR):
@@ -407,6 +458,8 @@ class SessionRunner:
         """The second half of ``stop``, after ``claim_stop``: returns what ``stop`` returns. Its end is in
         ``status()["last"]`` (with ``stored`` and ``incomplete``); a stop that fails outright says why in
         ``last_stop_error``."""
+        with self._lock:
+            self._claim_running = True
         try:
             out = self._end(str(reason))
             failed = list(out["cleanup"]["failed"])
@@ -424,6 +477,7 @@ class SessionRunner:
             with self._lock:
                 self._phase = IDLE
                 self._info = None
+                self._claim_running = False
                 self._reset()
 
     def status(self):
@@ -948,7 +1002,10 @@ class SessionRunner:
             net_system.secure_note_dir(self.ops, self.state_path)
             _write_json(self.state_path, {"index": self.index, "addressing": addressing, "cleaned": False,
                                           "written": float(self.clock()), "session": self._info["id"],
-                                          "audit": self._audit_note(), "audit_restored": False})
+                                          "audit": self._audit_note(),
+                                          # nothing to put back until this session is about to change the setting
+                                          # (or it holds the original of a session that died and did change it)
+                                          "audit_restored": not self._audit["changed"]})
         except (OSError, SystemOpsError) as exc:
             raise SystemOpsError("cannot write the note of the adapter's addressing (%s): %s: %s; nothing of the "
                                  "adapter was changed" % (self.state_path, exc.__class__.__name__, exc)) from exc
@@ -973,6 +1030,7 @@ class SessionRunner:
         audit = self._audit
         if self._audit_left is not None:
             audit["original"] = self._audit_left
+            audit["changed"] = True     # the session that died changed it: it is put back whatever this one does
             self._log("the audit setting of Filtering Platform Connection is the one the note of the last session "
                       "recorded (%d), not what it reads now" % self._audit_left)
             return
@@ -1000,6 +1058,12 @@ class SessionRunner:
         if original & net_system.AUDIT_FAILURE:
             audit["enabled"] = True
             return
+        try:
+            self._mark_note_audit(False)    # from here on a recovery puts it back
+        except Exception as exc:        # noqa: BLE001 - without the mark nothing could put it back: it is not changed
+            audit["error"] = "the note could not be marked before the audit setting was changed: %s" % _error_text(exc)
+            self._log(audit["error"])
+            return
         audit["changed"] = True         # attempted: a set that failed half-way is put back all the same
         try:
             self.ops.set_audit_policy(net_system.WFP_CONNECTION_AUDIT, bool(original & net_system.AUDIT_SUCCESS),
@@ -1015,14 +1079,18 @@ class SessionRunner:
         self.ops.set_audit_policy(net_system.WFP_CONNECTION_AUDIT, bool(value & net_system.AUDIT_SUCCESS),
                                   bool(value & net_system.AUDIT_FAILURE))
         try:
-            text = self._note_text()
-            if text is not None:
-                data = json.loads(text)
-                data["audit_restored"] = True
-                _write_json(self.state_path, data)
-                net_system.note_written(self.ops, self.state_path)
+            self._mark_note_audit(True)
         except Exception as exc:        # noqa: BLE001 - the setting is back; a recovery would only set it again
             self._log("the note could not be marked: the audit setting is back (%s)" % _error_text(exc))
+
+    def _mark_note_audit(self, restored):
+        text = self._note_text()
+        if text is None:
+            return
+        data = json.loads(text)
+        data["audit_restored"] = bool(restored)
+        _write_json(self.state_path, data)
+        net_system.note_written(self.ops, self.state_path)
 
     def _read_wfp(self):
         """The 5157 events of the session's span, once at the stop (after the rule is gone: nothing more is blocked)."""
@@ -1037,6 +1105,15 @@ class SessionRunner:
             self._log(audit["error"])
             return None
 
+    def _guest_broadcast(self):
+        """The broadcast address of the adapter's own network (NetBIOS goes there), or None when it is not known."""
+        try:
+            primary = self.diverter._saved["addresses"][0]
+            return str(ipaddress.ip_network("%s/%s" % (primary["address"], primary["mask"]), strict=False)
+                       .broadcast_address)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            return None
+
     def _blocked(self, info, guest_ip):
         """The blocked attempts of both sources, merged (dest, port and pid), and what the report says of them."""
         addresses = _passthrough_addresses(info["passthrough"])
@@ -1049,8 +1126,9 @@ class SessionRunner:
         audit, wfp = self._audit, self._wfp
         records = (wfp or {}).get("records") or []
         read = (wfp or {}).get("read") or 0
-        kept = 0
+        kept = local = 0
         own = os.getpid()
+        broadcast = self._guest_broadcast()
         for record in records:
             try:
                 dest = ipaddress.ip_address(record["dest_ip"])
@@ -1059,6 +1137,9 @@ class SessionRunner:
             if record.get("direction") != "outbound" or dest.is_loopback or dest.is_unspecified \
                     or (dest.version == 4 and dest in _FAKE_INTERNET) or str(dest) == guest_ip \
                     or record.get("pid") == own:
+                continue
+            if dest.is_multicast or dest.is_link_local or str(dest) in ("255.255.255.255", broadcast):
+                local += 1              # LLMNR, mDNS, SSDP, NetBIOS, DHCP: Windows' own, every session
                 continue
             kept += 1
             pid = record.get("pid") or None
@@ -1097,16 +1178,18 @@ class SessionRunner:
             last = max([r.get("ts") or 0.0 for r in records] or [audit["since"] or 0.0])
             incomplete.append(WFP_AUDIT_CUT % (cut_at, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last))))
         if used:
-            note = BLOCKED_SOURCE_AUDIT if attempts else BLOCKED_NONE_AUDIT
+            note = BLOCKED_SOURCE_AUDIT if attempts else BLOCKED_NONE_AUDIT % time.strftime(
+                "%Y-%m-%dT%H:%M:%S", time.gmtime(audit["since"] or 0.0))
             if cut_at is not None:
                 note += " " + incomplete[0][0].upper() + incomplete[0][1:] + "."
-            audit_note = "%d event(s) read, %d kept as attempts%s" % (
-                read, kept, ", cut at the cap of %d" % cut_at if cut_at is not None else "")
+            audit_note = "%d event(s) read, %d kept as attempts, local multicast/broadcast set aside: %d%s" % (
+                read, kept, local, ", cut at the cap of %d" % cut_at if cut_at is not None else "")
         else:
             why = audit["error"] or "the audit was not switched on"
             note = (BLOCKED_SOURCE if attempts else BLOCKED_NONE) + WFP_AUDIT_UNUSED % why
             audit_note = why
         section = {"attempts": attempts, "overflow": overflow, "note": note, "polls": self._polls,
+                   "local_set_aside": local,
                    "poll_errors": self._poll_errors,
                    "audit": {"subcategory": net_system.WFP_CONNECTION_AUDIT, "original": audit["original"],
                              "changed": audit["changed"], "enabled": audit["enabled"], "read": used,
@@ -1227,7 +1310,7 @@ class SessionRunner:
         report["iocs"] = [i for i in report.get("iocs") or []
                           if not (i.get("type") == "ip" and i.get("value") == guest_ip)]
         report["session"] = self._section(info, reason, cleanup, isolation)
-        report["iocs"].extend(blocked_iocs(report["session"]["blocked"]["attempts"]))
+        report["iocs"] = merge_blocked_iocs(report["iocs"], blocked_iocs(report["session"]["blocked"]["attempts"]))
         traffic = self.session.summarise(report.get("events") or [], classify_missing=False)
         traffic.pop("events")
         report["session"]["traffic"] = traffic
@@ -1325,7 +1408,9 @@ class SessionRunner:
                                            for n in state["unaddressed_names"]]},
             "connections": {"opened": opened, "errors": errors_count, "error_list": errors},
             "blocked": blocked,
-            "gaps": [IPV6_GAP, net_catchall.UDP_GAP] + (network["gaps"] if network is not None else []),
+            # the WFP audit sees IPv6 too: the gap is the SYN-SENT rows' alone
+            "gaps": ([] if blocked["audit"]["read"] else [IPV6_GAP]) + [net_catchall.UDP_GAP]
+                    + (network["gaps"] if network is not None else []),
             "isolation": isolation,
             "ports": self.ports.summary(), "udp": self.servers["udp"].summary(),
             "catchall": [s.profile() for name, s in sorted(self.servers.items())

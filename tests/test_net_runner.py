@@ -529,7 +529,7 @@ def test_a_start_whose_cleanup_fails_keeps_the_note_for_the_next_start(tmp_path)
     assert _note(tmp_path) == {"index": 7, "addressing": DHCP, "cleaned": False,
                                "written": _note(tmp_path)["written"], "session": _note(tmp_path)["session"],
                                "audit": {"guid": net_system.WFP_CONNECTION_AUDIT, "value": 0},
-                               "audit_restored": False}
+                               "audit_restored": True}      # the setting was never changed: nothing to put back
 
 
 def test_only_the_isolated_modes_are_the_runners(tmp_path):
@@ -733,7 +733,8 @@ def test_a_blocked_attempt_is_listed_with_the_source_and_the_gaps_are_named(tmp_
     assert attempt["source"] == "syn-sent" and attempt["sources"] == ["syn-sent"]
     assert session["blocked"]["note"] == net_runner.BLOCKED_SOURCE_AUDIT
     assert session["blocked"]["note"].startswith(net_runner.BLOCKED_SOURCE[:-1])
-    assert session["gaps"] == [net_runner.IPV6_GAP, net_runner.net_catchall.UDP_GAP]
+    # the WFP audit was read: it sees IPv6, so the SYN-SENT rows' gap is not one of the session's (fix round 1)
+    assert session["gaps"] == [net_runner.net_catchall.UDP_GAP]
     assert "IPv6" in net_runner.IPV6_GAP
 
 
@@ -1924,7 +1925,7 @@ def test_with_the_audit_read_and_nothing_blocked_the_note_says_none_seen_without
     r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
     _start(r)
     blocked = r.stop()["report"]["session"]["blocked"]
-    assert blocked["attempts"] == [] and blocked["note"] == net_runner.BLOCKED_NONE_AUDIT
+    assert blocked["attempts"] == [] and blocked["note"].startswith(net_runner.BLOCKED_NONE_AUDIT.split("%s")[0])
     assert "none seen" in blocked["note"] and "5157" in blocked["note"] and "not established" not in blocked["note"]
 
 
@@ -2027,3 +2028,117 @@ def test_a_stop_that_fails_outright_says_so_in_the_status_and_leaves_no_session(
         r.run_stop()
     status = r.status()
     assert status["phase"] == "idle" and "KeyError" in status["last_stop_error"]
+
+
+# --- fix round 1 (Wave V review) ------------------------------------------------------------------------------------
+
+def test_a_failure_audit_that_was_on_already_is_never_set_by_the_recovery_after_the_stop(tmp_path):
+    """Important 2: a session that did not change the setting must leave no note that a recovery acts on."""
+    ops = net_system.FakeSystemOps(addressing=DHCP, audit={AUDIT: 2})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert _note(tmp_path)["audit_restored"] is True
+    r.stop()
+    ops.audit[AUDIT] = 0                                     # an administrator switched it off since
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert _calls(ops, "set_audit_policy") == [] and "audit" not in {t["step"] for t in recovery["taken_back"]}
+    _start(_runner(tmp_path, ops=ops))
+    assert _calls(ops, "set_audit_policy") == [("set_audit_policy", AUDIT, False, True)]   # the original is read now
+
+
+def test_a_start_that_fails_before_the_audit_was_switched_on_leaves_nothing_to_put_back(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={"set_dns": net_system.SystemOpsError("set_dns failed")})
+    with pytest.raises(net_system.SystemOpsError):
+        _start(_runner(tmp_path, ops=ops))
+    assert _note(tmp_path)["audit_restored"] is True
+    ops.audit[AUDIT] = 3
+    _runner(tmp_path, ops=ops).recover()
+    assert _calls(ops, "set_audit_policy") == [] and ops.audit[AUDIT] == 3
+
+
+def test_the_note_says_not_put_back_from_just_before_the_setting_is_changed(tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def set_audit_policy(self, guid, success, failure):
+            seen.append(_note(tmp_path)["audit_restored"])
+            super().set_audit_policy(guid, success, failure)
+
+    ops = Ops(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert seen == [False] and _note(tmp_path)["audit_restored"] is False
+    r.stop()
+    assert seen == [False, False] and _note(tmp_path)["audit_restored"] is True
+
+
+@pytest.mark.parametrize("dest, port", [("224.0.0.252", 5355), ("224.0.0.251", 5353), ("239.255.255.250", 1900),
+                                        ("255.255.255.255", 67), ("192.168.64.255", 137), ("ff02::1:3", 5355),
+                                        ("ff02::fb", 5353), ("fe80::1", 443), ("169.254.10.1", 80)])
+def test_local_multicast_broadcast_and_link_local_blocks_are_set_aside_and_counted(tmp_path, dest, port):
+    """Important 3: LLMNR, mDNS, SSDP, NetBIOS and the like are 5157 events of every session, not the sample's
+    hard-coded addresses: counted, not listed, never an indicator."""
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    now = time.time() - 0.5
+    ops.wfp_events = [_wfp(now, dest, port, protocol="17"), _wfp(now, "203.0.113.7", 443)]
+    out = r.stop()
+    blocked = out["report"]["session"]["blocked"]
+    assert [a["dest"] for a in blocked["attempts"]] == ["203.0.113.7"]
+    assert blocked["local_set_aside"] == 1 and "local multicast/broadcast set aside: 1" in blocked["audit"]["note"]
+    assert dest not in {i["value"] for i in out["report"]["iocs"]}
+
+
+def test_blocked_indicators_are_one_per_address_with_every_port_and_process():
+    attempts = [{"dest": "203.0.113.7", "port": 443, "pid": 1, "process": "x.exe", "count": 2, "first": 20.0,
+                 "origin": "sample"},
+                {"dest": "203.0.113.7", "port": 8443, "pid": 2, "process": "y.exe", "count": 3, "first": 10.0,
+                 "origin": "sample"},
+                {"dest": "224.0.0.252", "port": 5355, "pid": 1, "process": "x.exe", "count": 1, "first": 5.0},
+                {"dest": "198.18.0.9", "port": 80, "pid": 1, "process": "x.exe", "count": 1, "first": 5.0}]
+    [ioc] = net_runner.blocked_iocs(attempts)
+    assert (ioc["value"], ioc["count"], ioc["first_ts"]) == ("203.0.113.7", 5, 10.0)
+    assert ioc["ports"] == [443, 8443] and ioc["pids"] == [1, 2] and ioc["processes"] == ["x.exe", "y.exe"]
+    assert ioc["port"] == 443 and ioc["source"] == "blocked"
+
+
+def test_a_blocked_address_that_is_an_indicator_already_is_marked_on_it_and_not_listed_twice():
+    iocs = [{"type": "ip", "value": "203.0.113.7", "count": 4, "first_ts": 1.0, "sources": ["conn"], "public": False}]
+    blocked = net_runner.blocked_iocs([{"dest": "203.0.113.7", "port": 443, "pid": 1, "process": "x.exe",
+                                        "count": 2, "first": 5.0, "origin": "sample"},
+                                       {"dest": "203.0.113.8", "port": 80, "pid": 1, "process": "x.exe",
+                                        "count": 1, "first": 6.0, "origin": "sample"}])
+    merged = net_runner.merge_blocked_iocs(iocs, blocked)
+    assert [i["value"] for i in merged] == ["203.0.113.7", "203.0.113.8"]
+    first = merged[0]
+    assert first["sources"] == ["conn", "blocked"] and first["count"] == 4 and first["blocked"]["ports"] == [443]
+
+
+def test_the_ipv6_gap_is_named_only_without_the_audit(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    assert net_runner.IPV6_GAP not in r.stop()["report"]["session"]["gaps"]
+    why = net_system.SystemOpsError("auditpol: access denied")
+    r = _runner(tmp_path / "b", ops=net_system.FakeSystemOps(fail={"set_audit_policy": why}),
+                state_path=str(tmp_path / "b.json"))
+    _start(r)
+    assert net_runner.IPV6_GAP in r.stop()["report"]["session"]["gaps"]
+
+
+def test_the_none_seen_note_says_since_when_the_audit_was_on(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    blocked = r.stop()["report"]["session"]["blocked"]
+    assert "none was logged while the audit was on (from " in blocked["note"] and "UTC" in blocked["note"]
+
+
+def test_an_unrun_claim_is_released_and_a_running_work_is_not(tmp_path):
+    """Minor 1: a failure between the claim and the background thread must not leave the runner starting for good."""
+    r = _runner(tmp_path)
+    r.claim_start(mode="isolated", process="x.exe", sha256=SHA, passthrough=[])
+    assert r.release_claim() is True and r.status()["phase"] == "idle"
+    _start(r)
+    r.claim_stop()
+    assert r.release_claim() is True and r.status()["phase"] == "running"
+    assert r.release_claim() is False and r.status()["phase"] == "running"

@@ -297,7 +297,9 @@ aside, the capture or the recorder dropped something, or the capture was cut.
   (`{0CCE9226-69AE-11D9-BED3-505054503030}`) is switched on; its setting before
   is kept in the adapter's note and put back at the stop, after a failed start
   and by the recovery at the web UI's start. The events of the session's span
-  (outbound, to an address outside `198.18.0.0/15` and the loopback, at most
+  (outbound, to an address outside `198.18.0.0/15` and the loopback; multicast,
+  broadcast and link-local ones, Windows' own LLMNR, mDNS, SSDP and NetBIOS,
+  are only counted as `local_set_aside`; at most
   5000, oldest first; a read that reaches the cap makes the report
   `incomplete`) are read at the stop and merged with the SYN_SENT rows by
   address, port and pid; each attempt says which source saw it (`sources`
