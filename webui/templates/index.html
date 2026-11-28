@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=100">
-    <link rel="stylesheet" href="/static/css/theme-layout.css?v=13">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=39">
+    <link rel="stylesheet" href="/static/css/style.css?v=102">
+    <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=41">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -589,6 +589,11 @@
                         <span class="net-summary" id="net-summary" aria-live="polite"></span>
                     </div>
                 </div>
+                <section class="net-session" id="net-session" aria-label="Network session">
+                    <div class="net-section-label" data-info="The fake-internet session of the sample under detonation: its mode, the time left, the events it caused and every extension with its reason. A session started by an isolated submission shows here; it ends by itself when the sample goes quiet, or when STOP or the time limit says so.">SESSION</div>
+                    <div id="net-session-live"><div class="net-empty">Looking for a network session&hellip;</div></div>
+                    <div class="net-session-controls" id="net-session-controls"></div>
+                </section>
                 <div class="net-bar">
                     <label class="net-field"><span>Report</span>
                         <select id="net-report-select" class="etw-select" aria-label="Stored network report" onchange="networkSelectReport(this.value)"><option value="">No report yet</option></select></label>
@@ -1570,11 +1575,16 @@
                             </select>
                         </label>
                         <label class="option-group">
-                            <span class="option-label">EDR Mode:</span>
-                            <select id="submit-edr" class="filter-select">
-                                <option value="fibratus">Fibratus</option>
-                                <option value="defender">Defender</option>
+                            <span class="option-label">Network:</span>
+                            <select id="submit-netmode" class="filter-select" onchange="submitNetmodeChanged()" data-info="Online lets the sample reach the real network, as before. Isolated starts a fake-internet session first (Network tab) and TDC answers every outgoing connection; passthrough names are recorded, not forwarded in this phase.">
+                                <option value="online" selected>Online (real network)</option>
+                                <option value="isolated">Isolated (fake internet)</option>
+                                <option value="isolated+passthrough">Isolated + passthrough</option>
                             </select>
+                        </label>
+                        <label class="option-group" id="submit-passthrough-group" hidden>
+                            <span class="option-label">Passthrough names:</span>
+                            <input type="text" id="submit-passthrough" class="filter-input filter-input-wide" placeholder="host or ip:port, separated by commas, spaces or new lines" title="Recorded in the report, not forwarded in this phase: nothing reaches the real network" autocomplete="off" spellcheck="false">
                         </label>
                         <button class="btn btn-primary" id="submit-btn" disabled>Detonate</button>
                     </div>
@@ -1826,7 +1836,7 @@
                     <table class="help-api-table">
                         <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
                         <tbody>
-                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both)</td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/submit</code></td><td>Submit a sample. Params: <code>file</code>, <code>target</code> (agent/litterbox/both), <code>netmode</code> (online, the default / isolated / isolated+passthrough; an isolated one answers 202 with a <code>submission</code> id and starts its session, then the agent, in the background: its result is GET /api/network/session's <code>submission</code>; 409 while another runs; online answers at the end as before and is 409 too while a session is under way, 400 for an unknown mode), <code>passthrough</code> (names for isolated+passthrough)</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/detonation/results</code></td><td>Combined verdict and results. Params: <code>sha256</code>, <code>pid</code>, <code>filename</code>. Carries <code>network</code> (the sample's newest network report, without its events) when one was imported for the sample</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/process-graph</code></td><td>Process tree around a process. Params: <code>pid</code>, <code>at</code>, <code>down_depth</code>, <code>max_nodes</code></td></tr>
                         </tbody>
@@ -1905,6 +1915,10 @@
                             <tr><td class="api-get">GET</td><td><code>/api/network/reports</code></td><td>Stored reports, newest first, with a summary</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/network/baseline</code></td><td>What the network baseline of this VM holds</td></tr>
                             <tr><td class="api-post">POST</td><td><code>/api/network/baseline/capture</code></td><td>Learn a capture of the clean VM as the baseline. Param: <code>file</code></td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/network/session</code></td><td>Start a fake-internet session, one at a time. JSON: <code>mode</code> (required: isolated / isolated+passthrough), <code>process</code>, <code>sha256</code>, <code>passthrough</code> (names, recorded and not forwarded in this phase). 202 at once (phase starting): the start runs in the background, follow GET; a refused start ends idle with <code>last_start_error</code>. 409 while another is under way or the recovery runs, 503 without the network packages</td></tr>
+                            <tr><td class="api-get">GET</td><td><code>/api/network/session</code></td><td>The session under way: <code>phase</code> (idle/starting/running/stopping/recovering), <code>remaining</code>, <code>deadline</code>, <code>events</code>, <code>log</code> (every extension), <code>incomplete</code>; always <code>last</code> (with <code>report_id</code> once a stop ended), <code>last_start_error</code>, <code>last_stop_error</code>, <code>submission</code> (an isolated submission: pending, done with its results, failed with its error) and <code>recovery</code></td></tr>
+                            <tr><td class="api-delete">DELETE</td><td><code>/api/network/session</code></td><td>Stop the session, take everything back and keep its report: 202 at once (phase stopping), the stop runs in the background; GET's <code>last</code> then has <code>report_id</code>, <code>reason</code>, <code>dir</code>, <code>stored</code>, <code>incomplete</code>, <code>failed</code>. 404 without a session</td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/network/session/extend</code></td><td>Give the running session more time. JSON: <code>seconds</code>. Answers <code>granted</code>, <code>capped</code> (the 30 min hard cap came first), <code>remaining</code></td></tr>
                         </tbody>
                     </table>
 
@@ -2061,6 +2075,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=170"></script>
+    <script src="/static/js/app.js?v=177"></script>
 </body>
 </html>

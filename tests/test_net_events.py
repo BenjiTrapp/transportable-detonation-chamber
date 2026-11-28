@@ -69,7 +69,7 @@ def test_an_unknown_type_is_rejected():
 
 
 def test_every_documented_type_is_accepted():
-    expected = ("dns conn conn_failed tls http udp raw ftp smtp websocket "
+    expected = ("dns conn conn_failed tls http udp raw ftp smtp imap pop3 websocket "
                 "download upload decoded beacon retry fanout").split()
     assert tuple(net_events.EVENT_TYPES) == tuple(expected)
     for t in expected:

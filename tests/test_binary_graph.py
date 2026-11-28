@@ -4990,7 +4990,7 @@ def test_the_preload_is_started_with_the_other_background_threads(tdc, monkeypat
 
     called = []
     names = ("alert_loader_thread", "_start_update_check_thread", "_start_log_collector_thread", "_start_firewall",
-             "_binary_graph_preload")
+             "_start_net_recovery", "_binary_graph_preload")
     scope = {"os": os, "threading": threading, "_background_disabled": False,
              "_is_reloader_child": True, "_reloader_active": False}
     for name in names:

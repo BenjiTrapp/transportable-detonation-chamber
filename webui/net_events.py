@@ -15,9 +15,9 @@ Several assumptions would quietly corrupt the result:
     from the string.
   * A pcap knows which process sent a packet. It does not: it holds packets,
     not processes. "in_tree" (is the process part of the sample's process
-    tree) is always False in this phase and must not be derived from
-    anything. The field exists because a later phase fills it, so rules and UI
-    can already refer to it.
+    tree) is always False here and must not be derived from anything a
+    capture holds. A fake-internet session sets it after the fact, from the
+    event's origin (net_session.Traffic.classify_events), before the rules run.
   * Events arrive in time order. They arrive per parser, so merging them
     needs an explicit sort, and events with the same timestamp must keep
     their order or the same pcap yields different timelines between runs.
@@ -33,7 +33,7 @@ import ipaddress
 import unicodedata
 
 EVENT_TYPES = (
-    "dns", "conn", "conn_failed", "tls", "http", "udp", "raw", "ftp", "smtp",
+    "dns", "conn", "conn_failed", "tls", "http", "udp", "raw", "ftp", "smtp", "imap", "pop3",
     "websocket", "download", "upload", "decoded", "beacon", "retry", "fanout",
 )
 
@@ -86,7 +86,7 @@ class NetEvent(dict):
     values, so such an event goes through ``json.dumps`` as it is. The
     exception is deliberate: ``net_mail_ftp`` stores a captured password as a
     ``Secret``, which is not JSON-serializable and makes ``json.dumps`` (and
-    pickling) raise ``TypeError``. Events that may hold one (``ftp``, ``smtp``)
+    pickling) raise ``TypeError``. Events that may hold one (``ftp``, ``smtp``, ``imap``, ``pop3``)
     are serialized through ``net_mail_ftp.masked(...)``, which accepts one
     event, a list of them or any nesting and returns plain dicts. Using it on
     every event is always safe.

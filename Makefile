@@ -323,15 +323,27 @@ deploy:
 		vagrant upload webui/net_analyze.py C:\\DetonationChamberUI\\net_analyze.py; \
 		vagrant upload webui/net_baseline.py C:\\DetonationChamberUI\\net_baseline.py; \
 		vagrant upload webui/net_behavior.py C:\\DetonationChamberUI\\net_behavior.py; \
+		vagrant upload webui/net_ca.py C:\\DetonationChamberUI\\net_ca.py; \
 		vagrant upload webui/net_decode.py C:\\DetonationChamberUI\\net_decode.py; \
+		vagrant upload webui/net_divert.py C:\\DetonationChamberUI\\net_divert.py; \
 		vagrant upload webui/net_dns.py C:\\DetonationChamberUI\\net_dns.py; \
 		vagrant upload webui/net_events.py C:\\DetonationChamberUI\\net_events.py; \
 		vagrant upload webui/net_evidence.py C:\\DetonationChamberUI\\net_evidence.py; \
 		vagrant upload webui/net_flows.py C:\\DetonationChamberUI\\net_flows.py; \
 		vagrant upload webui/net_http.py C:\\DetonationChamberUI\\net_http.py; \
 		vagrant upload webui/net_mail_ftp.py C:\\DetonationChamberUI\\net_mail_ftp.py; \
+		vagrant upload webui/net_pcap.py C:\\DetonationChamberUI\\net_pcap.py; \
 		vagrant upload webui/net_raw.py C:\\DetonationChamberUI\\net_raw.py; \
+		vagrant upload webui/net_resolve.py C:\\DetonationChamberUI\\net_resolve.py; \
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
+		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
+		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
+		vagrant upload webui/net_mail.py C:\\DetonationChamberUI\\net_mail.py; \
+		vagrant upload webui/net_catchall.py C:\\DetonationChamberUI\\net_catchall.py; \
+		vagrant upload webui/net_session.py C:\\DetonationChamberUI\\net_session.py; \
+		vagrant upload webui/net_runner.py C:\\DetonationChamberUI\\net_runner.py; \
+		vagrant upload webui/net_listen.py C:\\DetonationChamberUI\\net_listen.py; \
+		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \
 		vagrant upload rules/network/default.yaml C:\\DetonationChamberUI\\rules\\network\\default.yaml; \
@@ -386,15 +398,27 @@ deploy-app:
 		vagrant upload webui/net_analyze.py C:\\DetonationChamberUI\\net_analyze.py; \
 		vagrant upload webui/net_baseline.py C:\\DetonationChamberUI\\net_baseline.py; \
 		vagrant upload webui/net_behavior.py C:\\DetonationChamberUI\\net_behavior.py; \
+		vagrant upload webui/net_ca.py C:\\DetonationChamberUI\\net_ca.py; \
 		vagrant upload webui/net_decode.py C:\\DetonationChamberUI\\net_decode.py; \
+		vagrant upload webui/net_divert.py C:\\DetonationChamberUI\\net_divert.py; \
 		vagrant upload webui/net_dns.py C:\\DetonationChamberUI\\net_dns.py; \
 		vagrant upload webui/net_events.py C:\\DetonationChamberUI\\net_events.py; \
 		vagrant upload webui/net_evidence.py C:\\DetonationChamberUI\\net_evidence.py; \
 		vagrant upload webui/net_flows.py C:\\DetonationChamberUI\\net_flows.py; \
 		vagrant upload webui/net_http.py C:\\DetonationChamberUI\\net_http.py; \
 		vagrant upload webui/net_mail_ftp.py C:\\DetonationChamberUI\\net_mail_ftp.py; \
+		vagrant upload webui/net_pcap.py C:\\DetonationChamberUI\\net_pcap.py; \
 		vagrant upload webui/net_raw.py C:\\DetonationChamberUI\\net_raw.py; \
+		vagrant upload webui/net_resolve.py C:\\DetonationChamberUI\\net_resolve.py; \
 		vagrant upload webui/net_rules.py C:\\DetonationChamberUI\\net_rules.py; \
+		vagrant upload webui/net_answers.py C:\\DetonationChamberUI\\net_answers.py; \
+		vagrant upload webui/net_servers.py C:\\DetonationChamberUI\\net_servers.py; \
+		vagrant upload webui/net_mail.py C:\\DetonationChamberUI\\net_mail.py; \
+		vagrant upload webui/net_catchall.py C:\\DetonationChamberUI\\net_catchall.py; \
+		vagrant upload webui/net_session.py C:\\DetonationChamberUI\\net_session.py; \
+		vagrant upload webui/net_runner.py C:\\DetonationChamberUI\\net_runner.py; \
+		vagrant upload webui/net_listen.py C:\\DetonationChamberUI\\net_listen.py; \
+		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \
 		vagrant upload rules/network/default.yaml C:\\DetonationChamberUI\\rules\\network\\default.yaml; \

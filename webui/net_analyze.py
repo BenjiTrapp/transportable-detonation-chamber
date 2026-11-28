@@ -84,8 +84,8 @@ module is that order, in ``analyze_pcap``. The false assumptions it avoids:
     DNS server's answer for that name is no resolution (``net_dns.trusted_lookups``). The rhythm of a check-in is measured over every event first, so
     a beacon whose requests the baseline knows is still measured, and is
     suppressed only when the baseline knows that rhythm too.
-  * An event may be serialized as it is. ``ftp`` and ``smtp`` events hold a
-    ``net_mail_ftp.Secret`` that refuses JSON on purpose, a decoded credential
+  * An event may be serialized as it is. ``ftp``, ``smtp``, ``imap`` and ``pop3``
+    events hold a ``net_mail_ftp.Secret`` that refuses JSON on purpose, a decoded credential
     carries the plain text and its encoded form (``text``, ``encoded``), and a
     password also travels in plain text: a login form, a query string, URL
     userinfo, a cookie, an API-key header, a WebSocket message, a reply that
@@ -173,7 +173,7 @@ for _port in (443, 465, 563, 636, 853, 989, 990, 992, 993, 994, 995, 5061, 8443)
     _PORT_HINTS[_port] = "tls"
 for _port in (80, 591, 3128, 8000, 8008, 8080, 8888):
     _PORT_HINTS[_port] = "http"
-for _port in (21, 25, 587, 2121, 2525):
+for _port in (21, 25, 110, 143, 587, 2121, 2525):
     _PORT_HINTS[_port] = "mail"
 _ORDER = ("tls", "http", "mail")
 
@@ -186,7 +186,7 @@ def _looks_like_tls(stream):
 
 def _looks_like_lines(stream):
     head = bytes(stream[:64])
-    return bool(head) and (head[:1].isalpha() or head[:3].isdigit())
+    return bool(head) and (head[:1].isalnum() or head.startswith((b"+OK", b"-ERR", b"* ")))
 
 
 def _candidates(flow):
@@ -224,6 +224,7 @@ class _Limits:
         self.answers_left = MAX_DNS_ANSWERS
         self.answers_capped = False
         self.flow_of = {}           # id of a parser event -> the index of its flow
+        self.ends_of = {}           # id of an event -> (proto, (src, sport), (dst, dport)) of its connection
 
 
 def _parse(name, flow, budget):
@@ -268,6 +269,14 @@ def safe_text(text):
     return "".join(out)
 
 
+SCORED_ORIGIN = "sample"        # the origin of an event that is scored (net_session.Traffic); no origin is scored too
+
+
+def _scored(event):
+    """True for an event the rules, the evidence and the indicators see: the sample's, or one never classified."""
+    return event.get("origin") in (None, SCORED_ORIGIN)
+
+
 def _failure(where, exc):
     return safe_text("%s: %s: %s" % (where, type(exc).__name__, exc))
 
@@ -291,7 +300,7 @@ def connection_event(flow, app=""):
     """The ``conn``, ``conn_failed`` or ``udp`` event of a flow.
 
     ``app`` names the parser that claimed a TCP flow (``tls``, ``http``,
-    ``ftp``, ``smtp``, ``raw``, or "" for a flow without payload).
+    ``ftp``, ``smtp``, ``imap``, ``pop3``, ``raw``, or "" for a flow without payload).
     """
     duration = round(max(0.0, flow.last_ts - flow.first_ts), 6)
     common = dict(dest=flow.dst, port=flow.dport, src=flow.src, sport=flow.sport,
@@ -408,6 +417,8 @@ def _collect(path, limits=None):
                 events.append(connection_event(flow))
             except Exception as exc:
                 errors.append(_failure("net_analyze on %s" % _describe(flow), exc))
+                continue
+            limits.ends_of[id(events[-1])] = _ends(flow)
             continue
         allowed = min(limits.events_left, MAX_EVENTS_PER_FLOW)
         limits.flow_events = allowed
@@ -431,11 +442,60 @@ def _collect(path, limits=None):
         limits.events_left -= len(parsed)
         for e in parsed:
             limits.flow_of[id(e)] = index
+        for e in connections + parsed:
+            limits.ends_of[id(e)] = _ends(flow)
             if e.get("type") == "dns":
                 _charge_answers(e, limits)
         events += connections + parsed
     events = net_events.sort_events(_render_names(e) for e in events)
     return events, errors, result, claimed
+
+
+def _ends(flow):
+    return (flow.proto, (flow.src, flow.sport), (flow.dst, flow.dport))
+
+
+def _extra_flow(event):
+    """The connection an event from beside the capture came from: the guest's port and our address and port. One
+    connection is one flow, as in the capture, so that it gets one flow's share of every budget, not all of them."""
+    addresses = event.get("addresses") or [event.get("dest")]
+    return ("extra", event.get("sport"), addresses[0] if addresses else None, event.get("port"))
+
+
+def _admit_extra(extra_events, limits):
+    """The events from beside the capture (see ``analyze_pcap``) that its limits still let in, names rendered: each
+    connection is a flow of its own that keeps at most ``MAX_EVENTS_PER_FLOW`` of them (``flows_capped``), every one
+    counts against ``MAX_EVENTS`` after the capture's own (``events_capped``), their body text is charged to the
+    capture's text budget through a share per flow, and their DNS answers to what the capture may keep. A parser
+    applied these limits to the capture's events while it read them; these were read elsewhere, so they are applied
+    here, the same way."""
+    counts, shares, capped, admitted = {}, {}, set(), []
+    for event in extra_events:
+        flow = _extra_flow(event)
+        if limits.events_left <= 0:
+            limits.events_capped = True
+            continue
+        if counts.get(flow, 0) >= MAX_EVENTS_PER_FLOW:
+            if flow not in capped:
+                capped.add(flow)
+                limits.flows_capped += 1
+            continue
+        share = shares.get(flow)
+        if share is None:
+            share = shares[flow] = net_http.TextBudget(FLOW_TEXT_BUDGET, limits.text)
+        for field, flag in (("body_text", "body_capped"), ("resp_text", "resp_capped")):
+            text, cut = net_http._charge_text(event.get(field), share)
+            if cut:
+                event[field], event[flag], event["text_budget_spent"] = text, True, True
+        counts[flow] = counts.get(flow, 0) + 1
+        limits.events_left -= 1
+        limits.flow_of[id(event)] = flow
+        # the guest's address is not on a recorder event: its port is, and the connection's other end
+        limits.ends_of[id(event)] = ("tcp", (None, flow[1]), (flow[2], flow[3]))
+        if event.get("type") == "dns":
+            _charge_answers(event, limits)
+        admitted.append(_render_names(event))
+    return admitted
 
 
 def _charge_answers(event, limits):
@@ -778,7 +838,7 @@ def _iocs(copies, known_good, quiet=frozenset()):
             for address in [e.get("mail_from")] + list(e.get("rcpt_to") or ()):
                 out.add("email", address, e)
         user = e.get("user")
-        if etype in ("ftp", "smtp") and isinstance(user, str) and user and not (
+        if etype in ("ftp", "smtp", "imap", "pop3") and isinstance(user, str) and user and not (
                 etype == "ftp" and user.lower() in _ANONYMOUS):
             out.add("account", "%s://%s@%s" % (etype, user, dest), e,
                     password_captured=bool(e.get("password_captured")))
@@ -846,7 +906,8 @@ def _remap(hits, positions):
     return out
 
 
-def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
+def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None, attribute=None,
+                 classify=None, resolvers=None):
     """The network report of a capture (see the module docstring).
 
     ``rules`` is None (``rules/network/default.yaml``), a list of rule files or
@@ -856,6 +917,39 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
     internet answered: what was sent was received) or ``"isolated"`` (our
     server answered: an upload or a login is an attempt). Nothing in the
     capture raises out of here; every failure is a line in ``errors``.
+
+    ``extra_events`` are parser events that came from somewhere else than the
+    capture: what the fake servers decrypted (``net_servers``' recorder), whose
+    wire form in the capture is TLS. They are taken over (their names rendered
+    in place) and go through every step a parser event of the capture goes
+    through, from the rendering to the masking, so that one name has one
+    spelling and an event counts the same wherever it was read.
+
+    ``attribute(events, ends)`` (a session's ``net_session.Attribution.apply``)
+    is called once with the capture's and the extra events, before anything
+    reads them, so that the decoding, the behaviour, the rules and the
+    evidence see the process that owned each one. ``ends(event)`` is its
+    connection, ``(proto, (src, sport), (dst, dport))``, where the guest's
+    address is None on an extra event; None for an event of no connection. A
+    hook that raises is a line in ``errors``.
+
+    ``resolvers`` are DNS servers whose answers the caller vouches for: a
+    session's own DNS server, which wrote every answer the session gave
+    (``net_runner``). Their answers count whatever the baseline learned (a
+    baseline recorded in sessions learned no resolver, the session's being on
+    loopback, Ruling 199), and only theirs and the baseline's: a session's
+    capture is not judged by the share rule. They are believed even where the
+    capture connected to them on another port (the system proxy on
+    127.0.0.1:8899, Ruling 178). None for an imported capture.
+
+    ``classify(events, ends)`` (a session's ``net_session.Session.classify_events``)
+    is called right after ``attribute``, with the same arguments, and puts an
+    ``origin`` on every event: ``"sample"`` or a class set aside (TDC's own,
+    Windows' housekeeping, unattributed). Every event stays in the report, a
+    decoded value with the origin of the request it came from; only the
+    sample's go on to the behaviour, the rules, the evidence and the
+    indicators. A classifier that raises is a line in ``errors``, and then
+    every event is scored, as without one.
     """
     if mode not in MODES:
         raise ValueError("mode must be one of %s, not %r" % (", ".join(MODES), mode))
@@ -866,8 +960,30 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
     limits = _Limits()
     base, parse_errors, result, claimed = _collect(path, limits)
     errors += parse_errors
+    if extra_events:
+        base = net_events.sort_events(base + _admit_extra(extra_events, limits))
+    if attribute is not None:
+        try:
+            attribute(base, lambda event: limits.ends_of.get(id(event)))
+        except Exception as exc:
+            errors.append(_failure("attribution", exc))
+    if classify is not None:
+        try:
+            classify(base, lambda event: limits.ends_of.get(id(event)))
+        except Exception as exc:
+            errors.append(_failure("classification", exc))
+            for event in base:
+                event.pop("origin", None)
+                event.pop("origin_reason", None)
+                event["in_tree"] = False
+            classify = None
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
+    if classify is not None:
+        for d in decoded:
+            source = source_of.get(id(d)) or {}
+            d["origin"], d["origin_reason"] = source.get("origin"), source.get("origin_reason")
+            d["in_tree"] = d["origin"] == SCORED_ORIGIN
     # With a baseline, only the answers of the resolvers it learned on the clean machine count
     # (net_dns.trusted_lookups); without one, the capture's own share rule decides.
     learned = None
@@ -876,12 +992,18 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
             learned = baseline.learned_resolvers()
         except Exception as exc:
             errors.append(_failure("net_baseline", exc))
+    if resolvers:
+        learned = net_dns.with_own_resolvers(learned, resolvers)
 
     try:
-        behavior = list(net_behavior.analyze(base + decoded, resolvers=learned))
+        behavior = list(net_behavior.analyze([e for e in base + decoded if _scored(e)], resolvers=learned))
     except Exception as exc:
         errors.append(_failure("net_behavior", exc))
         behavior = []
+    if classify is not None:
+        for b in behavior:
+            b["origin"], b["origin_reason"] = SCORED_ORIGIN, "seen in the sample's events"
+            b["in_tree"] = True
     events = net_events.sort_events(base + decoded + behavior)
 
     known = [False] * len(events)
@@ -894,11 +1016,11 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
             except Exception as exc:
                 errors.append(_failure("net_baseline", exc))
                 break
-    positions = [i for i, k in enumerate(known) if not k]
+    positions = [i for i, k in enumerate(known) if not k and _scored(events[i])]
     active = [events[i] for i in positions]
     # Known lookups still tie a name to its addresses for the findings; appended
     # after the active events, so the rule hits' positions stay valid.
-    answers = [e for e, k in zip(events, known) if k and e["type"] == "dns"]
+    answers = [e for e, k in zip(events, known) if k and e["type"] == "dns" and _scored(e)]
 
     try:
         hits = ruleset.evaluate(active)
@@ -922,7 +1044,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online"):
                               and known_good.hides(event))
         if is_known:
             copy["baseline"] = "known"
-    iocs, iocs_capped = _iocs(copies, known_good,
+    iocs, iocs_capped = _iocs([c for c, e in zip(copies, events) if _scored(e)], known_good,
                               _quiet_addresses(events, claimed, known_good, learned))
 
     note = result.note

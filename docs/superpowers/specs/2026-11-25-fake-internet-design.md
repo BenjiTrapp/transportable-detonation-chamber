@@ -131,6 +131,29 @@ System-Proxy gesetzt, dem WinINet- und WinHTTP-Malware folgt.
   `Host`-Header — dann entfällt der Nebengewinn für rohe Protokolle ohne Namen
   im Protokoll, und der Catch-all weiß nicht mehr, wer gemeint war.
 
+  > **Gemessen (27.11., ARM64/UTM, Windows 11 Build 26100,
+  > `scripts/measure-secondary-addresses.ps1`):** Eine Adresse pro Name ist
+  > praktikabel, aber nur **bedarfsweise**.
+  >
+  > | Frage | Antwort |
+  > |---|---|
+  > | Wie viele trägt der Adapter? | **1001**, null Fehlschläge auf jeder Stufe |
+  > | Kosten je Adresse | 108–151 ms (`netsh`); `New-NetIPAddress` 197 ms, also langsamer |
+  > | Kosten je Entfernung | 135 ms (135 s für 1001) |
+  > | `skipassource=true` | hält, alle 1001 |
+  > | Bremst es den Stack? | Sockets ~1 ms und DNS ~3 ms unberührt; **die Adressliste zu lesen wächst von 20 ms auf 713 ms** |
+  > | Netzprofil | unberührt |
+  >
+  > Daraus drei Festlegungen: Adressen werden **pro Name beim ersten Lookup**
+  > vergeben, nicht als Vorrat (ein Vorrat von 500 Namen kostet über eine
+  > Minute des 300-s-Startbudgets, bedarfsweise 110 ms im DNS-Pfad eines
+  > Namens). Der Diverter hält die Zuordnung Name→Adresse **selbst im
+  > Speicher** und fragt den Adapter nicht ab. Und der Adapter muss
+  > **statisch** konfiguriert sein: `netsh ... add address` nimmt einen
+  > DHCP-Adapter von DHCP, womit die echte Adresse verschwindet — gemessen
+  > (`dhcp_before` Enabled → `dhcp_after_adding` Disabled), und es hat die
+  > Test-VM einmal vom Netz getrennt.
+
 ### B — Eigenes Gateway außerhalb der VM *(mitgeplant, nicht gebaut)*
 
 Eine zweite, kleine Linux-VM hängt als Gateway im isolierten Netz und lenkt
@@ -203,6 +226,24 @@ ein Beacon mit 300 s Sleep erkannt, dehnt die Session sich auf etwa 20 Minuten
 statt mit zwei Datenpunkten aufzuhören. Jede Verlängerung wird geloggt und
 steht im Report, damit nachvollziehbar ist, warum ein Lauf so lang war.
 
+> **Nachtrag (27.11., Umsetzung Phase 2):** Die Tabelle, wörtlich umgesetzt,
+> erreicht ihr eigenes Beispiel nicht: ein Intervall braucht mindestens zwei
+> Kontakte, und das Ruhe-Ende nach 60 s beendete einen Beacon mit 300 s Sleep
+> vor dem zweiten (nachgewiesen an einer Zeitleiste). Das Ruhe-Ende gilt
+> deshalb je nach Lage verschieden (`webui/net_session.py`):
+>
+> | Lage | Regel |
+> |---|---|
+> | noch kein Netz-Ereignis | wie oben: 60 s Ruhe, frühestens nach 90 s |
+> | genau ein Kontakt | kein Ruhe-Ende; Frist mindestens erster Kontakt + 360 s (300 s Startbudget plus 60 s, also 20 % Jitter) |
+> | zwei oder mehr Kontakte, kein Intervall | Ruhefenster das Doppelte der größten Lücke; jede Lücke über 60 s hebt die Frist auf letzter Kontakt + Lücke + 60 s |
+> | Intervall erkannt | Ruhefenster das Doppelte des Intervalls; Frist erster Kontakt + vier Intervalle + 60 s |
+>
+> Eine Verlängerung durch den Operator setzt das Ruhe-Ende bis zu ihrer Frist
+> aus. Ein Beacon, dessen zweiter Kontakt mehr als 360 s nach dem ersten kommt,
+> liegt außerhalb der Automatik; der Operator verlängert. Die harte Obergrenze
+> von 30 min gilt unverändert.
+
 **Festgelegt:** Es läuft **immer nur eine** Netzwerk-Session. Ein DNS-Port 53,
 eine Firewall-Regel, eine Session-CA — das lässt sich nicht für `online` und
 `isolated` gleichzeitig halten. Eine zweite Einreichung wird abgelehnt,
@@ -220,6 +261,60 @@ härtere Isolation, aber eine Boot-Option und nicht pro Detonation
 umschaltbar. Sie wird als Härtung dokumentiert, nicht als Mechanismus
 benutzt. **Das ist bewusst ein Kompromiss:** die Firewall-Regel ist von einem
 Sample mit Adminrechten entfernbar.
+
+> **Nachtrag (28.11., VM-Lauf 1):** Zwei Dinge dieser Konstruktion haben sich
+> auf der VM anders gezeigt als angenommen.
+>
+> *Start und Stop laufen im Hintergrund (Ruling 187, V1).* Eine HTTP-Anfrage,
+> die offen ist, während die Regel geschrieben oder der Adapter umgestellt
+> wird, bekommt nie eine Antwort (gemessen: POST und DELETE
+> `/api/network/session` und `/api/submit` liefen in ihre Timeouts, obwohl
+> der Gast nach 24–41 s fertig war; neue Verbindungen davor und danach gingen).
+> Darum antworten POST und DELETE `/api/network/session` sofort mit 202 und
+> der Phase (`starting`/`stopping`), eine isolierte Einreichung mit 202 und
+> einer Kennung; Start, Agent und Rest laufen erst los, wenn die Antwort
+> draußen ist. Der Klient fragt `GET /api/network/session` ab (dort steht
+> auch `submission`); Fehler stehen in `last_start_error`,
+> `last_stop_error` und der Einreichung. `online` bleibt synchron.
+>
+> *Blockierte Versuche kommen aus dem WFP-Audit (Ruling 188, V2).* Die feste
+> Adresse des Probes erschien in 607 SYN-SENT-Abfragen nie: ein von der
+> Firewall geblockter Connect ist auf Windows kein `SYN_SENT`-Eintrag. Für die
+> Dauer der Session wird deshalb das Fehler-Audit der Unterkategorie
+> Filterplattformverbindung (`{0CCE9226-69AE-11D9-BED3-505054503030}`, per
+> GUID, Wert aus `auditpol /backup`) eingeschaltet, das Original in der
+> Adapter-Notiz gehalten und bei Stop, fehlgeschlagenem Start und Recovery
+> zurückgesetzt. Beim Stop werden die Security-Ereignisse 5157 der Session
+> gelesen (ausgehend, Ziel außerhalb `198.18.0.0/15`, Loopback, Multicast,
+> Broadcast und Link-Local), mit den SYN-SENT-Zeilen zusammengeführt und sind
+> die Indikatoren der blockierten Adressen.
+
+> **Nachtrag (28.11., Final Review I3, Ruling 196):** Die Spec sagte nicht, was
+> mit dem Sample am Ende der Session geschieht. Ein Sample, das das
+> Fake-Internet erkennt und still wartet, bekäme nach dem Ruhe-Ende das echte
+> Internet. Darum beendet der Stop **vor** der Rücknahme der Isolation die
+> Prozesse des Samples: die pid, die der Agent meldet, und die Baum-Mitglieder
+> mit pid — nie TDCs eigene Prozesse, nie Windows' eigene (nach dem vollen
+> Pfad des Images, genau im Ordner des Programms: System32/SysWOW64,
+> `%SystemRoot%` für `explorer.exe`, ein Paket unter SystemApps, Defenders
+> Plattform-Ordner — `net_system.windows_own`; ein `svchost.exe` anderswo,
+> auch in `C:\Windows\Temp` oder `System32\Tasks`, ist das Samples, Ruling 198), nie einen Prozess, in den das Sample nur
+> injiziert hat; eine pid, die inzwischen einem anderen Programm gehört (anderes
+> Image oder älter als die Session), bleibt stehen. Der Report nennt jeden
+> (`session.sample_processes`). Jedes Baum-Mitglied, das weiterläuft
+> (verschont, Windows' eigenes, inzwischen nicht mehr das Samples, nicht
+> beendbar), macht den Report unvollständig. Scheitert das Beenden, steht
+> zudem der Schritt `sample` unter den Fehlern; die Rücknahme
+> läuft trotzdem, die VM bleibt nie ohne Netz.
+
+> **Nachtrag (28.11., Final Review I2, Ruling 195):** Die Session-Routen haben
+> keine Anmeldung, und die Isolationsregel nimmt das Loopback aus: ein Sample
+> **ohne** Adminrechte kann `DELETE /api/network/session` aufrufen. Eine
+> Steuerung (Stop oder Verlängerung) aus dem Gast selbst (Loopback, die eigene
+> Adresse, `198.18.0.0/15`) wird ausgeführt — ein Bediener an der VM-Konsole
+> darf es —, aber mit ihrer Quelladresse protokolliert, als `end_reason`
+> `guest`, und der Report ist unvollständig („die Session wurde aus dem Gast
+> beendet/verlängert — womöglich vom Sample").
 
 ### Die Fake-Server
 
@@ -685,6 +780,12 @@ Ohne dass danach gefragt wurde, als Vorschlag erkennbar:
 - Evidence-Arten entstehen in Python, YAML-Regeln annotieren und ordnen zu.
 - Sekundäre Adressen auf dem echten Adapter mit `skipassource=true`; eine
   Adresse pro Name steht unter Spike-Vorbehalt.
+  > **Nachtrag (27.11.):** Der Spike ist gelaufen, der Vorbehalt ist
+  > aufgelöst: der Adapter trägt 1001 Adressen ohne einen Fehlschlag und
+  > `skipassource` hält. Dazugekommen sind drei Bedingungen, die die Spec nicht
+  > vorhersah — bedarfsweise Vergabe statt Vorrat, eine eigene Zuordnung im
+  > Speicher statt Abfragen des Adapters, und ein **statisch** konfigurierter
+  > Adapter. Die Zahlen stehen beim offenen Risiko unter *Ansätze*.
 - UDP nur auf vorab gebundenen Ports.
 - Eigene YAML-Regeln nur für Netzwerk-Events, Host-Verhalten bleibt bei Sigma.
 - Die Regelsprache lehnt sich an Sigma an, nicht an NetLens — weil aus

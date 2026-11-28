@@ -1449,3 +1449,321 @@ def test_a_baseline_with_fields_of_the_wrong_type_is_stale(tmp_path, field, valu
     assert _uploads(r) == [(640, None)]
     again.add(r["events"])                      # replaced on the next capture
     assert again.learned_resolvers() == frozenset((RESOLVER,))
+
+
+# --- events that reached the analysis beside the capture (the fake servers' recorder) ---------------------------------
+
+def _parser_events(path):
+    """The http events of a capture as the parser makes them, before net_analyze renders a name: what the fake
+    servers' recorder hands on for what it decrypted."""
+    import net_flows
+    import net_http
+    return [e for flow in net_flows.read_pcap(path).flows for e in net_http.events_from_flow(flow)
+            if e["type"] == "http"]
+
+
+def _kinds(report):
+    return sorted(f.get("kind") for f in report["evidence_findings"])
+
+
+def test_extra_events_reach_the_rules_and_the_evidence_as_the_captures_own_do(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    plain = net_analyze.analyze_pcap(path, mode="isolated")
+    extra = net_analyze.analyze_pcap(_empty_pcap(tmp_path), mode="isolated", extra_events=_parser_events(path))
+    assert extra["event_summary"].get("http") == plain["event_summary"]["http"] == 8
+    assert sorted(h["rule_id"] for h in extra["rule_hits"]) == sorted(h["rule_id"] for h in plain["rule_hits"])
+    assert "net.gate_post" in [h["rule_id"] for h in extra["rule_hits"]]
+    assert _kinds(extra) == _kinds(plain) and _kinds(extra)
+    assert extra["observed"] is True and extra["errors"] == []
+
+
+def test_an_extra_event_is_rendered_as_a_name_of_the_capture_is(tmp_path):
+    [event] = _parser_events(_pcap_with_http_c2(tmp_path))[:1]
+    event["dest"] = "c2\x07evil.top"
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[event])
+    [http] = [e for e in r["events"] if e["type"] == "http"]
+    assert http["dest"] == net_analyze.render_name("c2\x07evil.top") == "c2\\007evil.top"
+
+
+def _extra(dest, sport, ts, **fields):
+    event = {"type": "http", "ts": ts, "dest": dest, "port": 443, "addresses": ["198.18.1.1"], "sport": sport,
+             "method": "GET", "path": "/", "query": "", "url": "https://%s/" % dest, "body_text": "",
+             "resp_text": "", "body_capped": False, "resp_capped": False, "headers": {}, "tls": True}
+    event.update(fields)
+    return event
+
+
+def test_extra_events_count_against_the_events_of_the_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "MAX_EVENTS", 3)
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[_extra("a.top", 50000 + i, 10.0 + i)
+                                                                         for i in range(5)])
+    assert r["event_summary"]["http"] == 3 and r["events_capped"] is True
+
+
+def test_extra_events_of_one_connection_are_held_to_one_flows_events(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "MAX_EVENTS_PER_FLOW", 2)
+    events = [_extra("a.top", 50000, 10.0 + i) for i in range(4)] + [_extra("a.top", 50001, 20.0)]
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=events)
+    assert r["event_summary"]["http"] == 3 and r["flows_capped"] == 1 and r["events_capped"] is False
+
+
+def test_extra_events_share_the_text_budget_of_the_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(net_analyze, "ANALYSIS_TEXT_BUDGET", 10)
+    events = [_extra("a.top", 50000, 10.0, body_text="x" * 8), _extra("a.top", 50001, 11.0, body_text="y" * 8)]
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=events)
+    first, second = [e for e in r["events"] if e["type"] == "http"]
+    assert first["body_text"] == "x" * 8 and second["body_text"] == "yy" and second["body_capped"] is True
+    assert r["text_budget_spent"] is True
+
+
+def test_without_extra_events_the_report_is_what_it_was(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    assert json.dumps(net_analyze.analyze_pcap(path), sort_keys=True) == \
+        json.dumps(net_analyze.analyze_pcap(path, extra_events=None), sort_keys=True) == \
+        json.dumps(net_analyze.analyze_pcap(path, extra_events=[]), sort_keys=True)
+
+
+# --- who asked a DNS question (Ruling 164) ------------------------------------------------------------------------
+
+def _nxdomain(cap, ts, name):
+    q = dpkt.dns.DNS(id=9, qr=dpkt.dns.DNS_Q, qd=[dpkt.dns.DNS.Q(name=name, type=1, cls=1)])
+    a = dpkt.dns.DNS(id=9, qr=dpkt.dns.DNS_R, rcode=dpkt.dns.DNS_RCODE_NXDOMAIN,
+                     qd=[dpkt.dns.DNS.Q(name=name, type=1, cls=1)])
+    cap.udp(ts, RESOLVER, 53, bytes(q), bytes(a))
+
+
+def test_a_dns_lookup_is_not_correlated_to_the_dns_client_and_its_evidence_stays_the_samples(tmp_path):
+    import net_session
+    import net_system
+    cap = Capture()
+    for i in range(15):
+        _nxdomain(cap, 100.0 + i, "q%dzxkvbn.top" % i)
+    path = _write(tmp_path, cap)
+    svchost = [{"ts": 100.0 + i, "pid": 1234, "image": r"C:\Windows\System32\svchost.exe", "protocol": "udp",
+                "initiated": True, "src_ip": CLIENT, "src_port": port, "dest_ip": RESOLVER, "dest_port": 53,
+                "dest_hostname": ""} for i in range(15) for port in range(49150, 49200)]
+    attribution = net_session.Attribution(net_system.FakeSystemOps(), own_pids=[os.getpid()], guest_ip=CLIENT,
+                                          reader=lambda start, end: svchost)
+    report = net_analyze.analyze_pcap(path, mode="isolated", process="x.exe", attribute=attribution.apply)
+    dns = [e for e in report["events"] if e["type"] == "dns"]
+    assert len(dns) == 15
+    for event in dns:
+        assert event["pid"] is None and event["process"] == "" and event["attribution"] == "none"
+        assert "DNS Client" in event["attribution_reason"]
+    [dga] = [f for f in report["evidence_findings"] if f["kind"] == "dga_pattern"]
+    assert dga["process"] == "x.exe"
+    assert attribution.summary()["sysmon"]["read"] is False      # nothing needed Sysmon
+
+
+# --- whose traffic it is (Task 16): only the sample's events are scored ----------------------------------------------
+
+def _origin_all(origin):
+    def classify(events, ends):
+        for event in events:
+            event["origin"], event["origin_reason"] = origin, "the test says so"
+    return classify
+
+
+def test_events_classified_as_not_the_samples_stay_in_the_report_but_make_no_rule_hit_evidence_or_indicator(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    scored = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("sample"))
+    aside = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("own"))
+    assert scored["rule_hits"] and scored["evidence_findings"] and scored["iocs"]
+    assert aside["rule_hits"] == [] and aside["evidence_findings"] == [] and aside["iocs"] == []
+    assert aside["behavior"] == []
+    assert len(aside["events"]) == len(scored["events"]) - len(scored["behavior"])
+    assert {e["origin"] for e in aside["events"]} == {"own"}
+    assert {e["origin"] for e in scored["events"]} == {"sample"}
+
+
+def test_without_a_classifier_every_event_is_scored_and_carries_no_origin(tmp_path):
+    path = _pcap_with_http_c2(tmp_path)
+    plain = net_analyze.analyze_pcap(path, mode="isolated")
+    classified = net_analyze.analyze_pcap(path, mode="isolated", classify=_origin_all("sample"))
+    assert all("origin" not in e for e in plain["events"])
+    assert sorted(h["rule_id"] for h in plain["rule_hits"]) == sorted(h["rule_id"] for h in classified["rule_hits"])
+    assert _kinds(plain) == _kinds(classified)
+
+
+def test_a_decoded_value_takes_the_origin_of_the_request_it_came_from(tmp_path):
+    event = _extra("c2.top", 50000, 10.0, method="POST", path="/gate.php",
+                   body_text="data=" + __import__("base64").b64encode(b"hostname=WIN-1;user=admin;os=10").decode())
+    r = net_analyze.analyze_pcap(_empty_pcap(tmp_path), extra_events=[event], classify=_origin_all("housekeeping"))
+    decoded = [e for e in r["events"] if e["type"] == "decoded"]
+    assert decoded and {e["origin"] for e in decoded} == {"housekeeping"}
+
+
+def test_a_classifier_that_raises_is_an_error_and_scores_everything_as_before(tmp_path):
+    def broken(events, ends):
+        raise RuntimeError("no tree")
+
+    path = _pcap_with_http_c2(tmp_path)
+    r = net_analyze.analyze_pcap(path, mode="isolated", classify=broken)
+    assert any("classification" in e and "no tree" in e for e in r["errors"])
+    assert r["rule_hits"]
+
+
+# --- the fake internet's own addresses are not the clean machine's (Ruling 199) ---------------------
+
+def _session_events():
+    """What an empty isolated session hands the baseline: names, the addresses the session gave
+    them (198.18.0.0/15, handed out anew and in the same order by every session) and its own
+    resolver on loopback."""
+    return [
+        {"type": "dns", "dest": "www.msftconnecttest.com", "query_type": "A", "server": "127.0.0.1",
+         "answers": ["198.18.1.1"]},
+        {"type": "conn", "dest": "198.18.1.1", "port": 443},
+        {"type": "conn", "dest": "198.18.1.4", "port": 80},
+        {"type": "conn_failed", "dest": "198.19.255.1", "port": 8080},
+        {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"},
+        {"type": "tls", "dest": "198.18.1.2", "port": 443, "ja4": "t13d"},
+        {"type": "http", "dest": "www.msftconnecttest.com", "port": 80, "method": "GET",
+         "path": "/connecttest.txt", "ua": "Microsoft NCSI", "addresses": ["198.18.1.4"]},
+    ]
+
+
+def test_a_session_capture_teaches_the_baseline_names_not_its_addresses(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    skipped = {}
+    added = bl.add(_session_events(), skipped=skipped)
+    assert added == 3 and bl.count == 3
+    assert skipped == {"events": 4, "resolvers": ["127.0.0.1"]}
+    with open(bl.path) as fh:
+        data = json.load(fh)
+    assert sorted(e["dest"] for e in data["keys"].values()) == ["www.msftconnecttest.com"] * 3
+    assert data["dests"] == {"www.msftconnecttest.com": 3} and data["resolvers"] == {}
+    assert data["key_version"] == 3
+    assert not bl.knows_event({"type": "conn", "dest": "198.18.1.1", "port": 443})
+    assert bl.knows_event({"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"})
+    # its only resolver was the session's own: nothing is known of a real network's (fix round 1)
+    assert bl.learned_resolvers() is None
+
+
+def test_a_loopback_resolver_is_not_learned_but_a_real_one_is(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    for server in ("::1", "127.0.0.53"):
+        bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": server,
+                 "answers": ["192.0.2.1"]}])
+    assert bl.learned_resolvers() is None and bl.count == 1
+    bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": RESOLVER,
+             "answers": ["192.0.2.1"]}])
+    assert bl.learned_resolvers() == frozenset((RESOLVER,))
+
+
+def test_a_baseline_holding_a_session_address_does_not_suppress_the_next_sessions_connection(tmp_path):
+    # the baseline the VM learned before the fix: 198.18.1.1:443 and the resolver 127.0.0.1
+    path = str(tmp_path / "bl.json")
+    conn = {"type": "conn", "dest": "198.18.1.1", "port": 443}
+    name = {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"}
+    keys = {net_baseline.event_key(e): {"type": e["type"], "dest": e["dest"], "port": e["port"],
+                                        "first_seen": "x", "count": 1} for e in (conn, name)}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3, "keys": keys,
+                   "dests": {"198.18.1.1": 1, "www.msftconnecttest.com": 1},
+                   "resolvers": {"127.0.0.1": 3, RESOLVER: 1}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert not bl.knows_event(conn) and not bl.knows(net_baseline.event_key(conn))
+    assert not bl.knows_dest("198.18.1.1") and bl.knows_dest("www.msftconnecttest.com")
+    assert bl.knows_event(name) and bl.count == 1
+    assert bl.learned_resolvers() == frozenset((RESOLVER,))
+    assert bl.stats()["resolvers"] == [RESOLVER] and bl.stats()["total"] == 1
+    bl.add([{"type": "dns", "dest": "a.example", "query_type": "A"}])
+    with open(path) as fh:
+        data = json.load(fh)
+    assert sorted(e["dest"] for e in data["keys"].values()) == ["a.example", "www.msftconnecttest.com"]
+    assert "198.18.1.1" not in data["dests"] and data["resolvers"] == {RESOLVER: 1}
+
+
+def test_an_analysis_with_such_a_baseline_keeps_the_connection_as_evidence(tmp_path):
+    path = str(tmp_path / "bl.json")
+    conn = {"type": "conn", "dest": "198.18.1.1", "port": 443}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3,
+                   "keys": {net_baseline.event_key(conn): {"type": "conn", "dest": "198.18.1.1", "port": 443,
+                                                           "first_seen": "x", "count": 1}},
+                   "dests": {"198.18.1.1": 1}, "resolvers": {}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert bl.knows_event(dict(conn, ts=5.0, sport=49200)) is False
+
+
+def test_an_address_of_the_fake_internet_with_a_trailing_dot_is_not_learned(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    assert bl.add([{"type": "conn", "dest": "198.18.1.1.", "port": 443}]) == 0
+    assert not bl.knows_dest("198.18.1.1.")
+
+
+def _checkin_capture():
+    """A sample's one lookup through the capture's resolver, its check-ins, and an OCSP request."""
+    cap = Capture()
+    cap.dns(1.0, "evil.top")
+    for i in range(12):
+        cap.web(100.0 + i * 60, "evil.top", b"POST /gate.php HTTP/1.1\r\nHost: evil.top\r\nContent-Length: 4"
+                b"\r\n\r\nping", _ok(b"ok"), lookup=False)
+    _ocsp(cap, 50.0, 640)
+    return cap
+
+
+def test_a_session_trusts_its_own_resolver_with_a_baseline_that_learned_none(tmp_path):
+    # fix round 1: a baseline with keys and no resolver believed no answer of a session, and its
+    # behaviour was named by the session's addresses; the session's own DNS wrote those answers
+    bl = net_baseline.NetBaseline(str(tmp_path / "nodns.json"))
+    clean = Capture()
+    _ocsp(clean, 5.0, 600, "198.51.100.9")
+    bl.add(net_analyze.analyze_pcap(_write(tmp_path, clean, "clean.pcap"))["events"])
+    assert bl.count and bl.learned_resolvers() == frozenset()
+    path = _write(tmp_path, _checkin_capture())
+    r = net_analyze.analyze_pcap(path, baseline=bl, resolvers=(RESOLVER,))
+    assert _uploads(r) == [(640, "known")]
+    assert [(f["kind"], f["dest"]) for f in r["evidence_findings"]] == [("c2_checkin", "evil.top")]
+    assert r["evidence_findings"][0]["addresses"]
+    # without its resolver vouched for, the same capture is judged as before (Ruling 77)
+    before = net_analyze.analyze_pcap(path, baseline=bl)
+    assert _uploads(before) == [(640, None)]
+
+
+def test_an_import_with_a_baseline_learned_only_from_sessions_is_judged_as_without_one(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    bl.add(_session_events())
+    assert bl.count and bl.learned_resolvers() is None
+    path = _write(tmp_path, _checkin_capture())
+    r = net_analyze.analyze_pcap(path, baseline=bl)
+    plain = net_analyze.analyze_pcap(path)
+    assert r["evidence_findings"] == plain["evidence_findings"] and r["iocs"] == plain["iocs"]
+    assert ("c2_checkin", "evil.top") in [(f["kind"], f["dest"]) for f in r["evidence_findings"]]
+
+
+def test_a_baseline_on_the_vm_that_lost_its_loopback_resolver_to_the_purge_judges_imports_alone(tmp_path):
+    path = str(tmp_path / "bl.json")
+    name = {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3,
+                   "keys": {net_baseline.event_key(name): {"type": "tls", "dest": name["dest"], "port": 443,
+                                                           "first_seen": "x", "count": 1}},
+                   "dests": {name["dest"]: 1}, "resolvers": {"127.0.0.1": 3}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert bl.count == 1 and bl.learned_resolvers() is None
+    bl.add([])
+    assert net_baseline.NetBaseline(path).learned_resolvers() is None
+
+
+def test_a_session_whose_proxy_is_on_its_resolvers_address_still_names_its_check_ins(tmp_path, monkeypatch):
+    # Fix round 2: WinINet talks to the system proxy on 127.0.0.1:8899 (Ruling 178); the session's DNS is
+    # 127.0.0.1 too, and a resolver the capture connects to on another port was believed no more
+    import test_net_default_rules as rules_capture
+    monkeypatch.setattr(rules_capture, "RESOLVER", "127.0.0.1")
+    bl = net_baseline.NetBaseline(str(tmp_path / "nodns.json"))
+    clean = Capture()
+    _ocsp(clean, 5.0, 600, "198.51.100.9")
+    bl.add(net_analyze.analyze_pcap(_write(tmp_path, clean, "clean.pcap"))["events"])
+    cap = _checkin_capture()
+    cap.tcp(30.0, "127.0.0.1", 8899, [("c", b"CONNECT evil.top:443 HTTP/1.1\r\nHost: evil.top:443\r\n\r\n"),
+                                      ("s", b"HTTP/1.1 200 Connection established\r\n\r\n")])
+    path = _write(tmp_path, cap)
+    events = net_analyze.analyze_pcap(path)["events"]
+    assert any(e["type"] == "dns" and e.get("server") == "127.0.0.1" for e in events)
+    assert any(e.get("dest") == "127.0.0.1" and e.get("port") == 8899 for e in events)
+    for baseline in (bl, None):
+        r = net_analyze.analyze_pcap(path, baseline=baseline, resolvers=("127.0.0.1",))
+        checkins = [f for f in r["evidence_findings"] if f["kind"] == "c2_checkin"]
+        assert [f["dest"] for f in checkins] == ["evil.top"] and checkins[0]["addresses"]
+    assert _uploads(net_analyze.analyze_pcap(path, baseline=bl, resolvers=("127.0.0.1",))) == [(640, "known")]

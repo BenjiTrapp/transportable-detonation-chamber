@@ -3925,7 +3925,8 @@ RTRACE_EVENT_FUNCTIONS = ["renderRtraceEventTable", "showRtraceEventTable", "rtr
                           "initRtraceEventSort", "sortRtraceEvents", "updateRtraceEventSortHeads",
                           "rtraceEventAction", "rtraceEventSortValue", "sortItemsBy", "sortKey", "compareSortKeys",
                           "getActionBadgeClass", "getEventDetails", "formatRelativeTime", "formatTime", "escapeHtml", "jsArg",
-                          "cssToken", "severitySortValue", "sortTimeValue", "alertSeverity"]
+                          "cssToken", "severitySortValue", "sortTimeValue", "alertSeverity",
+                          "networkSessionOf", "rtraceProcessPids", "rtraceNetworkPidSet", "rtraceNetworkMine"]
 RTRACE_EVENT_CONSTS = ("ALERT_SEVERITIES", "RTRACE_EVENT_SORT_ID", "RTRACE_DETAIL_TABS", "RTRACE_NETWORK_TYPES",
                        "NETWORK_ROWS_MAX", "networkState", "rtraceNetworkFetched", "RTRACE_NETWORK_FETCHED_MAX",
                        "RTRACE_NETWORK_RETRY_MS")
@@ -4054,3 +4055,23 @@ def test_card_controls_of_task_8_are_styled_in_both_themes():
         assert _specificity(selector) > _specificity(idle), f"{selector} loses to {idle}"
         assert re.search(r"\bcolor:", theme.get(prefix + selector, "")), f"no Cyberpunk colour for {selector}"
         assert _specificity(prefix + selector) > _specificity(selector)
+
+
+SESSION_VARIABLES = ("--net-session-live", "--net-session-operator", "--net-session-capped", "--net-session-ended")
+
+
+def test_both_themes_define_every_session_variable():
+    """The session panel of the NETWORK tab draws its mode, the operator's extensions, a capped extension and an
+    ended session in --net-session-*: Classic defines them in style.css :root as hex colours, Cyberpunk in
+    theme-cyberpunk.css as one of its palette colours, a different one."""
+    style = _strip_comments(_raw(STYLE_CSS))
+    classic = _root_values()
+    cyberpunk = _cyberpunk_palette()
+    used = set(re.findall(r"var\(\s*(--net-session-[\w-]+)\s*\)", style))
+    assert used == set(SESSION_VARIABLES), "style.css uses " + ", ".join(sorted(used))
+    for name in SESSION_VARIABLES:
+        assert re.fullmatch(r"#[0-9a-fA-F]{6}", classic.get(name, "")), f"{name} is not a hex colour in style.css :root"
+        assert re.fullmatch(r"var\(--cp-[\w-]+\)", _cyberpunk_values().get(name, "")), \
+            f"{name} is not a palette colour in theme-cyberpunk.css"
+        assert not _same_value(cyberpunk[name], classic[name]), f"{name} is the Classic colour in Cyberpunk too"
+    assert len({classic[n].lower() for n in SESSION_VARIABLES}) == len(SESSION_VARIABLES), "two of them alike"

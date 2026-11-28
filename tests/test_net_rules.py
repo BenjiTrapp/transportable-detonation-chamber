@@ -233,7 +233,9 @@ MAX_BOMB = 6
 
 # set by a parser in some cases only; a single sample cannot show them
 SOMETIMES = {"download": {"wire_sha256", "wire_size", "hash_budget_spent"},
-             "http": {"text_budget_spent"}}
+             "http": {"text_budget_spent"},
+             # set by the fake servers on what they decrypted (net_mail), never by a parser of a capture
+             "ftp": {"tls"}, "smtp": {"tls"}, "imap": {"tls"}, "pop3": {"tls"}}
 
 
 def _fields_of(events):
@@ -275,6 +277,10 @@ def test_the_documented_fields_are_what_the_parsers_emit():
     events += net_mail_ftp.events_from_flow(
         test_net_mail_ftp._line_flow(25, b"EHLO x\r\nMAIL FROM:<a@e.top>\r\nRCPT TO:<b@d.top>\r\n"
                                          b"DATA\r\nSubject: s\r\n\r\nb\r\n.\r\n"))
+    events += net_mail_ftp.events_from_flow(
+        test_net_mail_ftp._line_flow(143, b"a1 LOGIN bot s3cret\r\na2 LOGOUT\r\n"))
+    events += net_mail_ftp.events_from_flow(
+        test_net_mail_ftp._line_flow(110, b"USER bot\r\nPASS s3cret\r\nQUIT\r\n", b"+OK hi\r\n"))
     events += net_decode.decode_event_fields(
         net_events.NetEvent("http", 1.0, dest="x.top", body_text="data=aGVsbG8gd29ybGQ="))
     events += net_behavior.analyze(
@@ -299,7 +305,7 @@ def test_the_documented_fields_are_what_the_parsers_emit():
         events += net_analyze.collect_events(path)[0]
     emitted = _fields_of(events)
     assert {"dns", "http", "upload", "download", "websocket", "tls", "raw", "ftp", "smtp",
-            "decoded", "beacon", "retry", "fanout", "conn", "conn_failed", "udp"} <= set(emitted)
+            "imap", "pop3", "decoded", "beacon", "retry", "fanout", "conn", "conn_failed", "udp"} <= set(emitted)
     for etype, keys in emitted.items():
         unlisted = keys - net_rules.FIELDS[etype] - net_rules.UNMATCHABLE
         assert not unlisted, "%s events carry fields the rules cannot name: %s" % (etype, sorted(unlisted))
@@ -664,6 +670,51 @@ def test_a_correlation_works_in_a_capture_that_knows_no_process():
     rs = _rules(_CHAIN)
     evs = [net_events.NetEvent("download", 1.0, kind="pe"), net_events.NetEvent("beacon", 2.0)]
     assert "chain" in _ids(rs.evaluate(evs))
+
+
+def test_with_pids_a_correlation_needs_the_same_process_not_only_the_same_name():
+    """G10 (Phase 1 Rulings 39 and 44): once a session knows the pid, two instances of one name are two processes;
+    a download of one and a beacon of the other complete no chain."""
+    rs = _rules(_CHAIN)
+    evs = [net_events.NetEvent("download", 1.0, process="a.exe", pid=100, kind="pe"),
+           net_events.NetEvent("beacon", 2.0, process="a.exe", pid=200)]
+    hits = rs.evaluate(evs)
+    assert "chain" not in _ids(hits)
+    assert sorted(_ids(hits)) == ["bc", "dl"], "the single rules still fire by the name, as before"
+
+
+def test_with_pids_a_correlation_fires_per_process_and_names_its_pid():
+    rs = _rules(_CHAIN)
+    evs = []
+    for pid in (100, 200):
+        evs += [net_events.NetEvent("download", 1.0, process="a.exe", pid=pid, kind="pe"),
+                net_events.NetEvent("beacon", 2.0, process="a.exe", pid=pid)]
+    chains = [h for h in rs.evaluate(evs) if h["rule_id"] == "chain"]
+    assert [(h["process"], h["pid"], h["count"]) for h in chains] == [("a.exe", 100, 2), ("a.exe", 200, 2)]
+    assert [[e["index"] for e in h["events"]] for h in chains] == [[0, 1], [2, 3]]
+    json.dumps(chains)
+
+
+def test_an_event_without_a_pid_correlates_by_its_name_only_with_others_without_one():
+    rs = _rules(_CHAIN)
+    named = [net_events.NetEvent("download", 1.0, process="a.exe", kind="pe"),
+             net_events.NetEvent("beacon", 2.0, process="a.exe")]
+    [chain] = [h for h in rs.evaluate(named) if h["rule_id"] == "chain"]
+    assert (chain["process"], chain["pid"]) == ("a.exe", None)
+    mixed = [net_events.NetEvent("download", 1.0, process="a.exe", pid=100, kind="pe"),
+             net_events.NetEvent("beacon", 2.0, process="a.exe")]
+    assert "chain" not in _ids(rs.evaluate(mixed))
+
+
+def test_a_single_rule_counts_by_the_name_across_pids_and_names_a_pid_only_when_there_is_one():
+    rs = _rules("rules:\n  - {id: n, name: n, event: dns, match: {nxdomain: true}, count_gte: 3}")
+    evs = [net_events.NetEvent("dns", float(i), dest="x", nxdomain=True, process="a.exe", pid=100 + i % 2)
+           for i in range(4)]
+    [hit] = rs.evaluate(evs)
+    assert (hit["process"], hit["count"], hit["pid"]) == ("a.exe", 4, None)
+    assert [e["index"] for e in hit["events"]] == [0, 1, 2, 3]
+    one = [net_events.NetEvent("dns", float(i), dest="x", nxdomain=True, process="a.exe", pid=100) for i in range(3)]
+    assert rs.evaluate(one)[0]["pid"] == 100
 
 
 def test_known_good_events_do_not_complete_a_correlation():

@@ -290,6 +290,23 @@ def _address(text):
         return None
 
 
+class _Resolvers(frozenset):
+    """A set of resolvers of which ``own`` are the analysing session's own DNS server."""
+
+    own = frozenset()
+
+
+def with_own_resolvers(resolvers, own):
+    """``resolvers`` (learned, or None) together with ``own``: the DNS server of a session
+    (TDC's, which wrote every answer the session gave), for ``trusted_lookups``. Its answers
+    are believed even where the capture talked to that address on another port: the system
+    proxy listens on 127.0.0.1:8899 beside the session's DNS on 127.0.0.1:53 (Rulings 178, 199)."""
+    own = frozenset(a for a in (_address(r) for r in own or ()) if a)
+    out = _Resolvers(own | {a for a in (_address(r) for r in resolvers or ()) if a})
+    out.own = own
+    return out
+
+
 def trusted_lookups(events, resolvers=None):
     """The ``dns`` events of a capture whose answers it may believe, with only
     the answers it may believe.
@@ -314,6 +331,8 @@ def trusted_lookups(events, resolvers=None):
     thirteen check-ins on known-good servers, SUSPICIOUS 4.0). And
     never an answer that names the server that gave it (a self-answer: the
     C2 vouching for itself). Events without a ``server`` count as one server.
+    The session's own resolvers (``with_own_resolvers``) are not held to the
+    no-connection rule: that rule stays for learned and imported ones.
 
     Not required: that a resolver answered several names. The capture of a
     short detonation may hold one lookup, the C2's, and that answer is what
@@ -340,10 +359,12 @@ def trusted_lookups(events, resolvers=None):
             endpoints.add(_address(e.get("dest")))
         for address in e.get("addresses") or ():
             endpoints.add(_address(address))
+    own = getattr(resolvers, "own", frozenset())
     learned = None if resolvers is None else {_address(r) or "" for r in resolvers}
     resolvers = {server for server, count in counts.items()
-                 if (count >= RESOLVER_SHARE * total if learned is None else server in learned)
-                 and server not in endpoints}
+                 if server in own
+                 or ((count >= RESOLVER_SHARE * total if learned is None else server in learned)
+                     and server not in endpoints)}
     out = []
     for e in lookups:
         server = _address(e.get("server")) or ""

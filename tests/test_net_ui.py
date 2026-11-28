@@ -21,15 +21,25 @@ Regressions covered:
   * the panel for the Submit tab defined but never called by renderDetonationPanels
   * a data table that cannot be sorted, a chart card without CHART / TABLE, a colour written
     into the script, a colour variable that only one theme defines
+  * the mode field of the Submit tab (Task 13): a submission that ran in another mode than the one chosen
+    (a failed session start must fail the submission, a failed agent call must take the session back), a
+    sample sent before the session stood, an unknown mode that ran something, a busy session that was ignored,
+    the dead #submit-edr control
 """
 
+import io
 import json
 import os
 import re
+import sys
+from html.parser import HTMLParser
 
 import pytest
 
+import net_runner
+import net_system
 from test_frontend import ROOT, SOURCE, _function_source, _run_node, needs_node
+from test_net_api import client, machine  # noqa: F401  (fixtures: the operator's client, the runner on a fake machine)
 
 INDEX_HTML = os.path.join(ROOT, "webui", "templates", "index.html")
 STYLE_CSS = os.path.join(ROOT, "webui", "static", "css", "style.css")
@@ -44,13 +54,17 @@ REPORT_FNS = [
     "networkFindingsHtml", "networkRuleHitsHtml", "networkEventTypesCard",
     "escapeHtml", "cssToken", "sortNumberValue", "severitySortValue", "formatSize",
     "evidenceClassLabel", "viewToggleHtml", "cardViewAttrs", "isTableView", "jsArg",
+    "networkSessionOf", "networkOriginHtml", "networkAttributionHtml", "networkOriginHeads", "networkOriginCells",
+    "networkList", "networkItemsHtml", "networkWho", "networkSessionBlockedHtml", "networkSessionTrafficHtml",
+    "networkSessionNamesHtml", "networkSessionPortsHtml", "networkSessionCleanupHtml", "networkSessionHtml",
+    "networkSessionClock", "networkSessionSeconds", "networkSessionSampleHtml",
 ]
 RACE_FNS = ["networkOpenReport", "networkTabShown", "networkRefreshReports", "networkSelectReport",
             "networkRefreshBaseline", "networkFillSelect", "networkText", "networkJson", "networkShowReport",
             "networkFindingGroups"]
-PANEL_FNS = REPORT_FNS + ["renderNetworkPanel", "networkReportOf", "networkEvidenceOf"]
+PANEL_FNS = REPORT_FNS + ["renderNetworkPanel", "networkReportOf", "networkEvidenceOf", "networkPanelBlockedHtml"]
 CONSTS = ["NETWORK_SUBS", "NETWORK_ROWS_MAX", "NETWORK_ERRORS_SHOWN", "NETWORK_CONNECTION_TYPES",
-          "networkState", "cardViewState", "ALERT_SEVERITIES"]
+          "networkState", "cardViewState", "ALERT_SEVERITIES", "NETWORK_ORIGIN_LABELS", "NETWORK_SESSION_LISTED"]
 
 
 def _const(name):
@@ -138,6 +152,41 @@ def test_the_help_has_the_tab_and_the_five_routes():
     api = html[html.index('id="help-api"'):]
     for route in ("import", "report", "reports", "baseline", "baseline/capture"):
         assert "<code>/api/network/%s</code>" % route in api, route
+
+
+SESSION_ROUTES = [("POST", "/api/network/session"), ("GET", "/api/network/session"),
+                  ("DELETE", "/api/network/session"), ("POST", "/api/network/session/extend")]
+
+
+def test_the_help_lists_each_session_route_once_with_its_method():
+    """G6 (S612-613): the four routes of a fake-internet session are in #help-api, each method once."""
+    html = _index_html()
+    api = html[html.index('id="help-api"'):]
+    rows = re.findall(r'<tr><td class="api-(get|post|delete)">([A-Z]+)</td><td><code>([^<]+)</code></td><td>(.*?)</td></tr>',
+                      api)
+    listed = [(method, path) for cls, method, path, _ in rows if path.startswith("/api/network/session")]
+    assert sorted(listed) == sorted(SESSION_ROUTES)
+    assert all(cls == method.lower() for cls, method, path, _ in rows if path.startswith("/api/network/session"))
+    text = {(m, p): d for _, m, p, d in rows}
+    assert "isolated" in text[("POST", "/api/network/session")] and "409" in text[("POST", "/api/network/session")]
+    assert "phase" in text[("GET", "/api/network/session")]
+    assert "report_id" in text[("DELETE", "/api/network/session")]
+    assert "seconds" in text[("POST", "/api/network/session/extend")]
+
+
+def test_the_mode_field_says_passthrough_names_are_recorded_not_forwarded():
+    """G7 (Rulings 113, 171): nothing goes out in this phase; the tooltip of the mode field said the names were let
+    through."""
+    tag = re.search(r'<select id="submit-netmode"[^>]*>', _submit_block()).group(0)
+    info = re.search(r'data-info="([^"]*)"', tag).group(1)
+    assert "lets the names you list through" not in info
+    assert "recorded" in info and "not forwarded" in info and "this phase" in info
+    group = _submit_block()
+    label = group[group.index('id="submit-passthrough-group"'):]
+    label = label[:label.index("</label>")]
+    assert "Allow through" not in label
+    field = re.search(r'<input type="text" id="submit-passthrough"[^>]*>', label).group(0)
+    assert "not forwarded" in re.search(r'title="([^"]*)"', field).group(1)
 
 
 def test_the_assets_carry_a_version_query():
@@ -633,7 +682,7 @@ def test_an_error_body_that_is_no_json_reads_as_its_status():
 def test_every_fetch_of_the_tab_reads_its_answer_through_networkjson():
     block = "\n".join(_function_source(n) for n in re.findall(r"^(?:async )?function (network\w+)\(", SOURCE, re.M)
                       if n != "networkJson")
-    assert "resp.json()" not in block and block.count("networkJson(resp)") == 5
+    assert "resp.json()" not in block and block.count("networkJson(resp)") == 6
 
 
 @needs_node
@@ -699,6 +748,7 @@ RTRACE_FNS = [
     "compareSortValues", "compareSortKeys", "sortKey", "sortItemsBy", "escapeHtml", "cssToken", "jsArg",
     "formatRelativeTime", "formatTime", "rtraceEventAction", "rtraceEventSortValue", "getActionBadgeClass",
     "getEventDetails", "severitySortValue", "sortTimeValue", "alertSeverity",
+    "networkSessionOf", "rtraceNetworkPidSet", "rtraceNetworkMine",
 ]
 RTRACE_CONSTS = ["RTRACE_DETAIL_TABS", "RTRACE_NETWORK_TYPES", "NETWORK_ROWS_MAX", "tableSortState",
                  "RTRACE_EVENT_SORT_ID", "SORT_COLLATOR", "ALERT_SEVERITIES"]
@@ -879,7 +929,8 @@ def test_the_tracing_functions_take_colours_from_theme_variables_only():
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsl\(", re.sub(r"&#\d+;", "", src))
 
 
-STATE_FNS = ["rtraceState", "networkReportOf", "rtraceReportEvents", "rtraceFetchReportEvents", "networkJson"]
+STATE_FNS = ["rtraceState", "networkReportOf", "rtraceReportEvents", "rtraceFetchReportEvents", "networkJson",
+             "networkSessionOf", "rtraceProcessPids"]
 
 
 def _state_of(detonation, network_tab):
@@ -932,7 +983,8 @@ def test_the_panel_works_from_the_eventless_copy_of_the_poll():
 @needs_node
 def test_tracing_fetches_the_events_of_a_report_once_per_id():
     r = _run_node(STATE_FNS + ["renderRtraceDetailTabs", "renderRtraceEventTable", "rtraceNetworkEvents",
-                               "rtraceNetworkRows", "escapeHtml", "networkText"], r"""
+                               "rtraceNetworkRows", "escapeHtml", "networkText", "rtraceNetworkPidSet",
+                               "rtraceNetworkMine"], r"""
         (async () => {
             const fetched = [];
             const answers = { ['a'.repeat(32)]: { events: [{ type: 'dns', dest: 'evil.top' }, { type: 'dns', dest: 'b.top' }] } };
@@ -1073,6 +1125,8 @@ def test_an_incomplete_verdict_says_so_and_never_reads_nothing_found():
             json.dumps({"label": "CLEAN", "reasons": []}))), PRELUDE)
     (badge, reasons), (badge2, reasons2), (none, clean) = out
     assert "INCOMPLETE" in badge and "a &lt;cut&gt;" in badge and "<cut>" not in badge
+    assert "network analysis is incomplete" in badge and "Not everything the sample did" in badge   # M2
+    assert "only partly analysed" not in badge
     assert "No malicious indicators detected" not in reasons and "incomplete" in reasons
     assert "INCOMPLETE" in badge2 and reasons2 == "Network capture only partly analysed"
     assert none == "" and clean == "No malicious indicators detected"
@@ -1091,3 +1145,1624 @@ def test_a_report_cut_only_in_its_text_says_so_without_could_not_decide():
     overview = _pane(html, "overview")
     assert "8388608 characters" in overview and "analysis read them whole" in overview
     assert "COULD NOT DECIDE" not in overview and "NOTHING FOUND" in overview
+
+
+# --- the mode field of the Submit tab -------------------------------------------------------------
+
+def _submit_block():
+    html = _index_html()
+    return html[html.index('id="tab-submit"'):html.index("</main>")]
+
+
+def _select_options(html, element_id):
+    m = re.search(r'<select id="%s"[^>]*>(.*?)</select>' % element_id, html, re.S)
+    assert m, element_id
+    return re.findall(r'<option value="([^"]*)"([^>]*)>', m.group(1))
+
+
+def test_the_mode_field_offers_three_modes_with_online_selected():
+    html = _index_html()
+    options = _select_options(html, "submit-netmode")
+    assert [value for value, _ in options] == ["online", "isolated", "isolated+passthrough"]
+    assert [value for value, attrs in options if "selected" in attrs] == ["online"], "online is the default"
+    block = _submit_block()
+    assert block.index('id="submit-target"') < block.index('id="submit-netmode"') < block.index('id="submit-btn"')
+    assert re.search(r'<span class="option-label">Network:</span>\s*<select id="submit-netmode"', block)
+
+
+def test_the_passthrough_field_is_only_shown_for_the_passthrough_mode():
+    block = _submit_block()
+    assert re.search(r'<input type="text" id="submit-passthrough"', block), "the free text field"
+    assert re.search(r'<label class="option-group" id="submit-passthrough-group" hidden>(?:(?!</label>).)*'
+                     r'id="submit-passthrough"', block, re.S), "it starts hidden, with its label"
+    assert 'onchange="submitNetmodeChanged()"' in block
+    out = _run_node(["submitNetmodeChanged"], r"""
+        const els = {
+            'submit-netmode': { value: 'online' },
+            'submit-passthrough': { hidden: true, value: 'a.example' },
+            'submit-passthrough-group': { hidden: true },
+        };
+        globalThis.document = { getElementById: (id) => els[id] };
+        const seen = [];
+        for (const mode of ['online', 'isolated', 'isolated+passthrough', 'isolated', 'online']) {
+            els['submit-netmode'].value = mode;
+            submitNetmodeChanged();
+            seen.push([mode, els['submit-passthrough-group'].hidden]);
+        }
+        console.log(JSON.stringify(seen));
+    """)
+    assert out == [["online", True], ["isolated", True], ["isolated+passthrough", False], ["isolated", True],
+                   ["online", True]]
+
+
+def test_the_hidden_passthrough_group_is_hidden_by_the_style_sheets_too():
+    """`.option-group { display: flex }` beats the user agent's [hidden] rule, so the group needs its own."""
+    css = {}
+    for name in ("style.css", "theme-layout.css", "theme-cyberpunk.css"):
+        with open(os.path.join(ROOT, "webui", "static", "css", name), encoding="utf-8") as fh:
+            css[name] = fh.read()
+    style = css["style.css"]
+    assert re.search(r"\.option-group\[hidden\]\s*\{\s*display:\s*none;?\s*\}", style)
+    assert style.index(".option-group {") < style.index(".option-group[hidden]"), "the hidden rule comes later"
+    for name in ("theme-layout.css", "theme-cyberpunk.css"):
+        for m in re.finditer(r"([^{}]*\.option-group[^{}]*)\{([^}]*)\}", css[name]):
+            assert "display" not in m.group(2), "a theme sets display on .option-group: %s" % m.group(1)
+
+
+@needs_node
+def test_the_mode_is_synced_once_at_init_for_a_select_the_browser_restored():
+    out = _run_node(["initUpload", "submitNetmodeChanged"], r"""
+        function submitSample() {}
+        function handleFileSelect() {}
+        const listeners = [];
+        const els = {
+            'upload-zone': { addEventListener() {}, classList: { add() {}, remove() {} } },
+            'file-input': { addEventListener() {} },
+            'submit-btn': { addEventListener() {} },
+            'submit-netmode': { value: 'isolated+passthrough' },   // restored by the browser on reload
+            'submit-passthrough-group': { hidden: true },          // the markup's default
+        };
+        globalThis.document = { getElementById: (id) => els[id] };
+        globalThis.window = { addEventListener: (name, fn) => listeners.push([name, fn]) };
+        initUpload();
+        const after = els['submit-passthrough-group'].hidden;
+        els['submit-netmode'].value = 'online';
+        const pageshow = listeners.filter(l => l[0] === 'pageshow');
+        pageshow.forEach(l => l[1]());                             // a page back from the cache
+        console.log(JSON.stringify([after, els['submit-passthrough-group'].hidden, pageshow.length]));
+    """)
+    assert out == [False, True, 1]
+
+
+def test_the_dead_submit_edr_control_is_gone():
+    assert "submit-edr" not in _index_html()
+    assert "submit-edr" not in SOURCE
+    block = _submit_block()
+    assert "EDR Mode" not in block
+    assert 'id="submit-target"' in block and 'id="submit-btn"' in block, "only the dead control left"
+
+
+def test_asset_versions_are_bumped():
+    """The four assets of the page are one above what they were before the mode field (style.css 98, theme-layout
+    13, theme-cyberpunk 39, app.js 166); the session panel raised them to 101, 14, 41 and 169; a later change may only raise them."""
+    html = _index_html()
+    got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
+    assert set(got) == {"style.css", "theme-layout.css", "theme-cyberpunk.css", "app.js"}
+    floor = {"style.css": 101, "theme-layout.css": 14, "theme-cyberpunk.css": 41, "app.js": 169}
+    assert {k: v >= floor[k] for k, v in got.items()} == {k: True for k in floor}, got
+
+
+def test_the_script_sends_the_mode_and_splits_the_names_before_sending():
+    src = _function_source("submitSample")
+    assert "formData.append('netmode'" in src and "formData.append('passthrough'" in src
+    assert "submit-passthrough" in src and "submitPassthroughNames(" in src
+
+
+@needs_node
+def test_the_names_are_split_at_commas_whitespace_and_new_lines():
+    out = _run_node(["submitPassthroughNames"], r"""
+        console.log(JSON.stringify([
+            submitPassthroughNames('a.example, b.example\n203.0.113.5:443\t c.example,,  \r\n'),
+            submitPassthroughNames(''), submitPassthroughNames('  \n , '), submitPassthroughNames('one')]));
+    """)
+    assert out == [["a.example", "b.example", "203.0.113.5:443", "c.example"], [], [], ["one"]]
+
+
+@needs_node
+def test_a_started_session_is_shown_in_the_results_with_its_deadline():
+    src = _function_source("renderDetonationResults")
+    assert "data.network_session" in src
+    # nothing in it is drawn in a colour of its own: the stage cards carry the theme's classes
+    assert not re.search(r"#[0-9a-fA-F]{3,6}\b", src[src.index("data.network_session"):][:900])
+
+
+SAMPLE_BYTES = b"MZ" + b"\x90" * 30
+
+
+class _Agent:
+    ok, status_code, text = True, 200, ""
+
+    def json(self):
+        return {"pid": 4812, "file_path": "C:\\Users\\Public\\a.exe"}
+
+
+@pytest.fixture
+def submit_world(tdc, machine, monkeypatch):  # noqa: F811
+    """The submission with everything outside the web UI stubbed; `order` records, in order, the session's start,
+    the arming of the exit capture, the agent call, and what the session was at the agent call."""
+    world = type("World", (), {})()
+    world.order = []
+    world.at_agent = []
+    world.agent_calls = []
+    world.agent_answer = lambda url, **kw: _Agent()
+    world.iocs = []
+    real_start = machine.run_start
+
+    def start(*a, **kw):
+        world.order.append("session")
+        return real_start(*a, **kw)
+
+    def post(url, **kw):
+        world.order.append("agent")
+        world.agent_calls.append((url, kw))
+        status = machine.status()
+        world.at_agent.append((status["phase"], status.get("mode"), status.get("passthrough"),
+                               machine.ops_.rules.copy()))
+        return world.agent_answer(url, **kw)
+
+    monkeypatch.setattr(machine, "run_start", start)
+    monkeypatch.setattr(tdc.requests, "post", post)
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (world.order.append("arm"), (True, None))[1])
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: world.order.append("watch"))
+    monkeypatch.setattr(tdc, "_exit_capture_disarm", lambda name: world.order.append("disarm"))
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: world.iocs.append(a) or {"status": "test"})
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: world.order.append("record"))
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    world.machine = machine
+    return world
+
+
+def _submit(client, name="a.exe", **fields):
+    data = dict({"target": "agent"}, **fields)
+    data["file"] = (io.BytesIO(SAMPLE_BYTES), name)
+    r = client.post("/api/submit", data=data, content_type="multipart/form-data")
+    _settle()
+    return r
+
+
+def _settle():
+    """Wait for the background work of an isolated submission or a session route (Ruling 187)."""
+    assert sys.modules["app"]._net_jobs_wait(30)
+
+
+def _submitted(client, **fields):
+    """An isolated submission: its 202 at once, then (once its background work ended) GET's ``submission``."""
+    r = _submit(client, **fields)
+    assert r.status_code == 202, r.get_json()
+    submission = client.get("/api/network/session").get_json()["submission"]
+    assert submission["id"] == r.get_json()["submission"]["id"]
+    return r, submission
+
+
+def _session_started(client, **body):
+    r = client.post("/api/network/session", json=dict({"mode": "isolated"}, **body))
+    _settle()
+    assert r.status_code == 202
+    return client.get("/api/network/session").get_json()
+
+
+def _nothing_ran(world):
+    assert world.agent_calls == [] and world.iocs == []
+    assert world.machine.status()["phase"] == "idle" and world.machine.ops_.calls == []
+
+
+def test_submitting_with_online_starts_no_session(client, submit_world):
+    for fields in ({}, {"netmode": "online"}):
+        r = _submit(client, **fields)
+        assert r.status_code == 200
+        body = r.get_json()
+        assert "network_session" not in body and body["agent"]["status"] == 200
+        assert body["file_info"]["agent_pid"] == 4812
+    assert submit_world.machine.status()["phase"] == "idle" and submit_world.machine.ops_.calls == []
+    assert "session" not in submit_world.order and submit_world.order.count("agent") == 2
+
+
+def test_submitting_with_isolated_answers_202_at_once_and_starts_the_session_before_the_agent_is_called(
+        client, submit_world):
+    """Ruling 187 (V1): the session's start would cut the answer off, so the answer is 202 with the submission's id,
+    the session is starting, and nothing has run yet; the result is GET /api/network/session's ``submission``."""
+    seen = []
+    real = submit_world.machine.run_start
+
+    def run_start():
+        seen.append(list(submit_world.order))
+        return real()
+
+    submit_world.machine.run_start = run_start
+    r, submission = _submitted(client, netmode="isolated")
+    accepted = r.get_json()
+    assert r.headers["Connection"] == "close" and seen == [[]], "nothing ran before the answer"
+    assert accepted["submission"]["phase"] == "pending" and accepted["submission"]["id"]
+    assert accepted["network_session"]["mode"] == "isolated" and accepted["network_session"]["id"]
+    assert accepted["file_info"]["name"] == "a.exe" and "agent" not in accepted
+    assert submission["phase"] == "done" and submission["status"] == 200 and submission["error"] is None
+    body = submission["results"]
+    assert submit_world.order[:3] == ["session", "arm", "agent"], submit_world.order
+    assert "record" in submit_world.order, "a sample that ran is in the history"
+    phase, mode, names, rules = submit_world.at_agent[0]
+    assert (phase, mode, names) == ("running", "isolated", []) and rules, "the session stood, the firewall blocked"
+    session = body["network_session"]
+    status = submit_world.machine.status()
+    assert session["id"] == status["id"] and session["mode"] == "isolated"
+    assert session["deadline"] == pytest.approx(status["deadline"]) and session["remaining"] > 0
+    assert session["hard_cap_at"] == pytest.approx(status["hard_cap_at"]) and session["passthrough"] == []
+    assert status["sha256"] == body["file_info"]["sha256"] and status["process"] == "a.exe"
+    assert body["agent"]["status"] == 200 and body["file_info"]["agent_pid"] == 4812
+    assert status["running"] is True, "the session goes on after the submission answered"
+    assert session["id"] == accepted["network_session"]["id"] == submission["session_id"]
+
+
+def test_the_pid_the_agent_started_the_sample_as_is_ended_by_the_stop_before_the_take_back(client, submit_world):
+    """Ruling 196: the session knows the agent's pid for the sample, and its stop ends it first."""
+    _submitted(client, netmode="isolated")
+    ops = submit_world.machine.ops_
+    before = len(ops.calls)
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
+    stopped = [c[0] for c in ops.calls[before:]]
+    assert ops.calls[before][:3] == ("terminate_process", 4812, "a.exe")
+    assert stopped.index("terminate_process") < stopped.index("remove_firewall_rules")
+    with open(os.path.join(submit_world.machine.status()["last"]["dir"], "session.log"), encoding="utf-8") as f:
+        assert "the agent started the sample as pid 4812 (a.exe)" in f.read()
+
+
+def test_a_failed_isolated_submission_stops_its_session_even_when_its_error_cannot_be_printed(client, submit_world,
+                                                                                            monkeypatch):
+    """Final review M3: on the VM stdout has the codepage and strict errors; a print of a name it cannot encode
+    raised and skipped the stop, and the VM stayed isolated for nothing until the reaper ended it."""
+    def broken(*a, **kw):
+        raise RuntimeError("\u540d\u524d \u2603 sample.exe")
+
+    monkeypatch.setattr(sys.modules["app"], "_add_hash_to_ioc", broken)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict"))
+    _r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "network session was stopped" in submission["error"]
+    assert submit_world.machine.status()["phase"] == "idle" and submit_world.machine.ops_.rules == {}
+
+
+def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_world):
+    r, submission = _submitted(client, netmode="isolated+passthrough",
+                               passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")
+    names = ["ts.example.org", "203.0.113.5:443", "more.example", "x.example"]
+    assert r.get_json()["network_session"]["passthrough"] == names
+    assert submission["results"]["network_session"]["passthrough"] == names
+    assert submit_world.machine.status()["mode"] == "isolated+passthrough"
+    assert submit_world.at_agent[0][2] == names
+
+
+@pytest.mark.parametrize("fields", [
+    {"netmode": "nonsense"}, {"netmode": ""}, {"netmode": "ISOLATED-ish"}, {"netmode": "isolated passthrough"},
+    {"netmode": "online", "passthrough": "a.example"}, {"netmode": "isolated", "passthrough": "a.example"},
+    {"netmode": "isolated+passthrough", "passthrough": "bad name!\x01"},
+    {"netmode": "isolated", "target": "litterbox"},
+])
+def test_an_unknown_mode_or_bad_names_are_a_400_and_nothing_runs(client, submit_world, fields):
+    r = _submit(client, **fields)
+    assert r.status_code == 400 and r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert submit_world.order == []
+
+
+@pytest.mark.parametrize("modes", [["online", "isolated"], ["isolated", "online"], ["isolated", "isolated"],
+                                   ["online", "online"], ["isolated", "isolated+passthrough", "online"]])
+def test_more_than_one_netmode_is_a_400_and_nothing_runs(client, submit_world, modes):
+    data = {"target": "agent", "netmode": modes, "file": (io.BytesIO(SAMPLE_BYTES), "a.exe")}
+    r = client.post("/api/submit", data=data, content_type="multipart/form-data")
+    assert r.status_code == 400 and "netmode" in r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert submit_world.order == []
+
+
+def test_a_busy_session_refuses_the_isolated_submission_with_409_and_runs_nothing(client, submit_world):
+    first = _session_started(client, process="other.exe")
+    calls = list(submit_world.machine.ops_.calls)
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["id"] == first["id"] and first["id"] in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert submit_world.machine.ops_.calls == calls and submit_world.machine.status()["id"] == first["id"]
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+
+
+@pytest.mark.parametrize("target", ["agent", "both", "litterbox"])
+@pytest.mark.parametrize("fields", [{}, {"netmode": "online"}])
+def test_an_online_submission_while_a_session_runs_is_a_409_and_runs_nothing(client, submit_world, target, fields):
+    """G3 (Ruling 180, in the spirit of Ruling 160): the sample of an online submission would run inside the isolated
+    network of the session under way, a mode nobody chose for it; it is refused with the reason, whatever the target."""
+    first = _session_started(client, process="other.exe")
+    calls = list(submit_world.machine.ops_.calls)
+    r = _submit(client, target=target, **fields)
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["id"] == first["id"] and got["session"]["phase"] == "running"
+    assert first["id"] in got["error"] and "online" in got["error"] and "isolated" in got["error"]
+    assert "Network tab" in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert submit_world.machine.ops_.calls == calls and submit_world.machine.status()["id"] == first["id"]
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+
+
+@pytest.mark.parametrize("phase", ["starting", "stopping"])
+def test_an_online_submission_while_a_session_starts_or_stops_is_a_409(client, submit_world, monkeypatch, phase):
+    status = {"phase": phase, "running": False, "busy": True, "id": "s1", "mode": "isolated", "process": "o.exe",
+              "sha256": "", "passthrough": [], "started": 5.0}
+    monkeypatch.setattr(submit_world.machine, "status", lambda: dict(status))
+    r = _submit(client)
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["busy"] is True and got["session"]["phase"] == phase and phase in got["error"] and "s1" in got["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+
+
+def test_an_online_submission_while_the_recovery_runs_is_a_409_naming_it(client, submit_world):
+    submit_world.machine.claim_recovery()
+    try:
+        r = _submit(client, netmode="online")
+        assert r.status_code == 409
+        got = r.get_json()
+        assert got["busy"] is True and got["session"]["phase"] == "recovering" and "recovery" in got["error"]
+        assert submit_world.agent_calls == [] and submit_world.iocs == []
+    finally:
+        submit_world.machine.recover_claimed()
+    assert _submit(client).status_code == 200, "once the recovery is done, online runs again"
+
+
+def test_an_online_submission_after_the_session_ended_runs_as_before(client, submit_world):
+    _session_started(client, process="other.exe")
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
+    r = _submit(client)
+    assert r.status_code == 200 and "network_session" not in r.get_json()
+    assert submit_world.order.count("agent") == 1
+
+
+def test_an_online_submission_never_makes_the_runner(client, tdc, monkeypatch):
+    """Online is unchanged: when no runner was ever made (no session, no recovery), asking whether one is busy makes
+    none, so nothing reads the machine."""
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    monkeypatch.setattr(tdc, "_net_new_runner", lambda: pytest.fail("an online submission made the runner"))
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: _Agent())
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (True, None))
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: None)
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: None)
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    assert _submit(client).status_code == 200
+    assert tdc._net_runner is None
+
+
+def test_a_failed_session_start_fails_the_submission_and_the_sample_never_runs(client, submit_world):
+    submit_world.machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and submission["status"] == 500
+    assert "a CA note of an earlier session is left" in submission["error"] and "not run" in submission["error"]
+    assert submission["results"]["error"] == submission["error"]
+    assert submit_world.agent_calls == [] and submit_world.iocs == []
+    assert "arm" not in submit_world.order and "record" not in submit_world.order
+    assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
+
+
+def test_an_unexpected_failure_of_the_session_start_does_not_run_the_sample_either(client, submit_world):
+    submit_world.machine.ops_.fail["read_addressing"] = KeyError("boom")
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "KeyError" in submission["error"]
+    assert submit_world.agent_calls == [] and submit_world.machine.status()["phase"] == "idle"
+
+
+def test_a_failed_agent_call_stops_the_session_and_reports_the_error(client, submit_world):
+    def down(url, **kw):
+        raise ConnectionError("agent unreachable")
+    submit_world.agent_answer = down
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and submission["status"] == 502
+    got = submission["results"]
+    assert "agent unreachable" in got["error"] and got["agent"]["status"] == 502
+    assert submission["error"] == got["error"]
+    assert got["network_session"]["stopped"] is True and got["network_session"]["report_id"]
+    status = submit_world.machine.status()
+    assert status["phase"] == "idle" and status["last"]["reason"]
+    assert not submit_world.machine.ops_.rules and not submit_world.machine.ops_.cas, "everything taken back"
+    assert "disarm" in submit_world.order and "record" not in submit_world.order
+
+
+def test_an_agent_that_answers_with_an_error_status_stops_the_session_too(client, submit_world):
+    class Refused:
+        ok, status_code, text = False, 500, "no"
+
+        def json(self):
+            return {}
+    submit_world.agent_answer = lambda url, **kw: Refused()
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["status"] == 502 and submission["results"]["agent"]["status"] == 500
+    assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
+
+
+def test_an_online_submission_with_a_failed_agent_call_keeps_its_old_answer(client, submit_world):
+    def down(url, **kw):
+        raise ConnectionError("agent unreachable")
+    submit_world.agent_answer = down
+    r = _submit(client)
+    assert r.status_code == 200 and r.get_json()["agent"] == {"status": 502, "error": "agent unreachable"}
+    assert submit_world.machine.status()["phase"] == "idle"
+
+
+def test_without_the_session_packages_an_isolated_submission_is_a_503_and_runs_nothing(client, tdc, submit_world,
+                                                                                         monkeypatch):
+    monkeypatch.setattr(tdc, "net_runner", None)
+    monkeypatch.setattr(tdc, "NET_SESSION_ERROR", "the session needs a package: pip install -r webui/requirements.txt")
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 503 and "pip install" in r.get_json()["error"]
+    _nothing_ran(submit_world)
+    assert _submit(client).status_code == 200, "online needs none of them"
+
+
+def test_a_failure_of_the_submission_before_the_agent_was_called_stops_the_session(client, submit_world, tdc,
+                                                                                  monkeypatch):
+    """Ruling 160 in the background: what fails before the sample ran leaves nothing to observe, and the machine is
+    given back; the submission says so."""
+    def broken(*a, **kw):
+        raise OSError("the IOC list is locked")
+
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", broken)
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "the IOC list is locked" in submission["error"]
+    assert "network session was stopped" in submission["error"]
+    assert submit_world.agent_calls == [] and submit_world.machine.status()["phase"] == "idle"
+    assert not submit_world.machine.ops_.rules and not submit_world.machine.ops_.cas
+
+
+def test_the_submission_in_the_status_is_the_newest_and_online_ones_never_touch_it(client, submit_world):
+    first = _submitted(client, netmode="isolated")[1]
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
+    assert _submit(client).status_code == 200                       # online: no submission of its own
+    assert client.get("/api/network/session").get_json()["submission"]["id"] == first["id"]
+    second = _submitted(client, netmode="isolated")[1]
+    assert second["id"] != first["id"] and second["phase"] == "done"
+
+
+def test_a_password_in_the_file_name_is_in_no_session_answer(client, submit_world):
+    r, submission = _submitted(client, name="x.exe --password=hunter2zz", netmode="isolated")
+    assert "hunter2zz" not in json.dumps(r.get_json()["network_session"])
+    assert "hunter2zz" not in json.dumps(submission["results"]["network_session"])
+    assert "hunter2zz" not in json.dumps(submit_world.machine.status())
+
+
+# --- the session panel (Task 14) ------------------------------------------------------------------
+#
+# renderNetworkSession(state) draws the answer of GET /api/network/session. The polling lives in
+# networkSessionPoll: one request at a time, the next one 2 s after the answer (a timeout chain, so
+# two polls cannot overlap), only while the NETWORK tab is on screen and a session is under way.
+
+SESSION_FNS = [
+    "renderNetworkSession", "networkSessionLiveHtml", "networkSessionControlsHtml", "networkSessionClock",
+    "networkSessionPick", "networkSessionDraw", "networkSessionPoll", "networkSessionSchedule",
+    "networkSessionApply", "networkSessionExtend", "networkSessionStopSession", "networkSessionPause",
+    "networkSessionShown", "networkSessionKick", "networkSessionExtendWords", "networkSessionStopWords",
+    "networkSessionCall", "networkSessionSeconds", "networkSessionLastHtml", "networkJson", "networkText", "networkTime", "escapeHtml", "jsArg", "cssToken",
+    "networkFetchTimed",
+]
+SESSION_CONSTS = ["NETWORK_SESSION_POLL_MS", "NETWORK_SESSION_READ_MS", "NETWORK_SESSION_EXTEND_CHOICES",
+                  "networkSessionState"]
+SESSION_PRELUDE = "\n".join(_const(c) for c in SESSION_CONSTS)
+
+RUNNING = {
+    "phase": "running", "running": True, "busy": True, "id": "20261127-101500-ab12", "mode": "isolated+passthrough",
+    "process": "sample.exe", "sha256": "ab" * 32, "passthrough": ["updates.example"], "started": 1000.0,
+    "remaining": 272.0, "deadline": 1272.0, "hard_cap_at": 2800.0, "events": 12, "incomplete": [],
+    "ended": False, "end_reason": None, "last": None, "last_start_error": None,
+    "log": [
+        {"ts": 1020.5, "reason": "first contact", "seconds": 60.0, "deadline": 1320.0, "capped": False, "operator": False},
+        {"ts": 1100.0, "reason": "interval 90 s", "seconds": 120.0, "deadline": 1440.0, "capped": False, "operator": False},
+        {"ts": 1150.0, "reason": "operator", "seconds": 300.0, "deadline": 1740.0, "capped": False, "operator": True},
+        {"ts": 1160.0, "reason": "operator", "seconds": 10.0, "deadline": 2800.0, "capped": True, "operator": True},
+    ],
+}
+IDLE = {"phase": "idle", "running": False, "busy": False, "last": None, "last_start_error": None,
+        "last_start_dir": None, "message": "no network session is running"}
+
+
+def _tags_removed(html):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", html)).strip()
+
+
+def _session(script, fns=SESSION_FNS):
+    """Runs `script` against a fake page: two elements (the live part and the controls), a fetch that
+    answers from `answers` and records its calls, and timers that only record, `fire()` runs the
+    pending one. Prints what the script puts in `out`."""
+    head = r"""
+        class El { constructor() { this.html = ''; this.writes = 0; this.hidden = false; }
+            get innerHTML() { return this.html; } set innerHTML(v) { this.html = v; this.writes++; } }
+        const els = { 'net-session-live': new El(), 'net-session-controls': new El() };
+        globalThis.document = { getElementById: id => els[id] || null, hidden: false };
+        globalThis.state = { activeTab: 'network' };
+        const calls = [], timers = [], extra = [];
+        let answers = [], gate = null;
+        globalThis.fetch = async (url, opts) => {
+            calls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body });
+            if (gate) await gate;
+            const a = answers.length > 1 ? answers.shift() : answers[0];
+            if (a.reject) throw new Error(a.reject);
+            return { ok: a.status < 400, status: a.status, json: async () => { if (a.html) throw new SyntaxError('x'); return a.body; } };
+        };
+        globalThis.setTimeout = (fn, ms) => { const t = { fn, ms, live: true }; timers.push(t); return t; };
+        globalThis.clearTimeout = t => { if (t) t.live = false; };
+        const pending = () => timers.filter(t => t.live);
+        const fire = async () => { const t = pending()[0]; t.live = false; await t.fn(); };
+        function networkRefreshReports() { extra.push('reports'); }
+        function networkOpenReport(id) { extra.push('open ' + id); }
+        const live = () => els['net-session-live'].html, ctl = () => els['net-session-controls'].html;
+        const ok = body => ({ status: 200, body }), say = (status, body) => ({ status, body });
+    """
+    body = head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });"
+    return _run_node(fns, body, SESSION_PRELUDE + "\n" + _const("networkState"))
+
+
+@needs_node
+def test_the_panel_names_the_mode_and_counts_down_the_remaining_time():
+    out = _session(r"""
+        const a = JSON.parse(%s), b = JSON.parse(%s);
+        b.remaining = 270; b.events = 15;
+        const html = renderNetworkSession(a);
+        answers = [ok(a), ok(b)];
+        await networkSessionPoll(); const first = live();
+        await fire(); const second = live();
+        console.log(JSON.stringify({ html, first, second }));
+    """ % (json.dumps(json.dumps(RUNNING)), json.dumps(json.dumps(RUNNING))))
+    text = _tags_removed(out["html"])
+    assert "isolated+passthrough" in text and "sample.exe" in text and "updates.example" in text
+    assert "4:32" in text and "12" in text
+    assert "4:32" in _tags_removed(out["first"]) and "4:30" not in _tags_removed(out["first"])
+    second = _tags_removed(out["second"])
+    assert "4:30" in second and "4:32" not in second and "15" in second
+    assert not re.search(r"undefined|NaN|null", text + second)
+
+
+@needs_node
+def test_the_event_count_and_the_time_to_go_have_their_own_labelled_places():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    assert re.search(r'data-net-session="remaining"[^>]*>4:32<', html)
+    assert re.search(r'data-net-session="events"[^>]*>12<', html)
+    assert re.search(r'data-net-session="mode"[^>]*>isolated\+passthrough<', html)
+
+
+@needs_node
+def test_every_extension_is_listed_with_its_reason():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    rows = re.findall(r'<li class="net-session-ext[^"]*"[^>]*>(.*?)</li>', html, re.S)
+    assert len(rows) == 4
+    texts = [_tags_removed(r) for r in rows]
+    assert "first contact" in texts[0] and "+60 s" in texts[0]
+    assert "interval 90 s" in texts[1] and "+120 s" in texts[1]
+    assert "operator" in texts[2] and "+300 s" in texts[2]
+    assert "capped" in texts[3] and "+10 s" in texts[3]
+    operator = [bool(re.search(r"net-session-operator", r)) for r in rows]
+    assert operator == [False, False, True, True], "operator extensions are marked, the others are not"
+    assert [bool(re.search(r"net-session-capped", r)) for r in rows] == [False, False, False, True]
+
+
+@needs_node
+def test_a_session_without_an_extension_says_so_and_incomplete_reasons_are_listed():
+    state = dict(RUNNING, log=[], incomplete=["isolation lost 40 s into the session: the rule was found missing",
+                                              "the capture file failed: disk full"])
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(state))
+    assert "net-session-ext" not in html and "No extension" in html
+    items = re.findall(r'<li class="net-session-incomplete">(.*?)</li>', html, re.S)
+    assert [_tags_removed(i) for i in items] == state["incomplete"]
+    assert "INCOMPLETE" in html
+    clean = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING))
+    assert "INCOMPLETE" not in clean and "net-session-incomplete" not in clean
+
+
+HOSTILE = '<img src=x onerror=alert(1)>'
+
+
+class _Elements(HTMLParser):
+    """The elements and attributes a browser would make of the markup."""
+
+    def __init__(self):
+        super().__init__()
+        self.tags, self.handlers = [], {}
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        for name, value in attrs:
+            self.handlers.setdefault(name, []).append(value)
+
+
+@needs_node
+def test_a_reason_a_process_name_and_an_incomplete_reason_render_as_text_never_as_markup():
+    state = dict(RUNNING, process=HOSTILE + ".exe", passthrough=[HOSTILE],
+                 log=[{"ts": 1.0, "reason": HOSTILE, "seconds": 5, "deadline": 9, "capped": False, "operator": False}],
+                 incomplete=["lost: " + HOSTILE], mode=HOSTILE)
+    idle = dict(IDLE, last={"id": HOSTILE, "report_id": HOSTILE, "reason": HOSTILE, "failed": [
+        {"step": HOSTILE, "error": HOSTILE}]}, last_start_error=HOSTILE)
+    out = _session(r"""
+        const htmls = [renderNetworkSession(%s), renderNetworkSession(%s)];
+        answers = [say(409, { error: %s, cap_remaining: 3 })];
+        await networkSessionPoll();
+        await networkSessionExtend();
+        htmls.push(live());
+        console.log(JSON.stringify(htmls));
+    """ % (json.dumps(state), json.dumps(idle), json.dumps(HOSTILE)))
+    assert len(out) == 3
+    for html in out:
+        seen = _Elements()
+        seen.feed(html)
+        assert "img" not in seen.tags and not seen.handlers.get("onerror"), html
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html
+        assert "<img" not in html
+    # the report link of the idle panel hands its id through jsArg, never raw into the handler
+    assert "networkOpenReport(" in out[1] and "networkOpenReport(<" not in out[1]
+
+
+@needs_node
+def test_stop_and_extend_call_their_routes():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const before = ctl();
+        networkSessionPick('600');
+        answers = [ok({ granted: 600, requested: 600, capped: false, remaining: 800, deadline: 1800, hard_cap_at: 2800, cap_remaining: 1100 }), ok(%s)];
+        await networkSessionExtend();
+        const afterExtend = live();
+        answers = [ok({ report_id: 'R-1', session_id: 's', reason: 'operator', dir: 'd', stored: true, incomplete: [], cleanup: {}, failed: [] }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify({ calls, before, afterExtend, afterStop: live(), extra, controls: ctl() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING), json.dumps(IDLE)))
+    methods = [(c["method"], c["url"]) for c in out["calls"]]
+    assert methods == [("GET", "/api/network/session"),
+                       ("POST", "/api/network/session/extend"), ("GET", "/api/network/session"),
+                       ("DELETE", "/api/network/session"), ("GET", "/api/network/session")]
+    assert json.loads(out["calls"][1]["body"]) == {"seconds": 600}
+    assert "EXTEND" in out["before"] and "STOP" in out["before"]
+    assert re.search(r'onclick="networkSessionExtend\(\)"', out["before"])
+    assert re.search(r'onclick="networkSessionStopSession\(\)"', out["before"])
+    assert "Extended by 600 s" in _tags_removed(out["afterExtend"])
+    stop = _tags_removed(out["afterStop"])
+    assert "R-1" in stop and "stopped" in stop.lower()
+    assert re.search(r"networkOpenReport\(", out["afterStop"])
+    assert out["controls"] == "", "no session left: no buttons"
+    assert "reports" in out["extra"], "the new report is listed"
+
+
+@needs_node
+def test_extend_offers_fixed_choices_and_sends_the_chosen_one():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const options = ctl();
+        networkSessionPick('abc'); networkSessionPick('99999'); networkSessionPick('60');
+        answers = [ok({ granted: 60, requested: 60, capped: false, remaining: 500, cap_remaining: 900 }), ok(%s)];
+        await networkSessionExtend();
+        console.log(JSON.stringify({ options, body: calls[1].body, chosen: networkSessionState.seconds }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    values = re.findall(r'<option value="(\d+)"( selected)?', out["options"])
+    assert [v for v, _ in values] == ["60", "300", "600"]
+    assert [v for v, sel in values if sel] == ["300"], "5 minutes is the default"
+    assert json.loads(out["body"]) == {"seconds": 60} and out["chosen"] == 60
+
+
+@needs_node
+@pytest.mark.parametrize("answer, expect", [
+    ((200, {"granted": 300, "requested": 300, "capped": False, "remaining": 500, "cap_remaining": 900}),
+     ["Extended by 300 s", "500 s remain"]),
+    ((200, {"granted": 100, "requested": 300, "capped": True, "remaining": 400, "cap_remaining": 100}),
+     ["Asked for 300 s", "100 s granted", "hard cap", "400 s remain"]),
+    ((409, {"granted": 0, "requested": 300, "capped": True, "remaining": 30, "cap_remaining": 30,
+            "error": "the session already runs to its hard cap, 30 s from now; nothing more can be granted"}),
+     ["Nothing more can be granted", "hard cap", "30 s from now"]),
+    ((409, {"error": "the session is being stopped: operator"}), ["the session is being stopped: operator"]),
+    ((404, {"error": "no network session is running"}), ["no network session is running"]),
+])
+def test_the_answer_of_extend_is_shown_in_words(answer, expect):
+    status, body = answer
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(%d, %s), ok(%s)];
+        await networkSessionExtend();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), status, json.dumps(body), json.dumps(RUNNING)))
+    text = _tags_removed(out)
+    for part in expect:
+        assert part in text, (part, text)
+    assert ("net-session-note-error" in out) == (status != 200)
+
+
+@needs_node
+def test_a_failed_stop_says_what_went_wrong_and_the_buttons_come_back():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(500, { error: 'the session could not be stopped cleanly (OSError)' }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify({ live: live(), ctl: ctl(), busy: networkSessionState.busy }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert "could not be stopped cleanly" in out["live"] and out["busy"] is False
+    assert "STOP" in out["ctl"] and "disabled" not in out["ctl"]
+
+
+@needs_node
+def test_a_stop_that_stored_no_report_or_left_a_step_undone_says_so():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [ok({ report_id: 'R-2', stored: false, incomplete: ['the capture file failed: disk full'],
+                        failed: [{ step: 'ca', error: 'access denied' }], cleanup: {} }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), json.dumps(IDLE)))
+    text = _tags_removed(out)
+    assert "could not be stored" in text and "ca" in text and "access denied" in text
+    assert "the capture file failed: disk full" in text
+    assert "networkOpenReport" not in out, "a report that was not stored cannot be opened"
+
+
+@needs_node
+def test_without_a_session_the_panel_says_so_and_does_not_poll():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        // every timer ever set, but the read's own timeout (cleared when the answer came): no poll is scheduled
+        console.log(JSON.stringify({ live: live(), ctl: ctl(), calls: calls.length,
+                                     timers: timers.filter(t => t.ms !== NETWORK_SESSION_READ_MS).length,
+                                     reads: timers.filter(t => t.ms === NETWORK_SESSION_READ_MS && t.live).length }));
+    """ % json.dumps(IDLE))
+    assert "No network session is running" in _tags_removed(out["live"])
+    assert out["ctl"] == "" and out["timers"] == 0 and out["calls"] == 1 and out["reads"] == 0
+    assert "STOP" not in out["live"] and "EXTEND" not in out["live"]
+
+
+@needs_node
+def test_the_idle_panel_names_the_last_session_and_a_failed_start():
+    state = dict(IDLE, last={"id": "s9", "report_id": "R-9", "reason": "quiet", "failed": []},
+                 last_start_error="CA install refused")
+    text = _tags_removed(_session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(state)))
+    assert "quiet" in text and "R-9" in text and "CA install refused" in text and "start failed" in text.lower()
+
+
+@needs_node
+def test_it_polls_every_two_seconds_while_a_session_runs():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const afterFirst = pending().map(t => t.ms);
+        await fire(); await fire();
+        console.log(JSON.stringify({ afterFirst, calls: calls.length, left: pending().map(t => t.ms) }));
+    """ % json.dumps(RUNNING))
+    assert out == {"afterFirst": [2000], "calls": 3, "left": [2000]}
+
+
+@needs_node
+def test_a_session_that_ends_by_itself_stops_the_polling_and_is_said_so():
+    ended = dict(IDLE, last={"id": "s1", "report_id": "R-5", "reason": "quiet", "failed": []})
+    out = _session(r"""
+        answers = [ok(%s), ok(%s)];
+        await networkSessionPoll();
+        await fire();
+        console.log(JSON.stringify({ pending: pending().length, live: live(), ctl: ctl(), extra }));
+    """ % (json.dumps(RUNNING), json.dumps(ended)))
+    assert out["pending"] == 0, "the reaper ended it: the next answer is idle, so nothing is scheduled"
+    text = _tags_removed(out["live"])
+    assert "quiet" in text and "R-5" in text and "ended" in text.lower()
+    assert out["ctl"] == "" and out["extra"] == ["reports"], "the report the session stored is listed"
+
+
+@needs_node
+def test_polls_never_overlap():
+    out = _session(r"""
+        answers = [ok(%s)];
+        let release; gate = new Promise(r => { release = r; });
+        const one = networkSessionPoll(), two = networkSessionPoll(), three = networkSessionKick();
+        const during = calls.length;
+        release(); await Promise.all([one, two, three]);
+        console.log(JSON.stringify({ during, after: calls.length, timers: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out == {"during": 1, "after": 2, "timers": 1}, "the kick is run after the ask on its way, never beside it"
+
+
+@needs_node
+def test_leaving_the_tab_stops_the_polling_and_coming_back_polls_at_once():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        networkSessionPause();
+        const stopped = pending().length;
+        state.activeTab = 'submit';
+        await networkSessionPoll();                 // an answer that was on its way when the tab was left
+        const afterLate = pending().length;
+        state.activeTab = 'network';
+        await networkSessionShown();
+        console.log(JSON.stringify({ stopped, afterLate, shown: calls.length, again: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out == {"stopped": 0, "afterLate": 0, "shown": 3, "again": 1}
+
+
+@needs_node
+def test_a_session_started_from_the_submit_tab_is_picked_up_without_a_reload():
+    """The submission's own answer calls the kick: one poll, then the 2 s polling if the tab is on screen.
+    A session that nobody looked at yet is also found by the poll the tab runs when it is shown."""
+    out = _session(r"""
+        state.activeTab = 'submit';
+        answers = [ok(%s)];
+        await networkSessionKick();
+        const offscreen = { calls: calls.length, timers: pending().length, live: live() };
+        state.activeTab = 'network';
+        await networkSessionShown();
+        console.log(JSON.stringify({ offscreen, calls: calls.length, timers: pending().length }));
+    """ % json.dumps(RUNNING))
+    assert out["offscreen"]["calls"] == 1 and out["offscreen"]["timers"] == 0 and "4:32" in out["offscreen"]["live"]
+    assert out["calls"] == 2 and out["timers"] == 1
+
+
+def test_the_submission_kicks_the_session_panel_and_the_tab_shows_and_hides_it():
+    assert "networkSessionKick()" in _function_source("submitSample")
+    src = _function_source("switchTab")
+    assert "networkSessionShown()" in src and "networkSessionPause()" in src
+    assert src.index("networkSessionPause()") < src.index("state.activeTab = tabName"), "the old tab is still known"
+
+
+@needs_node
+def test_a_failed_poll_is_said_and_a_running_session_is_polled_again():
+    out = _session(r"""
+        answers = [ok(%s), { reject: 'connection refused' }];
+        await networkSessionPoll();
+        await fire();
+        const failing = { live: live(), timers: pending().length };
+        answers = [ok(%s)];
+        await fire();
+        console.log(JSON.stringify({ failing, healed: live() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert "connection refused" in out["failing"]["live"] and out["failing"]["timers"] == 1
+    assert "4:32" in out["healed"] and "connection refused" not in out["healed"]
+
+
+@needs_node
+def test_a_missing_dependency_is_said_with_its_text_and_not_polled():
+    text = "the network session needs packages: pip install -r webui/requirements.txt and restart the web UI"
+    out = _session(r"""
+        answers = [say(503, { error: %s })];
+        await networkSessionPoll();
+        console.log(JSON.stringify({ live: live(), timers: pending().length }));
+    """ % json.dumps(text))
+    assert text in out["live"] and out["timers"] == 0
+
+
+@needs_node
+def test_the_buttons_are_not_redrawn_by_a_poll_so_an_open_choice_survives():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll(); await fire(); await fire();
+        console.log(JSON.stringify({ live: els['net-session-live'].writes, controls: els['net-session-controls'].writes }));
+    """ % json.dumps(RUNNING))
+    assert out == {"live": 3, "controls": 1}
+
+
+@needs_node
+def test_the_buttons_are_disabled_while_a_request_of_theirs_is_on_its_way():
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        let release; gate = new Promise(r => { release = r; });
+        answers = [ok({ granted: 300, requested: 300, capped: false, remaining: 5, cap_remaining: 5 }), ok(%s)];
+        const first = networkSessionExtend(), second = networkSessionExtend();
+        const during = ctl(), n = calls.length;
+        release(); await Promise.all([first, second]);
+        console.log(JSON.stringify({ during, n, total: calls.length, after: ctl() }));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
+    assert out["during"].count("disabled") == 3, "EXTEND, STOP and the choice"
+    assert out["n"] == 2 and out["total"] == 3, "the first poll, the extension; the second click sent nothing; then the poll after the extension"
+    assert "disabled" not in out["after"]
+
+
+def test_the_session_panel_has_its_places_in_the_tab_before_the_import_bar():
+    block = _tab_block("network")
+    assert block.index('id="net-session-live"') < block.index('id="net-session-controls"') < block.index('class="net-bar"')
+    assert re.search(r'id="net-session"[^>]*aria-label="[^"]+"', block)
+
+
+def test_the_session_panel_draws_in_theme_variables_only():
+    names = re.findall(r"^(?:async )?function (networkSession\w+|renderNetworkSession)\(", SOURCE, re.M)
+    assert len(names) >= 12
+    src = "\n".join(_function_source(n) for n in names) + "\n".join(_const(c) for c in SESSION_CONSTS)
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsl\(", src)
+    assert 'style="' not in src
+
+
+def test_every_helper_of_the_session_panel_is_listed_for_the_node_tests():
+    defined = set(re.findall(r"^(?:async )?function (\w+)\(", SOURCE, re.M))
+    # the two the node page replaces with its own: the list of the reports and the tab's opening of one
+    stubbed = {"networkRefreshReports", "networkOpenReport"}
+    seen, todo = set(), ["renderNetworkSession", "networkSessionPoll", "networkSessionExtend",
+                         "networkSessionStopSession", "networkSessionPause", "networkSessionShown", "networkSessionKick"]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name in stubbed:
+            continue
+        body = re.sub(r'\bon[a-z]+="[A-Za-z_]\w*\(', 'onX="(', _function_source(name))
+        todo += [c for c in re.findall(r"\b([A-Za-z_]\w*)\(", body) if c in defined and c != name]
+    assert seen - stubbed <= set(SESSION_FNS), sorted(seen - stubbed - set(SESSION_FNS))
+
+
+def test_the_imap_and_pop3_rows_raised_the_asset_version():
+    """Task 18 changed app.js (the connection types and the summary of an imap or pop3 event)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=169"' not in html, "app.js changed, its version did not"
+
+
+# --- the recovery at the start of the web UI (Task 19 fix, Ruling 176) ------------------------------------------------
+
+RECOVERING = dict(IDLE, phase="recovering", busy=True, message=None,
+                  recovery={"ran": False, "at": None, "taken_back": [], "failed": []})
+
+
+@needs_node
+def test_the_recovery_is_shown_as_what_it_is_and_not_as_a_session_card():
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RECOVERING))
+    text = _tags_removed(html)
+    assert "taking back what a killed session left" in text.lower()
+    assert "REMAINING" not in text and "EXTENSIONS" not in text and "STOP" not in text
+    assert not re.search(r"undefined|NaN|null", text)
+
+
+@needs_node
+def test_what_the_recovery_could_not_take_back_is_shown_in_the_idle_view_as_text():
+    idle = dict(IDLE, recovery={"ran": True, "at": 5.0, "taken_back": [{"step": "rule", "what": "rule removed"}],
+                                "failed": [{"step": "adapter", "error": "the note cannot be read"},
+                                           {"step": HOSTILE, "error": HOSTILE}]})
+    html = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(idle))
+    text = _tags_removed(html)
+    assert "adapter: the note cannot be read" in text
+    seen = _Elements()
+    seen.feed(html)
+    assert "img" not in seen.tags and "&lt;img src=x onerror=alert(1)&gt;" in html
+    clean = _session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(
+        dict(IDLE, recovery={"ran": True, "at": 5.0, "taken_back": [], "failed": []})))
+    assert "net-session-recovery" not in clean
+
+
+def test_the_warning_of_a_member_left_running_raised_the_asset_version():
+    """Ruling 198 changed app.js."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=175"' not in html, "app.js changed, its version did not"
+
+
+def test_the_sample_processes_and_the_verdict_wording_raised_the_asset_version():
+    """Final review (I3, M2) changed app.js."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=174"' not in html, "app.js changed, its version did not"
+
+
+def test_the_recovery_view_raised_the_asset_version():
+    """Task 19 fix changed app.js (the recovering phase and what the recovery could not take back)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=170"' not in html, "app.js changed, its version did not"
+
+
+# --- what a session's report holds beyond the capture (Wave A: G2, G4, G5, G7) -----------------------------------------
+#
+# Regressions covered:
+#   * report.session was never drawn: blocked attempts, gaps, passthrough names that were not forwarded, names without
+#     an address of their own, ports held and bound on demand, the catch-all's profiles, the events set aside and why,
+#     the clean-up, the extensions and the reasons the report is incomplete (G4)
+#   * the event tables of a session's report did not say whose an event was (origin) or how its owner was found (G4)
+#   * the blocked hard-coded addresses were neither indicators nor shown in the Submit panel (G2, S582)
+#   * Tracing called a session's events capture-wide and not attributed, although the session knows their pids (G5)
+#   * the panel of a running session named the passthrough names "let through" (G7)
+
+SAMPLE_PID, CHILD_PID, OTHER_PID = 4242, 4300, 900
+
+
+def _session_report(**over):
+    events = [
+        {"type": "http", "ts": 3, "dest": "c2.evil", "port": 80, "method": "POST", "path": "/gate.php", "pid": SAMPLE_PID,
+         "process": "x.exe", "origin": "sample", "origin_reason": "pid 4242 is the sample's (sample)",
+         "attribution": "observed", "attribution_reason": ""},
+        {"type": "conn", "ts": 2, "dest": "198.18.1.1", "port": 80, "proto": "tcp", "pid": CHILD_PID,
+         "process": "rundll32.exe", "origin": "sample", "origin_reason": "pid 4300 is the sample's (child)",
+         "attribution": "correlated", "attribution_reason": "Sysmon EID 3 at the same four numbers"},
+        {"type": "http", "ts": 4, "dest": "www.msftconnecttest.com", "port": 80, "method": "GET", "path": "/connecttest.txt",
+         "pid": OTHER_PID, "process": "svchost.exe", "origin": "housekeeping",
+         "origin_reason": "a housekeeping destination from svchost.exe (PID 900), outside the sample's tree",
+         "attribution": "observed", "attribution_reason": ""},
+        {"type": "dns", "ts": 1, "dest": "c2.evil", "query_type": "A", "answers": ["198.18.1.1"], "pid": None,
+         "process": "", "origin": "sample", "origin_reason": "a lookup through the DNS Client service",
+         "attribution": "none", "attribution_reason": "the DNS Client service asks for every process"},
+        {"type": "tls", "ts": 5, "dest": "198.18.1.2", "port": 443, "sni": "cdn.evil", "pid": OTHER_PID,
+         "process": "svchost.exe", "origin": "unattributed", "origin_reason": "svchost.exe (PID 900) is outside the sample's process tree",
+         "attribution": "observed", "attribution_reason": ""},
+    ]
+    session = {
+        "id": "s-20261128", "mode": "isolated+passthrough", "process": "x.exe", "sha256": "ab" * 32,
+        "started": 1000.0, "stopped": 1095.0, "end_reason": "quiet",
+        "incomplete": ["isolation lost 5 s into the session: rule missing"],
+        "extensions": [{"ts": 1020.0, "reason": "first contact", "seconds": 60.0, "capped": False, "operator": False},
+                       {"ts": 1050.0, "reason": "operator", "seconds": 300.0, "capped": True, "operator": True}],
+        "passthrough": {"configured": ["ts.example.org", "203.0.113.50"], "declined": ["ts.example.org"],
+                        "note": "A passthrough name is not forwarded in this phase: the DNS server gave it no answer",
+                        "addresses": ["203.0.113.50"], "address_note": "This address was on the passthrough allowlist, but it is not forwarded in this phase"},
+        "addressing": {"address": "192.168.64.4", "names": 3, "shared": "198.18.0.254",
+                       "shared_names": ["late.evil"], "shared_reason": "the adapter refused another address",
+                       "unaddressed": [{"name": "nowhere.evil", "reason": "nothing listens there"}]},
+        "blocked": {"attempts": [
+            {"dest": "203.0.113.9", "port": 4444, "pid": SAMPLE_PID, "process": "x.exe", "count": 3, "first": 1010.0,
+             "last": 1030.0, "answered": False, "passthrough": False, "origin": "sample",
+             "origin_reason": "pid 4242 is the sample's (sample)"},
+            {"dest": "198.51.100.7", "port": 443, "pid": OTHER_PID, "process": "svchost.exe", "count": 1, "first": 1011.0,
+             "last": 1011.0, "answered": False, "passthrough": False, "origin": "unattributed",
+             "origin_reason": "svchost.exe (PID 900) is outside the sample's process tree"}],
+            "overflow": 2, "note": "Seen through the TCP table's SYN-SENT rows.", "polls": 40, "poll_errors": 1},
+        "gaps": ["IPv6 connection attempts are not seen", "UDP is seen only where something listens"],
+        "isolation": {"rule": "TDC-NET-ISOLATION", "lost": True},
+        "ports": {"prebound": [80, 443], "on_demand": [4444], "failed": [], "over_cap": 0, "cap": 64,
+                  "log": [{"port": 4444, "at": 1012.0, "reason": "seen in SYN_SENT", "dest": "198.18.1.1", "pid": SAMPLE_PID,
+                           "bound": True, "error": ""}]},
+        "catchall": [{"port": 4444, "connections": 2, "tls": 0, "bytes_in": 2048, "bytes_out": 0,
+                      "framing": {"in": "length-prefixed", "out": None}, "entropy": {"in": 7.9, "out": None},
+                      "encrypted_looking": {"in": True, "out": None}, "heartbeat_s": {"in": 30.0, "out": None}}],
+        "uploads": {"kept": 1, "kept_bytes": 10, "duplicates": 0, "too_large": 1, "over_budget": 0, "incomplete": 0,
+                    "failed": 0, "error": "", "files": [{"name": "loot.zip"}], "files_more": 0},
+        "traffic": {"scored": 3, "set_aside": {"own": 0, "housekeeping": 1, "unattributed": 1},
+                    "unattributed": {"without_process": 0, "outside_tree": 1, "reasons": [],
+                                     "processes": [{"pid": OTHER_PID, "process": "svchost.exe", "events": 1}]},
+                    "tree": {"members": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "sample"},
+                                         {"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}],
+                             "complete": True, "note": None, "error": None},
+                    "note": "3 event(s) are the sample's and scored; 2 were set aside"},
+        "cleanup": {"connections_closed": 2, "capture_closed": True, "addresses_left": 0, "firewall_removed": True,
+                    "adapter_restored": False, "ca_removed": True, "note_cleaned": False,
+                    "failed": [{"step": "adapter", "error": "netsh refused"}]},
+        "sample_processes": {"terminated": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "agent"}],
+                             "not_running": [{"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}],
+                             "not_the_samples": [], "failed": [],
+                             "spared": [{"pid": OTHER_PID, "process": "svchost.exe", "why": "injected",
+                                         "reason": "a process the sample injected into, not one it started"}],
+                             "note": "1 process(es) of the sample ended before the isolation was taken back, 1 no "
+                                     "longer running",
+                             "may_still_run": ["900 svchost.exe (injected) may still run, now with the real network: "
+                                               "a process the sample injected into, not one it started"]},
+    }
+    iocs = [{"type": "domain", "value": "c2.evil", "count": 2, "first_ts": 1, "sources": ["http"]},
+            {"type": "ip", "value": "203.0.113.9", "count": 3, "first_ts": 1010.0, "sources": ["blocked"],
+             "public": False, "source": "blocked", "port": 4444, "pid": SAMPLE_PID, "process": "x.exe",
+             "passthrough": False, "origin_reason": "pid 4242 is the sample's (sample)"}]
+    report = _empty_report(id="r" * 32, events=events, event_summary={"http": 2, "conn": 1, "dns": 1, "tls": 1},
+                           mode="isolated", filename="capture.pcap", iocs=iocs, session=session,
+                           incomplete=["isolation lost 5 s into the session: rule missing", "1 rule(s) could not be decided"])
+    report.update(over)
+    return report
+
+
+def _overview_section(overview, label):
+    start = overview.index('<div class="net-section-label">%s' % label)
+    rest = overview[start + 1:]
+    end = rest.find('<div class="net-section-label">')
+    return overview[start:start + 1 + end] if end >= 0 else overview[start:]
+
+
+@needs_node
+def test_the_overview_names_the_sample_processes_the_stop_ended_and_says_loudly_which_it_could_not():
+    """Ruling 196: what the stop did to the sample's processes before it gave the network back."""
+    block = _tags_removed(_overview_section(_pane(_render(_session_report()), "overview"), "SAMPLE PROCESSES"))
+    assert "ENDED 4242 x.exe" in block and "NO LONGER RUNNING 4300 rundll32.exe" in block
+    assert "SPARED 900 svchost.exe (a process the sample injected into, not one it started)" in block
+    assert "1 process(es) of the sample ended" in block
+    # Ruling 198: a member left running (here an injected-into host) is a warning, not a quiet line
+    warning = block[block.index("STILL RUNNING?"):]
+    assert "900 svchost.exe (injected) may still run, now with the real network" in warning
+    report = _session_report()
+    report["session"]["sample_processes"]["may_still_run"] = []
+    assert "STILL RUNNING?" not in _tags_removed(_overview_section(_pane(_render(report), "overview"),
+                                                                   "SAMPLE PROCESSES"))
+    report = _session_report()
+    report["session"]["sample_processes"].update(
+        failed=[{"pid": SAMPLE_PID, "process": "x.exe", "error": "TerminateProcess failed (5)"}],
+        note="1 process(es) of the sample could not be ended before the isolation was taken back (4242 x.exe): if "
+             "one still runs, it now has the real network")
+    block = _tags_removed(_overview_section(_pane(_render(report), "overview"), "SAMPLE PROCESSES"))
+    assert "STILL RUNNING?" in block and "COULD NOT BE ENDED 4242 x.exe: TerminateProcess failed (5)" in block
+    report["session"]["sample_processes"] = None
+    assert "SAMPLE PROCESSES" not in _pane(_render(report), "overview")
+
+
+@needs_node
+def test_the_overview_of_a_session_report_draws_what_the_session_holds_beyond_the_capture():
+    overview = _pane(_render(_session_report()), "overview")
+    text = _tags_removed(overview)
+    assert "SESSION" in text and "s-20261128" in text and "isolated+passthrough" in text and "quiet" in text
+    assert "1:35" in text, "how long it ran"
+    assert text.count("isolation lost 5 s into the session: rule missing") == 1, "the session's and the report's"
+    assert "1 rule(s) could not be decided" in text and "ISOLATION LOST" in text
+    blocked = _tags_removed(_overview_section(overview, "BLOCKED"))
+    assert "203.0.113.9" in blocked and "4444" in blocked and "x.exe (PID 4242)" in blocked and "SAMPLE" in blocked
+    assert "198.51.100.7" in blocked and "svchost.exe (PID 900)" in blocked and "NOT ATTRIBUTED" in blocked
+    assert "SYN-SENT" in blocked and "2 more attempt(s)" in blocked and "1 of 40 read(s)" in blocked
+    gaps = _tags_removed(_overview_section(overview, "WHAT THIS SESSION CANNOT SEE"))
+    assert "IPv6" in gaps and "UDP" in gaps
+    passthrough = _tags_removed(_overview_section(overview, "PASSTHROUGH"))
+    assert "not forwarded" in passthrough and "ts.example.org" in passthrough and "203.0.113.50" in passthrough
+    names = _tags_removed(_overview_section(overview, "NAMES WITHOUT"))
+    assert "late.evil" in names and "198.18.0.254" in names and "the adapter refused another address" in names
+    assert "nowhere.evil: nothing listens there" in names
+    ports = _tags_removed(_overview_section(overview, "PORTS"))
+    assert "HELD 80, 443" in ports and "BOUND ON DEMAND 4444" in ports and "seen in SYN_SENT" in ports
+    profiles = _tags_removed(_overview_section(overview, "CATCH-ALL"))
+    assert "length-prefixed" in profiles and "7.9" in profiles and "30 s" in profiles
+    assert "Uploads kept as files: 1" in text and "1 too large" in text
+    traffic = _tags_removed(_overview_section(overview, "WHOSE"))
+    assert "3 the sample's, scored" in traffic and "1 housekeeping, set aside" in traffic
+    assert "1 not attributed, set aside" in traffic and "svchost.exe (PID 900): 1 event(s)" in traffic
+    assert "rundll32.exe (PID 4300) child" in traffic
+    extensions = _tags_removed(_overview_section(overview, "EXTENSIONS"))
+    assert "first contact" in extensions and "(operator)" in extensions and "(capped)" in extensions
+    cleanup = _tags_removed(_overview_section(overview, "CLEAN-UP"))
+    assert "ADAPTER RESTORED NO" in cleanup and "FIREWALL RULE REMOVED yes" in cleanup
+    assert "NOT TAKEN BACK" in cleanup and "adapter: netsh refused" in cleanup
+    assert not re.search(r"undefined|NaN|\[object", text)
+    assert "0 tdc" not in traffic, "a class with no event is not listed"
+
+
+@needs_node
+def test_an_incomplete_session_is_could_not_decide_and_never_nothing_found():
+    for render in (lambda r: _pane(_render(r), "overview"), lambda r: _panel({"network": r})):
+        html = render(_session_report())
+        assert "COULD NOT DECIDE" in html and "NOTHING FOUND" not in html
+        assert "The session is incomplete for 1 reason(s)" in html
+        report = _session_report()
+        report["session"]["incomplete"] = []
+        assert "NOTHING FOUND" in render(report) and "The session is incomplete" not in render(report)
+
+
+@needs_node
+def test_an_imported_capture_has_no_session_block_and_no_origin_columns():
+    html = _render(_empty_report(events=[{"type": "http", "ts": 1, "dest": "a.example", "method": "GET", "path": "/",
+                                          "origin": "sample"}], event_summary={"http": 1}))
+    assert "SESSION" not in _tags_removed(_pane(html, "overview"))
+    for pane in ("http", "connections", "dns", "tls"):
+        assert "Origin" not in _pane(html, pane) and "Owner found by" not in _pane(html, pane), pane
+
+
+@needs_node
+def test_a_session_reports_event_tables_say_whose_each_event_is_and_how_its_owner_was_found():
+    html = _render(_session_report())
+    http = _pane(html, "http")
+    assert "<th>Origin</th><th>Owner found by</th>" in http
+    rows = http.split("<tr")[2:]
+    assert len(rows) == 2
+    c2 = next(r for r in rows if "c2.evil" in r)
+    ncsi = next(r for r in rows if "msftconnecttest" in r)
+    assert "SAMPLE" in c2 and 'title="pid 4242 is the sample&#39;s (sample)"' in c2 and "observed" in c2
+    assert "HOUSEKEEPING" in ncsi and "outside the sample&#39;s tree" in ncsi
+    conn = _pane(html, "connections")
+    assert "correlated" in conn and 'title="Sysmon EID 3 at the same four numbers"' in conn
+    dns = _pane(html, "dns")
+    assert "SAMPLE" in dns and "the DNS Client service asks for every process" in dns
+    tls = _pane(html, "tls")
+    assert "NOT ATTRIBUTED" in tls and "svchost.exe" in tls and "<th>Process</th>" in tls
+    unclassified = _render(_session_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}]))
+    assert "NOT CLASSIFIED" in _pane(unclassified, "dns") and "so it was scored" in _pane(unclassified, "dns")
+
+
+@needs_node
+def test_a_blocked_address_is_an_indicator_that_says_so_and_the_submit_panel_lists_it_as_not_answered():
+    html = _render(_session_report())
+    iocs = _tags_removed(_pane(html, "iocs"))
+    assert "203.0.113.9" in iocs and "blocked" in iocs and "port 4444, x.exe (PID 4242)" in iocs
+    assert "hard-coded address the isolation blocked" in iocs
+    report = _session_report()
+    report["iocs"][1]["passthrough"] = True
+    panel = _panel({"network": report})
+    blocked = _tags_removed(panel[panel.index("NOT ANSWERED"):])
+    assert "NOT ANSWERED: HARD-CODED ADDRESSES (1)" in blocked
+    assert "203.0.113.9" in blocked and "4444" in blocked and "x.exe (PID 4242)" in blocked and "PASSTHROUGH" in blocked
+    assert "1 attempt(s) of other processes were blocked too" in blocked
+    assert "on the passthrough allowlist, not forwarded" in _tags_removed(_pane(_render(report), "iocs"))
+
+
+@needs_node
+def test_the_submit_panel_of_a_session_without_a_blocked_attempt_says_none_seen_with_why():
+    report = _session_report(iocs=[])
+    report["session"]["blocked"] = {"attempts": [], "overflow": 0, "polls": 3, "poll_errors": 0,
+                                    "note": "none seen. The source is the TCP table's SYN-SENT rows."}
+    text = _tags_removed(_panel({"network": report}))
+    assert "NOT ANSWERED: HARD-CODED ADDRESSES (0)" in text and "none seen. The source is" in text
+    assert "NOT ANSWERED" not in _panel({"network": _empty_report(observed=True)}), "an import has no session"
+
+
+@needs_node
+def test_every_value_of_a_session_report_is_drawn_as_text():
+    evil = HOSTILE
+    report = _session_report()
+    for e in report["events"]:
+        e.update(origin=evil, origin_reason=evil, attribution=evil, attribution_reason=evil, process=evil)
+    s = report["session"]
+    s.update(id=evil, mode=evil, process=evil, end_reason=evil, incomplete=[evil], gaps=[evil],
+             extensions=[{"ts": 1, "reason": evil, "seconds": evil, "operator": True, "capped": True}])
+    s["passthrough"].update(configured=[evil], declined=[evil], note=evil, address_note=evil)
+    s["addressing"].update(shared=evil, shared_names=[evil], shared_reason=evil, unaddressed=[{"name": evil, "reason": evil}])
+    for a in s["blocked"]["attempts"]:
+        a.update(dest=evil, port=evil, process=evil, origin=evil, origin_reason=evil, note=evil, passthrough=True)
+    s["blocked"].update(note=evil, overflow=evil, poll_errors=evil, polls=evil)
+    s["isolation"]["rule"] = evil
+    s["ports"].update(prebound=[evil], on_demand=[evil], failed=[evil], over_cap=1, cap=evil,
+                      log=[{"port": evil, "at": 1, "reason": evil, "dest": evil, "pid": evil, "bound": False, "error": evil}])
+    s["catchall"][0].update(port=evil, framing={"in": evil}, entropy={"in": evil}, heartbeat_s={"in": evil})
+    s["uploads"].update(error=evil)
+    s["traffic"].update(note=evil, set_aside={evil: evil}, unattributed={
+        "reasons": [{"reason": evil, "events": evil}], "processes": [{"pid": evil, "process": evil, "events": evil}]},
+        tree={"members": [{"pid": evil, "process": evil, "why": evil}], "note": evil, "error": evil, "complete": False})
+    s["cleanup"].update(failed=[{"step": evil, "error": evil}], addresses_left=evil)
+    s["sample_processes"].update(note=evil, failed=[{"pid": evil, "process": evil, "error": evil}],
+                                 spared=[{"pid": evil, "process": evil, "reason": evil}], may_still_run=[evil])
+    report["iocs"][1].update(value=evil, port=evil, process=evil, pid=evil, passthrough=True)
+    report["incomplete"] = [evil]
+    for html in [_render(report), _panel({"network": report})]:
+        seen = _Elements()
+        seen.feed(html)
+        assert "img" not in seen.tags and "onerror" not in seen.handlers
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html
+
+
+SESSION_RTRACE = {"traffic": {"tree": {"members": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "sample"},
+                                                   {"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}]}}}
+
+
+@needs_node
+def test_tracing_shows_a_session_reports_events_of_the_selected_process_and_its_children_only():
+    events = _session_report()["events"]
+    view = {"network": events, "networkReport": {"session": SESSION_RTRACE, "filename": "capture.pcap"},
+            "networkSource": "detonation", "networkPids": [str(SAMPLE_PID), str(CHILD_PID)]}
+    tabs = _tabs(view)
+    assert _tab_counts(tabs)["http"] == "1" and _tab_counts(tabs)["connections"] == "1"
+    assert _tab_counts(tabs)["dns"] == "1" and _tab_counts(tabs)["tls"] == "0"
+    assert "of this process and the processes it started" in tabs and "capture-wide" not in tabs
+    http = _rows("http", view)
+    assert "c2.evil" in http and "msftconnecttest" not in http
+    assert "PID 4242, PID 4300" in http and "capture-wide" not in http.lower() and "SESSION" in http
+    conn = _rows("connections", view)
+    assert "198.18.1.1" in conn and "rundll32.exe" in conn
+    dns = _rows("dns", view)
+    assert "c2.evil" in dns and "the sample, no process known" in dns
+    tls = _rows("tls", view)
+    assert "cdn.evil" not in tls and "No TLS handshakes of this process" in tls
+
+
+@needs_node
+def test_tracing_shows_an_other_process_only_its_own_session_events_and_not_the_samples_lookups():
+    view = {"network": _session_report()["events"], "networkReport": {"session": SESSION_RTRACE},
+            "networkPids": [str(OTHER_PID)]}
+    http = _rows("http", view)
+    assert "msftconnecttest" in http and "c2.evil" not in http
+    assert "c2.evil" not in _rows("dns", view), "the sample's pid-less lookup shown for a process outside its tree"
+    assert "cdn.evil" in _rows("tls", view)
+
+
+@needs_node
+def test_tracing_keeps_the_capture_wide_note_for_an_imported_capture_even_with_pids_given():
+    view = {"network": _session_report()["events"], "networkReport": {"filename": "run.pcap"},
+            "networkPids": [str(SAMPLE_PID)]}
+    http = _rows("http", view)
+    assert "c2.evil" in http and "msftconnecttest" in http and "not attributed to a process" in http
+    assert "capture-wide" in _tabs(view)
+
+
+@needs_node
+def test_the_tracing_state_gives_a_session_report_the_pids_of_the_selected_process_and_its_descendants():
+    out = _run_node(STATE_FNS, r"""
+        globalThis.state = { processes: { '7': { pid: 7, alerts: [], children: ['8'] }, '8': { pid: 8, children: [9] },
+                                          '9': { pid: 9, children: ['7'] }, '10': { pid: 10 } },
+                             rtraceSelectedPid: 7, rtraceActiveDetailTab: 'dns', detonationNetwork: DET };
+        const a = rtraceState();
+        state.detonationNetwork = PCAP;
+        const b = rtraceState();
+        console.log(JSON.stringify({ session: a.networkPids.sort(), pcap: b.networkPids === undefined }));
+    """.replace("DET", json.dumps({"events": [], "session": {}})).replace("PCAP", json.dumps({"events": []})),
+        _const("networkState"))
+    assert out == {"session": ["7", "8", "9"], "pcap": True}
+
+
+@needs_node
+def test_the_tracing_rows_of_a_session_escape_every_value():
+    evil = '<img src=x onerror="alert(1)">'
+    events = [{"type": "http", "dest": evil, "method": evil, "path": evil, "pid": SAMPLE_PID, "process": evil,
+               "origin": "sample"},
+              {"type": "dns", "dest": evil, "answers": [evil], "origin": "sample"}]
+    view = {"network": events, "networkReport": {"session": {"traffic": {"tree": {"members": [{"pid": SAMPLE_PID}]}}}},
+            "networkPids": [evil, str(SAMPLE_PID)]}
+    for kind in ("http", "dns"):
+        out = _rows(kind, view)
+        assert "<img" not in out and "&lt;img" in out, kind
+
+
+@needs_node
+def test_the_running_session_names_passthrough_names_as_not_forwarded():
+    text = _tags_removed(_session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING)))
+    assert "PASSTHROUGH, NOT FORWARDED updates.example" in text and "LET THROUGH" not in text
+
+
+def test_the_session_report_view_raised_the_asset_version():
+    """Wave A changed app.js (the SESSION block, the origin columns, the blocked indicators, Tracing by pid)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=171"' not in html, "app.js changed, its version did not"
+
+
+# --- the 202 of the start, the stop and an isolated submission (Ruling 187, V1) ------------------------------------
+
+@needs_node
+def test_a_stop_answered_202_says_it_is_stopping_and_the_idle_answer_brings_its_end():
+    ended = dict(IDLE, last={"id": RUNNING["id"], "report_id": "R-7", "reason": "operator", "failed": [],
+                             "stored": True, "incomplete": ["port 1337 by pid 6140 (7 address(es))"]})
+    stopping = dict(RUNNING, phase="stopping", running=False, busy=True)
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(202, %s), ok(%s), ok(%s)];
+        await networkSessionStopSession();
+        const during = live();
+        await fire();
+        console.log(JSON.stringify({ during, after: live(), calls: calls.map(c => c.method), pending: pending().length,
+                                     extra }));
+    """ % (json.dumps(RUNNING), json.dumps(dict(stopping, session_id=RUNNING["id"])), json.dumps(stopping),
+           json.dumps(ended)))
+    assert "Stopping" in _tags_removed(out["during"]) and "R-7" not in out["during"]
+    after = _tags_removed(out["after"])
+    assert "Session stopped (operator)" in after and "R-7" in after and "port 1337" in after
+    assert re.search(r"networkOpenReport\(", out["after"])
+    assert out["calls"] == ["GET", "DELETE", "GET", "GET"] and out["pending"] == 0
+    assert out["extra"] == ["reports"], "the stored report is listed"
+
+
+@needs_node
+def test_a_stop_that_fails_outright_on_the_web_ui_is_said_once_the_session_is_idle():
+    failed = dict(IDLE, last=None, last_stop_error="KeyError: 'boom'")
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(202, { phase: 'stopping', session_id: %s }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING["id"]), json.dumps(failed)))
+    assert "could not be stopped cleanly" in out and "boom" in out and "net-session-note-error" in out
+
+
+@needs_node
+def test_the_blocked_attempts_say_which_source_saw_each():
+    html = _run_node(REPORT_FNS, r"""
+        console.log(JSON.stringify(networkSessionBlockedHtml({ note: 'n', attempts: [
+            { dest: '203.0.113.7', port: 443, pid: 7, process: 'x.exe', count: 2, first: 1, sources: ['wfp-audit'], protocol: 'tcp' },
+            { dest: '8.8.8.8', port: 53, pid: 7, process: 'x.exe', count: 1, first: 1, sources: ['syn-sent', 'wfp-audit'], protocol: 'udp' }] })));
+    """, PRELUDE)
+    text = _tags_removed(html)
+    assert "seen by the WFP audit (5157)" in text and "seen by the SYN-SENT rows and the WFP audit (5157)" in text
+    assert "protocol udp" in text and text.count("protocol") == 1
+
+
+SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml"]
+
+
+def _submit_page(script, answers):
+    """submitSample against a fake page: the file input, the fields, the result box, and a fetch that answers from
+    `answers` in order (the last repeats); timers run at once. Prints what the script puts out."""
+    head = r"""
+        const els = {
+            'file-input': { files: [{ name: 'a.exe' }] }, 'submit-target': { value: 'agent' },
+            'submit-netmode': { value: 'isolated' }, 'submit-passthrough': { value: '' },
+            'submit-btn': { disabled: false, textContent: 'Detonate' },
+            'submit-result': { className: '', innerHTML: '', textContent: '' } };
+        globalThis.document = { getElementById: id => els[id] };
+        globalThis.FormData = class { constructor() { this.parts = []; } append(k, v) { this.parts.push([k, v]); } };
+        globalThis.LoadingSpinner = { start() {}, stop() {} };
+        const seen = { rendered: null, kicks: 0, refreshed: 0, html: [] };
+        function renderDetonationResults(data, container) { seen.rendered = data; container.innerHTML = 'RESULTS'; }
+        function networkSessionKick() { seen.kicks++; }
+        function refreshSubmissions() { seen.refreshed++; }
+        const calls = [];
+        let answers = ANSWERS;
+        globalThis.fetch = async (url, opts) => {
+            calls.push([(opts && opts.method) || 'GET', url]);
+            const a = answers.length > 1 ? answers.shift() : answers[0];
+            if (a.reject) throw new Error(a.reject);
+            return { ok: a.status < 400, status: a.status, json: async () => a.body };
+        };
+        globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); fn(); return 0; };
+    """.replace("ANSWERS", json.dumps(answers))
+    return _run_node(SUBMIT_FNS, head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });",
+                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000; const SUBMIT_READ_MS = 10000;")
+
+
+ACCEPTED = {"submission": {"id": "S1", "phase": "pending"}, "network_session": {"id": "N1", "mode": "isolated"},
+            "file_info": {"name": "a.exe", "sha256": "ab" * 32, "size": 9}}
+
+
+@needs_node
+def test_an_isolated_submission_answered_202_follows_the_status_until_done_and_renders_its_results():
+    results = {"network_session": {"id": "N1", "mode": "isolated"}, "agent": {"status": 200},
+               "file_info": {"name": "a.exe", "agent_pid": 4812}}
+    answers = [{"status": 202, "body": ACCEPTED},
+               {"status": 200, "body": dict(IDLE, phase="starting", submission={"id": "S1", "phase": "pending"})},
+               {"reject": "Failed to fetch"},                      # the adapter is being switched
+               {"status": 200, "body": dict(RUNNING, submission={"id": "S1", "phase": "done", "results": results})}]
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls, cls: els['submit-result'].className, btn: els['submit-btn'] }));
+    """, answers)
+    assert out["calls"] == [["POST", "/api/submit"], ["GET", "/api/network/session"], ["GET", "/api/network/session"],
+                            ["GET", "/api/network/session"]]
+    assert out["seen"]["rendered"] == results and "success" in out["cls"]
+    following = " ".join(out["seen"]["html"])
+    assert "network session is starting" in following.lower() and "could not be read" in following
+    assert out["seen"]["kicks"] >= 1 and out["btn"]["disabled"] is False
+
+
+@needs_node
+def test_an_isolated_submission_that_failed_in_the_background_shows_its_error():
+    failed = {"id": "S1", "phase": "failed", "error": "the network session could not be started: CA refused",
+              "results": {"error": "the network session could not be started: CA refused"}}
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, cls: els['submit-result'].className }));
+    """, [{"status": 202, "body": ACCEPTED}, {"status": 200, "body": dict(IDLE, submission=failed)}])
+    assert out["seen"]["rendered"] is None and "error" in out["cls"] and "CA refused" in out["text"]
+
+
+@needs_node
+def test_an_online_submission_is_rendered_from_its_own_answer_as_before():
+    body = {"agent": {"status": 200}, "file_info": {"name": "a.exe", "agent_pid": 1}}
+    out = _submit_page(r"""
+        els['submit-netmode'].value = 'online';
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls }));
+    """, [{"status": 200, "body": body}])
+    assert out["calls"] == [["POST", "/api/submit"]] and out["seen"]["rendered"] == body
+
+
+def test_the_202_handling_raised_the_asset_version():
+    """Wave V (Ruling 187, Ruling 188) changed app.js: the Submit tab follows a 202, the panel's STOP too."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=172"' not in html, "app.js changed, its version did not"
+
+
+# --- fix round 1: a read that hangs during the switch is given up and read again (Important 1, Minor 3) ---------
+
+@needs_node
+def test_a_status_read_that_hangs_is_given_up_after_its_timeout_and_the_panel_polls_again():
+    """V1: a request open while the adapter is switched never gets an answer. The panel's GET gives up after
+    NETWORK_SESSION_READ_MS (an abort is a failed read), so inFlight is released and the next poll is scheduled."""
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        const hang = (url, opts) => new Promise((resolve, reject) => {
+            calls.push({ url, method: (opts && opts.method) || 'GET' });
+            opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+        globalThis.fetch = hang;
+        const poll = fire();                                  // the scheduled poll: it hangs
+        await Promise.resolve();
+        const readTimer = pending().find(t => t.ms === NETWORK_SESSION_READ_MS);
+        const stuck = networkSessionState.inFlight;
+        readTimer.live = false; readTimer.fn();               // the timeout
+        await poll;
+        console.log(JSON.stringify({ stuck, inFlight: networkSessionState.inFlight, live: live(),
+                                     next: pending().map(t => t.ms), timeout: !!readTimer }));
+    """ % json.dumps(RUNNING))
+    assert out["timeout"] and out["stuck"] is True and out["inFlight"] is False
+    assert "did not answer" in out["live"] and "4:32" in out["live"], "the last status stays, the failure is said"
+    assert out["next"] == [2000], "a running session is polled again"
+
+
+SUBMIT_FNS.append("networkFetchTimed")
+
+
+@needs_node
+def test_a_submission_follow_whose_read_hangs_gives_it_up_and_reads_again():
+    results = {"agent": {"status": 200}, "file_info": {"name": "a.exe"}}
+    out = _submit_page(r"""
+        let n = 0;
+        const answered = globalThis.fetch;
+        globalThis.fetch = (url, opts) => {
+            n++;
+            if (n === 2) return new Promise((resolve, reject) => {     // the first status read hangs
+                calls.push(['GET', url, 'hung']);
+                opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+            });
+            return answered(url, opts);
+        };
+        globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); if (ms === SUBMIT_FOLLOW_MS) fn(); else Promise.resolve().then(fn); return 0; };
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls }));
+    """, [{"status": 202, "body": ACCEPTED},
+          {"status": 200, "body": dict(RUNNING, submission={"id": "S1", "phase": "done", "results": results})}])
+    assert ["GET", "/api/network/session", "hung"] in out["calls"]
+    assert out["seen"]["rendered"] == results
+    assert "did not answer" in " ".join(out["seen"]["html"])
+
+
+@needs_node
+def test_a_submission_the_status_no_longer_knows_ends_the_follow_with_the_restart_named():
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, calls: calls.length }));
+    """, [{"status": 202, "body": ACCEPTED}, {"status": 200, "body": dict(IDLE, submission=None)}])
+    assert out["seen"]["rendered"] is None and "web UI restarted" in out["text"] and "history" in out["text"]
+    assert out["calls"] == 2
+
+
+def test_a_failure_before_the_background_work_started_gives_the_claim_back(client, submit_world, tdc, monkeypatch):
+    """Minor 1: the claim was taken, then the thread could not be started: the runner must not stay starting."""
+    def no_thread(work):
+        raise RuntimeError("can't start new thread")
+
+    real = tdc._net_background
+    monkeypatch.setattr(tdc, "_net_background", no_thread)
+    r = client.post("/api/network/session", json={"mode": "isolated"})
+    assert r.status_code == 500 and "can't start new thread" in r.get_json()["error"]
+    assert submit_world.machine.status()["phase"] == "idle"
+    r = _submit(client, netmode="isolated")
+    assert r.status_code == 500 and submit_world.machine.status()["phase"] == "idle"
+    assert client.get("/api/network/session").get_json()["submission"] is None
+    assert submit_world.agent_calls == []
+    monkeypatch.setattr(tdc, "_net_background", real)
+    _session_started(client)
+    monkeypatch.setattr(tdc, "_net_background", no_thread)
+    r = client.delete("/api/network/session")
+    assert r.status_code == 500 and submit_world.machine.status()["phase"] == "running"
+
+
+def test_a_submission_whose_background_work_dies_is_marked_failed(client, submit_world, tdc, monkeypatch):
+    """Minor 2: whatever ends the thread, the submission does not stay pending for good."""
+    real = tdc._submit_finish
+
+    def broken(submission_id, phase, *a, **kw):
+        if phase == "done":
+            raise RuntimeError("the history file is locked")
+        return real(submission_id, phase, *a, **kw)
+
+    monkeypatch.setattr(tdc, "_submit_finish", broken)
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "ended without a result" in submission["error"]
+    assert "the history file is locked" in submission["error"]
+
+
+def test_an_online_submission_during_the_recovery_is_told_to_wait_for_it_and_not_to_stop_it(client, submit_world):
+    submit_world.machine.claim_recovery()
+    try:
+        error = _submit(client, netmode="online").get_json()["error"]
+    finally:
+        submit_world.machine.recover_claimed()
+    assert "wait until the recovery has ended" in error.lower() and "Network tab" not in error
+
+
+def test_the_read_timeouts_raised_the_asset_version():
+    """Wave V fix round 1 changed app.js (the reads give up, a restarted web UI ends the follow)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=173"' not in html, "app.js changed, its version did not"
+
+
+def test_the_merge_with_main_raised_the_versions_of_the_assets_both_sides_changed():
+    """main and this branch both changed style.css and app.js; the merge's versions are above both sides'."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    for old in ('style.css?v=100"', 'style.css?v=101"', 'app.js?v=170"', 'app.js?v=176"'):
+        assert old not in html, "%s is the version of one side of the merge" % old

@@ -5,7 +5,7 @@
 #
 # How to read and extend a rule
 #   event     the event type(s) the rule looks at (dns tls http download upload decoded
-#             ftp smtp beacon retry fanout ...). The fields that exist per type are the
+#             ftp smtp imap pop3 beacon retry fanout ...). The fields that exist per type are the
 #             FIELDS table in webui/net_rules.py; a field the type does not have is
 #             refused when the file loads, and the events of a report show real values
 #             (GET /api/network/report?id=<id>, or the NETWORK tab of an imported pcap).
@@ -23,11 +23,13 @@
 #     So: regexes for paths, hosts, user agents; contains/startswith/endswith for bodies,
 #     long URLs and decoded text.
 #   * known_good (below) hides these event types from every rule that does not set
-#     include_known_good: true: dns conn conn_failed tls http udp raw ftp smtp websocket
+#     include_known_good: true: dns conn conn_failed tls http udp raw ftp smtp imap pop3 websocket
 #     beacon retry. It never hides download, upload or decoded. The name on an event is
 #     the sample's own Host header, SNI or lookup, so a rule on a download does not rely
 #     on it: a PE fetched "from" a Windows Update host still fires net.exe_download.
-#   * A correlation rule (requires) says the same process did all of it. It does not check
+#   * A correlation rule (requires) says the same process did all of it: the same pid and
+#     name where the events carry a pid (a fake-internet session), the same name where
+#     they do not (an imported capture). It does not check
 #     the order in time.
 
 lists:
@@ -326,13 +328,15 @@ rules:
       A user name and password sent over an FTP control connection that was not upgraded to
       TLS. Stealers upload what they collect to an FTP server with an account built into the
       sample. An anonymous login (user anonymous or ftp) does not count: its "password" is an
-      e-mail address given as a courtesy. The password itself is never shown: the event keeps
-      it as a Secret.
+      e-mail address given as a courtesy. Nor does a login the fake FTP server read inside TLS
+      (tls true: FTPS, or after AUTH TLS), which was encrypted on the wire. The password itself
+      is never shown: the event keeps it as a Secret.
     event: ftp
     match:
       password_captured: true
       not:
-        user: [anonymous, ftp]
+        - user: [anonymous, ftp]
+        - tls: true
     severity: high
     role: exfil
     behavior: >-
@@ -345,13 +349,55 @@ rules:
     name: SMTP login in clear text
     description: >-
       An AUTH exchange (PLAIN or LOGIN) on a mail connection that was not upgraded with
-      STARTTLS. Stealers mail their harvest through an account built into the sample. The
-      password itself is never shown: the event keeps it as a Secret.
+      STARTTLS. Stealers mail their harvest through an account built into the sample. A login
+      the fake mail server read inside TLS (tls true: SMTPS, or after STARTTLS) does not count:
+      it was encrypted on the wire. An AUTH sent before STARTTLS still does. The password itself
+      is never shown: the event keeps it as a Secret.
     event: smtp
     match:
       password_captured: true
+      not:
+        tls: true
     severity: high
     role: exfil
     behavior: The sample logged in to a mail server with a password sent in clear text.
+    attack: T1048.003
+    kind: credential_in_transit
+
+  - id: net.imap_cleartext_credentials
+    name: IMAP login in clear text
+    description: >-
+      A LOGIN or an AUTHENTICATE (PLAIN or LOGIN) on an IMAP connection that was not upgraded
+      with STARTTLS. Stealers that read the mail of an account they took, or keep their
+      harvest in a mailbox, log in with credentials built into the sample. A login the fake
+      IMAP server read inside TLS (tls true: IMAPS, or after STARTTLS) does not count: it was
+      encrypted on the wire. A LOGIN sent before STARTTLS still does. The password itself is
+      never shown: the event keeps it as a Secret.
+    event: imap
+    match:
+      password_captured: true
+      not:
+        tls: true
+    severity: high
+    role: exfil
+    behavior: The sample logged in to an IMAP server with a password sent in clear text.
+    attack: T1048.003
+    kind: credential_in_transit
+
+  - id: net.pop3_cleartext_credentials
+    name: POP3 login in clear text
+    description: >-
+      A USER and PASS, or an AUTH (PLAIN or LOGIN), on a POP3 connection that was not upgraded
+      with STLS. A login the fake POP3 server read inside TLS (tls true: POP3S, or after STLS)
+      does not count: it was encrypted on the wire. A PASS sent before STLS still does. The
+      password itself is never shown: the event keeps it as a Secret.
+    event: pop3
+    match:
+      password_captured: true
+      not:
+        tls: true
+    severity: high
+    role: exfil
+    behavior: The sample logged in to a POP3 server with a password sent in clear text.
     attack: T1048.003
     kind: credential_in_transit

@@ -33,6 +33,8 @@ import base64
 import io
 import json
 import os
+import sys
+import types
 
 import pytest
 
@@ -401,6 +403,101 @@ def test_a_baseline_capture_says_when_its_capture_was_cut_short(client, tmp_path
     assert body["added"] <= body["events_seen"] and "errors" in body and body["note"]
 
 
+# --- a baseline from a stored session's capture (G12, Ruling 182) --------------------------------------------------
+
+def _stored_session(tdc, monkeypatch, tmp_path, sample=None, folder="20261128T005630Z_nosample", pcap=True):
+    """A session's report as the runner stores it, its artifacts folder under an artifact root of the test's own."""
+    import shutil
+    root = tmp_path / "network"
+    directory = root / folder
+    directory.mkdir(parents=True)
+    if pcap:
+        shutil.copy(_pcap_with_ncsi(tmp_path), str(directory / "capture.pcap"))
+    monkeypatch.setattr(net_runner, "ARTIFACT_ROOT", str(root))
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    report = {"id": "ab" * 16, "filename": "capture.pcap", "sample_sha256": sample, "mode": "isolated",
+              "events": [], "session": {"id": "s1", "mode": "isolated", "dir": str(directory)}}
+    tdc._net_store_report(report)
+    return report
+
+
+def test_a_baseline_is_learned_from_a_stored_sessions_capture(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["report"] == report["id"] and body["count"] >= 1 and body["added"] == body["count"]
+    assert any(item["dest"] == "www.msftconnecttest.com" for item in body["learned"])
+    assert client.get("/api/network/baseline").get_json()["count"] == body["count"]
+    again = client.post("/api/network/baseline/capture", data={"report": report["id"]}).get_json()
+    assert again["added"] == 0 and again["events_seen"] == body["events_seen"] > 0
+
+
+def test_a_baseline_is_not_learned_from_a_session_that_ran_a_sample(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path, sample="cd" * 32, folder="20261128T005630Z_cdcdcdcdcdcd")
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 409 and "sample" in r.get_json()["error"]
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+@pytest.mark.parametrize("ran", ["process", "session_process", "tree"])
+def test_a_baseline_is_not_learned_from_a_session_that_ran_a_process_without_a_hash(client, tdc, tmp_path,
+                                                                                   monkeypatch, ran):
+    # review I3: a session started with a process but no sha256 is a _nosample folder too
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    if ran == "process":
+        report["process"] = "x.exe"
+    elif ran == "session_process":
+        report["session"]["process"] = "x.exe"
+    else:
+        report["session"]["traffic"] = {"tree": {"members": [{"pid": 4072, "process": "y.exe", "why": "sample"}]}}
+    tdc._net_reports.put("netreport", report, sha256=report["id"])
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 409
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_report_id_may_come_in_the_query_of_a_json_request(client, tdc, tmp_path, monkeypatch):
+    # review M1
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    r = client.post("/api/network/baseline/capture?report=" + report["id"], json={})
+    assert r.status_code == 200 and r.get_json()["report"] == report["id"]
+
+
+def test_a_baseline_from_a_report_refuses_what_is_no_sessions_capture(client, tdc, tmp_path, monkeypatch):
+    url = "/api/network/baseline/capture"
+    assert client.post(url, json={"report": "../../x"}).status_code == 400
+    assert client.post(url, json={"report": "ef" * 16}).status_code == 404
+    imported = _upload(client, _pcap_with_ncsi(tmp_path)).get_json()
+    r = client.post(url, json={"report": imported["id"]})
+    assert r.status_code == 400 and "session" in r.get_json()["error"]
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    with open(_pcap_with_ncsi(tmp_path), "rb") as fh:
+        both = client.post(url, data={"report": report["id"], "file": (io.BytesIO(fh.read()), "c.pcap")},
+                           content_type=MULTIPART)
+    assert both.status_code == 400
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_from_a_report_reads_only_a_capture_in_the_artifact_root(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    outside = tmp_path / "elsewhere" / "20261128T005630Z_nosample"
+    outside.mkdir(parents=True)
+    import shutil
+    shutil.copy(str(tmp_path / "network" / "20261128T005630Z_nosample" / "capture.pcap"), str(outside))
+    report["session"]["dir"] = str(outside)
+    tdc._net_reports.put("netreport", report, sha256=report["id"])
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 400 and "artifact" in r.get_json()["error"]
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_from_a_report_whose_capture_was_pruned_says_so(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path, pcap=False)
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 404 and "capture.pcap" in r.get_json()["error"]
+
+
 def test_the_rules_next_to_the_app_win_over_the_parent_directory(tdc):
     app_dir = os.path.dirname(os.path.abspath(tdc.__file__))
     candidates = tdc._net_rules_candidates()
@@ -634,7 +731,9 @@ def test_a_cut_capture_makes_the_verdict_visibly_incomplete(client, tdc, tmp_pat
     v = d["verdict"]
     assert v["incomplete"] is True and v["label"] == "CLEAN"
     assert any("more than 50 events" in line for line in v["incomplete_reasons"])
-    assert any("only partly analysed" in r and "not in this verdict" in r for r in v["reasons"])
+    assert any(r.startswith("Network analysis incomplete (") and
+               r.endswith(") - not everything the sample did is in this verdict") for r in v["reasons"])
+    assert not any("only partly analysed" in r for r in v["reasons"])   # a lost isolation is no cut capture (M2)
     assert d["memory_evidence"]["incomplete"] == v["incomplete_reasons"]
     assert [f["kind"] for f in d["memory_evidence"]["findings"]] == ["c2_checkin"]
 
@@ -933,3 +1032,1108 @@ def test_the_reports_list_says_which_report_is_incomplete(client, tmp_path, monk
     rows = {r["filename"]: r["summary"] for r in client.get("/api/network/reports").get_json()["reports"]}
     assert any("more than 50 events" in line for line in rows["pad.pcap"]["incomplete"])
     assert rows["whole.pcap"]["incomplete"] == []
+
+
+def test_a_report_a_session_stores_is_kept_listed_and_polled_as_an_imported_one(client, tdc, tmp_path, monkeypatch):
+    """Regressions covered: the import route kept its report inside the route, so a fake-internet session had no way
+    to store its report the same way. ``_net_store_report`` is that step; a session's report (``filename``
+    capture.pcap, the sample's hash) is fetched by id, listed with a summary that says what was incomplete, and is
+    the sample's newest report."""
+    import net_analyze
+    report = net_analyze.analyze_pcap(_pcap_with_http_c2(tmp_path), mode="isolated")
+    report.update(id="ab" * 16, filename="capture.pcap", sample_sha256=SAMPLE,
+                  session={"incomplete": ["isolation lost 5 s into the session: rule missing"]})
+    assert tdc._net_store_report(report) is report and report["timestamp"]
+    assert client.get("/api/network/report?id=" + "ab" * 16).get_json()["session"] == report["session"]
+    [row] = client.get("/api/network/reports").get_json()["reports"]
+    assert row["id"] == "ab" * 16 and row["mode"] == "isolated" and row["sample_sha256"] == SAMPLE
+    assert "isolation lost 5 s into the session: rule missing" in row["summary"]["incomplete"]
+    assert _poll(client, tdc, monkeypatch, "sha256=%s" % SAMPLE).get_json()["network"]["id"] == "ab" * 16
+
+
+# --- the routes of a fake-internet session (Task 12) ---------------------------------------------
+
+import threading
+import time
+
+import net_runner
+import net_session
+import net_system
+
+SESSION = "/api/network/session"
+EXTEND = "/api/network/session/extend"
+
+
+class _Clock:
+    def __init__(self):
+        self.now = time.time()
+
+    def __call__(self):
+        return self.now
+
+
+# The operator's browser runs on the host: its requests come from the guest's gateway, not from inside the guest
+# (a session control from inside the guest is a stop or an extension possibly by the sample, Ruling 195).
+OPERATOR = "10.0.0.1"
+
+
+@pytest.fixture
+def client(tdc):
+    c = tdc.app.test_client()
+    c.environ_base["REMOTE_ADDR"] = OPERATOR
+    return c
+
+
+@pytest.fixture
+def machine(tdc, tmp_path, monkeypatch):
+    """The module's one runner replaced by one on a fake machine: its artifacts, adapter note and CA note are the
+    test's own, it listens on nothing, and it keeps its report as the web UI does. Whatever is left running is
+    stopped after the test, so no capture file stays open."""
+    clock = _Clock()
+    ops = net_system.FakeSystemOps()
+    runner = net_runner.SessionRunner(
+        ops=ops, index=7, artifact_root=str(tmp_path / "network"),
+        state_path=str(tmp_path / "session_adapter.json"), ca_state_path=str(tmp_path / "session_ca.json"),
+        clock=clock, store=lambda report: tdc._net_store_report(report), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    runner.clock_ = clock
+    runner.ops_ = ops
+    yield runner
+    _settle()
+    if runner.status()["busy"]:
+        try:
+            runner.stop()
+        except Exception:
+            pass
+
+
+def _settle():
+    """Wait for the background work of the session routes (Ruling 187: the start and the stop answer 202 at once)."""
+    assert sys.modules["app"]._net_jobs_wait(30)
+
+
+def _start(client, **body):
+    """POST the start and wait for the session to have started (or failed to): the answer of the POST."""
+    body.setdefault("mode", "isolated")
+    r = client.post(SESSION, json=body)
+    _settle()
+    return r
+
+
+def _started(client, **body):
+    """A session started through the route: 202 at once, then running, as GET says."""
+    r = _start(client, **body)
+    assert r.status_code == 202, r.get_json()
+    return client.get(SESSION).get_json()
+
+
+def _stop(client):
+    """DELETE and wait for the stop: (the 202's answer, the session that ended as GET's ``last`` says)."""
+    r = client.delete(SESSION)
+    _settle()
+    return r, client.get(SESSION).get_json()["last"]
+
+
+def test_starting_a_session_answers_202_at_once_and_then_runs_with_its_deadline_and_mode(client, machine):
+    """Ruling 187 (V1): the answer is made before the machine is changed - a request open while the rule is written
+    and the adapter switched never got its answer - with the connection closed after it; the start runs behind."""
+    seen = []
+    real = machine.run_start
+
+    def run_start():
+        seen.append(dict(machine.ops_.cas))             # nothing was installed when the answer was made
+        return real()
+
+    machine.run_start = run_start
+    r = _start(client, process="x.exe", sha256=SAMPLE)
+    assert r.status_code == 202 and r.headers["Connection"] == "close"
+    answer = r.get_json()
+    assert answer["phase"] == "starting" and answer["busy"] is True and answer["running"] is False
+    assert answer["mode"] == "isolated" and answer["id"] and seen == [{}]
+    got = client.get(SESSION).get_json()
+    assert got["id"] == answer["id"]
+    assert got["running"] is True and got["phase"] == "running"
+    assert got["mode"] == "isolated" and got["process"] == "x.exe" and got["sha256"] == SAMPLE
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S)
+    assert got["deadline"] == pytest.approx(machine.clock_.now + net_session.START_BUDGET_S)
+    assert got["hard_cap_at"] == pytest.approx(machine.clock_.now + net_session.HARD_CAP_S)
+
+
+def test_a_session_may_start_in_passthrough_mode_with_names(client, machine):
+    got = _started(client, mode="isolated+passthrough", passthrough=["example.org", "203.0.113.5:443"])
+    assert got["mode"] == "isolated+passthrough" and got["running"] is True
+    assert got["passthrough"] == ["example.org", "203.0.113.5:443"]
+
+
+def test_a_second_start_answers_409_and_names_the_running_session(client, machine):
+    first = _started(client, process="x.exe", sha256=SAMPLE)
+    r = _start(client, process="y.exe")
+    assert r.status_code == 409
+    got = r.get_json()
+    assert first["id"] in got["error"] and got["session"]["id"] == first["id"]
+    assert got["session"]["mode"] == "isolated" and got["session"]["sha256"] == SAMPLE
+    assert got["busy"] is True
+    assert client.get(SESSION).get_json()["id"] == first["id"]
+
+
+def test_the_status_carries_the_remaining_seconds_and_every_extension(client, machine):
+    _started(client)
+    machine.clock_.now += 100
+    got = client.get(SESSION).get_json()
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S - 100)
+    assert got["mode"] == "isolated" and got["events"] == 0 and got["log"] == []
+    assert client.post(EXTEND, json={"seconds": 60}).status_code == 200
+    got = client.get(SESSION).get_json()
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S - 100 + 60)
+    [entry] = got["log"]
+    assert entry["seconds"] == 60 and entry["operator"] is True and entry["capped"] is False
+
+
+def test_extend_answers_the_seconds_granted(client, machine):
+    _started(client)
+    r = client.post(EXTEND, json={"seconds": 120})
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["granted"] == 120 and got["requested"] == 120 and got["capped"] is False
+    assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S + 120)
+
+
+def test_extend_refuses_more_than_the_hard_cap(client, machine):
+    """Ruling 158: capped -> 200 with the seconds the cap left and ``capped``; nothing left to grant -> 409 with
+    the time left to the cap."""
+    _started(client)
+    left = net_session.HARD_CAP_S - net_session.START_BUDGET_S
+    r = client.post(EXTEND, json={"seconds": left + 600})
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["granted"] == pytest.approx(left) and got["requested"] == left + 600 and got["capped"] is True
+    assert got["remaining"] == pytest.approx(net_session.HARD_CAP_S)
+    machine.clock_.now += 10
+    r = client.post(EXTEND, json={"seconds": 60})
+    assert r.status_code == 409
+    got = r.get_json()
+    assert got["granted"] == 0 and got["capped"] is True
+    assert got["cap_remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
+    assert str(int(net_session.HARD_CAP_S - 10)) in got["error"] and "hard cap" in got["error"]
+    assert client.get(SESSION).get_json()["remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
+
+
+@pytest.mark.parametrize("source", ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.0.0.5", "198.18.0.7"])
+def test_a_stop_from_inside_the_guest_runs_but_ends_as_guest_and_the_report_says_so(client, machine, tdc, source):
+    """Final review I2, Ruling 195: a sample without admin rights can ask for the stop through the loopback (the
+    isolation exempts it); it is done, but it is not the operator's, and the report is incomplete."""
+    _started(client, process="x.exe", sha256=SAMPLE)
+    r = client.delete(SESSION, environ_base={"REMOTE_ADDR": source})
+    _settle()
+    assert r.status_code == 202
+    last = client.get(SESSION).get_json()["last"]
+    assert last["reason"] == "guest" and last["source"] == source
+    reason = net_runner.GUEST_STOP % source
+    assert reason in last["incomplete"]
+    report = client.get("/api/network/report?id=" + last["report_id"]).get_json()
+    assert report["session"]["end_reason"] == "guest" and reason in report["session"]["incomplete"]
+    assert report["session"]["controls"][-1]["source"] == source and report["session"]["controls"][-1]["guest"]
+    assert machine.ops_.rules == {}                 # the machine is given back as at any stop
+    with open(os.path.join(last["dir"], "session.log"), encoding="utf-8") as f:
+        assert "stop: guest, asked from %s (inside the guest)" % source in f.read()
+
+
+def test_the_operators_stop_and_extension_are_recorded_with_their_source_and_change_nothing_else(client, machine):
+    _started(client, process="x.exe", sha256=SAMPLE)
+    assert client.post(EXTEND, json={"seconds": 60}).status_code == 200
+    _r, last = _stop(client)
+    assert last["reason"] == "operator" and last["source"] == OPERATOR and last["incomplete"] == []
+    report = client.get("/api/network/report?id=" + last["report_id"]).get_json()
+    assert [(c["action"], c["source"], c["guest"]) for c in report["session"]["controls"]] == [
+        ("extend", OPERATOR, False), ("stop", OPERATOR, False)]
+
+
+def test_an_extension_from_inside_the_guest_is_granted_logged_as_guest_and_makes_the_report_incomplete(client,
+                                                                                                   machine):
+    _started(client, process="x.exe", sha256=SAMPLE)
+    for _ in range(2):
+        r = client.post(EXTEND, json={"seconds": 60}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        assert r.status_code == 200 and r.get_json()["granted"] == 60
+    state = client.get(SESSION).get_json()
+    assert [e["reason"] for e in state["log"] if e["operator"]] == ["guest (a request from 127.0.0.1)"] * 2
+    _r, last = _stop(client)
+    assert last["reason"] == "operator"
+    assert last["incomplete"] == [net_runner.GUEST_EXTEND % (2, "127.0.0.1", 120)]
+
+
+def test_stopping_answers_202_at_once_and_the_report_id_follows_in_the_status(client, machine, tdc):
+    started = _started(client, process="x.exe", sha256=SAMPLE)
+    seen = []
+    real = machine.run_stop
+
+    def run_stop(*a, **kw):
+        seen.append(dict(machine.ops_.rules))           # the rule still stood when the answer was made
+        return real(*a, **kw)
+
+    machine.run_stop = run_stop
+    r, got = _stop(client)
+    assert r.status_code == 202 and r.headers["Connection"] == "close"
+    answer = r.get_json()
+    assert answer["phase"] == "stopping" and answer["session_id"] == started["id"] and seen and seen[0]
+    assert got["id"] == started["id"]
+    assert _hex32(got["report_id"]) and got["reason"] == "operator" and got["stored"] is True
+    assert got["failed"] == [] and got["incomplete"] == []
+    report = client.get("/api/network/report?id=" + got["report_id"])
+    assert report.status_code == 200
+    body = report.get_json()
+    assert body["mode"] == "isolated" and body["sample_sha256"] == SAMPLE and body["filename"] == "capture.pcap"
+    assert got["report_id"] in [x["id"] for x in client.get("/api/network/reports").get_json()["reports"]]
+    after = client.get(SESSION).get_json()
+    assert after["phase"] == "idle" and after["running"] is False and after["last"]["report_id"] == got["report_id"]
+
+
+def _hex32(value):
+    import re
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def test_a_stop_leaves_the_machine_as_it_was_and_the_next_start_works(client, machine):
+    _started(client)
+    assert _stop(client)[0].status_code == 202
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}
+    assert _started(client)["running"] is True
+
+
+def test_without_a_session_the_status_says_so(client, machine):
+    r = client.get(SESSION)
+    assert r.status_code == 200
+    got = r.get_json()
+    assert got["phase"] == "idle" and got["running"] is False and got["busy"] is False
+    assert "no network session" in got["message"] and got["last"] is None
+
+
+def test_the_status_shows_what_the_recovery_at_the_start_of_tdc_took_back_and_what_failed(client, machine, tdc):
+    assert client.get(SESSION).get_json()["recovery"] == {"ran": False, "at": None, "taken_back": [], "failed": []}
+    machine.ops_.add_firewall_rule("TDC-NET-ISOLATE", {"direction": "out", "action": "block",
+                                                       "remote_address": ["8.8.8.8"]})
+    with open(machine.ca_state_path, "w") as f:
+        json.dump({"thumbprints": ["AB" * 20]}, f)
+    machine.ops_.roots["AB" * 20] = 'CN="TDC fake internet, session CA 0a1b2c3d", O=Detonation Chamber'
+    machine.ops_.fail["remove_ca"] = net_system.SystemOpsError("certutil: access denied")
+    assert tdc._start_net_recovery(windows=False) is None         # off Windows nothing is recovered
+    assert client.get(SESSION).get_json()["recovery"]["ran"] is False
+    thread = tdc._start_net_recovery(windows=True)
+    thread.join(10)
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and got["recovery"]["ran"] is True
+    assert [t["step"] for t in got["recovery"]["taken_back"]] == ["rule"]
+    assert got["recovery"]["failed"] == [{"step": "ca", "error": "certutil: access denied"}]
+    assert machine.ops_.rules == {}
+
+
+def test_a_start_on_a_machine_without_a_default_route_fails_and_the_status_names_it(client, tdc, tmp_path, monkeypatch):
+    ops = net_system.FakeSystemOps(default_routes=[])
+    runner = net_runner.SessionRunner(
+        ops=ops, artifact_root=str(tmp_path / "network"), state_path=str(tmp_path / "session_adapter.json"),
+        ca_state_path=str(tmp_path / "session_ca.json"), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    r = _start(client)
+    assert r.status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "default route" in got["last_start_error"]
+    assert ops.cas == {} and ops.rules == {}
+
+
+def test_the_recovery_at_the_start_makes_the_runner_itself_and_says_what_failed(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    thread = tdc._start_net_recovery(windows=True)
+    thread.join(20)
+    runner = tdc._net_runner
+    assert isinstance(runner, net_runner.SessionRunner)
+    recovery = client.get(SESSION).get_json()["recovery"]
+    assert recovery["ran"] is True                          # off Windows the machine cannot be reached: said so
+    assert recovery["failed"] and "Windows" in recovery["failed"][0]["error"]
+
+
+def test_a_start_while_the_recovery_runs_answers_409_naming_it(client, machine):
+    release = threading.Event()
+    reading = threading.Event()
+    real = machine.ops_.read_addressing
+
+    def slow(index):
+        reading.set()
+        release.wait(10)
+        return real(index)
+
+    machine.ops_.read_addressing = slow
+    thread = machine.recover(background=True)
+    try:
+        reading.wait(10)
+        r = _start(client)
+        assert r.status_code == 409 and "recover" in r.get_json()["error"] and r.get_json()["busy"] is True
+        assert client.get(SESSION).get_json()["phase"] == "recovering"
+    finally:
+        release.set()
+        thread.join(10)
+    assert _started(client)["running"] is True
+
+
+def test_stopping_or_extending_without_a_session_is_404(client, machine):
+    r = client.delete(SESSION)
+    assert r.status_code == 404 and "no network session" in r.get_json()["error"]
+    r = client.post(EXTEND, json={"seconds": 30})
+    assert r.status_code == 404 and "no network session" in r.get_json()["error"]
+
+
+def test_the_status_of_a_failed_start_says_why(client, machine):
+    machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
+    r = _start(client)
+    assert r.status_code == 202 and r.get_json()["phase"] == "starting"
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and got["last_start_error"] == "a CA note of an earlier session is left"
+
+
+def test_an_unexpected_failure_at_start_names_it_in_the_status_and_changes_nothing(client, machine):
+    machine.ops_.fail["read_addressing"] = KeyError("boom")
+    assert _start(client).status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "boom" in got["last_start_error"]
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}
+
+
+@pytest.mark.parametrize("body, why", [
+    ({"mode": "online"}, "online"),
+    ({"mode": "offline"}, "mode"),
+    ({"mode": 5}, "mode"),
+    ({"mode": ["isolated"]}, "mode"),
+    ({"process": 5}, "process"),
+    ({"process": "x" * 261}, "process"),
+    ({"sha256": "abc"}, "sha256"),
+    ({"sha256": "g" * 64}, "sha256"),
+    ({"sha256": "a" * 63 + "\n"}, "sha256"),
+    ({"sha256": 5}, "sha256"),
+    ({"passthrough": "example.org"}, "passthrough"),
+    ({"passthrough": [5]}, "passthrough"),
+    ({"passthrough": [{"a": 1}]}, "passthrough"),
+    ({"passthrough": ["a b"]}, "passthrough"),
+    ({"passthrough": ["a\nb"]}, "passthrough"),
+    ({"passthrough": ["a" * 256]}, "passthrough"),
+    ({"passthrough": ["a.example"] * 101, "mode": "isolated+passthrough"}, "passthrough"),
+    ({"passthrough": ["example.org"]}, "passthrough"),
+])
+def test_a_start_with_bad_input_is_a_400_with_a_message_and_starts_nothing(client, machine, body, why):
+    body = dict({"mode": "isolated"}, **body)
+    r = client.post(SESSION, json=body)
+    assert r.status_code == 400
+    assert why in r.get_json()["error"]
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    assert machine.ops_.calls == []
+
+
+@pytest.mark.parametrize("raw", [b"[1]", b'"x"', b"null", b"{nope", b"5"])
+def test_a_body_that_is_no_json_object_is_a_400(client, machine, raw):
+    r = client.post(SESSION, data=raw, content_type="application/json")
+    assert r.status_code == 400 and "JSON object" in r.get_json()["error"]
+
+
+@pytest.mark.parametrize("raw", [b"", b"{}", b'{"seconds": NaN}', b'{"process": "x.exe", "sha256": ""}',
+                                 b'{"mode": null}'])
+def test_a_start_without_a_mode_is_a_400_and_touches_nothing(client, machine, raw):
+    """Regressions covered (review I1): an empty body, or one meant for another route, started a session with its
+    firewall rule and CA install: the mode is chosen explicitly."""
+    r = client.post(SESSION, data=raw, content_type="application/json")
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "mode is required: one of isolated, isolated+passthrough"
+    assert machine.ops_.calls == [] and machine.ops_.rules == {} and machine.ops_.cas == {}
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    assert not os.path.exists(machine.artifact_root)
+
+
+def test_a_start_with_no_body_at_all_is_a_400_too(client, machine):
+    assert client.post(SESSION).status_code == 400
+    assert machine.ops_.calls == []
+
+
+def test_the_sample_hash_may_be_written_in_capitals(client, machine):
+    assert _start(client, sha256=SAMPLE.upper()).get_json()["sha256"] == SAMPLE
+
+
+@pytest.mark.parametrize("seconds", [0, -5, True, False, "60", None, [60], {"s": 1}, float("nan"),
+                                     float("inf"), 10 ** 400])
+def test_extend_with_bad_seconds_is_a_400_and_changes_nothing(client, machine, seconds):
+    _started(client)
+    before = client.get(SESSION).get_json()["deadline"]
+    r = client.post(EXTEND, json={"seconds": seconds})
+    assert r.status_code == 400 and "seconds" in r.get_json()["error"]
+    assert client.get(SESSION).get_json()["deadline"] == before
+
+
+def test_extend_without_seconds_or_with_a_body_that_is_no_object_is_a_400(client, machine):
+    _started(client)
+    assert client.post(EXTEND, json={}).status_code == 400
+    assert client.post(EXTEND, data=b"[5]", content_type="application/json").status_code == 400
+    assert client.post(EXTEND).status_code == 400
+
+
+def test_a_password_in_the_process_field_is_in_no_answer_of_the_session(client, machine):
+    secret = "hunter2secret"
+    r = _start(client, process="x.exe --password=%s" % secret)
+    assert r.status_code == 202 and secret not in r.get_data(as_text=True)
+    assert secret not in client.get(SESSION).get_data(as_text=True)
+    out, last = _stop(client)
+    assert secret not in out.get_data(as_text=True) and secret not in client.get(SESSION).get_data(as_text=True)
+    assert secret not in client.get("/api/network/report?id=" + last["report_id"]).get_data(as_text=True)
+
+
+def test_a_session_that_is_stopping_or_starting_is_409_for_the_others(client, machine):
+    machine._phase = net_runner.STOPPING
+    machine._info = {"id": "i" * 32, "mode": "isolated", "sha256": "", "started": 1.0}
+    try:
+        assert client.delete(SESSION).status_code == 409
+        assert client.post(EXTEND, json={"seconds": 5}).status_code == 409
+        assert _start(client).status_code == 409
+        assert client.get(SESSION).get_json()["phase"] == "stopping"
+    finally:
+        machine._phase = net_runner.IDLE
+        machine._info = None
+
+
+def test_a_stop_between_the_look_and_the_extension_is_no_session_and_not_an_attribute_error(tmp_path):
+    runner = net_runner.SessionRunner(ops=net_system.FakeSystemOps(), artifact_root=str(tmp_path), network=None)
+    with pytest.raises(net_runner.NoSession):
+        runner.extend(30)
+
+
+def test_the_runner_is_made_at_the_first_request_and_needs_no_windows(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert client.get(SESSION).get_json()["phase"] == "idle"
+    runner = tdc._net_runner
+    assert isinstance(runner, net_runner.SessionRunner) and runner.ops is None
+    assert tdc._net_session_runner() is runner and client.get(SESSION).status_code == 200
+    assert runner.store is not None and runner.baseline is tdc._net_baseline
+
+
+_WITHOUT_SESSION = _WITHOUT_PACKAGES.split('out = {"net_analyze"')[0] + r'''
+out = {"net_runner": tdc.net_runner is None}
+for method, url in (("post", "/api/network/session"), ("get", "/api/network/session"),
+                    ("post", "/api/network/session/extend"), ("delete", "/api/network/session")):
+    r = getattr(client, method)(url, json={"mode": "isolated", "seconds": 5})
+    out[method + " " + url] = [r.status_code, r.get_json().get("error", "")]
+out["reports"] = client.get("/api/network/reports").status_code
+out["/"] = client.get("/").status_code
+print(json.dumps(out))
+'''
+
+
+@pytest.mark.parametrize("blocked", [("dpkt",), ("yaml",), ("cryptography",)])
+def test_the_routes_answer_503_naming_the_fix_when_a_dependency_is_missing(blocked, tmp_path):
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = tmp_path / "without_session.py"
+    script.write_text(_WITHOUT_SESSION)
+    run = subprocess.run([sys.executable, str(script), root] + list(blocked),
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr[-2000:]
+    out = json.loads(run.stdout.strip().splitlines()[-1])
+    assert out["net_runner"] is True
+    for key in ("post /api/network/session", "get /api/network/session",
+                "post /api/network/session/extend", "delete /api/network/session"):
+        status, error = out[key]
+        assert status == 503 and "pip install -r webui/requirements.txt" in error, key
+    assert out["reports"] == 200 and out["/"] == 200
+
+
+# --- the Sysmon reader the runner correlates with (Task 15) ----------------------------------------------------------
+
+_EID3 = """<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3</EventID></System>
+<EventData><Data Name='UtcTime'>2026-11-27 10:00:01.250</Data><Data Name='ProcessId'>4242</Data>
+<Data Name='Image'>C:\\Users\\a\\evil.exe</Data><Data Name='Protocol'>tcp</Data><Data Name='Initiated'>true</Data>
+<Data Name='SourceIp'>192.168.64.4</Data><Data Name='SourcePort'>49300</Data>
+<Data Name='DestinationIp'>198.18.0.5</Data><Data Name='DestinationHostname'>c2.evil</Data>
+<Data Name='DestinationPort'>443</Data></EventData></Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3</EventID></System>
+<EventData><Data Name='UtcTime'>not a time</Data><Data Name='ProcessId'>1</Data></EventData></Event>"""
+
+
+def test_the_sysmon_reader_gives_the_runner_network_connects_between_two_times(tdc, monkeypatch):
+    asked = []
+
+    def query(log, query=None, count=None, newest_first=True, timeout=30):
+        asked.append((log, query, count, newest_first))
+        return _EID3, types.SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_wevtutil_query", query)
+    start = 1795773600.0                                   # 2026-11-27 10:00:00 UTC
+    [record] = tdc._net_sysmon_connections(start, start + 60)
+    assert record == {"ts": start + 1.25, "pid": 4242, "image": "C:\\Users\\a\\evil.exe", "protocol": "tcp",
+                      "initiated": True, "src_ip": "192.168.64.4", "src_port": 49300, "dest_ip": "198.18.0.5",
+                      "dest_port": 443, "dest_hostname": "c2.evil"}
+    [(log, xpath, count, newest_first)] = asked
+    assert log == "Microsoft-Windows-Sysmon/Operational" and "EventID=3" in xpath
+    assert "2026-11-27T10:00:00.000Z" in xpath and "2026-11-27T10:01:00.000Z" in xpath and count
+    assert newest_first is False        # a cut loses the session's end, not its first contact
+
+
+def test_a_wevtutil_that_fails_is_an_error_not_an_empty_read(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **kw: (
+        "", types.SimpleNamespace(returncode=15007, stderr="The specified channel could not be found.".encode(
+            "utf-16-le"))))
+    with pytest.raises(RuntimeError, match="15007.*channel could not be found"):
+        tdc._net_sysmon_connections(0.0, 1.0)
+
+
+def test_a_read_that_reaches_the_cap_says_where_it_was_cut(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_NET_SYSMON_MAX", 1)
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **kw: (_EID3, types.SimpleNamespace(returncode=0,
+                                                                                                stderr=b"")))
+    start = 1795773600.0
+    read = tdc._net_sysmon_connections(start, start + 60)
+    assert read["cut_at"] == 1 and read["complete_until"] == start + 1.25
+    assert [r["pid"] for r in read["records"]] == [4242]
+
+
+def test_the_sysmon_reader_says_when_sysmon_is_not_running(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: False)
+    with pytest.raises(RuntimeError, match="Sysmon is not running"):
+        tdc._net_sysmon_connections(0.0, 1.0)
+
+
+def test_the_module_runner_is_given_the_sysmon_reader(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert tdc._net_session_runner().sysmon_reader is tdc._net_sysmon_connections
+
+
+# --- the sample's process tree for a session (Task 16) -------------------------------------------------------------
+
+def _iso(ts):
+    import datetime
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+
+def _tree_events(start):
+    from test_process_instances import _sysmon_create
+    return [
+        _sysmon_create(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", 1),
+        _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\DetonatorAgent\DetonatorAgent.exe"),
+        _sysmon_create(4100, _iso(start + 7), r"C:\Windows\System32\rundll32.exe", 4072, r"C:\Users\Public\x.exe"),
+        _sysmon_create(5000, _iso(start - 7200), r"C:\Windows\explorer.exe", 1),
+        _sysmon_create(6000, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", 1),
+        _sysmon_create(4072, _iso(start - 9000), r"C:\Windows\System32\notepad.exe", 1),   # an earlier holder of 4072
+        {"event_id": 8, "pid": "4100", "source_pid": "4100", "target_pid": "5000", "timestamp": _iso(start + 9),
+         "target_image": r"C:\Windows\explorer.exe"},
+        _sysmon_create(5100, _iso(start + 12), r"C:\Windows\System32\cmd.exe", 5000, r"C:\Windows\explorer.exe"),
+        {"event_id": 8, "pid": "6000", "source_pid": "6000", "target_pid": "4072", "timestamp": _iso(start + 10),
+         "target_image": r"C:\Users\Public\x.exe"},
+    ]
+
+
+def test_the_samples_tree_for_a_session_holds_its_children_and_the_processes_it_injected(tdc, monkeypatch):
+    start = 1795773600.0
+    asked = []
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: asked.append(kw) or _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
+    members = {m["pid"]: (m["process"], m["why"]) for m in tree["members"]}
+    assert members == {4072: ("x.exe", "sample"), 4100: ("rundll32.exe", "child"),
+                       5000: ("explorer.exe", "injected"), 5100: ("cmd.exe", "child")}
+    assert tree["error"] is None and tree["complete"] is True
+
+
+def test_the_tree_reads_process_creation_and_injection_only_within_the_session_oldest_first(tdc, monkeypatch):
+    # C1: the newest events of the whole log could have pushed the sample's own ProcessCreate out
+    start = 1795773600.0
+    asked = []
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: asked.append(kw) or _tree_events(start))
+    monkeypatch.setattr(tdc, "_build_full_process_map", lambda: pytest.fail("the unbounded map was read"))
+    tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
+    [kw] = asked
+    assert sorted(kw["event_ids"]) == [1, 8] and kw["newest_first"] is False
+    assert tdc._to_epoch(kw["since"]) == start - 60 and tdc._to_epoch(kw["until"]) == start + 120
+    query = tdc._sysmon_xpath(kw["event_ids"], since=kw["since"], until=kw["until"])
+    assert "2026-11-27T09:59:00.000Z" in query and "2026-11-27T10:02:00.000Z" in query
+
+
+def test_a_tree_read_that_reaches_its_cap_names_the_cap_and_is_not_complete(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_NET_TREE_MAX", len(_tree_events(start)))
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60, agent_pids=[2964])
+    assert tree["complete"] is False and "cut at %d" % len(_tree_events(start)) in tree["note"]
+    assert 4072 in {m["pid"] for m in tree["members"]}
+
+
+def test_a_copy_of_the_sample_is_found_by_its_hash_under_any_name_and_a_namesake_is_not(tdc, monkeypatch):
+    # Ruling 168: by the hash Sysmon logged, matched exactly; never by the name
+    from test_process_instances import _sysmon_create
+    start = 1795773600.0
+    sha = "ab" * 32
+    sample = _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\svchost.exe", 2964, r"C:\A\DetonatorAgent.exe")
+    sample["hashes"] = "SHA1=00,MD5=11,SHA256=%s,IMPHASH=22" % sha.upper()
+    copy = _sysmon_create(4300, _iso(start + 20), r"C:\ProgramData\upd.exe", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe")
+    copy["hashes"] = "SHA256=%s" % sha.upper()
+    namesake = _sysmon_create(4400, _iso(start + 21), r"C:\Windows\System32\svchost.exe", 700, r"C:\W\services.exe")
+    namesake["hashes"] = "SHA256=%s" % ("cd" * 32)
+    longer = _sysmon_create(4500, _iso(start + 22), r"C:\x\y.exe", 700, r"C:\W\services.exe")
+    longer["hashes"] = "SHA256=%s00" % sha.upper()              # holds the sample's hash as a substring
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [sample, copy, namesake, longer])
+    tree = tdc._net_sample_tree("svchost.exe", sha, start, start + 60)
+    assert {m["pid"]: m["why"] for m in tree["members"]} == {4072: "sample", 4300: "sample"}
+    assert tree["complete"] is True
+
+
+def test_without_a_hash_the_root_is_the_agents_child_and_not_a_process_of_the_samples_name(tdc, monkeypatch):
+    from test_process_instances import _sysmon_create
+    start = 1795773600.0
+    events = [_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\A\DetonatorAgent.exe"),
+              _sysmon_create(4300, _iso(start + 6), r"C:\Other\x.exe", 800, r"C:\Windows\explorer.exe")]
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
+    tree = tdc._net_sample_tree("x.exe", "ab" * 32, start, start + 60, agent_pids=[2964])
+    assert [m["pid"] for m in tree["members"]] == [4072]
+
+
+def test_the_samples_name_is_a_last_resort_only_when_nothing_else_finds_it_and_the_note_says_so(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("x.exe", "ab" * 32, start, start + 60, agent_pids=[])
+    assert 4072 in {m["pid"] for m in tree["members"]}
+    assert "last resort" in tree["note"] and "x.exe" in tree["note"] and tree["complete"] is False
+
+
+def test_a_sample_whose_start_is_not_in_the_map_gives_an_empty_tree_that_says_so(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: _tree_events(start))
+    tree = tdc._net_sample_tree("y.exe", "", start, start + 60)
+    assert tree["members"] == [] and "y.exe" in tree["note"]
+
+
+def test_a_tree_without_sysmon_says_sysmon_is_not_running(tdc, monkeypatch):
+    start = 1795773600.0
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: False)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: pytest.fail("Sysmon is not running"))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 60)
+    assert "Sysmon is not running" in tree["note"] and tree["complete"] is False
+
+
+def test_a_tree_whose_sysmon_read_fails_raises_with_the_reason(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [{"error": "Sysmon event query timed out"}])
+    with pytest.raises(RuntimeError, match="timed out"):
+        tdc._net_sample_tree("x.exe", "", 0.0, 60.0)
+
+
+# --- processes the sample started through WMI or a scheduled task (G8, Ruling 179, S304) ----------------------------
+
+_SCHEDULE_SVCHOST = r"C:\Windows\system32\svchost.exe -k netsvcs -p -s Schedule"
+_WMIPRVSE = r"C:\Windows\system32\wbem\wmiprvse.exe -secured -Embedding"
+
+
+def _eid1(pid, ts, image, commandline, ppid, parent_image, parent_commandline="", hashes=""):
+    """A ProcessCreate record the way ``_read_sysmon_events`` hands it over (Sysmon EID 1's fields)."""
+    return {"event_id": 1, "type": "ProcessCreate", "pid": str(pid), "timestamp": ts, "image": image,
+            "commandline": commandline, "parent_pid": str(ppid), "parent_image": parent_image,
+            "parent_commandline": parent_commandline, "user": r"DESKTOP\user", "integrity": "Medium",
+            "hashes": hashes}
+
+
+def _sample_events(start):
+    return [
+        _eid1(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", "DetonatorAgent.exe", 1,
+              r"C:\Windows\System32\services.exe"),
+        _eid1(1400, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST, 700,
+              r"C:\Windows\System32\services.exe", r"C:\Windows\system32\services.exe"),
+        _eid1(1500, _iso(start - 7200), r"C:\Windows\System32\svchost.exe",
+              r"C:\Windows\system32\svchost.exe -k DcomLaunch -p", 700, r"C:\Windows\System32\services.exe"),
+        _eid1(4072, _iso(start + 5), r"C:\Users\Public\x.exe", r'"C:\Users\Public\x.exe"', 2964,
+              r"C:\DetonatorAgent\DetonatorAgent.exe", "DetonatorAgent.exe"),
+    ]
+
+
+def _tree_of(tdc, monkeypatch, events, start):
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
+    tree = tdc._net_sample_tree("x.exe", "", start, start + 120, agent_pids=[2964])
+    return {m["pid"]: (m["process"], m["why"]) for m in tree["members"]}, tree
+
+
+def test_a_program_the_sample_scheduled_with_schtasks_is_in_its_tree_as_task_with_its_children(tdc, monkeypatch):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks.exe /create /tn "OneDrive Update" /tr "C:\Users\Public\Libraries\upd.exe -k" /sc minute '
+              r'/mo 1 /f', 4072, r"C:\Users\Public\x.exe", r'"C:\Users\Public\x.exe"'),
+        _eid1(4200, _iso(start + 61), r"C:\Users\Public\Libraries\upd.exe", r'"C:\Users\Public\Libraries\upd.exe" -k',
+              1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 62), r"C:\Windows\System32\cmd.exe", r"cmd.exe /c whoami", 4200,
+              r"C:\Users\Public\Libraries\upd.exe", r'"C:\Users\Public\Libraries\upd.exe" -k'),
+    ]
+    members, tree = _tree_of(tdc, monkeypatch, events, start)
+    assert members == {4072: ("x.exe", "sample"), 4110: ("schtasks.exe", "child"),
+                       4200: ("upd.exe", "task"), 4210: ("cmd.exe", "child")}
+    assert tree["complete"] is True
+
+
+def test_a_program_the_sample_started_through_wmic_or_win32_process_is_in_its_tree_as_wmi(tdc, monkeypatch):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\wbem\WMIC.exe",
+              r'wmic process call create "C:\ProgramData\svc\loader.exe /q"', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(3300, _iso(start + 8.5), r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE, 1500,
+              r"C:\Windows\System32\svchost.exe", r"C:\Windows\system32\svchost.exe -k DcomLaunch -p"),
+        _eid1(4300, _iso(start + 9), r"C:\ProgramData\svc\loader.exe", r"C:\ProgramData\svc\loader.exe /q", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        _eid1(4400, _iso(start + 20), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -nop -c \"Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+              "-Arguments @{CommandLine='rundll32.exe C:\\ProgramData\\svc\\k.dll,Start'}\"", 4300,
+              r"C:\ProgramData\svc\loader.exe"),
+        _eid1(4500, _iso(start + 21), r"C:\Windows\System32\rundll32.exe",
+              r"rundll32.exe C:\ProgramData\svc\k.dll,Start", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe",
+              _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("loader.exe", "wmi") and members[4500] == ("rundll32.exe", "wmi")
+    assert members[4400] == ("powershell.exe", "child")
+    assert 3300 not in members                                  # the WMI host itself is Windows', not the sample's
+
+
+def test_a_task_registered_in_an_encoded_powershell_command_links_its_program_started_by_taskhostw(tdc, monkeypatch):
+    start = 1795773600.0
+    script = ("$a = New-ScheduledTaskAction -Execute 'C:\\Users\\Public\\beacon.exe'; "
+              "Register-ScheduledTask -TaskName Sync -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn)")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand " + encoded, 4072,
+              r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -c Start-ScheduledTask -TaskName Sync", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 10), r"C:\Windows\System32\taskhostw.exe", "taskhostw.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4250, _iso(start + 10.2), r"C:\Users\Public\beacon.exe", r"C:\Users\Public\beacon.exe", 4200,
+              r"C:\Windows\System32\taskhostw.exe", "taskhostw.exe"),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4250] == ("beacon.exe", "task")
+    assert 4200 not in members                                  # taskhostw is the scheduler's
+
+
+def test_wmi_and_task_children_that_no_command_of_the_tree_created_are_not_the_samples(tdc, monkeypatch):
+    # Ruling 179: Windows' own tasks and WMI calls must never become the sample's
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks /create /tn U /tr "C:\Users\Public\upd.exe" /sc onlogon', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4115, _iso(start + 8.5), r"C:\Windows\System32\cmd.exe", r"cmd /c echo helper.exe > C:\t.txt", 4072,
+              r"C:\Users\Public\x.exe"),
+        # a Windows task the sample did not name
+        _eid1(4200, _iso(start + 30), r"C:\Windows\System32\MusNotification.exe", "MusNotification.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # named only by a command that schedules nothing
+        _eid1(4210, _iso(start + 31), r"C:\Users\Public\helper.exe", r"C:\Users\Public\helper.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # the scheduled program's name, but started by an svchost that is not the Task Scheduler
+        _eid1(4220, _iso(start + 32), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1500,
+              r"C:\Windows\System32\svchost.exe", r"C:\Windows\system32\svchost.exe -k DcomLaunch -p"),
+        # a WMI child no command of the tree asked for
+        _eid1(4230, _iso(start + 33), r"C:\Windows\System32\wbem\unsecapp.exe", "unsecapp.exe -Embedding", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        # a namesake of the scheduled program started by the scheduler BEFORE the sample scheduled it
+        _eid1(4240, _iso(start + 6), r"C:\Other\upd.exe", r"C:\Other\upd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        # a name that only contains the scheduled program's name
+        _eid1(4250, _iso(start + 34), r"C:\Windows\System32\pd.exe", "pd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, tree = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4115}
+    assert tree["complete"] is True
+
+
+def test_a_scheduler_child_whose_svchost_started_before_the_read_is_known_by_its_parents_command_line(tdc, monkeypatch):
+    # the Schedule service's svchost runs since boot: its own ProcessCreate is not in the session's read
+    start = 1795773600.0
+    events = [e for e in _sample_events(start) if e["pid"] != "1400"] + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r"schtasks /run /tn Upd", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4111, _iso(start + 7), r"C:\Windows\System32\schtasks.exe",
+              r"schtasks /create /tn Upd /tr C:\Users\Public\upd.exe /sc once /st 23:59", 4072,
+              r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 9), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 9.5), r"C:\Users\Public\upd.exe", r"C:\Users\Public\upd.exe", 1501,
+              r"C:\Windows\System32\svchost.exe", ""),         # no parent command line: not known as the scheduler
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("upd.exe", "task") and 4210 not in members
+
+
+def test_a_members_own_program_is_not_a_name_its_command_line_gives(tdc, monkeypatch):
+    # review I1: "cmd.exe /c schtasks ..." named cmd.exe, so every cmd.exe a Windows task started joined the tree
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\cmd.exe",
+              r'C:\Windows\System32\cmd.exe /c schtasks /create /tn U /tr C:\Users\Public\upd.exe /sc onlogon',
+              4072, r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "Register-ScheduledTask -TaskName V -Action (New-ScheduledTaskAction -Execute '
+              'C:\\Users\\Public\\v.exe)"', 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 30), r"C:\Windows\System32\cmd.exe",
+              r"C:\Windows\system32\cmd.exe /d /c C:\Windows\system32\silcollector.cmd publish", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 31), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe -ExecutionPolicy Restricted -Command Write-Host 'Final result: 1';", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4120}
+
+
+def test_a_well_known_host_a_task_starts_is_the_samples_only_when_its_arguments_were_scheduled(tdc, monkeypatch):
+    # review I1: powershell.exe named in /tr is not enough, a Windows task runs powershell.exe too
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\schtasks.exe",
+              r'schtasks /create /tn Upd /sc minute /tr "powershell.exe -nop -w hidden -c iex(gc C:\Users\Public\s.txt)"',
+              4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 60), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r'"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -nop -w hidden -c iex(gc C:\Users\Public\s.txt)',
+              1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4210, _iso(start + 61), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe -ExecutionPolicy Restricted -Command Write-Host 'Final result: 1';", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+        _eid1(4220, _iso(start + 62), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              r"powershell.exe", 1400, r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("powershell.exe", "task")
+    assert 4210 not in members and 4220 not in members
+
+
+def test_a_wmi_query_of_win32_process_starts_nothing(tdc, monkeypatch):
+    # review I2: recon through Win32_Process is no start
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              "powershell.exe -c \"Get-CimInstance Win32_Process -Filter \\\"Name='notepad.exe'\\\" | "
+              "Select-Object ProcessId,CreationDate\"", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4120, _iso(start + 9), r"C:\Windows\System32\wbem\WMIC.exe",
+              "wmic process where name='mmc.exe' get processid", 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Windows\System32\notepad.exe", "notepad.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+        _eid1(4310, _iso(start + 11), r"C:\Windows\System32\mmc.exe", "mmc.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110, 4120}
+
+
+@pytest.mark.parametrize("call", [
+    "([wmiclass]'root\\cimv2:Win32_Process').Create('C:\\Users\\Public\\w.exe')",
+    "Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList C:\\Users\\Public\\w.exe",
+    "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='C:\\Users\\Public\\w.exe'}",
+])
+def test_each_way_of_creating_a_process_through_win32_process_links_it(tdc, monkeypatch, call):
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("w.exe", "wmi")
+
+
+@pytest.mark.parametrize("call", [
+    "Invoke-CimMethod -ClassName Win32_Process -MethodName GetOwner -Filter \"Name='w.exe'\"",
+    "Invoke-WmiMethod -Class Win32_Process -Name Terminate -Filter \"Name='w.exe'\"",
+    "Get-CimInstance Win32_Process -Filter \"Name='w.exe'\" | Invoke-CimMethod -MethodName Terminate",
+])
+def test_a_win32_process_method_that_is_no_create_does_not_link_what_wmi_started(tdc, monkeypatch, call):
+    """B2 re-review / final review M7: GetOwner or Terminate plus a name in the command line pulled a WMI child into
+    the tree."""
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert 4300 not in members and 4110 in members
+
+
+def test_a_create_named_before_the_class_still_links_it(tdc, monkeypatch):
+    start = 1795773600.0
+    call = "Invoke-CimMethod -MethodName Create -ClassName Win32_Process -Arguments @{CommandLine='C:\\Users\\Public\\w.exe'}"
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("w.exe", "wmi")
+
+
+def test_a_members_command_line_is_searched_once_per_way_however_many_children_wmi_and_the_scheduler_have(
+        tdc, monkeypatch):
+    """Final review M5: the searches were run again for every candidate and every pass, and a crafted 32 K command
+    line costs 0.2-0.3 s each; the stop could stay `stopping` for minutes."""
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "' + "x" * 2000 + '"', 4072, r"C:\Users\Public\x.exe")]
+    for n in range(40):
+        events.append(_eid1(5000 + n, _iso(start + 10 + n), r"C:\Windows\System32\w%d.exe" % n, "w%d.exe" % n, 3300,
+                            r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE))
+        events.append(_eid1(6000 + n, _iso(start + 10 + n), r"C:\Windows\System32\t%d.exe" % n, "t%d.exe" % n, 1400,
+                            r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST))
+    searched = []
+
+    class Counting:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
+        def search(self, text):
+            searched.append(self.pattern.pattern[:10])
+            return self.pattern.search(text)
+
+    monkeypatch.setattr(tdc, "_NET_STARTS_BY_WMI", Counting(tdc._NET_STARTS_BY_WMI))
+    monkeypatch.setattr(tdc, "_NET_STARTS_A_TASK", Counting(tdc._NET_STARTS_A_TASK))
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110}
+    assert len(searched) <= 2 * len(members), len(searched)
+
+
+def test_a_quoted_encoded_command_is_decoded_too(tdc, monkeypatch):
+    # review M4
+    start = 1795773600.0
+    script = "Register-ScheduledTask -TaskName S -Action (New-ScheduledTaskAction -Execute 'C:\\Users\\Public\\q.exe')"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -enc "%s"' % encoded, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4200, _iso(start + 10), r"C:\Users\Public\q.exe", r"C:\Users\Public\q.exe", 1400,
+              r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4200] == ("q.exe", "task")
+
+
+def test_the_module_runner_knows_the_hosts_tdcs_own_update_check_contacts(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    hosts = tdc._net_session_runner().own_hosts
+    assert {"api.github.com", "raw.githubusercontent.com", "download.sysinternals.com"} <= set(hosts)
+
+
+def test_the_module_runner_is_given_the_tree_of_the_sample(client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    assert tdc._net_session_runner().tree_provider is tdc._net_sample_tree
+
+
+# --- one beacon, two sources, counted once (G18, S490-497) ----------------------------------------------------------
+
+def test_a_sessions_check_in_and_the_sysmon_beacon_to_the_same_fake_address_count_once(client, tdc, machine, monkeypatch):
+    """G18: in the isolated mode we are why the check-ins succeed, so one beacon loop is a ``c2_checkin`` of the
+    session (its pid observed in the TCP table) and a Sysmon ``c2_beaconing`` of the same process to the same
+    198.18 address. The check-in absorbs the beacon, which stays listed beside it: 4.0, not 7.0 (MALICIOUS).
+    Observed by its pid, the check-in needs no second signal."""
+    sample_pid = 4242
+    machine.ops_.images[sample_pid] = r"C:\Users\Public\evil.exe"
+    assert _started(client, process="evil.exe", sha256=SAMPLE)["running"] is True
+    guest = machine.diverter.state()["address"]
+    address = machine.address_for("c2.evil")
+    assert address.startswith("198.18.")
+    base = time.time()
+    for i in range(8):
+        sport = 49700 + i
+        machine.ops_.tcp_owners[(guest, sport, address, 80)] = sample_pid
+        conn = machine.servers["http"].begin_exchange((address, 80), (guest, sport), ts=base + 60 * i)
+        conn.feed(b"POST /gate.php HTTP/1.1\r\nHost: c2.evil\r\nContent-Length: 11\r\n\r\nid=42&st=ok")
+        conn.close()
+    stopped = _stop(client)[1]
+    report = client.get("/api/network/report?id=" + stopped["report_id"]).get_json()
+    checkins = [f for f in report["evidence_findings"] if f["kind"] == "c2_checkin"]
+    assert checkins and all(f["pid"] == sample_pid and f["process"] == "evil.exe" for f in checkins), checkins
+    d = _verdict_with_sysmon_beacon(client, tdc, monkeypatch, ip=address)
+    assert d["network"]["id"] == stopped["report_id"]
+    ev = d["memory_evidence"]
+    assert [(f["kind"], f["process"]) for f in ev["findings"]] == [("c2_checkin", "evil.exe")]
+    checkin = ev["findings"][0]
+    assert checkin.get("attribution") != "assumed" and checkin["pid"] == sample_pid
+    assert checkin["addresses"] == [address] and checkin["score"] == 4.0
+    assert checkin["absorbed"] == [{"kind": "c2_beaconing", "source": "sysmon-network"}]
+    assert [(f["kind"], f.get("superseded_by")) for f in ev["suppressed"]] == [("c2_beaconing", "c2_checkin")]
+    assert ev["score"] == 4.0
+
+
+# --- the start and the stop in the background (Ruling 187, V1) --------------------------------------------------
+
+def test_the_background_work_waits_until_the_answer_has_been_sent(tdc, monkeypatch):
+    """The 202 must be out before the rule and the adapter change: the work starts when the server closes the answer
+    (``call_on_close``), and after `_NET_ANSWER_WAIT_S` at the latest."""
+    monkeypatch.setattr(tdc, "_NET_ANSWER_WAIT_S", 30.0)
+    ran = threading.Event()
+    with tdc.app.test_request_context("/api/network/session", method="POST"):
+        response = tdc._net_accepted({"phase": "starting"}, ran.set)
+    assert response.status_code == 202 and response.headers["Connection"] == "close"
+    assert not ran.wait(0.3), "the work ran before the answer was sent"
+    response.close()                                    # what the server does once the body is written
+    assert ran.wait(5)
+    _settle()
+    monkeypatch.setattr(tdc, "_NET_ANSWER_WAIT_S", 0.05)
+    late = threading.Event()
+    with tdc.app.test_request_context("/api/network/session", method="POST"):
+        tdc._net_accepted({}, late.set)                 # never closed: it runs anyway, a moment later
+    assert late.wait(5)
+    _settle()
+
+
+def test_a_stop_while_the_session_is_still_starting_is_409_and_a_stop_that_fails_says_so_in_the_status(client, machine):
+    release = threading.Event()
+    real = machine.run_start
+
+    def slow():
+        release.wait(10)
+        return real()
+
+    machine.run_start = slow
+    client.post(SESSION, json={"mode": "isolated"})
+    try:
+        r = client.delete(SESSION)
+        assert r.status_code == 409 and r.get_json()["busy"] is True
+        assert client.get(SESSION).get_json()["phase"] == "starting"
+    finally:
+        release.set()
+        _settle()
+    real_end = machine._end
+
+    def broken(reason):
+        real_end(reason)
+        raise KeyError("boom")
+
+    machine._end = broken
+    assert _stop(client)[0].status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "KeyError" in got["last_stop_error"]
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}
+
+
+def test_a_baseline_from_a_session_learns_its_names_and_not_its_addresses(client, tdc, tmp_path, monkeypatch):
+    # Ruling 199: every session hands out 198.18.1.1 to its first name again; learned, it hid the sample's
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    events = na._session_events()
+    monkeypatch.setattr(tdc.net_analyze, "analyze_pcap",
+                        lambda *a, **k: {"format": "pcap", "events": [dict(e) for e in events], "errors": []})
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["added"] == 3 and body["skipped_fake_internet"] == 5
+    assert {item["dest"] for item in body["learned"]} == {"www.msftconnecttest.com"}
+    assert body["baseline"]["resolvers"] == []
+    assert not tdc._net_baseline.knows_event({"type": "conn", "dest": "198.18.1.1", "port": 443})
