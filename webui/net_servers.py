@@ -52,12 +52,17 @@ would have got over DNS; the lookup goes to the recorder as a ``dns`` event, and
 The mail and file servers (SMTP, IMAP, POP3, FTP) are in ``net_mail``, built on the connection layer here, and named
 here too, and so is the catch-all of every other port (``CatchAll``, in ``net_catchall``). ``PREBOUND_TCP`` and
 ``PREBOUND_UDP`` are the ports the runner listens on before the sample starts.
+
+``ProxyServer`` is what the system proxy points at (127.0.0.1:8899, Ruling 178): a program that follows WinINet or
+WinHTTP asks it for ``http://name/...`` or ``CONNECT name:443`` instead of resolving the name, and gets the HTTP
+server's connection to the address the diverter hands that name out with, as if it had connected there itself.
 """
 
 import base64
 import binascii
 import collections
 import hashlib
+import ipaddress
 import json
 import ntpath
 import os
@@ -80,6 +85,7 @@ import net_flows
 import net_http
 import net_pcap
 import net_resolve
+import net_system
 from net_answers import CREDIBLE, answer_for, credible_for   # noqa: F401 - CREDIBLE is named here by the plan
 
 NO_TASK = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
@@ -234,6 +240,7 @@ class Connection:
         self.attribution = ""
         self.attribution_reason = ""
         self.owner = ""
+        self._owner_from = None         # a proxy connection whose owner this one has (ProxyConnection)
         self.done = False
         self.closed = False
         self._first = True
@@ -297,6 +304,15 @@ class Connection:
         cannot be read is ``OWNER_FAILED`` with the reason, and the connection is served as if it had not been
         asked."""
         if self.owner:
+            return self.owner
+        via = self._owner_from
+        if via is not None:
+            # Through the proxy: the TCP table lists the guest's connection to the proxy on the loopback, not this one.
+            self.owner = via.ask_owner(ops, own_pids)
+            self.pid, self.process, self.attribution = via.pid, via.process, via.attribution
+            self.attribution_reason = "; ".join(x for x in (
+                "through the system proxy: the owner of the connection %s:%s to the proxy at %s:%s"
+                % (via.peer_ip, via.peer_port, via.local_ip, via.local_port), via.attribution_reason) if x)
             return self.owner
         try:
             pid = ops.tcp_owner(self.peer_ip, self.peer_port, self.local_ip, self.local_port)
@@ -1105,6 +1121,279 @@ class WebSocketServer(HttpServer):
             response = _response(426, "Upgrade Required", "text/plain; charset=utf-8", b"Upgrade Required",
                                  ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13"])
         return response
+
+
+# --- the proxy of the system proxy (Ruling 178) --------------------------------------------------------------------
+
+PROXY_HOST = net_system.PROXY_HOST
+PROXY_PORT = net_system.PROXY_PORT
+MAX_PROXY_NAMES = 200               # names listed in the proxy's summary; the rest are counted
+_ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+_HOSTNAME = re.compile(r"[a-z0-9_](?:[a-z0-9_.-]{0,251}[a-z0-9_])?\Z")
+
+
+def _bad_gateway():
+    return _response(502, "Bad Gateway", "text/plain; charset=utf-8", b"Bad Gateway")
+
+
+def _authority(text, default_port):
+    """``(host, port)`` of ``host[:port]`` or ``[v6][:port]``, the host lower case without its root dot, or None."""
+    text = (text or "").strip()
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        if not sep or (rest and not rest.startswith(":")):
+            return None
+        port = rest[1:] if rest else ""
+    elif text.count(":") == 1:
+        host, _sep, port = text.partition(":")
+    else:
+        host, port = text, ""
+    if port == "":
+        number = default_port
+    elif port.isdigit() and 0 < int(port) < 65536:
+        number = int(port)
+    else:
+        return None
+    host = host.strip().rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME.match(host):
+            return None
+    return (host, number) if number is not None else None
+
+
+class ProxyConnection(Connection):
+    """One connection to the proxy on the loopback. Each request names where it goes: an absolute URI
+    (``GET http://name[:port]/path``), a ``CONNECT name:port``, or (a client that talks to the proxy as to a server)
+    the Host header. That is a connection of the HTTP server to the name's own address and that port (``inner``),
+    made here, fed the request (its request line in origin form) and its body as they come, whose answer is this
+    connection's. After a ``CONNECT`` every byte both ways is the inner connection's: TLS is terminated there with a
+    certificate for the name, as on any connection to that address. Keep-alive to another name closes the inner
+    connection and opens the next one.
+
+    The inner connections are what the capture and the recorder get, as connections from the guest's port to the
+    name's address; this one writes nothing (it would be each request twice). Their owner is this connection's, whose
+    guest end is the one the TCP table lists (``ask_owner``)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._buffer = bytearray()
+        self._inners = []
+        self._current = None            # the inner connection of the request (or tunnel) under way
+        self._key = None
+        self._passing = 0               # body bytes of the current request still to pass on
+        self._tunnel = False
+
+    def _keep_raw(self, direction, data):
+        pass                            # not in the capture: the inner connections are
+
+    def _on_data(self, data):
+        if self._tunnel:
+            return self._through(data)
+        self._buffer += data
+        out = []
+        while not self.done:
+            if self._passing:
+                take = min(self._passing, len(self._buffer))
+                if not take:
+                    break
+                chunk = bytes(self._buffer[:take])
+                del self._buffer[:take]
+                self._passing -= take
+                out.append(self._through(chunk))
+                continue
+            try:
+                head = _read_head(self._buffer)
+            except _NotHttp:
+                self._refuse()
+                break
+            if head is None:
+                break
+            answer = self._request(*head)
+            if answer is None:
+                break                   # a chunked body still coming
+            out.append(answer)
+        if self.done:
+            self._buffer = bytearray()
+        return b"".join(out)
+
+    def _request(self, method, target, version, pairs, end):
+        """The answer to the request whose head ends at ``end``: what the inner connection said, 200 for a tunnel,
+        400 for what cannot be routed, 502 for a name that gets no address; None while a chunked body is incomplete."""
+        if method == "CONNECT":
+            route = _authority(target, None)
+            if route is None:
+                return self._refuse(_bad_request())
+            if not self._open(route[0], route[1]):
+                return self._refuse(_bad_gateway(), refused=False)
+            del self._buffer[:end]
+            self._tunnel = True
+            self.server._count("tunnels")
+            rest, self._buffer = bytes(self._buffer), bytearray()
+            return _ESTABLISHED + (self._through(rest) if rest else b"")
+        route = self._route(target, pairs)
+        if route is None:
+            return self._refuse(_bad_request())
+        host, port, path = route
+        lower = {name.lower(): value for name, value in pairs}
+        if "chunked" in lower.get("transfer-encoding", "").lower():
+            try:
+                found = _read_chunked(self._buffer, end)
+            except _NotHttp:
+                return self._refuse()
+            if found is None:
+                if len(self._buffer) > MAX_CHUNKED:
+                    return self._refuse()
+                return None
+            body_end, length = found[1], 0
+        else:
+            text = lower.get("content-length", "0").strip()
+            body_end, length = end, int(text) if text.isdigit() else 0
+        if not self._open(host, port):
+            return self._refuse(_bad_gateway(), refused=False)
+        head = bytes(self._buffer[:end])
+        line, sep, rest = head.partition(b"\n")
+        first = "%s %s" % (method, path) + (" HTTP/%d.%d" % version if version != (0, 9) else "")
+        request = first.encode("latin-1") + (b"\r\n" if line.endswith(b"\r") else b"\n") + rest
+        request += bytes(self._buffer[end:body_end])
+        del self._buffer[:body_end]
+        self._passing = length
+        self.server._count("requests")
+        return self._through(request)
+
+    def _route(self, target, pairs):
+        """``(host, port, path)`` of an absolute URI, or of an origin-form target with its Host header; else None."""
+        lower = target.lower()
+        if lower.startswith(("http://", "https://")):
+            scheme, _sep, rest = target.partition("://")
+            authority, slash, tail = rest.partition("/")
+            authority = authority.rpartition("@")[2]
+            route = _authority(authority, 443 if scheme.lower() == "https" else 80)
+            return None if route is None else (route[0], route[1], "/" + tail if slash else "/")
+        if "://" in target or not target.startswith("/"):
+            return None
+        host = next((value for name, value in pairs if name.lower() == "host"), "")
+        route = _authority(host, 80)
+        return None if route is None else (route[0], route[1], target)
+
+    def _open(self, host, port):
+        """The inner connection for ``host``:``port``: the one under way when it is that, else a new one (the one
+        before is closed and so written). False when the host gets no address."""
+        try:
+            address, name = self.server._address_of(host)
+        except Exception:               # noqa: BLE001 - a stopped diverter, a refused name: nothing to connect to
+            return False
+        key = (address, port, name)
+        current = self._current
+        if current is not None and key == self._key and not current.done and not current.closed:
+            return True
+        if current is not None:
+            current.close()
+        http = self.server.http
+        inner = http.connection_class(http, (address, port), (self.peer_ip, self.peer_port), None)
+        inner._owner_from = self
+        if inner.name is None and name:
+            inner.name = name           # the shared address names nobody: the request did
+        self._current, self._key = inner, key
+        self._inners.append(inner)
+        self.server._note(name or address)
+        for hook in list(self.server.on_inner):
+            try:
+                hook(inner)
+            except Exception:           # noqa: BLE001 - the runner's bookkeeping must not cost the request
+                pass
+        return True
+
+    def _through(self, data):
+        inner = self._current
+        out = inner.feed(data)
+        out += inner.drain()
+        if inner.done:
+            self.done = True            # the client said close, the server ended, or TLS failed
+        return out
+
+    def _refuse(self, answer=b"", refused=True):
+        if refused:
+            self.server._count("refused")
+        self.done = True
+        return answer
+
+    def close(self):
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.done = True
+            inners = list(self._inners)
+        for inner in inners:
+            inner.close()
+
+
+class ProxyServer(_Server):
+    """The proxy the system proxy points at (``PROXY_HOST``:``PROXY_PORT``), for the programs that follow it
+    (WinINet, WinHTTP, .NET): ``ProxyConnection`` routes each request to ``http`` (the session's ``HttpServer``),
+    at the address the diverter hands the name out with (``address_for``, so the name is the diverter's as if it had
+    been looked up), an IPv4 literal at itself, an IPv6 one at the shared address. ``on_inner`` are called with each
+    inner connection as it is made (the runner tracks it, the network counts the contact); ``summary()`` is the
+    report's."""
+
+    tls = False
+    connection_class = ProxyConnection
+
+    def __init__(self, ctx, http=None):
+        super().__init__(ctx)
+        self.http = http if http is not None else HttpServer(ctx)
+        self.on_inner = []
+        self._counts = collections.Counter()
+        self._names = []
+        self._names_seen = set()
+        self._names_more = 0
+        self._addresses = []
+
+    def begin_exchange(self, local_addr, peer_addr, ts=None):
+        self._count("connections")
+        return super().begin_exchange(local_addr, peer_addr, ts)
+
+    def _address_of(self, host):
+        try:
+            literal = ipaddress.ip_address(host)
+        except ValueError:
+            literal = None
+        diverter = self.ctx.diverter
+        if literal is not None and literal.version == 4:
+            return str(literal), None
+        if diverter is None:
+            raise RuntimeError("no diverter")
+        if literal is not None:
+            return diverter.shared, None
+        return diverter.address_for(host), host
+
+    def _count(self, what):
+        with self._lock:
+            self._counts[what] += 1
+
+    def _note(self, target):
+        with self._lock:
+            if target in self._names_seen:
+                return
+            self._names_seen.add(target)
+            try:
+                ipaddress.ip_address(target)
+                listed = self._addresses
+            except ValueError:
+                listed = self._names
+            if len(listed) < MAX_PROXY_NAMES:
+                listed.append(target)
+            else:
+                self._names_more += 1
+
+    def summary(self):
+        with self._lock:
+            return {"listen": "%s:%d" % (PROXY_HOST, PROXY_PORT), "connections": self._counts["connections"],
+                    "requests": self._counts["requests"], "tunnels": self._counts["tunnels"],
+                    "refused": self._counts["refused"], "names": sorted(self._names),
+                    "addresses": sorted(self._addresses), "more": self._names_more}
 
 
 # --- what the runner binds before the sample starts ----------------------------------------------------------------
