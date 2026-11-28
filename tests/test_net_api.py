@@ -1535,3 +1535,39 @@ def test_the_module_runner_knows_the_hosts_tdcs_own_update_check_contacts(client
 def test_the_module_runner_is_given_the_tree_of_the_sample(client, tdc, monkeypatch):
     monkeypatch.setattr(tdc, "_net_runner", None)
     assert tdc._net_session_runner().tree_provider is tdc._net_sample_tree
+
+
+# --- one beacon, two sources, counted once (G18, S490-497) ----------------------------------------------------------
+
+def test_a_sessions_check_in_and_the_sysmon_beacon_to_the_same_fake_address_count_once(client, tdc, machine, monkeypatch):
+    """G18: in the isolated mode we are why the check-ins succeed, so one beacon loop is a ``c2_checkin`` of the
+    session (its pid observed in the TCP table) and a Sysmon ``c2_beaconing`` of the same process to the same
+    198.18 address. The check-in absorbs the beacon, which stays listed beside it: 4.0, not 7.0 (MALICIOUS).
+    Observed by its pid, the check-in needs no second signal."""
+    sample_pid = 4242
+    machine.ops_.images[sample_pid] = r"C:\Users\Public\evil.exe"
+    assert _start(client, process="evil.exe", sha256=SAMPLE).status_code == 200
+    guest = machine.diverter.state()["address"]
+    address = machine.address_for("c2.evil")
+    assert address.startswith("198.18.")
+    base = time.time()
+    for i in range(8):
+        sport = 49700 + i
+        machine.ops_.tcp_owners[(guest, sport, address, 80)] = sample_pid
+        conn = machine.servers["http"].begin_exchange((address, 80), (guest, sport), ts=base + 60 * i)
+        conn.feed(b"POST /gate.php HTTP/1.1\r\nHost: c2.evil\r\nContent-Length: 11\r\n\r\nid=42&st=ok")
+        conn.close()
+    stopped = client.delete(SESSION).get_json()
+    report = client.get("/api/network/report?id=" + stopped["report_id"]).get_json()
+    checkins = [f for f in report["evidence_findings"] if f["kind"] == "c2_checkin"]
+    assert checkins and all(f["pid"] == sample_pid and f["process"] == "evil.exe" for f in checkins), checkins
+    d = _verdict_with_sysmon_beacon(client, tdc, monkeypatch, ip=address)
+    assert d["network"]["id"] == stopped["report_id"]
+    ev = d["memory_evidence"]
+    assert [(f["kind"], f["process"]) for f in ev["findings"]] == [("c2_checkin", "evil.exe")]
+    checkin = ev["findings"][0]
+    assert checkin.get("attribution") != "assumed" and checkin["pid"] == sample_pid
+    assert checkin["addresses"] == [address] and checkin["score"] == 4.0
+    assert checkin["absorbed"] == [{"kind": "c2_beaconing", "source": "sysmon-network"}]
+    assert [(f["kind"], f.get("superseded_by")) for f in ev["suppressed"]] == [("c2_beaconing", "c2_checkin")]
+    assert ev["score"] == 4.0
