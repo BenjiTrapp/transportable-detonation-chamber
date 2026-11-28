@@ -335,7 +335,8 @@ def test_the_dead_mans_switch_touches_only_an_adapter_a_session_left_static_with
 def test_the_guest_scripts_are_ascii_and_locale_independent():
     scripts = [smoke.STATE_PS, smoke.deadman_script(7, True), smoke.register_script(), smoke.guest_dir_script(),
                smoke.KILL_WEBUI_PS, smoke.ARCH_PS, smoke.render(smoke.LOOKUP_PS, NAME=smoke.ABORT_NAME),
-               smoke.AGENT_LOG_PS, smoke.questions_script(), smoke.remove_dir_script()]
+               smoke.AGENT_LOG_PS, smoke.questions_script(), smoke.remove_dir_script(),
+               smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT)]
     for text in scripts:
         text.encode("ascii")                          # PowerShell 5.1 reads a .ps1 without BOM as ANSI
         assert "@@" not in text
@@ -353,7 +354,8 @@ def test_the_guest_scripts_parse(tmp_path):
                "register.ps1": smoke.register_script(), "dir.ps1": smoke.guest_dir_script(),
                "kill.ps1": smoke.KILL_WEBUI_PS, "lookup.ps1": smoke.render(smoke.LOOKUP_PS, NAME="a.example"),
                "log.ps1": smoke.AGENT_LOG_PS, "arch.ps1": smoke.ARCH_PS, "questions.ps1": smoke.questions_script(),
-               "remove.ps1": smoke.remove_dir_script()}
+               "remove.ps1": smoke.remove_dir_script(),
+               "oneshot.ps1": smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT)}
     for name, text in scripts.items():
         (tmp_path / name).write_text(text, encoding="ascii")
     probe = ("foreach ($f in Get-ChildItem -LiteralPath '%s' -Filter *.ps1) { $t = $null; $e = $null; "
@@ -394,51 +396,192 @@ def test_the_probe_vets_and_builds_for_windows_arm64(tmp_path):
 
 # --- fix round 1 ----------------------------------------------------------------------------------------------------
 
-# Every VM question of vm-questions.md and of the task reports' "Windows facts", in the order the run answers them.
-# A question dropped from answer_questions fails here: none may go missing silently.
-CATALOGUE = [
-    "DHCP round trip through a session leaves the lease intact",
-    "after a session: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
-    "after a forced abort and the recovery: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
-    "web UI 9000 and WinRM 5985 reachable throughout",
-    "an isolated session yields http, https (tls) and dns events and a readable capture.pcap",
-    "(a) a firewall-blocked connect appears as a SYN_SENT row",
-    "(b) how long Windows retries a refused SYN to a local 198.18 address",
-    "the default-route read worked and the session kept the adapter's own address",
-    "Get-NetConnectionProfile while the adapter is static",
-    "the rule query's answer when the rule is missing (found at start)",
-    "the isolation rule holds (effective, profiles off, lost)",
-    "listening on 0.0.0.0 receives connections to the skipassource 198.18 addresses (getsockname)",
-    "which UDP ports were bindable (W32Time/NetBT/IKEEXT/SSDP hold some)",
-    "port 53 on 127.0.0.1 bindable next to the DNS Client",
-    "the DNS server answered on the loopback",
-    "back-to-back sessions: the prebound ports bind again in the second session",
-    "the source address of UDP to the guest's own 198.18 address",
-    "a rebind after a client that never reads",
-    "an active FTP dial under the rule",
-    "FTP passive ports 50000-50999 lie inside the dynamic port range",
-    "Sysmon EID 3 is logged for the local 198.18 connections",
-    "Sysmon EID 3 for UDP to the local DNS",
-    "Sysmon's write delay of EID 3 against the read at the stop",
-    "Sysmon fields Initiated, SourcePort and DestinationIp of the sample's record",
-    "Sysmon UtcTime against the capture's timestamps (within 5 s)",
-    "wevtutil qe with no match exits 0",
-    "wevtutil /rd:false with a time filter",
-    "a BOM in wevtutil's UTF-16 stderr",
-    "GetExtendedTcpTable names the sample's connections",
-    "two table rows per local connection during the accept",
-    "OpenProcess/QueryFullProcessImageNameW names the sample's process",
-    "the LISTEN rows of 9000, 8000, 8080, 1337 and 8888 name their services' pids",
-    "NCSI, Windows Update and Defender connections are attributed (set aside, not unattributed)",
-    "Go's default TLS verification (Windows root store) trusts the session CA",
-    "how long a stop takes (the 90 s ipconfig /renew bound)",
-    "what a killed web UI leaves (before the recovery)",
-    "the recovery at the start of the web UI takes back a killed session",
-    "restore_addressing from the note right after a start gets the lease back",
-    "firewall_rule_state on a fresh boot before the adapter has a connection profile",
-    "the recovery thread has the rights a session has",
-    "x64 behaves as ARM64",
+# Every VM question of tests/samples/phase2-vm-questions.md (a checked-in copy of the ledger's list, held in sync with
+# .superpowers/sdd/2026-11-27-fake-internet/vm-questions.md where that is present), in the order the run answers them,
+# each with the passages of the list it answers. A passage of the list that no question names fails
+# test_every_item_of_the_vm_question_list_has_a_question; a question dropped from answer_questions fails
+# test_the_questions_are_the_catalogue_whatever_was_measured. Questions without a passage come from the brief and the
+# spec.
+SOURCED = [
+    ("DHCP round trip through a session leaves the lease intact",
+     ["DHCP round trip (read_addressing/restore_addressing via a session) leaves the lease intact",
+      "read_addressing/restore_addressing als Rundreise darf eine DHCP-Lease nicht anfassen"]),
+    ("after a session: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+     ["after a session AND after a forced abort"]),
+    ("after a forced abort and the recovery: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+     ["after a session AND after a forced abort"]),
+    ("web UI 9000 and WinRM 5985 reachable throughout", ["web UI :9000 and WinRM :5985 reachable throughout"]),
+    ("an isolated session yields http, https (tls) and dns events and a readable capture.pcap",
+     ["an isolated session yields a report with HTTP, HTTPS and DNS events"]),
+    ("(a) a firewall-blocked connect appears as a SYN_SENT row",
+     ["(a) erscheint ein geblockter connect als SYN_SENT", "The SYN-SENT visibility questions of Ruling 141"]),
+    ("(b) how long Windows retries a refused SYN to a local 198.18 address",
+     ["(b) wie lange wiederholt Windows einen abgewiesenen SYN"]),
+    ("the default-route read worked and the session kept the adapter's own address", []),
+    ("Get-NetConnectionProfile while the adapter is static",
+     ["Get-NetConnectionProfile laeuft direkt nachdem der Adapter statisch gesetzt wurde"]),
+    ("the rule query's answer when the rule is missing (found at start)",
+     ["Rueckgabe der Regelabfrage bei fehlender Regel"]),
+    ("the isolation rule holds (effective, profiles off, lost)", ["The isolation-rule check uses"]),
+    ("listening on 0.0.0.0 receives connections to the skipassource 198.18 addresses (getsockname)",
+     ["0.0.0.0 und skipassource-Adressen (getsockname)",
+      "Listening on 0.0.0.0 receives connections to the secondary 198.18 addresses"]),
+    ("which UDP ports were bindable (W32Time/NetBT/IKEEXT/SSDP hold some)",
+     ["welche UDP-Ports W32Time/NetBT/IKEEXT/SSDP halten"]),
+    ("port 53 on 127.0.0.1 bindable next to the DNS Client",
+     ["127.0.0.1:53 bindbar", "Port 53 on 127.0.0.1 next to the DNS Client service"]),
+    ("the DNS server answered on the loopback", []),
+    ("back-to-back sessions: the prebound ports bind again in the second session", ["Socket options."]),
+    ("the source address of UDP to the guest's own 198.18 address",
+     ["Quelladresse von UDP an die eigene 198.18-Adresse", "UDP local address."]),
+    ("a rebind after a client that never reads", ["Rebind nach nie lesendem Klienten"]),
+    ("an active FTP dial under the rule", ["aktiver FTP-Dial unter der Regel", "Active FTP dial."]),
+    ("FTP passive ports 50000-50999 lie inside the dynamic port range",
+     ["FTP passive ports 50000-50999 lie inside Windows' dynamic range"]),
+    ("Sysmon EID 3 is logged for the local 198.18 connections",
+     ["Sysmon EID 3 fuer lokale 198.18-Verbindungen", "That Sysmon logs EID 3 for this local traffic at all"]),
+    ("Sysmon EID 3 for UDP to the local DNS", ["fuer UDP an den lokalen DNS"]),
+    ("Sysmon's write delay of EID 3 against the read at the stop",
+     ["Schreibverzoegerung von EID 3 gegen die Lesung beim Stop"]),
+    ("Sysmon fields Initiated, SourcePort and DestinationIp of the sample's record",
+     ["Initiated/SourcePort/DestinationIp der Sample-Zeile"]),
+    ("Sysmon UtcTime against the capture's timestamps (within 5 s)",
+     ["Sysmon's `UtcTime` vs the capture's timestamps"]),
+    ("wevtutil qe with no match exits 0", ["wevtutil qe ohne Treffer \u2192 Exit 0?"]),
+    ("wevtutil /rd:false with a time filter", ["/rd:false mit Zeitfilter"]),
+    ("a BOM in wevtutil's UTF-16 stderr", ["BOM in UTF-16-stderr"]),
+    ("GetExtendedTcpTable names the sample's connections", ["shows up in `GetExtendedTcpTable` as a row"]),
+    ("two table rows per local connection during the accept",
+     ["zwei Tabellenzeilen je lokaler Verbindung waehrend des accept", "two rows expected per Task 1 / Ruling 88"]),
+    ("OpenProcess/QueryFullProcessImageNameW names the sample's process",
+     ["`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`"]),
+    ("the LISTEN rows of 9000, 8000, 8080, 1337 and 8888 name their services' pids",
+     ["The LISTEN rows of 9000, 8000, 8080, 1337 and 8888"]),
+    ("NCSI, Windows Update and Defender connections are attributed (set aside, not unattributed)",
+     ["That NCSI, Windows Update and Defender connections are attributed"]),
+    ("Go's default TLS verification (Windows root store) trusts the session CA", []),
+    ("how long a stop takes (the 90 s ipconfig /renew bound)",
+     ["best-effort ipconfig /renew laeuft durch den 90-s-Timeout"]),
+    ("what a killed web UI leaves (before the recovery)", []),
+    ("the recovery at the start of the web UI takes back a killed session", []),
+    ("restore_addressing from the note right after a start gets the lease back",
+     ["That `restore_addressing` with the note's DHCP state right after boot"]),
+    ("firewall_rule_state on a fresh boot before the adapter has a connection profile",
+     ["`firewall_rule_state` on a fresh boot"]),
+    ("the recovery thread has the rights a session has", ["That the background thread at web UI start runs while"]),
+    ("x64 behaves as ARM64", []),
+    ("the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule",
+     ["_rule_spec akzeptiert remote_port/local_port ohne protocol tcp/udp"]),
+    ("net_system's PowerShell operations (profile, firewall, certutil) ran on Windows",
+     ["Die Windows-Seite von net_system.py ist NIE gelaufen"]),
+    ("the network baseline is re-recorded on the VM (key schema 3)", ["Netzwerk-Baseline auf der VM neu aufnehmen"]),
+    ("the eight network weights are calibrated on real runs",
+     ["Die acht Netzwerk-Gewichte an echten Laeufen kalibrieren"]),
+    ("non-DNS UDP to the shared address keeps its name (Ruling 156, WSARecvMsg)",
+     ["Nicht-DNS-UDP mit der geteilten Adresse als Ziel"]),
+    ("the machine's own ports (WinRM, SMB/RPC, RDP, the web UI) are never bound by a session",
+     ["Ports the machine serves are never bound"]),
+    ("Sysmon's EID 8 carries source_pid, target_pid and a timestamp",
+     ["Sysmon's EID 8 carries `source_pid`, `target_pid` and a timestamp"]),
+    ("the sample's ProcessCreate Hashes contains SHA256=<HEX>", ["ProcessCreate `Hashes` contains `SHA256=<HEX>`"]),
 ]
+CATALOGUE = [question for question, _ in SOURCED]
+QUESTION_LIST = os.path.join(ROOT, "tests", "samples", "phase2-vm-questions.md")
+QUESTION_SOURCE = os.path.join(ROOT, ".superpowers", "sdd", "2026-11-27-fake-internet", "vm-questions.md")
+
+
+def _norm(text):
+    return " ".join(text.split())
+
+
+def _question_units(text):
+    """The items of the VM question list, each as one normalized string: the bullets of "Goal minimum"; in the ledger
+    excerpts the numbered items, the paragraphs of a ruling or a task's minor that name the VM, and each item of a
+    "VM-LISTE ERGAENZT" paragraph (split at commas and semicolons); in each "Windows facts" section its top-level
+    items with what is indented under them, up to the next "---" or heading."""
+    units, section, current = [], None, None
+    lines = text.splitlines()
+
+    def close():
+        nonlocal current
+        if current is not None:
+            kind, body = current
+            body = _norm(" ".join(body))
+            if kind == "list":
+                units.extend(part.strip().rstrip(".") for part in re.split(r"[;,]", body.split(":", 1)[1])
+                             if part.strip())
+            elif kind == "paragraph":
+                if "VM" in body:
+                    units.append(body)
+            else:
+                units.append(body)
+        current = None
+
+    for line in lines:
+        if line.startswith("## Goal minimum"):
+            close()
+            section = "goal"
+            continue
+        if line.startswith("## Ledger excerpts"):
+            close()
+            section = "ledger"
+            continue
+        if line.startswith("## Windows facts"):
+            close()
+            section = "facts"
+            continue
+        if line.startswith("---") or line.startswith("#"):
+            close()
+            if section == "facts":
+                section = None
+            continue
+        if not line.strip():
+            close()
+            continue
+        if section == "goal" and line.startswith("- "):
+            close()
+            current = ("item", [line[2:]])
+        elif section == "ledger" and re.match(r"^\s+\d+\. ", line):
+            close()
+            current = ("item", [line])
+        elif section == "ledger" and line.startswith("VM-LISTE ERGAENZT"):
+            close()
+            current = ("list", [line])
+        elif section == "ledger" and re.match(r"^(Ruling \d+|Task \w+: minor)", line):
+            close()
+            current = ("paragraph", [line])
+        elif section == "facts" and re.match(r"^(- |\d+\. )", line):
+            close()
+            current = ("item", [line])
+        elif current is not None and line.startswith(" "):
+            current[1].append(line)
+        else:
+            close()
+    close()
+    return units
+
+
+def test_every_item_of_the_vm_question_list_has_a_question():
+    text = open(QUESTION_LIST, encoding="utf-8").read()
+    units = _question_units(text)
+    assert len(units) >= 44, len(units)
+    sources = [s for _, passages in SOURCED for s in passages]
+    whole = _norm(text)
+    missing_source = [s for s in sources if s not in whole]
+    assert missing_source == [], missing_source
+    uncovered = [u for u in units if not any(s in u for s in sources)]
+    assert uncovered == [], uncovered
+
+
+def test_the_vm_question_list_is_the_ledgers():
+    if not os.path.isfile(QUESTION_SOURCE):
+        pytest.skip("the ledger's vm-questions.md is not in this checkout (.superpowers is git-ignored)")
+    assert open(QUESTION_SOURCE, encoding="utf-8").read() == open(QUESTION_LIST, encoding="utf-8").read(), \
+        "tests/samples/phase2-vm-questions.md is out of date: copy the ledger's vm-questions.md over it"
+
+
+def test_the_catalogue_is_the_scripts_list():
+    assert list(smoke.QUESTIONS) == CATALOGUE
 
 
 def _full_report():
@@ -454,8 +597,9 @@ def _full_report():
         "dns": {"queries": 4, "answered": 4},
         "stopped": 1795000300.0,
         "attribution": {"table": {"asked": 9, "observed": 8, "no_row": 1, "own_pid": 0, "failed": 0},
-                        "sysmon": {"reader": True, "read": True, "records": 5, "error": None,
-                                   "complete_until": 1795000301.0, "cut_at": None},
+                        "sysmon": {"reader": True, "read": True, "span": [1794999940.0, 1795000360.0],
+                                   "records": 5, "skipped": 0, "error": None, "window_s": 60.0, "cut_at": None,
+                                   "complete_until": None},
                         "connections": {"observed": 8, "correlated": 1, "ambiguous": 0, "none": 0}},
         "traffic": {"set_aside": {"housekeeping": 3, "own": 2}, "unattributed": {"without_process": 0,
                                                                                   "outside_tree": 0},
@@ -477,7 +621,11 @@ def _full_data():
                 "wevtutil_rd_false": {"exit": 0, "stdout_bytes": 2048, "stderr_bytes": 0, "stdout_head": "fffe3c00"},
                 "wevtutil_error": {"exit": 15007, "stderr_bytes": 80, "stderr_head": "fffe4500"},
                 "dynamic_ports": [{"setting": "Internet", "start": 49152, "count": 16384}],
-                "listen": [{"port": 9000, "pid": 4242, "process": "python"}], "errors": []}}
+                "listen": [{"port": 9000, "pid": 4242, "process": "python"}],
+                "eid1": {"image": r"C:\Users\Public\Downloads\tdc-smoke-probe.exe", "pid": "77",
+                         "hashes": "SHA1=AA,MD5=BB,SHA256=" + "AB" * 32 + ",IMPHASH=CC", "utc": "2026-11-28 01:00:00.000"},
+                "eid8": None, "errors": []},
+            "probe": {"sha256": "ab" * 32}}
 
 
 def test_the_questions_are_the_catalogue_whatever_was_measured():
@@ -630,3 +778,85 @@ def test_the_guest_question_reads_parse_and_are_locale_independent():
     assert "DynamicPortRangeStartPort" in text and "Get-NetTCPConnection -State Listen" in text
     assert "netsh" not in text                     # its output is translated
     assert "InvariantCulture" in text
+
+
+# --- fix round 2 ----------------------------------------------------------------------------------------------------
+
+def test_the_write_delay_answer_uses_the_span_of_the_read():
+    data = _full_data()
+    value = _answer(data, "Sysmon's write delay of EID 3 against the read at the stop")["value"]
+    assert "1795000360" in value and "covered" in value and "NOT covered" not in value and "whole" in value
+    data["report"]["session"]["attribution"]["sysmon"]["span"] = [1794999940.0, 1795000200.0]
+    assert "NOT covered" in _answer(data, "Sysmon's write delay of EID 3 against the read at the stop")["value"]
+    data["report"]["session"]["attribution"]["sysmon"].update(cut_at=2000, complete_until=1795000100.0)
+    value = _answer(data, "Sysmon's write delay of EID 3 against the read at the stop")["value"]
+    assert "cut at 2000" in value and "1795000100" in value
+    data["report"]["session"]["attribution"]["sysmon"]["span"] = None
+    assert _answer(data, "Sysmon's write delay of EID 3 against the read at the stop")["status"] == "NOT MEASURED"
+
+
+@pytest.mark.parametrize("result, start", [
+    ({"exit": 0, "stdout_bytes": 0}, "yes"),
+    ({"exit": 15007, "stdout_bytes": 0}, "not answered"),
+    ({"exit": 87, "stdout_bytes": 0}, "NO"),
+    ({"exit": None, "timed_out": True}, "not answered"),
+])
+def test_the_wevtutil_answers_say_what_the_exit_code_means(result, start):
+    data = _full_data()
+    data["guest_questions"]["wevtutil_empty"] = result
+    value = _answer(data, "wevtutil qe with no match exits 0")["value"]
+    assert value.startswith(start), value
+    if result.get("exit") == 15007:
+        assert "channel" in value
+    if result.get("timed_out"):
+        assert "60 s" in value
+
+
+def test_the_hashes_and_eid8_questions_are_answered_from_the_guest_reads():
+    data = _full_data()
+    value = _answer(data, "the sample's ProcessCreate Hashes contains SHA256=<HEX>")["value"]
+    assert value.startswith("yes") and "AB" * 32 in value
+    data["guest_questions"]["eid1"]["hashes"] = "SHA1=AA,MD5=BB"
+    assert _answer(data, "the sample's ProcessCreate Hashes contains SHA256=<HEX>")["value"].startswith("NO")
+    data["guest_questions"]["eid1"] = None
+    assert _answer(data, "the sample's ProcessCreate Hashes contains SHA256=<HEX>")["status"] == "NOT MEASURED"
+    eid8 = "Sysmon's EID 8 carries source_pid, target_pid and a timestamp"
+    assert _answer(data, eid8)["status"] == "NOT MEASURED"
+    data["guest_questions"]["eid8"] = {"source_pid": "12", "target_pid": "34", "utc": "2026-11-28 01:00:00.000"}
+    assert _answer(data, eid8)["value"].startswith("yes")
+    data["guest_questions"]["eid8"] = {"source_pid": "12", "target_pid": "", "utc": ""}
+    assert _answer(data, eid8)["value"].startswith("NO")
+
+
+def test_the_new_ledger_questions_are_answered_from_the_report():
+    data = _full_data()
+    data["report"]["session"]["isolation"]["written"] = True
+    assert _answer(data, "the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule"
+                   )["value"].startswith("yes")
+    own = "the machine's own ports (WinRM, SMB/RPC, RDP, the web UI) are never bound by a session"
+    assert _answer(data, own)["value"].startswith("yes")
+    data["report"]["session"]["network"]["listening"].append({"protocol": "tcp", "port": 5985})
+    assert _answer(data, own)["value"].startswith("NO")
+
+
+def test_the_wevtutil_read_is_bounded_and_runs_as_a_scheduled_task():
+    text = smoke.questions_script()
+    assert "WaitForExit(60000)" in text and ".Kill()" in text and "timed_out" in text
+    assert "-Wait" not in text
+    assert "Id = 1" in text and "Id = 8" in text and "Hashes" in text and smoke.PROBE_NAME in text
+    assert "WriteAllText" in text and smoke.QUESTIONS_OUT in text
+    task = smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT)
+    assert "-UserId 'S-1-5-18'" in task and "Start-ScheduledTask -TaskName 'TDC-Smoke-Questions'" in task
+
+
+def test_run_json_is_saved_even_when_the_answers_fail(monkeypatch):
+    guest = _FakeGuest()
+    run = _run_with(guest, created=False)
+    monkeypatch.setattr(run, "preflight", lambda: False)
+
+    def broken(data):
+        raise KeyError("boom")
+    monkeypatch.setattr(smoke, "answer_questions", broken)
+    assert run.run() is False
+    saved = json.load(open(os.path.join(run.out, "run.json"), encoding="utf-8"))
+    assert saved["vm_questions"] == [] and any("boom" in e for e in saved["errors"])

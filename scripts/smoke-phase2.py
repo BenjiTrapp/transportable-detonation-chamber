@@ -64,6 +64,8 @@ DEADMAN_TASK = "TDC-Smoke-DeadMan"
 DEADMAN_SCRIPT = GUEST_DIR + r"\deadman.ps1"
 DEADMAN_LOG = GUEST_DIR + r"\deadman.log"
 STATE_SCRIPT = GUEST_DIR + r"\state.ps1"
+QUESTIONS_SCRIPT = GUEST_DIR + r"\questions.ps1"
+QUESTIONS_OUT = GUEST_DIR + r"\questions.json"
 ISOLATION_RULE = "TDC-NET-ISOLATE"
 SID_SYSTEM = "S-1-5-18"
 SID_ADMINISTRATORS = "S-1-5-32-544"
@@ -74,6 +76,9 @@ ABORT_NAME = "abort.smoke-probe.example"
 PROBE_LOOKUP = "updates.smoke-probe.example"        # the probe's first lookup (scripts/smoke/phase2-probe/main.go)
 FTP_PASSIVE = (50000, 50999)                         # net_servers' passive ports
 LISTEN_PORTS = (9000, 8000, 8080, 1337, 8888)        # the web UI, Detonator, the agent, LitterBox, theZoo
+RESERVED_PORTS = (5985, 5986, 135, 139, 445, 3389, 9000)   # what a session must never bind (Task 11b, fact 3)
+ERROR_EVT_CHANNEL_NOT_FOUND = 15007
+QUESTIONS_TASK = "TDC-Smoke-Questions"
 HARDCODED_IP, HARDCODED_PORT = "203.0.113.7", 443
 FAKE_RANGE = re.compile(r"^198\.(18|19)\.")
 APIPA = re.compile(r"^169\.254\.")
@@ -292,12 +297,22 @@ function Wevtutil($argline) {
     $base = Join-Path '@@DIR@@' ('wev-' + [guid]::NewGuid().ToString('N'))
     try {
         $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\wevtutil.exe') -ArgumentList $argline `
-            -NoNewWindow -Wait -PassThru -RedirectStandardOutput ($base + '.out') -RedirectStandardError ($base + '.err') `
+            -NoNewWindow -PassThru -RedirectStandardOutput ($base + '.out') -RedirectStandardError ($base + '.err') `
             -ErrorAction Stop
-        $so = [IO.File]::ReadAllBytes($base + '.out'); $se = [IO.File]::ReadAllBytes($base + '.err')
-        return [ordered]@{ exit = $p.ExitCode; stdout_bytes = $so.Length; stderr_bytes = $se.Length
+        $null = $p.Handle
+        $timedOut = -not $p.WaitForExit(60000)
+        $exit = $null
+        if ($timedOut) { try { $p.Kill() } catch { } ; Start-Sleep -Milliseconds 500 } else { $exit = $p.ExitCode }
+        $so = @(); $se = @()
+        try { $so = [IO.File]::ReadAllBytes($base + '.out'); $se = [IO.File]::ReadAllBytes($base + '.err') } catch { }
+        return [ordered]@{ exit = $exit; timed_out = $timedOut; stdout_bytes = $so.Length; stderr_bytes = $se.Length
                            stdout_head = (Head $so); stderr_head = (Head $se) }
     } finally { Remove-Item -LiteralPath ($base + '.out'), ($base + '.err') -Force -ErrorAction SilentlyContinue }
+}
+function Fields($event) {
+    $d = @{}
+    foreach ($x in ([xml]$event.ToXml()).Event.EventData.Data) { $d[[string]$x.Name] = [string]$x.'#text' }
+    return $d
 }
 $log = 'Microsoft-Windows-Sysmon/Operational'
 try {
@@ -324,7 +339,37 @@ try {
             [ordered]@{ port = [int]$_.LocalPort; address = [string]$_.LocalAddress; pid = [int]$_.OwningProcess
                         process = $name } })
 } catch { Fail 'listen' $_ }
-ConvertTo-Json -Compress -Depth 5 -InputObject $o
+try {
+    $o.eid1 = $null
+    $since = (Get-Date).AddHours(-3)
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 1; StartTime = $since } -MaxEvents 500 -ErrorAction SilentlyContinue)) {
+        $d = Fields $e
+        if ($d['Image'] -like '*\@@PROBE@@') {
+            $o.eid1 = [ordered]@{ image = $d['Image']; pid = $d['ProcessId']; hashes = $d['Hashes']; utc = $d['UtcTime'] }
+            break
+        }
+    }
+} catch { Fail 'eid1' $_ }
+try {
+    $o.eid8 = $null
+    $e = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 8 } -MaxEvents 1 -ErrorAction SilentlyContinue) | Select-Object -First 1
+    if ($e) {
+        $d = Fields $e
+        $o.eid8 = [ordered]@{ source_pid = $d['SourceProcessId']; target_pid = $d['TargetProcessId']; utc = $d['UtcTime'] }
+    }
+} catch { Fail 'eid8' $_ }
+[IO.File]::WriteAllText('@@OUT@@', (ConvertTo-Json -Compress -Depth 5 -InputObject $o), (New-Object System.Text.UTF8Encoding($false)))
+"""
+
+# Runs a script once as SYSTEM (by SID), now: what may take longer than a WinRM read survives it.
+ONESHOT_PS = r"""$ErrorActionPreference = 'Stop'
+$ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$a = New-ScheduledTaskAction -Execute $ps -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "@@SCRIPT@@"'
+$p = New-ScheduledTaskPrincipal -UserId '@@SID@@' -LogonType ServiceAccount -RunLevel Highest
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName '@@TASK@@' -Action $a -Principal $p -Settings $s -Force | Out-Null
+Start-ScheduledTask -TaskName '@@TASK@@'
+'started'
 """
 
 KILL_WEBUI_PS = r"""$ErrorActionPreference = 'Stop'
@@ -371,8 +416,12 @@ def remove_dir_script(directory=GUEST_DIR, task=DEADMAN_TASK):
     return render(REMOVE_DIR_PS, DIR=directory, TASK=task)
 
 
-def questions_script(directory=GUEST_DIR):
-    return render(QUESTIONS_PS, DIR=directory)
+def questions_script(directory=GUEST_DIR, out=QUESTIONS_OUT, probe=PROBE_NAME):
+    return render(QUESTIONS_PS, DIR=directory, OUT=out, PROBE=probe)
+
+
+def oneshot_task_script(task, script):
+    return render(ONESHOT_PS, TASK=task, SCRIPT=script, SID=SID_SYSTEM)
 
 
 def guest_dir_result(out):
@@ -703,6 +752,14 @@ QUESTIONS = (
     "firewall_rule_state on a fresh boot before the adapter has a connection profile",
     "the recovery thread has the rights a session has",
     "x64 behaves as ARM64",
+    "the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule",
+    "net_system's PowerShell operations (profile, firewall, certutil) ran on Windows",
+    "the network baseline is re-recorded on the VM (key schema 3)",
+    "the eight network weights are calibrated on real runs",
+    "non-DNS UDP to the shared address keeps its name (Ruling 156, WSARecvMsg)",
+    "the machine's own ports (WinRM, SMB/RPC, RDP, the web UI) are never bound by a session",
+    "Sysmon's EID 8 carries source_pid, target_pid and a timestamp",
+    "the sample's ProcessCreate Hashes contains SHA256=<HEX>",
 )
 
 
@@ -841,14 +898,19 @@ def answer_questions(data):
     else:
         no(q[20], "the report has no session.attribution section")
     no(q[21], "the report's counts do not separate UDP to the local DNS from TCP")
-    if sysmon.get("read"):
-        stopped = session.get("stopped")
-        until = sysmon.get("complete_until")
-        yes(q[22], "the read covered up to %s, the session stopped at %s (%s); cut at %s"
-            % (until, stopped, "covered" if until and stopped and until >= stopped else "NOT covered",
-               sysmon.get("cut_at")))
+    span = sysmon.get("span") if isinstance(sysmon.get("span"), list) and len(sysmon.get("span")) == 2 else None
+    stopped = session.get("stopped")
+    if sysmon.get("read") and span and stopped:
+        # the span is what was asked for; complete_until is set only when the read hit its cap
+        value = "the read asked for %s to %s, the session stopped at %s: %s" % (
+            span[0], span[1], stopped, "covered" if span[1] >= stopped else "NOT covered")
+        if sysmon.get("cut_at") is not None:
+            value += "; cut at %s record(s), whole only up to %s" % (sysmon.get("cut_at"), sysmon.get("complete_until"))
+        else:
+            value += "; the read was whole (%s record(s))" % sysmon.get("records")
+        yes(q[22], value)
     else:
-        no(q[22], "Sysmon was not read in this run")
+        no(q[22], "Sysmon was not read in this run, or the report has no span or stop time")
     if attribution:
         yes(q[23], ("yes: %s connection(s) correlated by Sysmon records" % conns.get("correlated"))
             if conns.get("correlated") else "unconfirmed: no connection was correlated by a Sysmon record")
@@ -857,17 +919,17 @@ def answer_questions(data):
     no(q[24], "the report keeps no per-record time difference")
     empty, rd, err = guest.get("wevtutil_empty"), guest.get("wevtutil_rd_false"), guest.get("wevtutil_error")
     if isinstance(empty, dict):
-        yes(q[25], "%s: exit %s, %s byte(s) of stdout, %s of stderr"
-            % ("yes" if empty.get("exit") == 0 else "NO", empty.get("exit"), empty.get("stdout_bytes"),
-               empty.get("stderr_bytes")))
+        yes(q[25], wevtutil_meaning(empty, "yes: exit 0 with no match"))
     else:
         no(q[25], "wevtutil was not run (%s)" % (guest.get("errors") or "no guest read"))
     if isinstance(rd, dict):
-        yes(q[26], "exit %s, %s byte(s) of stdout (head %s) since %s"
-            % (rd.get("exit"), rd.get("stdout_bytes"), rd.get("stdout_head"), rd.get("since")))
+        yes(q[26], "%s; since %s, stdout head %s" % (wevtutil_meaning(rd, "yes: exit 0"), rd.get("since"),
+                                                     rd.get("stdout_head")))
     else:
         no(q[26], "wevtutil was not run (%s)" % (guest.get("errors") or "no guest read"))
-    if isinstance(err, dict):
+    if isinstance(err, dict) and err.get("timed_out"):
+        yes(q[27], wevtutil_meaning(err, ""))
+    elif isinstance(err, dict):
         yes(q[27], "exit %s, stderr %s byte(s), head %s (%s)"
             % (err.get("exit"), err.get("stderr_bytes"), err.get("stderr_head"),
                "a UTF-16 LE BOM" if str(err.get("stderr_head") or "").startswith("fffe") else "no BOM"))
@@ -942,7 +1004,68 @@ def answer_questions(data):
     else:
         no(q[39], "no forced abort in this run")
     no(q[40], "this run is on one VM only")
+
+    # 41-48: the rest of the ledger
+    if isolation:
+        yes(q[41], "yes: the rule was written and read back enabled" if isolation.get("written") else
+            "NO: the rule was not written (%s)" % session.get("incomplete"))
+    else:
+        no(q[41], "the report has no session.isolation section")
+    cleanup = session.get("cleanup") or {}
+    if report:
+        yes(q[42], "the session started (profile read, rule written %s) and took back: firewall rule %s, CA %s, "
+            "adapter %s, failed steps %s" % (isolation.get("written"), cleanup.get("firewall_removed"),
+                                            cleanup.get("ca_removed"), cleanup.get("adapter_restored"),
+                                            cleanup.get("failed")))
+    else:
+        no(q[42], no_report)
+    no(q[43], "an operator step at the end of the phase (the baseline capture), not a smoke measurement")
+    no(q[44], "needs real samples; the probe is one harmless program")
+    no(q[45], "the probe sends no UDP but DNS")
+    if network:
+        bound = sorted(l.get("port") for l in network.get("listening") or []
+                       if isinstance(l, dict) and l.get("port") in RESERVED_PORTS)
+        yes(q[46], ("yes: none of %s was bound" % list(RESERVED_PORTS)) if not bound else "NO: %s were bound" % bound)
+    else:
+        no(q[46], "the report has no session.network section")
+    eid8 = guest.get("eid8")
+    if isinstance(eid8, dict):
+        fields = {k: eid8.get(k) for k in ("source_pid", "target_pid", "utc")}
+        yes(q[47], "%s: %s" % ("yes" if all(fields.values()) else "NO, a field is empty", fields))
+    else:
+        no(q[47], "no EID 8 record on the machine (the probe injects into nothing)%s"
+           % ("" if guest else "; the guest reads did not run"))
+    eid1 = guest.get("eid1")
+    sha = str((data.get("probe") or {}).get("sha256") or "").upper()
+    if isinstance(eid1, dict):
+        hashes = str(eid1.get("hashes") or "")
+        found = re.search(r"SHA256=([0-9A-Fa-f]{64})", hashes)
+        if found:
+            yes(q[48], "yes: SHA256=%s%s (pid %s)" % (found.group(1).upper(), "" if not sha else
+                                                       ", the probe's" if found.group(1).upper() == sha else
+                                                       ", NOT the probe's %s" % sha, eid1.get("pid")))
+        else:
+            yes(q[48], "NO: the ProcessCreate of %s has Hashes %r" % (eid1.get("image"), hashes[:200]))
+    else:
+        tree = (session.get("traffic") or {}).get("tree") or {}
+        no(q[48], "no ProcessCreate of %s was found in Sysmon%s" % (
+            PROBE_NAME, "; the report's tree note: %s" % tree.get("note") if tree.get("note") else ""))
     return [answers[question] for question in QUESTIONS]
+
+
+def wevtutil_meaning(result, ok_text):
+    """What one wevtutil run of the guest reads says: ``ok_text`` for exit 0, else the meaning of its exit code."""
+    if result.get("timed_out"):
+        return "not answered: wevtutil did not end within 60 s and was killed"
+    code = result.get("exit")
+    detail = "%s byte(s) of stdout, %s of stderr" % (result.get("stdout_bytes"), result.get("stderr_bytes"))
+    if code == 0:
+        return "%s (%s)" % (ok_text, detail)
+    if code == ERROR_EVT_CHANNEL_NOT_FOUND:
+        return "not answered: exit 15007, the channel was not found (is Sysmon installed?) (%s)" % detail
+    if code is None:
+        return "not answered: no exit code (%s)" % detail
+    return "NO: exit %s, an error, not 'no match' (%s)" % (code, detail)
 
 
 # --- the host side: processes, the web UI, the guest ----------------------------------------------------------------
@@ -1561,13 +1684,30 @@ class SmokeRun:
 
     def read_guest_questions(self):
         """The cheap guest reads that answer VM questions (QUESTIONS_PS); a failure is recorded, never raised."""
+        # As a one-shot scheduled task (SYSTEM): three wevtutil runs of up to 60 s each outlast a WinRM read.
         try:
-            path = GUEST_DIR + r"\questions.ps1"
-            self.guest.push(path, questions_script())
-            code, out, err = self.guest.run_file(path)
+            self.guest.push(QUESTIONS_SCRIPT, questions_script())
+            self.guest.ps("Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue" % ps_quote(QUESTIONS_OUT))
+            self.guest.ps_ok(oneshot_task_script(QUESTIONS_TASK, QUESTIONS_SCRIPT), "starting the guest reads")
+            deadline = time.time() + 300
+            out = ""
+            while time.time() < deadline:
+                time.sleep(3)
+                code, out, _ = self.guest.ps("if (Test-Path -LiteralPath %s) { Get-Content -Raw -LiteralPath %s }"
+                                             % (ps_quote(QUESTIONS_OUT), ps_quote(QUESTIONS_OUT)))
+                if out.strip():
+                    break
+            if not out.strip():
+                raise RuntimeError("no answer within 300 s")
             self.data["guest_questions"] = parse_ps_json(out)
         except Exception as e:      # noqa: BLE001 - answers, not checks
             self.data["guest_questions"] = {"errors": ["the guest reads failed: %s" % e]}
+        finally:
+            try:
+                self.guest.ps("Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue"
+                              % ps_quote(QUESTIONS_TASK))
+            except Exception:       # noqa: BLE001
+                pass
         self.save("guest-questions.json", self.data["guest_questions"])
 
     def finish(self):
@@ -1626,7 +1766,13 @@ class SmokeRun:
                 self.check("9000 and 5985 reachable throughout (no unexpected outage > %g s)" % MAX_OUTAGE_S,
                            passed, {p: s["longest_unexpected_s"] for p, s in summary.items()})
             self.phase("g. VM questions")
-            self.data["vm_questions"] = answer_questions(self.data)
+            try:
+                self.data["vm_questions"] = answer_questions(self.data)
+            except Exception as e:      # noqa: BLE001 - run.json is written whatever the answers do
+                self.data["vm_questions"] = []
+                self.data["errors"].append("the VM questions could not be answered: %s: %s"
+                                           % (type(e).__name__, e))
+                traceback.print_exc()
             for q in self.data["vm_questions"]:
                 print("%-12s %s: %s" % (q["status"], q["question"], _short(q["value"], 300)))
             self.data["checks"] = self.checks.items
@@ -1655,7 +1801,8 @@ def dry_run(args):
         checks.add("the probe builds (go vet, go build windows/%s)" % goarch, False, str(e))
     scripts = {"state.ps1": STATE_PS, "deadman.ps1": deadman_script(7, True), "register.ps1": register_script(),
                "guest-dir.ps1": guest_dir_script(), "questions.ps1": questions_script(),
-               "remove-dir.ps1": remove_dir_script()}
+               "remove-dir.ps1": remove_dir_script(),
+               "questions-task.ps1": oneshot_task_script(QUESTIONS_TASK, QUESTIONS_SCRIPT)}
     for name, text in scripts.items():
         with open(os.path.join(out, name), "w", encoding="ascii") as f:
             f.write(text)
