@@ -255,6 +255,17 @@ Administrator after `make deploy`: it also turns on the BITS client log the
 download detection reads. The offline geo table travels with `make deploy`;
 `make geoip` on the host only refreshes it.
 
+**Beside a fake-internet session.** A
+[network session](web-ui.md#fake-internet-the-isolated-session) started while
+ISOLATED or the cut is on is not refused: it runs, everything outbound but the
+machine's own addresses stays closed by this tab as well, and its report says
+so (`session.firewall`). While a session runs, a download from `198.18.0.0/15`
+is the session's own server answering: the tab does not ask about it and does
+not block its loader, and lists it in the report instead. Whether the fake
+servers are still reached under ISOLATED or the cut was not measured, so switch
+it off before a session. More in
+[Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
+
 The routes behind all of this are in the [API reference](api.md#firewall).
 
 **Next:** [Tool updates](updates.md)
