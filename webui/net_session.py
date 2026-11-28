@@ -791,6 +791,12 @@ class Traffic:
             self._tree_pids = pids
             self._tree_names = names
 
+    def tree_members(self):
+        """The members of the tree ``set_tree`` was given, as copies: ``[{"pid" (None when known by name only),
+        "process", "why"}]``."""
+        with self._lock:
+            return [dict(m) for m in self._tree["members"]]
+
     def _names(self, event):
         names = []
         for field in ("dest", "sni"):

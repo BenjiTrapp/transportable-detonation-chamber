@@ -1400,6 +1400,20 @@ def test_submitting_with_isolated_answers_202_at_once_and_starts_the_session_bef
     assert session["id"] == accepted["network_session"]["id"] == submission["session_id"]
 
 
+def test_the_pid_the_agent_started_the_sample_as_is_ended_by_the_stop_before_the_take_back(client, submit_world):
+    """Ruling 196: the session knows the agent's pid for the sample, and its stop ends it first."""
+    _submitted(client, netmode="isolated")
+    ops = submit_world.machine.ops_
+    before = len(ops.calls)
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
+    stopped = [c[0] for c in ops.calls[before:]]
+    assert ops.calls[before][:3] == ("terminate_process", 4812, "a.exe")
+    assert stopped.index("terminate_process") < stopped.index("remove_firewall_rules")
+    with open(os.path.join(submit_world.machine.status()["last"]["dir"], "session.log"), encoding="utf-8") as f:
+        assert "the agent started the sample as pid 4812 (a.exe)" in f.read()
+
+
 def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_world):
     r, submission = _submitted(client, netmode="isolated+passthrough",
                                passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")

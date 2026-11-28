@@ -83,6 +83,7 @@ CALLS = [
     ("audit_policy", (net_system.WFP_CONNECTION_AUDIT,)),
     ("set_audit_policy", (net_system.WFP_CONNECTION_AUDIT, False, True)),
     ("wfp_blocked", (0.0, 1.0, 100)),
+    ("terminate_process", (4242, "x.exe", 0.0)),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -153,6 +154,19 @@ REFUSED = [
     ("wfp_blocked", (0.0, 1.0, 0)),
     ("wfp_blocked", (0.0, 1.0, True)),
     ("wfp_blocked", (0.0, 1.0, net_system.WFP_MAX_CAP + 1)),
+    ("terminate_process", (0, "x.exe", 0.0)),
+    ("terminate_process", (4, "x.exe", 0.0)),
+    ("terminate_process", ("4242", "x.exe", 0.0)),
+    ("terminate_process", (True, "x.exe", 0.0)),
+    ("terminate_process", (4242, "", 0.0)),
+    ("terminate_process", (4242, None, 0.0)),
+    ("terminate_process", (4242, "x\0.exe", 0.0)),
+    ("terminate_process", (4242, "svchost.exe", 0.0)),
+    ("terminate_process", (4242, r"C:\Windows\explorer.EXE", 0.0)),
+    ("terminate_process", (4242, "LSASS.exe", 0.0)),
+    ("terminate_process", (4242, "x.exe", float("nan"))),
+    ("terminate_process", (4242, "x.exe", "0")),
+    ("terminate_process", (4242, "x.exe", None)),
 ]
 
 
@@ -1711,3 +1725,110 @@ def test_a_registry_that_cannot_be_read_is_an_error_of_this_module(win):
     ops = net_system.WindowsSystemOps(run=lambda args: (0, "", ""), registry=Denied())
     with pytest.raises(net_system.SystemOpsError):
         ops.read_proxy()
+
+
+# --------------------------------------------------------------------------------------------------
+# ending a sample's process (Ruling 196)
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_fake_ends_the_process_of_that_image_started_since_and_records_it():
+    ops = net_system.FakeSystemOps(processes={4242: {"image": r"C:\Users\Public\X.EXE", "started": 1000.0}})
+    out = ops.terminate_process(4242, "x.exe", 990.0)
+    assert out == {"pid": 4242, "outcome": "terminated", "image": r"C:\Users\Public\X.EXE", "started": 1000.0}
+    assert ops.processes == {} and ops.calls == [("terminate_process", 4242, "x.exe", 990.0)]
+    assert ops.terminate_process(4242, "x.exe", 990.0)["outcome"] == "not_running"
+
+
+@pytest.mark.parametrize("found,outcome", [({"image": r"C:\x\other.exe", "started": 1000.0}, "other_image"),
+                                           ({"image": "", "started": 1000.0}, "other_image"),
+                                           ({"image": r"C:\x\x.exe", "started": 980.0}, "older"),
+                                           ({"image": r"C:\x\x.exe", "started": None}, "older")])
+def test_a_pid_that_is_another_process_now_is_left_alone(found, outcome):
+    ops = net_system.FakeSystemOps(processes={4242: found})
+    assert ops.terminate_process(4242, "x.exe", 990.0)["outcome"] == outcome
+    assert 4242 in ops.processes
+
+
+def test_a_failure_asked_for_at_terminate_process_is_raised_after_the_call_is_recorded():
+    ops = net_system.FakeSystemOps(processes={4242: {"image": "x.exe", "started": 1.0}},
+                                   fail={"terminate_process": net_system.SystemOpsError("access denied")})
+    with pytest.raises(net_system.SystemOpsError, match="access denied"):
+        ops.terminate_process(4242, "x.exe", 0.0)
+    assert ops.calls == [("terminate_process", 4242, "x.exe", 0.0)] and 4242 in ops.processes
+
+
+class _Processes:
+    """kernel32's process calls as ``end_process`` makes them, from a table: pid to [image, started, running]."""
+
+    def __init__(self, table, refuse=None, stays=False):
+        self.table, self.refuse, self.stays, self.asked = table, refuse, stays, []
+
+    def open(self, pid):
+        self.asked.append(("open", pid))
+        if self.refuse is not None:
+            raise self.refuse
+        return pid if pid in self.table else None
+
+    def exited(self, handle):
+        return not self.table[handle][2]
+
+    def image(self, handle):
+        return self.table[handle][0]
+
+    def started(self, handle):
+        return self.table[handle][1]
+
+    def terminate(self, handle):
+        self.asked.append(("terminate", handle))
+        if not self.stays:
+            self.table[handle][2] = False
+
+    def wait(self, handle, ms):
+        self.asked.append(("wait", handle, ms))
+        return not self.table[handle][2]
+
+    def close(self, handle):
+        self.asked.append(("close", handle))
+
+
+def test_the_windows_ops_end_a_process_on_one_handle_after_checking_its_image_and_start_and_run_nothing(win):
+    api = _Processes({4242: [r"C:\Users\Public\x.exe", 1000.0, True]})
+    ops, run = _ops()
+    ops._processes = api
+    out = ops.terminate_process(4242, "X.exe", 990.0)
+    assert out["outcome"] == "terminated" and out["started"] == 1000.0
+    assert api.asked == [("open", 4242), ("terminate", 4242), ("wait", 4242, net_system.TERMINATE_WAIT_MS),
+                         ("close", 4242)]
+    assert run.calls == []              # no program, no command line (Ruling 191 has nothing to measure here)
+
+
+@pytest.mark.parametrize("entry,outcome", [([r"C:\x\y.exe", 1000.0, True], "other_image"),
+                                           ([r"C:\x\x.exe", 10.0, True], "older"),
+                                           ([r"C:\x\x.exe", 1000.0, False], "not_running")])
+def test_the_windows_ops_leave_a_process_that_is_not_the_one_asked_for(win, entry, outcome):
+    api = _Processes({4242: entry})
+    ops, run = _ops()
+    ops._processes = api
+    assert ops.terminate_process(4242, "x.exe", 990.0)["outcome"] == outcome
+    assert ("terminate", 4242) not in api.asked and api.asked[-1] == ("close", 4242)
+    assert ops.terminate_process(4243, "x.exe", 990.0)["outcome"] == "not_running"
+
+
+def test_a_process_that_cannot_be_opened_or_still_runs_is_a_system_ops_error(win):
+    ops, _run = _ops()
+    ops._processes = _Processes({}, refuse=net_system.SystemOpsError("OpenProcess(4242) failed (5): denied"))
+    with pytest.raises(net_system.SystemOpsError, match="denied"):
+        ops.terminate_process(4242, "x.exe", 0.0)
+    api = _Processes({4242: [r"C:\x\x.exe", 1000.0, True]}, stays=True)
+    ops._processes = api
+    with pytest.raises(net_system.SystemOpsError, match="still runs"):
+        ops.terminate_process(4242, "x.exe", 0.0)
+    assert api.asked[-1] == ("close", 4242)
+
+
+@pytest.mark.skipif(ON_WINDOWS, reason="off Windows only")
+def test_ending_a_process_off_windows_is_an_error_and_never_no_process(win):
+    ops, _run = _ops()
+    with pytest.raises(net_system.SystemOpsError):
+        ops.terminate_process(4242, "x.exe", 0.0)

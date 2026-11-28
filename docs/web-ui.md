@@ -257,6 +257,22 @@ left, the events and every extension with its reason):
   (by 60 s, 300 s or 600 s) adds time, up to the cap, and holds the quiet end
   off until the new deadline.
 
+**The sample does not outlive the isolation.** Before the stop takes the
+isolation back, it ends the sample's processes: the pid the agent said it
+started the sample as, and every member of the sample's process tree that has a
+pid. It never ends one of TDC's own processes (the web UI, the agent and the
+other services found at the start), one of Windows' own (`svchost.exe`,
+`explorer.exe`, `lsass.exe` and the like), or a process the sample only injected
+into; a pid that belongs to another program by now (another image, or started
+before the session) is left alone. The report lists each one under
+`session.sample_processes` (ended, no longer running, not the sample's, spared,
+failed). If one cannot be ended, the stop says so loudly: the report is
+incomplete, the step `sample` is in what the take-back left undone, and the
+isolation is still taken back, because the VM must never be left without its
+network. A sample whose processes are ended this way is no longer there for a
+memory scan after the session; the scans start at the submission, so they run
+before.
+
 **Session CA.** For HTTPS the session makes a certificate authority and puts it
 into the machine's trusted roots *only while the session runs*; it is removed at
 the stop and, if one was left, at the next start. The store is the machine's:

@@ -4135,6 +4135,17 @@ def _submit_agent_failed(results, network_session, file_bytes, filename, sha256)
     return net_analyze.mask_report(results), 502
 
 
+def _net_note_sample(pid, image):
+    """Tell the session the pid the agent started the sample as, so that its stop ends it before the isolation is
+    taken back (Ruling 196). A pid the agent did not give, or a session that has ended, is said in the log only."""
+    try:
+        pid = int(pid) if isinstance(pid, str) and pid.strip().isdigit() else pid
+        _net_session_runner().note_sample_process(pid, image)
+    except (ValueError, net_runner.NoSession) as e:
+        net_runner._say("[network] the sample's pid is not known to the session (%s): its stop ends only the "
+                        "processes of its tree" % e)
+
+
 def _submit_isolated(params, target, filename, file_bytes, sha256):
     """An isolated submission (Ruling 187): the session's start is claimed now (409 and 400 as before, nothing run),
     the answer is 202 with the submission's `id`, and the session's start, the agent and the rest of the submission
@@ -4293,6 +4304,8 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
             if exit_capture_armed_at is not None:
                 _exit_capture_disarm(filename)
             return _submit_agent_failed(results, network_session, file_bytes, filename, file_sha256)
+        if network_session:
+            _net_note_sample(agent_pid, agent_file_path or filename)
 
     # Submit to LitterBox + trigger analysis
     lb_hash = None

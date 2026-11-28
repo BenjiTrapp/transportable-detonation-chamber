@@ -30,6 +30,13 @@ goes wrong is the order between them and what is left behind when one of them fa
   * **What a killed web UI left is taken back when the web UI starts** (``recover``): a stop has a ``finally``, a
     killed process has none. It runs the leftover steps of a start (``net_divert.remove_leftovers``, the rule,
     ``_load_note``, ``net_ca.clear_leftovers``), each whatever another does, and only reads when nothing is left.
+  * **The sample does not outlive the isolation** (Ruling 196): before anything is taken back, the stop reads the
+    sample's tree and ends its processes (``_end_sample``): the pid the agent said it started (``note_sample_process``)
+    and the tree's members with a pid, never TDC's own (``net_session.own_processes``), Windows' own
+    (``net_system.WINDOWS_PROCESSES``) or a process the sample only injected into, each through
+    ``SystemOps.terminate_process``, which leaves a pid alone that is another program's now. The report names each
+    (``session["sample_processes"]``); one that could not be ended is a failed step and makes the report incomplete,
+    and the take-back runs all the same: the machine must never be left without its network.
   * **The stop runs every step whatever one does** (the pattern of ``_exit_capture_watch`` in ``webui/app.py``):
     the connections still open, the capture, the diverter (addresses, rule, addressing and DNS), the CA, the note,
     then the analysis, the artifacts, the store and the pruning. Each failure is named in ``cleanup["failed"]`` and in
@@ -128,6 +135,11 @@ IPV6_GAP = ("IPv6 connection attempts are not seen: the SYN-SENT rows are read f
             "attempt over IPv6 is in no list here (the isolation rule blocks it all the same).")
 ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: something removed it during the detonation"
                   % net_divert.ISOLATION_RULE)
+SAMPLE_SLACK_S = 60      # a process of the sample started at most this long before the session (the tree's slack)
+SAMPLE_NOT_ENDED = ("%d process(es) of the sample could not be ended before the isolation was taken back (%s): if one "
+                    "still runs, it now has the real network")
+SAMPLE_NONE_KNOWN = ("no process of the sample was known at the stop (no pid from the agent, no tree with a pid), so "
+                     "none was ended: if the sample still runs, it now has the real network")
 PROXY_NOT_SET = ("the system proxy (WinINet and WinHTTP) was not pointed at the fake internet's proxy %s: %s. Programs "
                  "that follow it reached the fake servers only where they resolved the name through DNS"
                  % (net_system.PROXY_SERVER, "%s"))
@@ -364,6 +376,8 @@ class SessionRunner:
         self._proxy = {"original": None, "changed": False, "set": False, "error": None}
         self._proxy_left = None
         self._wfp = None
+        self._sample_procs = []         # what the agent said it started: [{"pid", "process", "why"}]
+        self._sample_ended = None       # what ``_end_sample`` did, for the report
 
     # --- the phases ---------------------------------------------------------------------------------------------------
 
@@ -586,6 +600,20 @@ class SessionRunner:
         granted = session.extend(seconds, reason, operator=True)
         self._log("extension: %s +%g s (asked %g s)" % (reason, granted, seconds))
         return granted
+
+    def note_sample_process(self, pid, image):
+        """The agent started the sample as ``pid`` (its program ``image``, a path or a file name): the stop ends it
+        before it takes the isolation back (Ruling 196), with the members of its tree. ``NoSession`` when none runs;
+        ``ValueError`` for a pid that is not a positive integer."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("the sample's pid must be a positive integer, not %r" % (pid,))
+        name = ntpath.basename(str(image or "")) or (self._info or {}).get("process") or ""
+        with self._lock:
+            if self.session is None or self._phase != RUNNING:
+                raise NoSession("no network session is running")
+            if all(p["pid"] != pid for p in self._sample_procs):
+                self._sample_procs.append({"pid": pid, "process": name, "why": "agent"})
+        self._log("the agent started the sample as pid %d (%s)" % (pid, name))
 
     def should_end(self, now=None):
         session = self.session
@@ -1406,13 +1434,77 @@ class SessionRunner:
 
     # --- the stop ---------------------------------------------------------------------------------------------------
 
+    def _end_sample(self):
+        """End the sample's processes before the isolation is taken back (Ruling 196, see the module); never raises.
+        What it did is kept for ``_section``."""
+        info = self._info
+        since = float(info["started"]) - SAMPLE_SLACK_S
+        own = set(self.session.traffic.own_pids)
+        with self._lock:
+            candidates = [dict(p) for p in self._sample_procs]
+        candidates += [m for m in self.session.traffic.tree_members() if m["pid"] is not None]
+        done = {"terminated": [], "not_running": [], "not_the_samples": [], "spared": [], "failed": []}
+        seen = set()
+        for member in candidates:
+            pid, name = member["pid"], ntpath.basename(member["process"] or "")
+            entry = {"pid": pid, "process": name, "why": member["why"]}
+            if pid in seen:
+                continue
+            seen.add(pid)
+            spared = None
+            if pid in own:
+                spared = "one of TDC's own processes"
+            elif member["why"] == "injected":
+                spared = "a process the sample injected into, not one it started"
+            elif pid <= net_system.LAST_SYSTEM_PID or name.lower() in net_system.WINDOWS_PROCESSES:
+                spared = "one of Windows' own processes"
+            elif not name:
+                spared = "its program is not known"
+            if spared is not None:
+                done["spared"].append(dict(entry, reason=spared))
+                continue
+            try:
+                out = self.ops.terminate_process(pid, name, since)
+            except BaseException as exc:        # noqa: BLE001 - said loudly; the take-back runs all the same
+                done["failed"].append(dict(entry, error=_error_text(exc)[:300]))
+                self._log("the sample's pid %d (%s) could NOT be ended: %s" % (pid, name, _error_text(exc)[:300]))
+                if not isinstance(exc, Exception):
+                    raise
+                continue
+            outcome = out.get("outcome")
+            if outcome == net_system.TERMINATED:
+                done["terminated"].append(entry)
+            elif outcome == net_system.NOT_RUNNING:
+                done["not_running"].append(entry)
+            else:
+                done["not_the_samples"].append(dict(entry, found=out.get("image"), reason=outcome))
+            self._log("the sample's pid %d (%s): %s" % (pid, name, outcome))
+        if done["failed"]:
+            note = SAMPLE_NOT_ENDED % (len(done["failed"]), ", ".join("%d %s" % (f["pid"], f["process"])
+                                                                        for f in done["failed"]))
+        elif not seen:
+            note = SAMPLE_NONE_KNOWN
+        else:
+            note = ("%d process(es) of the sample ended before the isolation was taken back, %d no longer running"
+                    % (len(done["terminated"]), len(done["not_running"])))
+        done["note"] = note
+        self._sample_ended = done
+
     def _end(self, reason):
         info = self._info
-        self.session.stop(reason)
-        self._log("stop: %s" % reason)
-        cleanup = self._take_back()
+        try:
+            self.session.stop(reason)
+            self._log("stop: %s" % reason)
+            self._find_tree()
+            if info.get("process") or info.get("sha256") or self._sample_procs:
+                self._end_sample()      # a session without a sample (a baseline's) has nothing to end
+        finally:
+            # whatever the steps before did, the machine is given back (final review M4)
+            cleanup = self._take_back()
         interrupt = cleanup.pop("interrupt", None)
         failed = cleanup["failed"]
+        if self._sample_ended is not None and self._sample_ended["failed"]:
+            failed.insert(0, {"step": "sample", "error": self._sample_ended["note"][:500]})
         self._wfp = self._read_wfp()
 
         def attempt(step, action):
@@ -1463,15 +1555,14 @@ class SessionRunner:
     def _analyze(self):
         with self._recorder_lock:
             recorded = list(self.recorded)
-        self._find_tree()
         return net_analyze.analyze_pcap(os.path.join(self._dir, "capture.pcap"), rules=self.rules,
                                         baseline=self.baseline, process=self._info["process"], mode=ANALYSIS_MODE,
                                         extra_events=recorded, attribute=self.attribution.apply,
                                         classify=self.session.classify_events)
 
     def _find_tree(self):
-        """The sample's process tree, asked for once at the stop: the processes it started and injected into have
-        run by now. A provider that fails leaves the sample known by its name, and the log and the report say why."""
+        """The sample's process tree, asked for once at the stop, before the isolation is taken back (its processes
+        are ended then, ``_end_sample``): the processes it started and injected into have run by now. A provider that fails leaves the sample known by its name, and the log and the report say why."""
         info = self._info
         if self.tree_provider is None:
             self.session.set_tree(None)
@@ -1527,6 +1618,9 @@ class SessionRunner:
         proxy = self._proxy_section()
         if not proxy["set"]:
             incomplete.append(PROXY_NOT_SET % (proxy["error"] or "it was not set"))
+        sample = self._sample_ended
+        if sample is not None and sample["failed"]:
+            incomplete.append(sample["note"])
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
@@ -1550,6 +1644,7 @@ class SessionRunner:
             "uploads": net_mail.uploads(self.ctx),
             "attribution": self.attribution.summary(),
             "network": network,
+            "sample_processes": sample,
             "cleanup": cleanup,
         }
 

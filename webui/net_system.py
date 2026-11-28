@@ -40,6 +40,7 @@ import ctypes
 import hashlib
 import ipaddress
 import json
+import math
 import ntpath
 import os
 import re
@@ -178,6 +179,17 @@ class SystemOps:
         """The full path of the image of the running process ``pid``, or "" when there is none to read (the process
         has ended, or this program may not open it). Asked once per connection whose owner the TCP table named, while
         the process most likely still runs; a pid that is not a positive 32-bit integer is a ``ValueError``."""
+        raise NotImplementedError
+
+    def terminate_process(self, pid, image, since):
+        """End the running process ``pid`` when it is the sample's (Ruling 196): its image's file name is ``image``
+        (compared without regard to case) and it started no earlier than the Unix time ``since``. Returns ``{"pid",
+        "outcome", "image", "started"}``, ``outcome`` ``"terminated"`` (it was ended and has exited),
+        ``"not_running"`` (no such process, or it had exited), ``"other_image"`` or ``"older"`` (the pid is another
+        process's now: it is left alone), ``image``/``started`` what was found (None when nothing was). Windows' own
+        processes (``WINDOWS_PROCESSES``) and the pids 0 to 4 are a ``ValueError``, whatever a caller was told; a
+        process that cannot be opened or ended, or that still runs after ``TERMINATE_WAIT_MS``, is a
+        ``SystemOpsError``. No program is started: the calls are kernel32's (``end_process``)."""
         raise NotImplementedError
 
     def syn_sent(self):
@@ -747,8 +759,10 @@ class FakeSystemOps(SystemOps):
                  roots: Optional[Dict[str, str]] = None,
                  audit: Optional[Dict[str, int]] = None,
                  wfp_events: Optional[List[Dict[str, Any]]] = None,
-                 registry: Optional[MemoryRegistry] = None):
+                 registry: Optional[MemoryRegistry] = None,
+                 processes: Optional[Dict[int, Dict[str, Any]]] = None):
         self.calls: List[tuple] = []
+        self.processes = {_pid(k): dict(v) for k, v in (processes or {}).items()}
         self.registry = registry if registry is not None else _default_proxy_registry()
         self.audit = {_guid(k): _audit_value(v) for k, v in (audit or {}).items()}
         self.wfp_events = list(wfp_events or [])
@@ -915,6 +929,21 @@ class FakeSystemOps(SystemOps):
             raise failure
         return self.images.get(_pid(pid), "")
 
+    def terminate_process(self, pid, image, since):
+        # Recorded: it changes the machine. ``processes`` maps a pid to {"image": its full path, "started": its Unix
+        # start time}; a pid it does not hold is not running. Checked and decided by the functions the Windows class
+        # uses, and a process it ends is gone from ``processes``.
+        self._did("terminate_process", pid, image, since)
+        pid, image, since = _terminable(pid, image, since)
+        found = self.processes.get(pid)
+        if found is None:
+            return _ended(pid, NOT_RUNNING)
+        outcome = termination_check(found.get("image"), found.get("started"), image, since)
+        if outcome is None:
+            del self.processes[pid]
+            outcome = TERMINATED
+        return _ended(pid, outcome, found.get("image"), found.get("started"))
+
     def syn_sent(self):
         # Not recorded, like tcp_owner: it is polled. A row Windows could not have (an address that is not IPv4, a
         # port out of range) is refused, so a test cannot feed the caller what the real table never holds.
@@ -1016,6 +1045,58 @@ def _pid(pid: Any) -> int:
     if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 32:
         raise ValueError(f"a pid must be a positive 32-bit integer, not {pid!r}")
     return pid
+
+
+# Ending a sample's process (Ruling 196). Windows' own processes are never ended, whatever a tree names: the system's,
+# its services' hosts, the shell's and Defender's and Sysmon's. A cmd.exe or powershell.exe the sample started is the
+# sample's and is not among them.
+WINDOWS_PROCESSES = frozenset((
+    "system", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe",
+    "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "explorer.exe", "dwm.exe",
+    "fontdrvhost.exe", "sihost.exe", "taskhostw.exe", "taskhost.exe", "taskeng.exe", "ctfmon.exe", "spoolsv.exe",
+    "wmiprvse.exe", "dllhost.exe", "runtimebroker.exe", "searchindexer.exe", "searchhost.exe", "searchapp.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "conhost.exe", "audiodg.exe",
+    "wudfhost.exe", "msmpeng.exe", "nissrv.exe", "mpdefendercoreservice.exe", "securityhealthservice.exe",
+    "smartscreen.exe", "sysmon.exe", "sysmon64.exe", "trustedinstaller.exe", "tiworker.exe", "winrshost.exe",
+    "wsmprovhost.exe"))
+LAST_SYSTEM_PID = 4             # 0 is the idle process, 4 the System process
+TERMINATE_WAIT_MS = 5000        # how long an ended process is given to exit
+TERMINATED, NOT_RUNNING, OTHER_IMAGE, OLDER = "terminated", "not_running", "other_image", "older"
+
+
+def _image_name(value: Any) -> str:
+    return ntpath.basename(str(value or "")).strip().lower()
+
+
+def _terminable(pid: Any, image: Any, since: Any) -> Tuple[int, str, float]:
+    """``(pid, image, since)`` of a process that may be ended, or ``ValueError``: a pid of the system (0 to 4), an
+    image that is no file name or one of ``WINDOWS_PROCESSES``, a ``since`` that is no finite Unix time."""
+    pid = _pid(pid)
+    if pid <= LAST_SYSTEM_PID:
+        raise ValueError(f"pid {pid} is the system's and is never ended")
+    if not isinstance(image, str) or not image.strip() or len(image) > MAX_PATH_CHARS or "\0" in image:
+        raise ValueError(f"the image of a process to end must be its file name, not {str(image)[:40]!r}")
+    name = _image_name(image)
+    if not name or name in WINDOWS_PROCESSES:
+        raise ValueError(f"{name or image!r} is one of Windows' own processes and is never ended")
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or not math.isfinite(since):
+        raise ValueError(f"since must be a Unix time, not {since!r}")
+    return pid, name, float(since)
+
+
+def termination_check(found_image: Any, found_started: Any, image: str, since: float) -> Optional[str]:
+    """None when the process found at a pid is the one to end, else why not: ``OTHER_IMAGE`` (another program has
+    the pid now, or its image could not be read), ``OLDER`` (it started before ``since``, or when cannot be told)."""
+    if _image_name(found_image) != _image_name(image):
+        return OTHER_IMAGE
+    if isinstance(found_started, bool) or not isinstance(found_started, (int, float)) or found_started < since:
+        return OLDER
+    return None
+
+
+def _ended(pid: int, outcome: str, image: Any = None, started: Any = None) -> Dict[str, Any]:
+    return {"pid": pid, "outcome": outcome, "image": image or None,
+            "started": float(started) if isinstance(started, (int, float)) and not isinstance(started, bool) else None}
 
 
 def _tcp_ends(owner_ip: Any, owner_port: Any, peer_ip: Any, peer_port: Any) -> Tuple[Any, Any]:
@@ -1572,6 +1653,96 @@ def read_process_image(pid: int) -> str:
         _kernel32.CloseHandle(handle)
 
 
+PROCESS_TERMINATE = 0x0001
+SYNCHRONIZE = 0x00100000
+ERROR_INVALID_PARAMETER = 87    # OpenProcess's answer for a pid no process has
+WAIT_OBJECT_0 = 0
+_EPOCH_AS_FILETIME = 116444736000000000     # 1970-01-01 in 100 ns units since 1601-01-01
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+
+
+if _kernel32 is not None:
+    _kernel32.GetProcessTimes.restype = ctypes.c_int
+    _kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(_FileTime)] * 4
+    _kernel32.TerminateProcess.restype = ctypes.c_int
+    _kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    _kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+
+
+class _Kernel32Processes:
+    """The five kernel32 calls ``end_process`` makes, one method each (a test gives its own object)."""
+
+    def __init__(self):
+        if _kernel32 is None:
+            raise SystemOpsError("ending a process needs Windows (kernel32)")
+
+    def open(self, pid):
+        """A handle that may read, end and wait for ``pid``; None when no process has the pid."""
+        handle = _kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False,
+                                       pid)
+        if handle:
+            return handle
+        code = ctypes.get_last_error()
+        if code == ERROR_INVALID_PARAMETER:
+            return None
+        raise _win_error(code, "OpenProcess(%d)" % pid)
+
+    def exited(self, handle):
+        return _kernel32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
+
+    def image(self, handle):
+        buf = ctypes.create_unicode_buffer(IMAGE_PATH_MAX)
+        size = ctypes.c_uint32(IMAGE_PATH_MAX)
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            raise _win_error(ctypes.get_last_error(), "QueryFullProcessImageNameW")
+        return buf.value
+
+    def started(self, handle):
+        times = [_FileTime() for _ in range(4)]
+        if not _kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            raise _win_error(ctypes.get_last_error(), "GetProcessTimes")
+        created = (times[0].high << 32) | times[0].low
+        return (created - _EPOCH_AS_FILETIME) / 1e7
+
+    def terminate(self, handle):
+        if not _kernel32.TerminateProcess(handle, 1):
+            raise _win_error(ctypes.get_last_error(), "TerminateProcess")
+
+    def wait(self, handle, ms):
+        return _kernel32.WaitForSingleObject(handle, ms) == WAIT_OBJECT_0
+
+    def close(self, handle):
+        _kernel32.CloseHandle(handle)
+
+
+def end_process(pid: int, image: str, since: float, api: Any = None) -> Dict[str, Any]:
+    """``SystemOps.terminate_process`` on Windows, for what ``_terminable`` let through: the process opened by its
+    pid, its image and start time read from that handle and checked (``termination_check``), and only then ended
+    and waited for, all on one handle, so the pid cannot change hands between the check and the end. No program is
+    started and no command line is made."""
+    api = api if api is not None else _Kernel32Processes()
+    handle = api.open(pid)
+    if handle is None:
+        return _ended(pid, NOT_RUNNING)
+    try:
+        if api.exited(handle):
+            return _ended(pid, NOT_RUNNING)
+        found, started = api.image(handle), api.started(handle)
+        outcome = termination_check(found, started, image, since)
+        if outcome is not None:
+            return _ended(pid, outcome, found, started)
+        api.terminate(handle)
+        if not api.wait(handle, TERMINATE_WAIT_MS):
+            raise SystemOpsError("pid %d (%s) still runs %d ms after it was ended" % (pid, image, TERMINATE_WAIT_MS))
+        return _ended(pid, TERMINATED, found, started)
+    finally:
+        api.close(handle)
+
+
 def parse_tcp_table(raw: bytes) -> List[Tuple[int, str, int, str, int, int]]:
     """``[(state, local_ip, local_port, remote_ip, remote_port, pid)]`` of the table ``read_tcp_table`` returns.
 
@@ -1882,7 +2053,8 @@ class WindowsSystemOps(SystemOps):
     ``run`` is the runner, ``run(args: list[str]) -> (returncode, stdout, stderr)`` (``firewall_rules.run_powershell``
     by default); ``read_tcp_table`` returns the raw table (``read_tcp_table`` by default), ``read_process_image(pid)``
     a process's image (``read_process_image`` by default), ``registry`` the registry of the system proxy (HKLM through
-    ``winreg`` by default, made at its first use; a ``MemoryRegistry`` in the tests). All four are for the tests.
+    ``winreg`` by default, made at its first use; a ``MemoryRegistry`` in the tests), ``processes`` the kernel32 calls
+    that end a sample's process (``end_process``). All five are for the tests.
     Raises ``RuntimeError`` when constructed off Windows.
 
     The addressing as ``read_addressing`` returns it::
@@ -1901,12 +2073,13 @@ class WindowsSystemOps(SystemOps):
     def __init__(self, run: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
                  read_tcp_table: Optional[Callable[[], bytes]] = None,
                  read_process_image: Optional[Callable[[int], str]] = None,
-                 registry: Any = None):
+                 registry: Any = None, processes: Any = None):
         if not _is_windows():
             raise RuntimeError("WindowsSystemOps needs Windows; use FakeSystemOps")
         self._run = run or run_powershell
         self._read_table = read_tcp_table or globals()["read_tcp_table"]
         self._read_image = read_process_image or globals()["read_process_image"]
+        self._processes = processes     # the kernel32 calls of ``end_process`` (made at the first use when None)
         self._registry = registry
 
     # -- running --
@@ -2314,6 +2487,10 @@ class WindowsSystemOps(SystemOps):
 
     def process_image(self, pid):
         return self._read_image(_pid(pid))
+
+    def terminate_process(self, pid, image, since):
+        pid, image, since = _terminable(pid, image, since)
+        return end_process(pid, image, since, self._processes)
 
     def syn_sent(self):
         # What this relies on, from the Windows documentation of MIB_TCPROW_OWNER_PID and GetExtendedTcpTable:

@@ -2312,3 +2312,131 @@ def test_a_note_whose_proxy_mark_is_not_a_flag_refuses_the_start(tmp_path):
     with pytest.raises(net_system.SystemOpsError):
         _start(_runner(tmp_path, ops=ops))
     assert ops.calls == []
+
+
+# --- the sample does not outlive the isolation (final review I3, Ruling 196) ---------------------------------------
+
+def _ending_runner(tmp_path, processes, members, **kw):
+    ops = net_system.FakeSystemOps(listeners=[("0.0.0.0", 8080, AGENT_PID)], processes=processes, **kw)
+    r = _runner(tmp_path, ops=ops, tree_provider=_tree_provider([], *members))
+    _start(r)
+    return r, ops
+
+
+def test_the_stop_ends_the_agents_pid_and_the_trees_before_the_isolation_is_taken_back(tmp_path):
+    now = time.time()
+    r, ops = _ending_runner(tmp_path, {SAMPLE_PID: {"image": r"C:\Users\Public\x.exe", "started": now},
+                                       4300: {"image": r"C:\Windows\System32\cmd.exe", "started": now + 1}},
+                            [(SAMPLE_PID, "x.exe", "sample"), (4300, "cmd.exe", "child"),
+                             (4301, "drop.exe", "child")])
+    r.note_sample_process(SAMPLE_PID, r"C:\Users\Public\x.exe")
+    before = len(ops.calls)
+    out = r.stop()
+    names = [c[0] for c in ops.calls[before:]]
+    ended = [c for c in ops.calls if c[0] == "terminate_process"]
+    assert [c[1:3] for c in ended] == [(SAMPLE_PID, "x.exe"), (4300, "cmd.exe"), (4301, "drop.exe")]
+    assert names[:3] == ["terminate_process"] * 3          # the first thing the stop does to the machine
+    for step in ("remove_firewall_rules", "restore_addressing", "restore_proxy", "remove_ca"):
+        assert step in names[3:]
+    assert ended[0][3] == pytest.approx(r_started(out) - net_runner.SAMPLE_SLACK_S)
+    section = out["report"]["session"]["sample_processes"]
+    assert [p["pid"] for p in section["terminated"]] == [SAMPLE_PID, 4300]
+    assert [p["pid"] for p in section["not_running"]] == [4301]
+    assert section["terminated"][0]["why"] == "agent" and section["failed"] == []
+    assert "2 process(es) of the sample ended" in section["note"]
+    assert ops.processes == {} and out["cleanup"]["failed"] == []
+    assert "the sample's pid %d (x.exe): terminated" % SAMPLE_PID in _log(out)
+
+
+def r_started(out):
+    return out["report"]["session"]["started"]
+
+
+def test_tdcs_own_windows_own_and_injected_into_processes_are_never_ended(tmp_path):
+    own = os.getpid()
+    r, ops = _ending_runner(tmp_path, {}, [(own, "python.exe", "child"), (AGENT_PID, "DetonatorAgent.exe", "child"),
+                                           (900, "svchost.exe", "child"), (901, "Explorer.EXE", "injected"),
+                                           (902, "notepad.exe", "injected"), (4, "System", "child"),
+                                           (None, "named.exe", "child"), (903, "", "child")])
+    out = r.stop()
+    assert _calls(ops, "terminate_process") == []
+    spared = {p["pid"]: p["reason"] for p in out["report"]["session"]["sample_processes"]["spared"]}
+    assert spared == {own: "one of TDC's own processes", AGENT_PID: "one of TDC's own processes",
+                      900: "one of Windows' own processes", 901: "a process the sample injected into, not one it started",
+                      902: "a process the sample injected into, not one it started", 4: "one of Windows' own processes",
+                      903: "its program is not known"}
+
+
+def test_a_pid_another_program_has_now_is_left_alone_and_named(tmp_path):
+    r, ops = _ending_runner(tmp_path, {SAMPLE_PID: {"image": r"C:\Program Files\other.exe", "started": time.time()}},
+                            [(SAMPLE_PID, "x.exe", "sample")])
+    section = r.stop()["report"]["session"]["sample_processes"]
+    assert SAMPLE_PID in ops.processes
+    [left] = section["not_the_samples"]
+    assert left["pid"] == SAMPLE_PID and left["reason"] == "other_image" and left["found"].endswith("other.exe")
+
+
+def test_a_process_that_cannot_be_ended_is_loud_and_the_take_back_still_runs(tmp_path):
+    r, ops = _ending_runner(tmp_path, {SAMPLE_PID: {"image": "x.exe", "started": time.time()}},
+                            [(SAMPLE_PID, "x.exe", "sample")],
+                            fail={"terminate_process": net_system.SystemOpsError("TerminateProcess failed (5)")})
+    out = r.stop()
+    cleanup = out["cleanup"]
+    assert cleanup["firewall_removed"] and cleanup["adapter_restored"] and cleanup["ca_removed"]
+    assert cleanup["proxy_restored"] and cleanup["audit_restored"] and ops.rules == {}
+    [failure] = [f for f in cleanup["failed"] if f["step"] == "sample"]
+    assert "could not be ended" in failure["error"] and "real network" in failure["error"]
+    section = out["report"]["session"]["sample_processes"]
+    assert section["failed"][0]["pid"] == SAMPLE_PID and "TerminateProcess failed" in section["failed"][0]["error"]
+    assert any("could not be ended" in reason for reason in out["report"]["incomplete"])
+    assert "could NOT be ended" in _log(out)
+    assert r.status()["last"]["failed"][0]["step"] == "sample"
+
+
+def test_without_any_known_process_the_report_says_none_was_ended(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    section = r.stop()["report"]["session"]["sample_processes"]
+    assert section["note"] == net_runner.SAMPLE_NONE_KNOWN and section["terminated"] == []
+
+
+def test_a_session_without_a_sample_ends_nothing(tmp_path):
+    r, ops = _ending_runner(tmp_path, {}, [])
+    r.stop()
+    r2 = _runner(tmp_path / "b", ops=net_system.FakeSystemOps(), tree_provider=_tree_provider([], (SAMPLE_PID, "x.exe",
+                                                                                                     "sample")))
+    _start(r2, sha256="", process="")
+    out = r2.stop()
+    assert _calls(r2.ops, "terminate_process") == [] and out["report"]["session"]["sample_processes"] is None
+
+
+def test_the_agents_pid_is_noted_only_while_a_session_runs_and_only_as_a_pid(tmp_path):
+    r = _runner(tmp_path)
+    with pytest.raises(net_runner.NoSession):
+        r.note_sample_process(SAMPLE_PID, "x.exe")
+    _start(r)
+    for bad in (0, -1, True, "4242", None):
+        with pytest.raises(ValueError):
+            r.note_sample_process(bad, "x.exe")
+    r.note_sample_process(SAMPLE_PID, "")
+    r.note_sample_process(SAMPLE_PID, "x.exe")
+    out = r.stop()
+    assert [c[1:3] for c in _calls(r.ops, "terminate_process")] == [(SAMPLE_PID, "x.exe")]
+    assert out["report"]["session"]["sample_processes"]["not_running"][0]["why"] == "agent"
+
+
+def test_an_interrupt_before_the_take_back_still_gives_the_machine_back(tmp_path, monkeypatch):
+    """Final review M4: the steps before the take-back ran without a finally."""
+    r = _runner(tmp_path)
+    _start(r)
+
+    def interrupted(reason):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(r.session, "stop", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        r.stop()
+    assert r.ops.rules == {} and r.ops.cas == {}
+    assert _calls(r.ops, "restore_addressing") and _calls(r.ops, "restore_proxy")
+    assert _note(tmp_path)["cleaned"] is True
+    assert r.status()["phase"] == "idle"
