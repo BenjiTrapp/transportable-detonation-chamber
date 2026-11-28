@@ -180,6 +180,22 @@ or the 30 min cap):
   setting it had is written into `session_adapter.json` before it is changed and
   put back at the end; `auditpol /get /subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}`
   shows it.
+- **The system proxy** (WinINet and WinHTTP, machine-wide): programs that follow
+  it reach the fake internet's proxy on `127.0.0.1:8899` instead of resolving a
+  name, and it bypasses only `<local>`, `localhost`, `127.0.0.1` and `[::1]`.
+  WinINet is made machine-wide by the policy value `ProxySettingsPerUser` = 0
+  under `HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`
+  ("Make proxy settings per-machine"), with `ProxyEnable`, `ProxyServer` and
+  `ProxyOverride` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`
+  and `DefaultConnectionSettings`/`SavedLegacySettings` under its `Connections`;
+  WinHTTP by `netsh winhttp set proxy`, whose value `WinHttpSettings` (same
+  `Connections` key) is copied to the 32-bit view. Each of these values, in the
+  64-bit and the 32-bit (`WOW6432Node`) view, is read before anything changes and
+  written into `session_adapter.json` (`proxy`, and `proxy_restored` false just
+  before the set), and given back byte for byte at the end (a value that was
+  not there is removed again, a key the session made is removed once empty). The
+  proxy is set only once its listener listens; one that could not be read, bound
+  or set is left as it was, and the report is `incomplete` with the reason.
 - **The session CA** in the machine's *Root* store, noted by thumbprint in
   `C:\ProgramData\TDC\network\session_ca.json` before it goes in.
 
@@ -188,7 +204,7 @@ reported `failed` steps) can leave any of these. The web UI takes them back
 when it starts (in the background; a session start meanwhile is refused with
 409 until it is done), and the next start of a session cleans up first as well: the
 rule and the leftover addresses are removed, the original addressing is taken
-from the note, the audit setting the note recorded is put back, and the CA the note names is removed. `GET /api/network/session`
+from the note, the audit setting and the system proxy the note recorded are put back, and the CA the note names is removed. `GET /api/network/session`
 says in `recovery` what the start of the web UI took back and which step failed,
 and in `last` what the end of the last session could not do (`failed`). A note
 that cannot be read leaves the adapter as it is (it is named in
@@ -233,6 +249,30 @@ Get-ChildItem Cert:\LocalMachine\Root | ? Subject -like '*TDC fake internet*'   
 certutil -delstore Root <thumbprint>
 ```
 
+The system proxy, when it still points at `127.0.0.1:8899` (`(Get-ItemProperty
+'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyServer`):
+the values it had before are the `proxy` of `session_adapter.json` (`type` null
+means the value was not there; binary values are hex). On a VM that had no
+machine-wide proxy, which is the usual case:
+
+```powershell
+$is = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
+foreach ($root in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node') {
+    $k = $root + $is.Substring(8)
+    Remove-ItemProperty -Path $k -Name ProxyEnable, ProxyServer, ProxyOverride -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "$k\Connections" -Name DefaultConnectionSettings, SavedLegacySettings -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path ($root + '\Policies\Microsoft\Windows\CurrentVersion\Internet Settings') `
+        -Name ProxySettingsPerUser -ErrorAction SilentlyContinue
+}
+netsh winhttp reset proxy                                      # WinHTTP direct (the 64-bit view)
+C:\Windows\SysWOW64\netsh.exe winhttp reset proxy               # and the 32-bit one
+```
+
+Where the note holds a value that was there (`type` not null), write that value
+back instead of removing it (`Set-ItemProperty -Type Binary -Value ([byte[]]...)`
+for the hex ones). Programs read the proxy when they start: restart one that ran
+during the session.
+
 An adapter that had a static address before has it in `session_adapter.json`:
 set it back with `netsh interface ipv4 set address name=<if> source=static
 address=<ip> mask=<mask> gateway=<gw>` and its DNS with `set dnsservers`. If the
@@ -276,7 +316,9 @@ The script:
 2. registers a dead man's switch: the scheduled task `TDC-Smoke-DeadMan`
    (SYSTEM), with its script in `C:\ProgramData\TDC-smoke`. It fires after 45
    min and takes back what a session left. It puts the adapter back on DHCP only
-   if the adapter was on DHCP before and is now static with DNS 127.0.0.1.
+   if the adapter was on DHCP before and is now static with DNS 127.0.0.1, and
+   gives the system proxy the registry values read before only while it still
+   points at `127.0.0.1:8899`.
 3. checks ports 9000 and 5985 every second for the whole run. An outage of more
    than 3 s fails, except for the web UI while the run has killed it itself.
 4. submits the program through `/api/submit` with netmode `isolated` (it answers
@@ -286,7 +328,13 @@ The script:
    WinRM call that fails on its connection is tried once more. It then checks the report for `dns`, `http` and `tls` events, for the
    decrypted HTTPS requests and for the hard-coded address (mandatory once the
    WFP audit was read). It also compares the audit setting of Filtering Platform
-   Connection before and after. It fetches
+   Connection and the system proxy's registry values (both views) before and
+   after. While the session runs it asks once through WinINet's settings
+   (`Invoke-WebRequest http://proxy-check.smoke-probe.example/`) and once through
+   WinHTTP's (`WinHttp.WinHttpRequest.5.1` to `winhttp-check.smoke-probe.example`),
+   over WinRM, and the report's proxy summary must name both: the probe cannot do
+   it, because Go's standard library reads no WinINet setting and reaching WinINet
+   from Go needs `syscall` and `unsafe`, which the probe may not use. It fetches
    `capture.pcap`, `events.json`, `report.json` and `session.log`, and reads the
    capture with `net_analyze.analyze_pcap` on the host.
 5. compares the state after the session with the state before.

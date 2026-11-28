@@ -15,6 +15,11 @@ goes wrong is the order between them and what is left behind when one of them fa
     never have its lease again (this cost the test VM its network once). So a note that is not marked cleaned is
     the record of a session that died, and what it holds is the original the next session restores, not what the
     adapter reads now. It is marked cleaned once a stop has given the addressing back.
+  * **The system proxy is the same kind of change** (Ruling 178): WinINet (machine-wide) and WinHTTP are pointed at
+    the proxy on 127.0.0.1:8899 as the last step of a start, once it listens. Its registry values are read before
+    the note is written and kept in it (``proxy``), the note says ``proxy_restored`` false before they are changed,
+    and the stop, a failed start and the recovery give them back and mark it true, as for the audit setting. After a
+    session that died the note's values are the original, not what the registry reads now.
   * **Exactly one session.** Start and stop take a phase under a lock: a start while a session is starting, running
     or stopping is ``SessionBusy`` naming it, and so is a stop while one is starting. Two starts that raced would
     both save the adapter, and the second would save the first's static configuration as the original.
@@ -294,7 +299,7 @@ class SessionRunner:
     without a process is set aside as housekeeping, not counted for the sample.
 
     While a session runs, ``ctx``, ``servers`` (name to server: ``dns``, ``http``, ``smtp``, ``imap``, ``pop3``,
-    ``ftp``, ``doh``, ``websocket``, ``udp`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
+    ``ftp``, ``doh``, ``websocket``, ``udp``, ``proxy`` and ``catchall_<port>``), ``session``, ``diverter``, ``ca``, ``writer``,
     ``ports`` and ``recorded`` (the recorder's events) are its.
     """
 

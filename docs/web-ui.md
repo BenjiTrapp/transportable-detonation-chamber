@@ -287,6 +287,19 @@ aside, the capture or the recorder dropped something, or the capture was cut.
   and is not in the capture. A datagram that is not DNS is received on a
   socket bound to every address, so in the capture its destination is the shared
   address, not the one the sample sent it to (a named gap).
+- **The system proxy** is set for the session as well: WinINet machine-wide
+  and WinHTTP point at the fake internet's proxy on `127.0.0.1:8899` (bypassing
+  only `<local>` and the loopback), so a program that follows it (WinINet,
+  WinHTTP, .NET) reaches the fake servers even without a DNS lookup of its own. A
+  request in absolute form (`GET http://name/...`) is answered as the HTTP server
+  answers that name, and `CONNECT name:port` as TLS with a certificate for that
+  name; the name gets its own address like a looked-up one and the capture shows
+  the connection to that address. `report.session.proxy` says whether the proxy
+  was set and which names went through it. Its registry values are kept in the
+  adapter's note before they change and given back byte for byte at the stop,
+  after a failed start and by the recovery; a proxy that could not be read,
+  bound or set leaves the report `incomplete`. See
+  [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
 - **A hard-coded IP address** (no DNS, no proxy) is seen and blocked, never
   answered. The address, port and process come from two sources: the SYN_SENT
   rows of the TCP table, read during the session (that Windows shows a
