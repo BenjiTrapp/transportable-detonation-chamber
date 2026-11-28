@@ -94,7 +94,7 @@ def test_an_unchanged_guest_passes_every_check():
     after = _state(now=NOW + 300, wmi=dict(_raw()["wmi"], lease_obtained=NOW + 200, lease_expires=NOW + 3800))
     checks = smoke.compare_states(before, after, "AFTER")
     assert _failed(checks) == []
-    assert len(checks) == 12 and all(name.startswith("AFTER: ") for name, _, _ in checks)
+    assert len(checks) == 13 and all(name.startswith("AFTER: ") for name, _, _ in checks)
 
 
 @pytest.mark.parametrize("over, failing", [
@@ -111,6 +111,8 @@ def test_an_unchanged_guest_passes_every_check():
     ({"index": 9, "route": {"index": 9, "next_hop": "10.0.0.1"}}, ["adapter is the one", "gateway"]),
     ({"errors": ["wmi: Ungueltige Klasse"]}, ["without errors"]),
     ({"wfp_audit": 2}, ["audit setting"]),                   # Ruling 188: the setting is put back as it was
+    ({"proxy": [{"view": "64", "key": "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                 "name": "ProxyServer", "type": "String", "data": "127.0.0.1:8899"}]}, ["system proxy"]),  # R178
 ])
 def test_each_difference_fails_its_own_check(over, failing):
     checks = smoke.compare_states(_state(), _state(**over), "AFTER")
@@ -151,12 +153,12 @@ def test_a_static_adapter_has_no_lease_to_keep():
 
 def test_leftovers_name_what_a_session_left():
     clean = smoke.leftovers(_state())
-    assert clean == {"fake": [], "rules": [], "cas": [], "adapter_static_with_our_dns": False}
+    assert clean == {"fake": [], "rules": [], "cas": [], "adapter_static_with_our_dns": False, "proxy": False}
     dirty = smoke.leftovers(_state(dhcp=False, dns=["127.0.0.1"],
                                    fake=[{"address": "198.19.0.1"}], rules=[{"name": "TDC-NET-ISOLATE"}],
                                    cas=[{"thumbprint": "AB" * 20}]))
     assert dirty == {"fake": ["198.19.0.1"], "rules": ["TDC-NET-ISOLATE"], "cas": ["AB" * 20],
-                     "adapter_static_with_our_dns": True}
+                     "adapter_static_with_our_dns": True, "proxy": False}
     # static with another DNS is an adapter static by design, not one a session left
     assert not smoke.leftovers(_state(dhcp=False, dns=["10.0.0.1"]))["adapter_static_with_our_dns"]
 
@@ -208,7 +210,10 @@ def _report(events=None, attempts=None, failed=None, audit=AUDIT_READ):
             "session": {"blocked": {"attempts": attempts if attempts is not None else
                                     [{"dest": "203.0.113.7", "port": 443, "count": 2, "process": "p.exe"}],
                                     "note": "seen", "polls": 400, "poll_errors": 0, "audit": dict(audit)},
-                        "cleanup": {"failed": failed or []}}}
+                        "proxy": {"set": True, "error": None,
+                                  "listener": {"names": [smoke.PROXY_CHECK_WININET, smoke.PROXY_CHECK_WINHTTP],
+                                               "requests": 2}},
+                        "cleanup": {"failed": failed or [], "proxy_restored": True}}}
 
 
 def _by_name(checks):
@@ -391,7 +396,9 @@ def test_the_guest_scripts_are_ascii_and_locale_independent():
     scripts = [smoke.STATE_PS, smoke.deadman_script(7, True), smoke.register_script(), smoke.guest_dir_script(),
                smoke.KILL_WEBUI_PS, smoke.ARCH_PS, smoke.render(smoke.LOOKUP_PS, NAME=smoke.ABORT_NAME),
                smoke.AGENT_LOG_PS, smoke.questions_script(), smoke.remove_dir_script(),
-               smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT)]
+               smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT), smoke.PROXY_CHECK_PS,
+               smoke.deadman_script(7, True, before_proxy=[{"view": "64", "key": "K", "name": "N", "type": None,
+                                                             "data": None}])]
     for text in scripts:
         text.encode("ascii")                          # PowerShell 5.1 reads a .ps1 without BOM as ANSI
         assert "@@" not in text
@@ -410,7 +417,8 @@ def test_the_guest_scripts_parse(tmp_path):
                "kill.ps1": smoke.KILL_WEBUI_PS, "lookup.ps1": smoke.render(smoke.LOOKUP_PS, NAME="a.example"),
                "log.ps1": smoke.AGENT_LOG_PS, "arch.ps1": smoke.ARCH_PS, "questions.ps1": smoke.questions_script(),
                "remove.ps1": smoke.remove_dir_script(),
-               "oneshot.ps1": smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT)}
+               "oneshot.ps1": smoke.oneshot_task_script(smoke.QUESTIONS_TASK, smoke.QUESTIONS_SCRIPT),
+               "proxy.ps1": smoke.PROXY_CHECK_PS}
     for name, text in scripts.items():
         (tmp_path / name).write_text(text, encoding="ascii")
     probe = ("foreach ($f in Get-ChildItem -LiteralPath '%s' -Filter *.ps1) { $t = $null; $e = $null; "
@@ -1107,3 +1115,81 @@ def test_the_run_expects_202_and_follows_the_submission_and_the_starts_and_stops
     assert "code == 202" in abort and "wait_status(" in abort
     emergency = source[source.index("    def emergency(self, why):"):source.index("    def remove_guest_dir(self):")]
     assert "wait_status(" in emergency
+
+
+# --- the system proxy (Ruling 178, G1) ----------------------------------------------------------------------------
+
+INTERNET = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+
+
+def test_the_state_script_reads_the_proxy_values_by_name_from_both_registry_views():
+    text = smoke.STATE_PS
+    assert "[Microsoft.Win32.RegistryView]::Registry64" in text and "[Microsoft.Win32.RegistryView]::Registry32" in text
+    for name in ("ProxySettingsPerUser", "ProxyEnable", "ProxyServer", "ProxyOverride", "DefaultConnectionSettings",
+                 "SavedLegacySettings", "WinHttpSettings"):
+        assert "'%s'" % name in text
+    assert "$o.proxy" in text and "netsh" not in text           # values, never netsh winhttp show proxy's words
+    entries = [{"view": "64", "key": INTERNET, "name": "ProxyServer", "type": "String", "data": "corp:3128"},
+               {"view": "32", "key": INTERNET, "name": "ProxyEnable", "type": None, "data": None}]
+    assert smoke.normalize_state(_raw(proxy=list(reversed(entries))))["proxy"] == \
+        smoke.normalize_state(_raw(proxy=entries))["proxy"]
+    assert smoke.normalize_state(_raw())["proxy"] == []
+
+
+def test_the_proxy_is_seen_pointing_at_the_fake_internet_only_by_the_64_bit_proxyserver_value():
+    ours = _state(proxy=[{"view": "64", "key": INTERNET, "name": "ProxyServer", "type": "String",
+                          "data": "127.0.0.1:8899"}])
+    assert smoke.proxy_is_ours(ours) and not smoke.proxy_is_ours(_state())
+    assert smoke.leftovers(ours)["proxy"] is True and smoke.leftovers(_state())["proxy"] is False
+
+
+def test_the_report_must_show_both_requests_through_the_system_proxy():
+    checks = _by_name(smoke.report_checks(_report()))
+    for name in ("WinINet", "WinHTTP"):
+        [(ok, _value, mandatory)] = [v for k, v in checks.items() if "system proxy" in k and name in k]
+        assert ok and mandatory
+    report = _report()
+    report["session"]["proxy"]["listener"]["names"] = [smoke.PROXY_CHECK_WINHTTP]
+    checks = _by_name(smoke.report_checks(report))
+    [(ok, _value, mandatory)] = [v for k, v in checks.items() if "system proxy" in k and "WinINet" in k]
+    assert not ok and mandatory
+    report["session"]["proxy"] = {"set": False, "error": "netsh failed", "listener": {"names": []}}
+    report["session"]["cleanup"]["proxy_restored"] = False
+    checks = _by_name(smoke.report_checks(report))
+    failed = [k for k, (ok, _v, mandatory) in checks.items() if not ok and mandatory]
+    assert any("was set" in k for k in failed) and any("given back" in k for k in failed)
+
+
+def test_the_proxy_check_asks_once_through_wininet_and_once_through_winhttp():
+    text = smoke.PROXY_CHECK_PS
+    text.encode("ascii")
+    assert "Invoke-WebRequest -UseBasicParsing" in text and "http://%s/" % smoke.PROXY_CHECK_WININET in text
+    assert "WinHttp.WinHttpRequest.5.1" in text and "http://%s/" % smoke.PROXY_CHECK_WINHTTP in text
+    assert smoke.PROXY_CHECK_WININET == "proxy-check.smoke-probe.example"
+    assert "-Proxy" not in text                    # the system's proxy, not one given here
+
+
+def test_the_run_asks_through_the_proxy_while_the_session_runs():
+    source = _script_source()
+    run = source[source.index("    def isolated_run(self):"):source.index("    def fetch_report(self, last):")]
+    during = run[run.index('self.data["during"] = self.state("during-session")'):]
+    assert "self.proxy_check()" in during.split("if time.time() > deadline")[0]
+
+
+def test_the_dead_mans_switch_gives_the_proxy_back_only_when_it_still_points_at_the_fake_internet():
+    import base64
+    before = [{"view": "64", "key": INTERNET, "name": "ProxyServer", "type": None, "data": None},
+              {"view": "32", "key": INTERNET + "\\Connections", "name": "WinHttpSettings", "type": "Binary",
+               "data": "1800000000000000010000000000000000000000"}]
+    text = smoke.deadman_script(7, True, before_proxy=before)
+    text.encode("ascii")
+    encoded = re.search(r"\$bp = '([A-Za-z0-9+/=]*)'", text).group(1)
+    assert json.loads(base64.b64decode(encoded).decode("utf-8")) == before
+    guard = "if ($now -eq '127.0.0.1:8899') {"
+    assert text.count(guard) == 1
+    branch = text[text.index(guard):]
+    branch = branch[:branch.index("} else { Say ('system proxy left as it is")]
+    outside = text.replace(branch, "")
+    for call in (".SetValue(", ".DeleteValue("):
+        assert call in branch and call not in outside
+    assert "$bp = ''" in smoke.deadman_script(7, True)        # no BEFORE read: the proxy is left alone

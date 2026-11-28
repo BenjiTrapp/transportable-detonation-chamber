@@ -81,6 +81,9 @@ ERROR_EVT_CHANNEL_NOT_FOUND = 15007
 QUESTIONS_TASK = "TDC-Smoke-Questions"
 DEFAULT_PROBE_IMAGE = "C:\\Users\\Public\\Downloads\\" + PROBE_NAME     # where DetonatorAgent writes samples
 HARDCODED_IP, HARDCODED_PORT = "203.0.113.7", 443
+PROXY_SERVER = "127.0.0.1:8899"                      # where a session points the system proxy (net_system, R178)
+PROXY_CHECK_WININET = "proxy-check.smoke-probe.example"      # asked with Invoke-WebRequest: WinINet's settings
+PROXY_CHECK_WINHTTP = "winhttp-check.smoke-probe.example"    # asked with WinHttp.WinHttpRequest: WinHTTP's
 FAKE_RANGE = re.compile(r"^198\.(18|19)\.")
 APIPA = re.compile(r"^169\.254\.")
 SESSION_DIR = re.compile(r"^C:\\dumps\\network\\[0-9A-Za-z_.-]{1,80}$")
@@ -196,6 +199,42 @@ try {
     } finally { Remove-Item -LiteralPath $af -Force -ErrorAction SilentlyContinue }
 } catch { Fail 'wfp_audit' $_ }
 try {
+    # the system proxy (Ruling 178) as registry values, by name, in both views: the text the tools show of it is
+    # localised. Binary as hex, a DWORD unsigned, absent as null; the kind by its enum name, which is not translated.
+    $hk = [Microsoft.Win32.RegistryHive]::LocalMachine
+    $is = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $wanted = @(@('SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxySettingsPerUser'),
+                @($is, 'ProxyEnable'), @($is, 'ProxyServer'), @($is, 'ProxyOverride'),
+                @(($is + '\Connections'), 'DefaultConnectionSettings'), @(($is + '\Connections'), 'SavedLegacySettings'),
+                @(($is + '\Connections'), 'WinHttpSettings'))
+    $px = @()
+    foreach ($view in @('64', '32')) {
+        $rv = [Microsoft.Win32.RegistryView]::Registry32
+        if ($view -eq '64') { $rv = [Microsoft.Win32.RegistryView]::Registry64 }
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hk, $rv)
+        foreach ($w in $wanted) {
+            $e = [ordered]@{ view = $view; key = $w[0]; name = $w[1]; type = $null; data = $null }
+            $k = $base.OpenSubKey($w[0])
+            if ($k) {
+                if (@($k.GetValueNames()) -contains $w[1]) {
+                    $kind = $k.GetValueKind($w[1])
+                    $v = $k.GetValue($w[1], $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    $e.type = [string]$kind
+                    if ($v -is [byte[]]) { $e.data = ([BitConverter]::ToString($v) -replace '-', '').ToLower() }
+                    elseif ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) {
+                        $e.data = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$v), 0) }
+                    elseif ($v -is [string[]]) { $e.data = @($v) }
+                    else { $e.data = $v }
+                }
+                $k.Close()
+            }
+            $px += $e
+        }
+        $base.Close()
+    }
+    $o.proxy = $px
+} catch { Fail 'proxy' $_ }
+try {
     $t = Get-ScheduledTask -TaskName 'TDC-Smoke-DeadMan' -ErrorAction SilentlyContinue
     if ($t) { $o.deadman = [string]$t.State } else { $o.deadman = $null }
 } catch { Fail 'deadman' $_ }
@@ -271,12 +310,80 @@ try {
     }
 } catch { Say ('cas: ' + $_.Exception.Message) }
 try {
+    # the system proxy (Ruling 178): given back the values read BEFORE the run, and only while the machine's proxy is
+    # still the fake internet's - what a session that died leaves; otherwise someone has set it since, and it stays
+    $bp = '@@BEFORE_PROXY@@'
+    if ($bp) {
+        $before = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($bp)) | ConvertFrom-Json)
+        $hk = [Microsoft.Win32.RegistryHive]::LocalMachine
+        $b64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hk, [Microsoft.Win32.RegistryView]::Registry64)
+        $ik = $b64.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings')
+        $now = $null
+        if ($ik) { $now = [string]$ik.GetValue('ProxyServer', $null); $ik.Close() }
+        $b64.Close()
+        if ($now -eq '127.0.0.1:8899') {
+            foreach ($e in @($before | ForEach-Object { $_ })) {
+                try {
+                    $rv = [Microsoft.Win32.RegistryView]::Registry32
+                    if ([string]$e.view -eq '64') { $rv = [Microsoft.Win32.RegistryView]::Registry64 }
+                    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hk, $rv)
+                    if ($null -eq $e.type) {
+                        $k = $base.OpenSubKey([string]$e.key, $true)
+                        if ($k) { $k.DeleteValue([string]$e.name, $false); $k.Close() }
+                    } else {
+                        $kind = [Microsoft.Win32.RegistryValueKind]([string]$e.type)
+                        $d = $e.data
+                        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) {
+                            $d = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$d), 0)
+                        } elseif ($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) {
+                            $d = [string[]]@($d)
+                        } elseif ($d -is [string] -and $kind -ne [Microsoft.Win32.RegistryValueKind]::String -and
+                                  $kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                            $h = [string]$d
+                            $bytes = New-Object byte[] ($h.Length / 2)
+                            for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($h.Substring(2 * $i, 2), 16) }
+                            $d = $bytes
+                        }
+                        $k = $base.CreateSubKey([string]$e.key)
+                        $k.SetValue([string]$e.name, $d, $kind)
+                        $k.Close()
+                    }
+                    $base.Close()
+                } catch { Say ('proxy value ' + $e.name + ' (' + $e.view + '): ' + $_.Exception.Message) }
+            }
+            Say 'system proxy given back the values read before the run'
+        } else { Say ('system proxy left as it is (ProxyServer ' + $now + ')') }
+    }
+} catch { Say ('proxy: ' + $_.Exception.Message) }
+try {
     Stop-ScheduledTask -TaskName '@@QTASK@@' -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName '@@QTASK@@' -Confirm:$false -ErrorAction SilentlyContinue
 } catch { Say ('questions task: ' + $_.Exception.Message) }
 Say 'dead man switch: done, unregistering'
 Unregister-ScheduledTask -TaskName '@@TASK@@' -Confirm:$false -ErrorAction SilentlyContinue
 """
+
+# One request through the system proxy as WinINet's settings give it (.NET's default proxy, which Invoke-WebRequest of
+# 5.1 uses) and one as WinHTTP's give it (WinHttpRequest's default is the WinHTTP setting netsh writes), during the
+# session (Ruling 178). Neither is given a proxy: the system's is the point. What each said is the answer, not checked
+# here: the report's proxy summary says whether the names went through the proxy.
+PROXY_CHECK_PS = r"""$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$o = [ordered]@{}
+try {
+    $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri 'http://@@WININET@@/wininet'
+    $o.wininet = [ordered]@{ ok = $true; status = [int]$r.StatusCode }
+} catch { $o.wininet = [ordered]@{ ok = $false; error = [string]$_.Exception.Message } }
+try {
+    $w = New-Object -ComObject WinHttp.WinHttpRequest.5.1
+    $w.SetTimeouts(5000, 5000, 15000, 15000)
+    $w.Open('GET', 'http://@@WINHTTP@@/winhttp', $false)
+    $w.Send()
+    $o.winhttp = [ordered]@{ ok = $true; status = [int]$w.Status }
+} catch { $o.winhttp = [ordered]@{ ok = $false; error = [string]$_.Exception.Message } }
+ConvertTo-Json -Compress -InputObject $o
+""".replace("@@WININET@@", PROXY_CHECK_WININET).replace("@@WINHTTP@@", PROXY_CHECK_WINHTTP)
 
 # Registers the switch. The principal is SYSTEM by its SID: 'NT AUTHORITY\SYSTEM' is 'NT-AUTORITAET\SYSTEM' on a
 # German Windows. StartWhenAvailable: a VM that was off at the time runs it when it is back.
@@ -461,9 +568,12 @@ def render(template, **values):
     return out
 
 
-def deadman_script(index, before_dhcp, task=DEADMAN_TASK, log=DEADMAN_LOG):
+def deadman_script(index, before_dhcp, task=DEADMAN_TASK, log=DEADMAN_LOG, before_proxy=None):
+    """``before_proxy`` is BEFORE's ``proxy`` (the state script's registry values): base64 of its JSON, which cannot
+    leave the quotes it is put in; none leaves the system proxy alone."""
+    encoded = base64.b64encode(json.dumps(before_proxy).encode("utf-8")).decode("ascii") if before_proxy else ""
     return render(DEADMAN_PS, INDEX=int(index or 0), BEFORE_DHCP="$true" if before_dhcp else "$false", TASK=task,
-                  LOG=log, QTASK=QUESTIONS_TASK)
+                  LOG=log, QTASK=QUESTIONS_TASK, BEFORE_PROXY=encoded)
 
 
 def register_script(minutes=DEADMAN_MINUTES, task=DEADMAN_TASK, script=DEADMAN_SCRIPT):
@@ -579,6 +689,8 @@ def normalize_state(raw):
         "deadman": raw.get("deadman"),
         "webui_pids": [int(p) for p in as_list(raw.get("webui_pids")) if str(p).isdigit()],
         "wfp_audit": raw.get("wfp_audit"),
+        "proxy": sorted((p for p in as_list(raw.get("proxy")) if isinstance(p, dict)),
+                        key=lambda p: (str(p.get("view")), str(p.get("key")), str(p.get("name")))),
         "errors": [str(e) for e in as_list(raw.get("errors"))],
     }
 
@@ -622,13 +734,20 @@ def lease_check(before, after):
     return True, "%s (%d s left)" % (value, expires - now) if now else value
 
 
+def proxy_is_ours(state):
+    """Whether the machine's system proxy (WinINet's 64-bit ProxyServer) is the fake internet's."""
+    return any(p.get("view") == "64" and p.get("name") == "ProxyServer" and p.get("data") == PROXY_SERVER
+               for p in state.get("proxy") or [])
+
+
 def leftovers(state):
-    """What of a session is still on the guest: 198.18 addresses, isolation rules, TDC session CAs, and an adapter
-    that is static with our DNS."""
+    """What of a session is still on the guest: 198.18 addresses, isolation rules, TDC session CAs, an adapter that is
+    static with our DNS, and the system proxy pointing at the fake internet."""
     return {"fake": [f.get("address") for f in state.get("fake") or []],
             "rules": [r.get("name") for r in state.get("rules") or []],
             "cas": [c.get("thumbprint") for c in state.get("cas") or []],
-            "adapter_static_with_our_dns": state.get("dhcp") is False and "127.0.0.1" in (state.get("dns") or [])}
+            "adapter_static_with_our_dns": state.get("dhcp") is False and "127.0.0.1" in (state.get("dns") or []),
+            "proxy": proxy_is_ours(state)}
 
 
 def compare_states(before, after, label):
@@ -659,6 +778,10 @@ def compare_states(before, after, label):
     out.append(("%s: the audit setting of Filtering Platform Connection equals before" % label,
                 after.get("wfp_audit") == before.get("wfp_audit"),
                 "%s, before %s" % (after.get("wfp_audit"), before.get("wfp_audit"))))
+    changed = [(p.get("view"), p.get("name"), p.get("data")) for p in after.get("proxy") or []
+               if p not in (before.get("proxy") or [])]
+    out.append(("%s: the system proxy (WinINet and WinHTTP registry values, both views) equals before" % label,
+                after.get("proxy") == before.get("proxy"), "changed: %s" % changed if changed else "equal"))
     return out
 
 
@@ -746,7 +869,18 @@ def report_checks(report):
                                            "error")} if audit else "the report has no blocked.audit", False))
     beats = [e for e in events if e.get("type") == "http" and str(e.get("path") or "").startswith("/beat")]
     out.append(("the three periodic GETs are in the report", len(beats) >= 3, "%d" % len(beats), False))
-    failed = (session.get("cleanup") or {}).get("failed")
+    proxy = session.get("proxy") if isinstance(session.get("proxy"), dict) else {}
+    names = (proxy.get("listener") or {}).get("names") or []
+    out.append(("the system proxy was set for the session (Ruling 178)", proxy.get("set") is True,
+                {k: proxy.get(k) for k in ("set", "changed", "error")} if proxy else "the report has no proxy", True))
+    for path, name, how in (("WinINet", PROXY_CHECK_WININET, "Invoke-WebRequest"),
+                            ("WinHTTP", PROXY_CHECK_WINHTTP, "WinHttp.WinHttpRequest")):
+        out.append(("the request through the system proxy's %s path (%s http://%s/) went through the proxy"
+                    % (path, how, name), name in names, names or "no name went through the proxy", True))
+    cleanup = session.get("cleanup") or {}
+    out.append(("the system proxy was given back at the stop", cleanup.get("proxy_restored") is True,
+                cleanup.get("proxy_restored"), True))
+    failed = cleanup.get("failed")
     out.append(("the session's take-back had no failed step", failed == [], failed if failed else "none", True))
     out.append(("the report's errors", not report.get("errors"), report.get("errors") or "none", False))
     return out
@@ -1573,7 +1707,8 @@ class SmokeRun:
             self.check("BEFORE: the DHCP lease is valid", ok, value)
         left = leftovers(before)
         self.check("BEFORE: nothing of a session is on the guest", not (left["fake"] or left["rules"] or left["cas"]
-                                                                       or left["adapter_static_with_our_dns"]), left)
+                                                                       or left["adapter_static_with_our_dns"]
+                                                                       or left["proxy"]), left)
         self.check("BEFORE: the notes folder (informational)", True, before.get("notes"), mandatory=False)
         self.check("BEFORE: no dead man's switch of an earlier run", before.get("deadman") is None,
                    before.get("deadman") or "none")
@@ -1584,7 +1719,8 @@ class SmokeRun:
     def arm_deadman(self):
         self.phase("b. dead man's switch")
         before = self.data["before"]
-        self.guest.push(DEADMAN_SCRIPT, deadman_script(before.get("index"), before.get("dhcp")))
+        self.guest.push(DEADMAN_SCRIPT, deadman_script(before.get("index"), before.get("dhcp"),
+                                                       before_proxy=before.get("proxy")))
         self.changed = True
         out = self.guest.ps_ok(register_script(self.args.deadman_minutes), "registering the dead man's switch")
         user, _, fires = out.strip().splitlines()[-1].partition("|")
@@ -1664,6 +1800,9 @@ class SmokeRun:
                 during_read = True
                 self.data["during"] = self.state("during-session")
                 self.data["status_during"] = status
+                self.check("during the session: the system proxy points at %s" % PROXY_SERVER,
+                           proxy_is_ours(self.data["during"]), self.data["during"].get("proxy"), mandatory=False)
+                self.data["proxy_check"] = self.proxy_check()
             if time.time() > deadline and stopped_by_us is None and status.get("phase") == "running":
                 print("[*] the session is still running after %d s: operator stop" % self.args.session_bound)
                 t0 = time.time()
@@ -1682,6 +1821,18 @@ class SmokeRun:
                       ", stopped by this script" if stopped_by_us else ""), mandatory=False)
         self.check("the session's end had no failed step", not last.get("failed"), last.get("failed") or "none")
         self.fetch_report(last)
+
+    def proxy_check(self):
+        """One request through WinINet's settings and one through WinHTTP's, from the guest while the session runs
+        (Ruling 178). The probe cannot: Go's ProxyFromEnvironment reads no WinINet, and reaching WinINet from Go needs
+        syscall and unsafe, which the probe may not use. The report must show both names at the proxy."""
+        code, out, err = self.guest.ps(PROXY_CHECK_PS)
+        try:
+            answer = parse_ps_json(out)
+        except ValueError:
+            answer = {"exit": code, "out": out[:300], "err": _clixml_text(err)[:300]}
+        self.check("the proxy check ran in the guest (informational)", True, answer, mandatory=False)
+        return answer
 
     def fetch_report(self, last):
         report_id = last.get("report_id")
@@ -1774,6 +1925,8 @@ class SmokeRun:
         self.check("during the session: a 198.18 address is there (lookup %s)" % abort["lookup"], bool(left["fake"]),
                    left["fake"])
         self.check("during the session: the session CA is there", bool(left["cas"]), left["cas"])
+        self.check("during the session: the system proxy points at %s" % PROXY_SERVER, left["proxy"],
+                   during.get("proxy"), mandatory=False)
         self.check("during the session: the adapter is static with DNS 127.0.0.1", left["adapter_static_with_our_dns"],
                    {"dhcp": during.get("dhcp"), "dns": during.get("dns"), "profile": during.get("profile")},
                    mandatory=False)
@@ -1926,8 +2079,8 @@ class SmokeRun:
         try:
             final = self.state("final")
             left = leftovers(final)
-            if (left["fake"] or left["rules"] or left["cas"] or left["adapter_static_with_our_dns"]) \
-                    and not self.args.no_repair:
+            if (left["fake"] or left["rules"] or left["cas"] or left["adapter_static_with_our_dns"]
+                    or left["proxy"]) and not self.args.no_repair:
                 self.run_deadman_now("something of a session was still on the guest at the end: %s" % left)
                 self.data["after_repair"] = self.state("after-repair")
             self.guest.ps("Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue"
