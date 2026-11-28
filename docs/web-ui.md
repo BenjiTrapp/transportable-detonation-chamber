@@ -192,14 +192,23 @@ such report as `network` and score its findings in the verdict.
   a capture cut by a cap, a step that failed. That is not the same as nothing
   found, and a verdict built on such a capture is marked INCOMPLETE. Findings
   the baseline knows and findings another finding absorbed are listed apart;
-  EVENTS BY TYPE has a CHART / TABLE switch.
+  EVENTS BY TYPE has a CHART / TABLE switch. The report of a session adds a
+  SESSION block: the reasons it is incomplete, whose the events were (the
+  sample's, scored, and what was set aside and why), the attempts the isolation
+  blocked, what the session cannot see, the passthrough names (recorded, not
+  forwarded), names without an address of their own, the ports held and bound
+  on demand, the catch-all's profiles, the extensions and the clean-up.
 - **CONNECTIONS, DNS, HTTP, TLS, FILES and IOCs** list the events, sortable.
-  Files are shown by hash and kind only and are never opened or run.
+  A session's tables also say whose each event is (its origin) and how its
+  process was found. Files are shown by hash and kind only and are never opened
+  or run.
 - **Capture baseline** learns what a clean machine does on the wire from a
   capture of the clean VM, analysed without the baseline.
 
 The Submit tab draws a Network panel from the report a run's results carry. The
-routes are under [Network](api.md#network).
+routes are under [Network](api.md#network). Tracing shows a session's events
+of the selected process and the processes it started; an imported capture
+knows no processes, so its events are shown capture-wide.
 
 ### Fake internet: the isolated session
 

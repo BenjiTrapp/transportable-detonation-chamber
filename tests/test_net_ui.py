@@ -53,13 +53,17 @@ REPORT_FNS = [
     "networkFindingsHtml", "networkRuleHitsHtml", "networkEventTypesCard",
     "escapeHtml", "cssToken", "sortNumberValue", "severitySortValue", "formatSize",
     "evidenceClassLabel", "viewToggleHtml", "cardViewAttrs", "isTableView", "jsArg",
+    "networkSessionOf", "networkOriginHtml", "networkAttributionHtml", "networkOriginHeads", "networkOriginCells",
+    "networkList", "networkItemsHtml", "networkWho", "networkSessionBlockedHtml", "networkSessionTrafficHtml",
+    "networkSessionNamesHtml", "networkSessionPortsHtml", "networkSessionCleanupHtml", "networkSessionHtml",
+    "networkSessionClock", "networkSessionSeconds",
 ]
 RACE_FNS = ["networkOpenReport", "networkTabShown", "networkRefreshReports", "networkSelectReport",
             "networkRefreshBaseline", "networkFillSelect", "networkText", "networkJson", "networkShowReport",
             "networkFindingGroups"]
-PANEL_FNS = REPORT_FNS + ["renderNetworkPanel", "networkReportOf", "networkEvidenceOf"]
+PANEL_FNS = REPORT_FNS + ["renderNetworkPanel", "networkReportOf", "networkEvidenceOf", "networkPanelBlockedHtml"]
 CONSTS = ["NETWORK_SUBS", "NETWORK_ROWS_MAX", "NETWORK_ERRORS_SHOWN", "NETWORK_CONNECTION_TYPES",
-          "networkState", "cardViewState", "ALERT_SEVERITIES"]
+          "networkState", "cardViewState", "ALERT_SEVERITIES", "NETWORK_ORIGIN_LABELS", "NETWORK_SESSION_LISTED"]
 
 
 def _const(name):
@@ -743,6 +747,7 @@ RTRACE_FNS = [
     "compareSortValues", "compareSortKeys", "sortKey", "sortItemsBy", "escapeHtml", "cssToken", "jsArg",
     "formatRelativeTime", "formatTime", "rtraceEventAction", "rtraceEventSortValue", "getActionBadgeClass",
     "getEventDetails", "severitySortValue", "sortTimeValue", "alertSeverity",
+    "networkSessionOf", "rtraceNetworkPidSet", "rtraceNetworkMine",
 ]
 RTRACE_CONSTS = ["RTRACE_DETAIL_TABS", "RTRACE_NETWORK_TYPES", "NETWORK_ROWS_MAX", "tableSortState",
                  "RTRACE_EVENT_SORT_ID", "SORT_COLLATOR", "ALERT_SEVERITIES"]
@@ -923,7 +928,8 @@ def test_the_tracing_functions_take_colours_from_theme_variables_only():
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsl\(", re.sub(r"&#\d+;", "", src))
 
 
-STATE_FNS = ["rtraceState", "networkReportOf", "rtraceReportEvents", "rtraceFetchReportEvents", "networkJson"]
+STATE_FNS = ["rtraceState", "networkReportOf", "rtraceReportEvents", "rtraceFetchReportEvents", "networkJson",
+             "networkSessionOf", "rtraceProcessPids"]
 
 
 def _state_of(detonation, network_tab):
@@ -976,7 +982,8 @@ def test_the_panel_works_from_the_eventless_copy_of_the_poll():
 @needs_node
 def test_tracing_fetches_the_events_of_a_report_once_per_id():
     r = _run_node(STATE_FNS + ["renderRtraceDetailTabs", "renderRtraceEventTable", "rtraceNetworkEvents",
-                               "rtraceNetworkRows", "escapeHtml", "networkText"], r"""
+                               "rtraceNetworkRows", "escapeHtml", "networkText", "rtraceNetworkPidSet",
+                               "rtraceNetworkMine"], r"""
         (async () => {
             const fetched = [];
             const answers = { ['a'.repeat(32)]: { events: [{ type: 'dns', dest: 'evil.top' }, { type: 'dns', dest: 'b.top' }] } };
@@ -2027,3 +2034,315 @@ def test_the_recovery_view_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=170"' not in html, "app.js changed, its version did not"
+
+
+# --- what a session's report holds beyond the capture (Wave A: G2, G4, G5, G7) -----------------------------------------
+#
+# Regressions covered:
+#   * report.session was never drawn: blocked attempts, gaps, passthrough names that were not forwarded, names without
+#     an address of their own, ports held and bound on demand, the catch-all's profiles, the events set aside and why,
+#     the clean-up, the extensions and the reasons the report is incomplete (G4)
+#   * the event tables of a session's report did not say whose an event was (origin) or how its owner was found (G4)
+#   * the blocked hard-coded addresses were neither indicators nor shown in the Submit panel (G2, S582)
+#   * Tracing called a session's events capture-wide and not attributed, although the session knows their pids (G5)
+#   * the panel of a running session named the passthrough names "let through" (G7)
+
+SAMPLE_PID, CHILD_PID, OTHER_PID = 4242, 4300, 900
+
+
+def _session_report(**over):
+    events = [
+        {"type": "http", "ts": 3, "dest": "c2.evil", "port": 80, "method": "POST", "path": "/gate.php", "pid": SAMPLE_PID,
+         "process": "x.exe", "origin": "sample", "origin_reason": "pid 4242 is the sample's (sample)",
+         "attribution": "observed", "attribution_reason": ""},
+        {"type": "conn", "ts": 2, "dest": "198.18.1.1", "port": 80, "proto": "tcp", "pid": CHILD_PID,
+         "process": "rundll32.exe", "origin": "sample", "origin_reason": "pid 4300 is the sample's (child)",
+         "attribution": "correlated", "attribution_reason": "Sysmon EID 3 at the same four numbers"},
+        {"type": "http", "ts": 4, "dest": "www.msftconnecttest.com", "port": 80, "method": "GET", "path": "/connecttest.txt",
+         "pid": OTHER_PID, "process": "svchost.exe", "origin": "housekeeping",
+         "origin_reason": "a housekeeping destination from svchost.exe (PID 900), outside the sample's tree",
+         "attribution": "observed", "attribution_reason": ""},
+        {"type": "dns", "ts": 1, "dest": "c2.evil", "query_type": "A", "answers": ["198.18.1.1"], "pid": None,
+         "process": "", "origin": "sample", "origin_reason": "a lookup through the DNS Client service",
+         "attribution": "none", "attribution_reason": "the DNS Client service asks for every process"},
+        {"type": "tls", "ts": 5, "dest": "198.18.1.2", "port": 443, "sni": "cdn.evil", "pid": OTHER_PID,
+         "process": "svchost.exe", "origin": "unattributed", "origin_reason": "svchost.exe (PID 900) is outside the sample's process tree",
+         "attribution": "observed", "attribution_reason": ""},
+    ]
+    session = {
+        "id": "s-20261128", "mode": "isolated+passthrough", "process": "x.exe", "sha256": "ab" * 32,
+        "started": 1000.0, "stopped": 1095.0, "end_reason": "quiet",
+        "incomplete": ["isolation lost 5 s into the session: rule missing"],
+        "extensions": [{"ts": 1020.0, "reason": "first contact", "seconds": 60.0, "capped": False, "operator": False},
+                       {"ts": 1050.0, "reason": "operator", "seconds": 300.0, "capped": True, "operator": True}],
+        "passthrough": {"configured": ["ts.example.org", "203.0.113.50"], "declined": ["ts.example.org"],
+                        "note": "A passthrough name is not forwarded in this phase: the DNS server gave it no answer",
+                        "addresses": ["203.0.113.50"], "address_note": "This address was on the passthrough allowlist, but it is not forwarded in this phase"},
+        "addressing": {"address": "192.168.64.4", "names": 3, "shared": "198.18.0.254",
+                       "shared_names": ["late.evil"], "shared_reason": "the adapter refused another address",
+                       "unaddressed": [{"name": "nowhere.evil", "reason": "nothing listens there"}]},
+        "blocked": {"attempts": [
+            {"dest": "203.0.113.9", "port": 4444, "pid": SAMPLE_PID, "process": "x.exe", "count": 3, "first": 1010.0,
+             "last": 1030.0, "answered": False, "passthrough": False, "origin": "sample",
+             "origin_reason": "pid 4242 is the sample's (sample)"},
+            {"dest": "198.51.100.7", "port": 443, "pid": OTHER_PID, "process": "svchost.exe", "count": 1, "first": 1011.0,
+             "last": 1011.0, "answered": False, "passthrough": False, "origin": "unattributed",
+             "origin_reason": "svchost.exe (PID 900) is outside the sample's process tree"}],
+            "overflow": 2, "note": "Seen through the TCP table's SYN-SENT rows.", "polls": 40, "poll_errors": 1},
+        "gaps": ["IPv6 connection attempts are not seen", "UDP is seen only where something listens"],
+        "isolation": {"rule": "TDC-NET-ISOLATION", "lost": True},
+        "ports": {"prebound": [80, 443], "on_demand": [4444], "failed": [], "over_cap": 0, "cap": 64,
+                  "log": [{"port": 4444, "at": 1012.0, "reason": "seen in SYN_SENT", "dest": "198.18.1.1", "pid": SAMPLE_PID,
+                           "bound": True, "error": ""}]},
+        "catchall": [{"port": 4444, "connections": 2, "tls": 0, "bytes_in": 2048, "bytes_out": 0,
+                      "framing": {"in": "length-prefixed", "out": None}, "entropy": {"in": 7.9, "out": None},
+                      "encrypted_looking": {"in": True, "out": None}, "heartbeat_s": {"in": 30.0, "out": None}}],
+        "uploads": {"kept": 1, "kept_bytes": 10, "duplicates": 0, "too_large": 1, "over_budget": 0, "incomplete": 0,
+                    "failed": 0, "error": "", "files": [{"name": "loot.zip"}], "files_more": 0},
+        "traffic": {"scored": 3, "set_aside": {"own": 0, "housekeeping": 1, "unattributed": 1},
+                    "unattributed": {"without_process": 0, "outside_tree": 1, "reasons": [],
+                                     "processes": [{"pid": OTHER_PID, "process": "svchost.exe", "events": 1}]},
+                    "tree": {"members": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "sample"},
+                                         {"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}],
+                             "complete": True, "note": None, "error": None},
+                    "note": "3 event(s) are the sample's and scored; 2 were set aside"},
+        "cleanup": {"connections_closed": 2, "capture_closed": True, "addresses_left": 0, "firewall_removed": True,
+                    "adapter_restored": False, "ca_removed": True, "note_cleaned": False,
+                    "failed": [{"step": "adapter", "error": "netsh refused"}]},
+    }
+    iocs = [{"type": "domain", "value": "c2.evil", "count": 2, "first_ts": 1, "sources": ["http"]},
+            {"type": "ip", "value": "203.0.113.9", "count": 3, "first_ts": 1010.0, "sources": ["blocked"],
+             "public": False, "source": "blocked", "port": 4444, "pid": SAMPLE_PID, "process": "x.exe",
+             "passthrough": False, "origin_reason": "pid 4242 is the sample's (sample)"}]
+    report = _empty_report(id="r" * 32, events=events, event_summary={"http": 2, "conn": 1, "dns": 1, "tls": 1},
+                           mode="isolated", filename="capture.pcap", iocs=iocs, session=session,
+                           incomplete=["isolation lost 5 s into the session: rule missing", "1 rule(s) could not be decided"])
+    report.update(over)
+    return report
+
+
+def _overview_section(overview, label):
+    start = overview.index('<div class="net-section-label">%s' % label)
+    rest = overview[start + 1:]
+    end = rest.find('<div class="net-section-label">')
+    return overview[start:start + 1 + end] if end >= 0 else overview[start:]
+
+
+@needs_node
+def test_the_overview_of_a_session_report_draws_what_the_session_holds_beyond_the_capture():
+    overview = _pane(_render(_session_report()), "overview")
+    text = _tags_removed(overview)
+    assert "SESSION" in text and "s-20261128" in text and "isolated+passthrough" in text and "quiet" in text
+    assert "1:35" in text, "how long it ran"
+    assert text.count("isolation lost 5 s into the session: rule missing") == 1, "the session's and the report's"
+    assert "1 rule(s) could not be decided" in text and "ISOLATION LOST" in text
+    blocked = _tags_removed(_overview_section(overview, "BLOCKED"))
+    assert "203.0.113.9" in blocked and "4444" in blocked and "x.exe (PID 4242)" in blocked and "SAMPLE" in blocked
+    assert "198.51.100.7" in blocked and "svchost.exe (PID 900)" in blocked and "NOT ATTRIBUTED" in blocked
+    assert "SYN-SENT" in blocked and "2 more attempt(s)" in blocked and "1 of 40 read(s)" in blocked
+    gaps = _tags_removed(_overview_section(overview, "WHAT THIS SESSION CANNOT SEE"))
+    assert "IPv6" in gaps and "UDP" in gaps
+    passthrough = _tags_removed(_overview_section(overview, "PASSTHROUGH"))
+    assert "not forwarded" in passthrough and "ts.example.org" in passthrough and "203.0.113.50" in passthrough
+    names = _tags_removed(_overview_section(overview, "NAMES WITHOUT"))
+    assert "late.evil" in names and "198.18.0.254" in names and "the adapter refused another address" in names
+    assert "nowhere.evil: nothing listens there" in names
+    ports = _tags_removed(_overview_section(overview, "PORTS"))
+    assert "HELD 80, 443" in ports and "BOUND ON DEMAND 4444" in ports and "seen in SYN_SENT" in ports
+    profiles = _tags_removed(_overview_section(overview, "CATCH-ALL"))
+    assert "length-prefixed" in profiles and "7.9" in profiles and "30 s" in profiles
+    assert "Uploads kept as files: 1" in text and "1 too large" in text
+    traffic = _tags_removed(_overview_section(overview, "WHOSE"))
+    assert "3 the sample's, scored" in traffic and "1 housekeeping, set aside" in traffic
+    assert "1 not attributed, set aside" in traffic and "svchost.exe (PID 900): 1 event(s)" in traffic
+    assert "rundll32.exe (PID 4300) child" in traffic
+    extensions = _tags_removed(_overview_section(overview, "EXTENSIONS"))
+    assert "first contact" in extensions and "(operator)" in extensions and "(capped)" in extensions
+    cleanup = _tags_removed(_overview_section(overview, "CLEAN-UP"))
+    assert "ADAPTER RESTORED NO" in cleanup and "FIREWALL RULE REMOVED yes" in cleanup
+    assert "NOT TAKEN BACK" in cleanup and "adapter: netsh refused" in cleanup
+    assert not re.search(r"undefined|NaN|\[object", text)
+    assert "0 tdc" not in traffic, "a class with no event is not listed"
+
+
+@needs_node
+def test_an_incomplete_session_is_could_not_decide_and_never_nothing_found():
+    for render in (lambda r: _pane(_render(r), "overview"), lambda r: _panel({"network": r})):
+        html = render(_session_report())
+        assert "COULD NOT DECIDE" in html and "NOTHING FOUND" not in html
+        assert "The session is incomplete for 1 reason(s)" in html
+        report = _session_report()
+        report["session"]["incomplete"] = []
+        assert "NOTHING FOUND" in render(report) and "The session is incomplete" not in render(report)
+
+
+@needs_node
+def test_an_imported_capture_has_no_session_block_and_no_origin_columns():
+    html = _render(_empty_report(events=[{"type": "http", "ts": 1, "dest": "a.example", "method": "GET", "path": "/",
+                                          "origin": "sample"}], event_summary={"http": 1}))
+    assert "SESSION" not in _tags_removed(_pane(html, "overview"))
+    for pane in ("http", "connections", "dns", "tls"):
+        assert "Origin" not in _pane(html, pane) and "Owner found by" not in _pane(html, pane), pane
+
+
+@needs_node
+def test_a_session_reports_event_tables_say_whose_each_event_is_and_how_its_owner_was_found():
+    html = _render(_session_report())
+    http = _pane(html, "http")
+    assert "<th>Origin</th><th>Owner found by</th>" in http
+    rows = http.split("<tr")[2:]
+    assert len(rows) == 2
+    c2 = next(r for r in rows if "c2.evil" in r)
+    ncsi = next(r for r in rows if "msftconnecttest" in r)
+    assert "SAMPLE" in c2 and 'title="pid 4242 is the sample&#39;s (sample)"' in c2 and "observed" in c2
+    assert "HOUSEKEEPING" in ncsi and "outside the sample&#39;s tree" in ncsi
+    conn = _pane(html, "connections")
+    assert "correlated" in conn and 'title="Sysmon EID 3 at the same four numbers"' in conn
+    dns = _pane(html, "dns")
+    assert "SAMPLE" in dns and "the DNS Client service asks for every process" in dns
+    tls = _pane(html, "tls")
+    assert "NOT ATTRIBUTED" in tls and "svchost.exe" in tls and "<th>Process</th>" in tls
+    unclassified = _render(_session_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}]))
+    assert "NOT CLASSIFIED" in _pane(unclassified, "dns") and "so it was scored" in _pane(unclassified, "dns")
+
+
+@needs_node
+def test_a_blocked_address_is_an_indicator_that_says_so_and_the_submit_panel_lists_it_as_not_answered():
+    html = _render(_session_report())
+    iocs = _tags_removed(_pane(html, "iocs"))
+    assert "203.0.113.9" in iocs and "blocked" in iocs and "port 4444, x.exe (PID 4242)" in iocs
+    assert "hard-coded address the isolation blocked" in iocs
+    report = _session_report()
+    report["iocs"][1]["passthrough"] = True
+    panel = _panel({"network": report})
+    blocked = _tags_removed(panel[panel.index("NOT ANSWERED"):])
+    assert "NOT ANSWERED: HARD-CODED ADDRESSES (1)" in blocked
+    assert "203.0.113.9" in blocked and "4444" in blocked and "x.exe (PID 4242)" in blocked and "PASSTHROUGH" in blocked
+    assert "1 attempt(s) of other processes were blocked too" in blocked
+    assert "on the passthrough allowlist, not forwarded" in _tags_removed(_pane(_render(report), "iocs"))
+
+
+@needs_node
+def test_the_submit_panel_of_a_session_without_a_blocked_attempt_says_none_seen_with_why():
+    report = _session_report(iocs=[])
+    report["session"]["blocked"] = {"attempts": [], "overflow": 0, "polls": 3, "poll_errors": 0,
+                                    "note": "none seen. The source is the TCP table's SYN-SENT rows."}
+    text = _tags_removed(_panel({"network": report}))
+    assert "NOT ANSWERED: HARD-CODED ADDRESSES (0)" in text and "none seen. The source is" in text
+    assert "NOT ANSWERED" not in _panel({"network": _empty_report(observed=True)}), "an import has no session"
+
+
+@needs_node
+def test_every_value_of_a_session_report_is_drawn_as_text():
+    evil = HOSTILE
+    report = _session_report()
+    for e in report["events"]:
+        e.update(origin=evil, origin_reason=evil, attribution=evil, attribution_reason=evil, process=evil)
+    s = report["session"]
+    s.update(id=evil, mode=evil, process=evil, end_reason=evil, incomplete=[evil], gaps=[evil],
+             extensions=[{"ts": 1, "reason": evil, "seconds": evil, "operator": True, "capped": True}])
+    s["passthrough"].update(configured=[evil], declined=[evil], note=evil, address_note=evil)
+    s["addressing"].update(shared=evil, shared_names=[evil], shared_reason=evil, unaddressed=[{"name": evil, "reason": evil}])
+    for a in s["blocked"]["attempts"]:
+        a.update(dest=evil, port=evil, process=evil, origin=evil, origin_reason=evil, note=evil, passthrough=True)
+    s["blocked"].update(note=evil, overflow=evil, poll_errors=evil, polls=evil)
+    s["isolation"]["rule"] = evil
+    s["ports"].update(prebound=[evil], on_demand=[evil], failed=[evil], over_cap=1, cap=evil,
+                      log=[{"port": evil, "at": 1, "reason": evil, "dest": evil, "pid": evil, "bound": False, "error": evil}])
+    s["catchall"][0].update(port=evil, framing={"in": evil}, entropy={"in": evil}, heartbeat_s={"in": evil})
+    s["uploads"].update(error=evil)
+    s["traffic"].update(note=evil, set_aside={evil: evil}, unattributed={
+        "reasons": [{"reason": evil, "events": evil}], "processes": [{"pid": evil, "process": evil, "events": evil}]},
+        tree={"members": [{"pid": evil, "process": evil, "why": evil}], "note": evil, "error": evil, "complete": False})
+    s["cleanup"].update(failed=[{"step": evil, "error": evil}], addresses_left=evil)
+    report["iocs"][1].update(value=evil, port=evil, process=evil, pid=evil, passthrough=True)
+    report["incomplete"] = [evil]
+    for html in [_render(report), _panel({"network": report})]:
+        seen = _Elements()
+        seen.feed(html)
+        assert "img" not in seen.tags and "onerror" not in seen.handlers
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html
+
+
+SESSION_RTRACE = {"traffic": {"tree": {"members": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "sample"},
+                                                   {"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}]}}}
+
+
+@needs_node
+def test_tracing_shows_a_session_reports_events_of_the_selected_process_and_its_children_only():
+    events = _session_report()["events"]
+    view = {"network": events, "networkReport": {"session": SESSION_RTRACE, "filename": "capture.pcap"},
+            "networkSource": "detonation", "networkPids": [str(SAMPLE_PID), str(CHILD_PID)]}
+    tabs = _tabs(view)
+    assert _tab_counts(tabs)["http"] == "1" and _tab_counts(tabs)["connections"] == "1"
+    assert _tab_counts(tabs)["dns"] == "1" and _tab_counts(tabs)["tls"] == "0"
+    assert "of this process and the processes it started" in tabs and "capture-wide" not in tabs
+    http = _rows("http", view)
+    assert "c2.evil" in http and "msftconnecttest" not in http
+    assert "PID 4242, PID 4300" in http and "capture-wide" not in http.lower() and "SESSION" in http
+    conn = _rows("connections", view)
+    assert "198.18.1.1" in conn and "rundll32.exe" in conn
+    dns = _rows("dns", view)
+    assert "c2.evil" in dns and "the sample, no process known" in dns
+    tls = _rows("tls", view)
+    assert "cdn.evil" not in tls and "No TLS handshakes of this process" in tls
+
+
+@needs_node
+def test_tracing_shows_an_other_process_only_its_own_session_events_and_not_the_samples_lookups():
+    view = {"network": _session_report()["events"], "networkReport": {"session": SESSION_RTRACE},
+            "networkPids": [str(OTHER_PID)]}
+    http = _rows("http", view)
+    assert "msftconnecttest" in http and "c2.evil" not in http
+    assert "c2.evil" not in _rows("dns", view), "the sample's pid-less lookup shown for a process outside its tree"
+    assert "cdn.evil" in _rows("tls", view)
+
+
+@needs_node
+def test_tracing_keeps_the_capture_wide_note_for_an_imported_capture_even_with_pids_given():
+    view = {"network": _session_report()["events"], "networkReport": {"filename": "run.pcap"},
+            "networkPids": [str(SAMPLE_PID)]}
+    http = _rows("http", view)
+    assert "c2.evil" in http and "msftconnecttest" in http and "not attributed to a process" in http
+    assert "capture-wide" in _tabs(view)
+
+
+@needs_node
+def test_the_tracing_state_gives_a_session_report_the_pids_of_the_selected_process_and_its_descendants():
+    out = _run_node(STATE_FNS, r"""
+        globalThis.state = { processes: { '7': { pid: 7, alerts: [], children: ['8'] }, '8': { pid: 8, children: [9] },
+                                          '9': { pid: 9, children: ['7'] }, '10': { pid: 10 } },
+                             rtraceSelectedPid: 7, rtraceActiveDetailTab: 'dns', detonationNetwork: DET };
+        const a = rtraceState();
+        state.detonationNetwork = PCAP;
+        const b = rtraceState();
+        console.log(JSON.stringify({ session: a.networkPids.sort(), pcap: b.networkPids === undefined }));
+    """.replace("DET", json.dumps({"events": [], "session": {}})).replace("PCAP", json.dumps({"events": []})),
+        _const("networkState"))
+    assert out == {"session": ["7", "8", "9"], "pcap": True}
+
+
+@needs_node
+def test_the_tracing_rows_of_a_session_escape_every_value():
+    evil = '<img src=x onerror="alert(1)">'
+    events = [{"type": "http", "dest": evil, "method": evil, "path": evil, "pid": SAMPLE_PID, "process": evil,
+               "origin": "sample"},
+              {"type": "dns", "dest": evil, "answers": [evil], "origin": "sample"}]
+    view = {"network": events, "networkReport": {"session": {"traffic": {"tree": {"members": [{"pid": SAMPLE_PID}]}}}},
+            "networkPids": [evil, str(SAMPLE_PID)]}
+    for kind in ("http", "dns"):
+        out = _rows(kind, view)
+        assert "<img" not in out and "&lt;img" in out, kind
+
+
+@needs_node
+def test_the_running_session_names_passthrough_names_as_not_forwarded():
+    text = _tags_removed(_session(r"""console.log(JSON.stringify(renderNetworkSession(%s)));""" % json.dumps(RUNNING)))
+    assert "PASSTHROUGH, NOT FORWARDED updates.example" in text and "LET THROUGH" not in text
+
+
+def test_the_session_report_view_raised_the_asset_version():
+    """Wave A changed app.js (the SESSION block, the origin columns, the blocked indicators, Tracing by pid)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=171"' not in html, "app.js changed, its version did not"

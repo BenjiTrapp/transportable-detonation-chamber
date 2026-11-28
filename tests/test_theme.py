@@ -3925,7 +3925,8 @@ RTRACE_EVENT_FUNCTIONS = ["renderRtraceEventTable", "showRtraceEventTable", "rtr
                           "initRtraceEventSort", "sortRtraceEvents", "updateRtraceEventSortHeads",
                           "rtraceEventAction", "rtraceEventSortValue", "sortItemsBy", "sortKey", "compareSortKeys",
                           "getActionBadgeClass", "getEventDetails", "formatRelativeTime", "formatTime", "escapeHtml", "jsArg",
-                          "cssToken", "severitySortValue", "sortTimeValue", "alertSeverity"]
+                          "cssToken", "severitySortValue", "sortTimeValue", "alertSeverity",
+                          "networkSessionOf", "rtraceProcessPids", "rtraceNetworkPidSet", "rtraceNetworkMine"]
 RTRACE_EVENT_CONSTS = ("ALERT_SEVERITIES", "RTRACE_EVENT_SORT_ID", "RTRACE_DETAIL_TABS", "RTRACE_NETWORK_TYPES",
                        "NETWORK_ROWS_MAX", "networkState", "rtraceNetworkFetched", "RTRACE_NETWORK_FETCHED_MAX",
                        "RTRACE_NETWORK_RETRY_MS")
