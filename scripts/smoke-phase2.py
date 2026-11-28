@@ -1216,6 +1216,79 @@ class Monitor(threading.Thread):
         return judge_outages(samples, self.ports, expected)
 
 
+# How long an isolated submission may take from its 202 to its end (Ruling 187): the session's start budget, the
+# agent's call and, with LitterBox, its analyses.
+SUBMISSION_BOUND_S = 900
+START_BOUND_S = 300                 # a session's start from its 202 to running (or a failed start)
+STOP_BOUND_S = 240                  # a session's stop from its 202 to idle
+POLL_S = 3
+_CONNECTION_ERRORS = ("WinRMTransportError", "WinRMOperationTimeoutError", "ConnectionError", "ReadTimeout",
+                      "ConnectTimeout", "ChunkedEncodingError", "ProtocolError")
+
+
+def is_connection_error(exc):
+    """A failure of the connection itself (reset, refused, timed out, a transport error of pywinrm), not of the call."""
+    return isinstance(exc, OSError) or any(c.__name__ in _CONNECTION_ERRORS for c in type(exc).__mro__)
+
+
+def with_retry(call, sleep=time.sleep, wait=3.0):
+    """``call()``, tried once more after a connection error: the guest's adapter is switched during a session."""
+    try:
+        return call()
+    except Exception as e:      # noqa: BLE001 - only a connection error is tried again
+        if not is_connection_error(e):
+            raise
+        print("[!] connection error (%s: %s); trying once more" % (type(e).__name__, e))
+        sleep(wait)
+        return call()
+
+
+def wait_status(status_of, done, bound, sleep=time.sleep, clock=time.time, every=POLL_S):
+    """The first answer of ``status_of()`` (GET /api/network/session) for which ``done(status)`` holds, read every
+    ``every`` s for at most ``bound`` s; None when none did. A read that fails is read again."""
+    deadline = clock() + bound
+    while True:
+        try:
+            status = status_of()
+            if done(status):
+                return status
+        except Exception as e:      # noqa: BLE001 - the next read may work
+            print("[!] the status could not be read: %s" % e)
+        if clock() >= deadline:
+            return None
+        sleep(every)
+
+
+def follow_submission(status_of, submission_id, bound=SUBMISSION_BOUND_S, sleep=time.sleep, clock=time.time,
+                      every=POLL_S):
+    """Follow an isolated submission that answered 202 until GET's ``submission`` of that id is no longer pending:
+    (the submission, None when it never ended or another took its place; the number of reads; the failed reads)."""
+    polls, errors = [0], []
+    replaced = []
+
+    def read():
+        polls[0] += 1
+        try:
+            return status_of()
+        except Exception as e:      # noqa: BLE001 - counted, and read again
+            errors.append("%s: %s" % (type(e).__name__, e))
+            raise
+
+    def done(status):
+        submission = (status or {}).get("submission") if isinstance(status, dict) else None
+        if not isinstance(submission, dict):
+            return False
+        if submission.get("id") != submission_id:
+            replaced.append(submission.get("id"))
+            return True
+        return submission.get("phase") not in (None, "pending")
+
+    status = wait_status(read, done, bound, sleep=sleep, clock=clock, every=every)
+    if status is None or replaced:
+        return None, polls[0], errors
+    return status["submission"], polls[0], errors
+
+
 class WebUI:
     def __init__(self, host, port=WEBUI_PORT):
         self.base = "http://%s:%d" % (host, port)
@@ -1274,7 +1347,7 @@ class Guest:
         self.sess = self.deploy.make_session(args)
 
     def ps(self, script):
-        r = self.sess.run_ps(script)
+        r = with_retry(lambda: self.sess.run_ps(script))
         return r.status_code, r.std_out.decode("utf-8", "replace").strip(), r.std_err.decode("utf-8", "replace")
 
     def ps_ok(self, script, what):
@@ -1284,8 +1357,8 @@ class Guest:
         return out
 
     def run_file(self, path, *params):
-        r = self.sess.run_cmd("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                             "-File", path] + [str(p) for p in params])
+        r = with_retry(lambda: self.sess.run_cmd("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                                                                "Bypass", "-File", path] + [str(p) for p in params]))
         return r.status_code, r.std_out.decode("utf-8", "replace"), r.std_err.decode("utf-8", "replace")
 
     def push(self, path, text):
@@ -1441,7 +1514,7 @@ class SmokeRun:
         return self.checks.add(name, ok, value, mandatory)
 
     def status(self):
-        code, body = self.web.call("GET", "/api/network/session", timeout=15)
+        code, body = with_retry(lambda: self.web.call("GET", "/api/network/session", timeout=15))
         if code != 200 or not isinstance(body, dict):
             raise RuntimeError("GET /api/network/session answered %s: %s" % (code, _short(body, 200)))
         return body
@@ -1550,15 +1623,31 @@ class SmokeRun:
                    "%s, %d bytes, sha256 %s" % (PROBE_NAME, len(content), sha256))
         self.session_live = True
         submitted = time.time()
-        code, body = self.web.submit(PROBE_NAME, content, submit_fields("isolated"))
-        self.data["submit"] = {"status": code, "body": body}
+        # Ruling 187: an isolated submission answers 202 at once; its session's start, the agent and the rest run on
+        # the web UI, and GET /api/network/session's submission says when they are done
+        code, body = self.web.submit(PROBE_NAME, content, submit_fields("isolated"), timeout=60)
+        accepted = (body or {}).get("submission") if isinstance(body, dict) else None
+        self.check("POST /api/submit (netmode isolated, target agent) answered 202 at once with a submission id",
+                   code == 202 and isinstance(accepted, dict) and bool(accepted.get("id")),
+                   "%s after %.1f s: %s" % (code, time.time() - submitted, _short(body, 200)))
+        if code != 202 or not isinstance(accepted, dict) or not accepted.get("id"):
+            self.data["submit"] = {"status": code, "accepted": body}
+            self.save("submit.json", self.data["submit"])
+            return
+        submission, polls, errors = follow_submission(self.status, accepted["id"])
+        results = (submission or {}).get("results") if isinstance(submission, dict) else None
+        self.data["submit"] = {"status": code, "accepted": body, "submission": submission, "body": results,
+                               "polls": polls, "poll_errors": errors, "seconds": round(time.time() - submitted, 1)}
         self.save("submit.json", self.data["submit"])
-        session = (body or {}).get("network_session") if isinstance(body, dict) else None
-        agent = (body or {}).get("agent") if isinstance(body, dict) else None
-        self.check("POST /api/submit (netmode isolated, target agent) started a session and the agent ran the probe",
-                   code == 200 and isinstance(session, dict) and bool(session.get("id")),
-                   "%s, session %s, agent %s" % (code, _short(session, 200), _short(agent, 200)))
-        if code != 200 or not isinstance(session, dict):
+        session = (results or {}).get("network_session") if isinstance(results, dict) else None
+        agent = (results or {}).get("agent") if isinstance(results, dict) else None
+        done = isinstance(submission, dict) and submission.get("phase") == "done"
+        self.check("the submission ended done: a session started and the agent ran the probe",
+                   done and isinstance(session, dict) and bool(session.get("id")),
+                   "%s after %d read(s) (%d failed), session %s, agent %s, error %s"
+                   % ((submission or {}).get("phase"), polls, len(errors), _short(session, 200), _short(agent, 200),
+                      (submission or {}).get("error")))
+        if not done or not isinstance(session, dict) or not session.get("id"):
             return
         sid = session["id"]
         stopped_by_us = None
@@ -1567,6 +1656,9 @@ class SmokeRun:
         while True:
             status = self.status()
             if status.get("phase") == "idle" and (status.get("last") or {}).get("id") == sid:
+                if stopped_by_us is not None:
+                    stopped_by_us["seconds"] = round(time.time() - stopped_by_us.pop("t0"), 1)
+                    self.data["stop_seconds"] = stopped_by_us["seconds"]
                 break
             if status.get("phase") == "running" and not during_read and time.time() - submitted > 15:
                 during_read = True
@@ -1575,9 +1667,9 @@ class SmokeRun:
             if time.time() > deadline and stopped_by_us is None and status.get("phase") == "running":
                 print("[*] the session is still running after %d s: operator stop" % self.args.session_bound)
                 t0 = time.time()
-                code, out = self.web.call("DELETE", "/api/network/session", timeout=300)
-                stopped_by_us = {"status": code, "seconds": round(time.time() - t0, 1), "body": out}
-                self.data["stop_seconds"] = stopped_by_us["seconds"]
+                # 202 at once (Ruling 187); the stop's length is from here to the idle status
+                code, out = self.web.call("DELETE", "/api/network/session", timeout=60)
+                stopped_by_us = {"status": code, "answered_s": round(time.time() - t0, 1), "body": out, "t0": t0}
             if time.time() > deadline + 360:
                 raise RuntimeError("the session %s did not end within %d s" % (sid, self.args.session_bound + 360))
             time.sleep(3)
@@ -1657,11 +1749,17 @@ class SmokeRun:
         self.phase("f. forced abort")
         self.session_live = True
         code, body = self.web.call("POST", "/api/network/session", {"mode": "isolated", "process": ABORT_PROCESS},
-                                   timeout=300)
+                                   timeout=60)
         abort = self.data.setdefault("abort", {})
         abort["start"] = {"status": code, "body": body}
-        running = code == 200 and isinstance(body, dict) and body.get("phase") == "running"
-        self.check("an isolated session started for the abort", running, "%s %s" % (code, _short(body, 200)))
+        status = None
+        if code == 202 and isinstance(body, dict) and body.get("id"):
+            # Ruling 187: the start runs on the web UI; it is running, or idle with why it failed
+            status = wait_status(self.status, lambda s: s.get("phase") in ("running", "idle"), START_BOUND_S)
+        abort["started"] = status
+        running = isinstance(status, dict) and status.get("phase") == "running" and status.get("id") == body.get("id")
+        self.check("an isolated session started for the abort", running,
+                   "%s %s; then %s" % (code, _short(body, 200), _short(status, 300)))
         if not running:
             return
         abort["lookup"] = self.guest.ps(render(LOOKUP_PS, NAME=ABORT_NAME))[1]
@@ -1740,8 +1838,11 @@ class SmokeRun:
         self.data["errors"].append(why)
         if self.session_live:
             try:
-                code, body = self.web.call("DELETE", "/api/network/session", timeout=300)
+                code, body = self.web.call("DELETE", "/api/network/session", timeout=60)
                 self.data["emergency_stop"] = {"status": code, "body": body}
+                if code == 202:         # the stop runs on the web UI (Ruling 187): wait for it before the switch
+                    self.data["emergency_stop"]["ended"] = wait_status(
+                        self.status, lambda s: s.get("phase") in ("idle", "recovering"), STOP_BOUND_S)
             except Exception as e:      # noqa: BLE001
                 self.data["emergency_stop"] = {"error": str(e)}
         if self.changed and self.guest is not None and not tcp_open(self.args.vm_ip, WEBUI_PORT, 3):

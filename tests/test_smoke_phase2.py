@@ -1008,3 +1008,102 @@ def test_the_ports_without_protocol_case_is_not_measured():
     data["report"]["session"]["isolation"]["written"] = True
     answer = _answer(data, "the isolation rule's spec (ports without a protocol) is accepted by New-NetFirewallRule")
     assert answer["status"] == "NOT MEASURED" and "not exercised" in answer["value"]
+
+
+# --- the 202 of the session routes and of an isolated submission (Ruling 187, V1) ---------------------------------
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_a_submission_is_followed_through_the_status_until_it_is_no_longer_pending():
+    clock = _Clock()
+    answers = [OSError("connection reset"), {"phase": "starting", "submission": {"id": "S1", "phase": "pending"}},
+               {"phase": "running", "submission": {"id": "S1", "phase": "done", "results": {"agent": {"status": 200}}}}]
+
+    def status():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    submission, polls, errors = smoke.follow_submission(status, "S1", bound=60, sleep=clock.sleep, clock=clock)
+    assert submission["phase"] == "done" and polls == 3 and len(errors) == 1 and "connection reset" in errors[0]
+
+
+def test_a_submission_that_never_ends_or_was_replaced_is_none():
+    clock = _Clock()
+    pending = {"phase": "running", "submission": {"id": "S1", "phase": "pending"}}
+    assert smoke.follow_submission(lambda: pending, "S1", bound=10, sleep=clock.sleep, clock=clock)[0] is None
+    other = {"phase": "running", "submission": {"id": "S2", "phase": "done"}}
+    assert smoke.follow_submission(lambda: other, "S1", bound=10, sleep=clock.sleep, clock=clock)[0] is None
+
+
+def test_the_wait_for_a_phase_ends_at_the_first_status_that_has_it_or_at_the_bound():
+    clock = _Clock()
+    answers = [{"phase": "starting"}, RuntimeError("GET answered 502"), {"phase": "running", "id": "N1"}]
+    got = smoke.wait_status(lambda: (lambda a: (_ for _ in ()).throw(a) if isinstance(a, Exception) else a)(
+        answers.pop(0)), lambda s: s.get("phase") != "starting", bound=60, sleep=clock.sleep, clock=clock)
+    assert got == {"phase": "running", "id": "N1"}
+    assert smoke.wait_status(lambda: {"phase": "starting"}, lambda s: False, bound=10, sleep=clock.sleep,
+                             clock=clock) is None
+
+
+def test_a_winrm_call_is_tried_once_more_after_a_connection_error_and_only_then():
+    clock = _Clock()
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionResetError("reset by peer")
+        return "ok"
+
+    assert smoke.with_retry(flaky, sleep=clock.sleep) == "ok" and len(calls) == 2
+
+    class WinRMTransportError(Exception):
+        pass
+
+    def transport():
+        calls.append(2)
+        raise WinRMTransportError("bad HTTP response")
+
+    with pytest.raises(WinRMTransportError):
+        smoke.with_retry(transport, sleep=clock.sleep)
+    assert calls.count(2) == 2
+
+    def refused():
+        calls.append(3)
+        raise RuntimeError("the script failed")
+
+    with pytest.raises(RuntimeError):
+        smoke.with_retry(refused, sleep=clock.sleep)
+    assert calls.count(3) == 1, "only a connection error is tried again"
+
+
+def _script_source():
+    with open(SCRIPT, encoding="utf-8") as f:
+        return f.read()
+
+
+def test_the_guest_calls_go_through_the_retry():
+    source = _script_source()
+    guest = source[source.index("class Guest:"):source.index("def utmctl_pull")]
+    assert guest.count("with_retry(") >= 2 and "run_ps" in guest and "run_cmd" in guest
+
+
+def test_the_run_expects_202_and_follows_the_submission_and_the_starts_and_stops():
+    source = _script_source()
+    run = source[source.index("    def isolated_run(self):"):source.index("    def fetch_report(self, last):")]
+    assert "code == 202" in run and "follow_submission(" in run and '"done"' in run
+    abort = source[source.index("    def forced_abort(self):"):source.index("    # the end")]
+    assert "code == 202" in abort and "wait_status(" in abort
+    emergency = source[source.index("    def emergency(self, why):"):source.index("    def remove_guest_dir(self):")]
+    assert "wait_status(" in emergency
