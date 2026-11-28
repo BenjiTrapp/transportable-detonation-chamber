@@ -1327,6 +1327,50 @@ def test_the_report_scores_only_the_samples_events_and_events_json_keeps_them_al
     assert "traffic:" in _log(out)
 
 
+def test_in_tree_says_which_events_are_the_samples_and_is_set_before_the_rules_run(tmp_path):
+    """G9 (the Phase 1 plan's ``in_tree``, "Phase 2 fills it"): every event of a session says whether it is the
+    sample's tree's, from its origin, and a rule on ``in_tree`` sees it, so the classification came first."""
+    import net_rules
+    rules = tmp_path / "tree.yaml"
+    rules.write_text("rules:\n  - {id: t.in_tree, name: in tree, event: http, match: {in_tree: true}}\n")
+    ruleset = net_rules.load_rules([str(rules)])
+    assert ruleset.errors == []
+    ops = net_system.FakeSystemOps(listeners=[("0.0.0.0", 8080, AGENT_PID)],
+                                   images={SAMPLE_PID: r"C:\Users\Public\x.exe",
+                                           SVCHOST_PID: r"C:\Windows\System32\svchost.exe",
+                                           AGENT_PID: r"C:\DetonatorAgent\DetonatorAgent.exe"})
+    r = _runner(tmp_path, ops=ops, rules=ruleset,
+                tree_provider=_tree_provider([], (SAMPLE_PID, "x.exe", "sample")))
+    _start(r)
+    for sport, name, pid in ((49640, "c2.evil", SAMPLE_PID), (49641, "www.msftconnecttest.com", SVCHOST_PID)):
+        address = r.address_for(name)
+        ops.tcp_owners[(GUEST, sport, address, 80)] = pid
+        r.servers["http"].handle(_get(name, "/x"), (address, 80), (GUEST, sport))
+    report = r.stop()["report"]
+    events = report["events"]
+    assert events and all(e["in_tree"] is (e["origin"] == "sample") for e in events), \
+        [(e["type"], e.get("origin"), e.get("in_tree")) for e in events]
+    assert {e["dest"]: e["in_tree"] for e in events if e["type"] == "http"} == {
+        "c2.evil": True, "www.msftconnecttest.com": False}
+    [hit] = [h for h in report["rule_hits"] if h["rule_id"] == "t.in_tree"]
+    assert hit["count"] == 1 and hit["process"] == "x.exe"
+
+
+def test_a_classification_that_fails_leaves_in_tree_false(tmp_path, monkeypatch):
+    def broken(self, events, ends):
+        for event in events:
+            event["origin"], event["in_tree"] = "sample", True
+        raise RuntimeError("tree in pieces")
+
+    monkeypatch.setattr(net_session.Traffic, "classify_events", broken)
+    r = _runner(tmp_path)
+    _start(r)
+    address = r.address_for("c2.evil")
+    r.servers["http"].handle(_get("c2.evil", "/gate.php", "POST", b"id=42&st=ok"), (address, 80), (GUEST, 49642))
+    report = r.stop()["report"]
+    assert report["events"] and all(e["in_tree"] is False for e in report["events"])
+
+
 def test_the_verdict_path_never_sees_the_evidence_of_what_is_not_the_samples(tmp_path):
     report = _mixed_session(tmp_path, recon=True).stop()["report"]
     findings = memory_evidence.collect({"network": report}, process="x.exe")

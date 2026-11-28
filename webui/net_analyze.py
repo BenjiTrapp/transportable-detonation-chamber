@@ -966,6 +966,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
             for event in base:
                 event.pop("origin", None)
                 event.pop("origin_reason", None)
+                event["in_tree"] = False
             classify = None
 
     decoded, source_of, decode_budget = _decode_all(base, limits, errors)
@@ -973,6 +974,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
         for d in decoded:
             source = source_of.get(id(d)) or {}
             d["origin"], d["origin_reason"] = source.get("origin"), source.get("origin_reason")
+            d["in_tree"] = d["origin"] == SCORED_ORIGIN
     # With a baseline, only the answers of the resolvers it learned on the clean machine count
     # (net_dns.trusted_lookups); without one, the capture's own share rule decides.
     learned = None
@@ -990,6 +992,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     if classify is not None:
         for b in behavior:
             b["origin"], b["origin_reason"] = SCORED_ORIGIN, "seen in the sample's events"
+            b["in_tree"] = True
     events = net_events.sort_events(base + decoded + behavior)
 
     known = [False] * len(events)

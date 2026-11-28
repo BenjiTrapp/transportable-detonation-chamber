@@ -858,6 +858,7 @@ class Traffic:
             key = _connection_key(ends(event), self.guest_ip)
             names = shared.get((key, event.get("pid")), ()) if key is not None else ()
             event["origin"], event["origin_reason"] = self._decide(event, names)
+            event["in_tree"] = event["origin"] == SAMPLE
 
     def summarise(self, events, classify_missing=True):
         """``{"scored", "set_aside": {class: n}, "events", "unattributed", "unclassified", "tree", "own", "note"}``.
@@ -876,6 +877,7 @@ class Traffic:
                     unclassified += 1
                     continue
                 event["origin"], event["origin_reason"] = self._decide(event)
+                event["in_tree"] = event["origin"] == SAMPLE
             origin = event["origin"]
             if origin == SAMPLE:
                 scored += 1

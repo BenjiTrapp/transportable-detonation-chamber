@@ -15,9 +15,9 @@ Several assumptions would quietly corrupt the result:
     from the string.
   * A pcap knows which process sent a packet. It does not: it holds packets,
     not processes. "in_tree" (is the process part of the sample's process
-    tree) is always False in this phase and must not be derived from
-    anything. The field exists because a later phase fills it, so rules and UI
-    can already refer to it.
+    tree) is always False here and must not be derived from anything a
+    capture holds. A fake-internet session sets it after the fact, from the
+    event's origin (net_session.Traffic.classify_events), before the rules run.
   * Events arrive in time order. They arrive per parser, so merging them
     needs an explicit sort, and events with the same timestamp must keep
     their order or the same pcap yields different timelines between runs.
