@@ -180,7 +180,7 @@ def test_a_start_of_tdc_takes_back_what_a_killed_session_left(tmp_path, capsys):
     assert not (tmp_path / "session_ca.json").exists()
     assert recovery["ran"] is True and recovery["failed"] == [] and recovery["at"] is not None
     steps = {t["step"] for t in recovery["taken_back"]}
-    assert steps == {"addresses", "rule", "adapter", "audit", "ca"}
+    assert steps == {"addresses", "rule", "adapter", "proxy", "audit", "ca"}
     assert r.status()["recovery"] == recovery and r.status()["phase"] == "idle"
     assert "[network] recovery" in capsys.readouterr().out
     _start(r)                                       # and a session starts on what was given back
@@ -529,7 +529,8 @@ def test_a_start_whose_cleanup_fails_keeps_the_note_for_the_next_start(tmp_path)
     assert _note(tmp_path) == {"index": 7, "addressing": DHCP, "cleaned": False,
                                "written": _note(tmp_path)["written"], "session": _note(tmp_path)["session"],
                                "audit": {"guid": net_system.WFP_CONNECTION_AUDIT, "value": 0},
-                               "audit_restored": True}      # the setting was never changed: nothing to put back
+                               "audit_restored": True,      # the setting was never changed: nothing to put back
+                               "proxy": ops.read_proxy(), "proxy_restored": True}       # nor the system proxy
 
 
 def test_only_the_isolated_modes_are_the_runners(tmp_path):
@@ -2142,3 +2143,172 @@ def test_an_unrun_claim_is_released_and_a_running_work_is_not(tmp_path):
     r.claim_stop()
     assert r.release_claim() is True and r.status()["phase"] == "running"
     assert r.release_claim() is False and r.status()["phase"] == "running"
+
+
+# --- the system proxy (Ruling 178, G1) -------------------------------------------------------------------------------
+
+PROXY_ON = (net_system.REG_SZ, net_system.PROXY_SERVER)
+
+
+def _proxy_server(ops, view="64"):
+    return ops.registry.get(view, net_system.INTERNET_KEY, "ProxyServer")
+
+
+def test_a_session_points_the_system_proxy_at_its_listener_after_noting_the_original_and_the_stop_gives_it_back(
+        tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def set_proxy(self, server, bypass):
+            seen.append(_note(tmp_path))            # the original is on disk, marked to be put back, before the set
+            super().set_proxy(server, bypass)
+
+    ops = Ops(addressing=DHCP)
+    original = ops.read_proxy()
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert _calls(ops, "set_proxy") == [("set_proxy", net_system.PROXY_SERVER, list(net_system.PROXY_BYPASS))]
+    assert seen[0]["proxy"] == original and seen[0]["proxy_restored"] is False
+    assert _proxy_server(ops) == PROXY_ON and _proxy_server(ops, "32") == PROXY_ON
+    out = r.stop()
+    assert ops.read_proxy() == original and _calls(ops, "restore_proxy") == [("restore_proxy", original)]
+    assert out["cleanup"]["proxy_restored"] is True and out["cleanup"]["failed"] == []
+    assert _note(tmp_path)["proxy_restored"] is True and _note(tmp_path)["cleaned"] is True
+    proxy = out["report"]["session"]["proxy"]
+    assert proxy["server"] == net_system.PROXY_SERVER and proxy["bypass"] == list(net_system.PROXY_BYPASS)
+    assert proxy["set"] is True and proxy["changed"] is True and proxy["error"] is None
+    assert proxy["listener"]["listen"] == net_system.PROXY_SERVER
+    assert "proxy" in r.servers or out["report"]["session"]["proxy"]["listener"] is not None
+    assert not [i for i in out["report"]["session"]["incomplete"] if "proxy" in i]
+
+
+def test_a_request_through_the_proxy_is_in_the_report_under_its_name_and_owned_by_the_proxys_client(tmp_path):
+    ops = _SampleOwns(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    conn = r.servers["proxy"].begin_exchange(("127.0.0.1", net_system.PROXY_PORT), ("127.0.0.1", 50400))
+    assert conn.feed(b"GET http://proxied.evil/gate HTTP/1.1\r\nHost: proxied.evil\r\n\r\n") == net_servers.NO_TASK
+    conn.close()
+    out = r.stop()
+    report = out["report"]
+    [event] = [e for e in report["events"] if e["type"] == "http"]
+    assert event["dest"] == "proxied.evil" and event["pid"] == SAMPLE_PID and event["process"] == "x.exe"
+    assert "proxied.evil" in [n for n in report["session"]["proxy"]["listener"]["names"]]
+    assert out["report"]["session"]["connections"]["opened"] == 2      # the proxy's connection and the inner one
+
+
+def test_a_start_interrupted_while_the_proxy_is_set_gives_the_original_back(tmp_path):
+    class Ops(net_system.FakeSystemOps):
+        def set_proxy(self, server, bypass):
+            super().set_proxy(server, bypass)
+            raise KeyboardInterrupt()
+
+    ops = Ops(addressing=DHCP)
+    original = ops.read_proxy()
+    with pytest.raises(KeyboardInterrupt):
+        _start(_runner(tmp_path, ops=ops))
+    assert ops.read_proxy() == original and _note(tmp_path)["proxy_restored"] is True
+
+
+def test_a_start_that_fails_before_the_proxy_was_set_leaves_nothing_of_it_to_put_back(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+
+    def broken(runner):
+        raise RuntimeError("no sockets today")
+
+    with pytest.raises(RuntimeError):
+        _start(_runner(tmp_path, ops=ops, network=broken))
+    assert _calls(ops, "set_proxy") == [] and _calls(ops, "restore_proxy") == []
+    assert _note(tmp_path)["proxy_restored"] is True
+    assert _runner(tmp_path, ops=ops).recover()["failed"] == [] and _calls(ops, "restore_proxy") == []
+
+
+def test_a_proxy_that_could_not_be_set_is_put_back_all_the_same_and_the_report_says_the_coverage_is_dns_only(
+        tmp_path):
+    class Ops(net_system.FakeSystemOps):
+        def set_proxy(self, server, bypass):
+            self.registry.set("64", net_system.INTERNET_KEY, "ProxyServer", net_system.REG_SZ, server)   # half-way
+            raise net_system.SystemOpsError("netsh winhttp set proxy failed (1): Zugriff verweigert")
+
+    ops = Ops(addressing=DHCP)
+    original = ops.read_proxy()
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    out = r.stop()
+    assert ops.read_proxy() == original and out["cleanup"]["proxy_restored"] is True
+    proxy = out["report"]["session"]["proxy"]
+    assert proxy["set"] is False and proxy["changed"] is True and "Zugriff verweigert" in proxy["error"]
+    [reason] = [i for i in out["report"]["session"]["incomplete"] if "system proxy" in i]
+    assert "Zugriff verweigert" in reason and "DNS" in reason
+
+
+def test_a_proxy_setting_that_cannot_be_read_is_not_changed_and_the_report_says_so(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={"read_proxy": net_system.SystemOpsError("no registry")})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    out = r.stop()
+    assert _calls(ops, "set_proxy") == [] and _calls(ops, "restore_proxy") == [] and out["cleanup"]["failed"] == []
+    assert out["report"]["session"]["proxy"]["changed"] is False
+    assert "no registry" in out["report"]["session"]["proxy"]["error"]
+    assert [i for i in out["report"]["session"]["incomplete"] if "system proxy" in i]
+
+
+def test_the_recovery_gives_back_the_proxy_a_killed_session_left_pointed_at_the_fake_internet(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    original = ops.read_proxy()
+    _killed_session(tmp_path, ops)
+    assert _proxy_server(ops) == PROXY_ON
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert ops.read_proxy() == original and recovery["failed"] == []
+    assert "proxy" in {t["step"] for t in recovery["taken_back"]}
+    assert _note(tmp_path)["proxy_restored"] is True
+    before = len(_calls(ops, "restore_proxy"))
+    again = _runner(tmp_path, ops=ops).recover()
+    assert "proxy" not in {t["step"] for t in again["taken_back"]} and len(_calls(ops, "restore_proxy")) == before
+
+
+def test_a_proxy_that_could_not_be_given_back_at_the_stop_is_given_back_by_the_recovery(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    original = ops.read_proxy()
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    ops.fail["restore_proxy"] = net_system.SystemOpsError("registry: access denied")
+    out = r.stop()
+    assert [f["step"] for f in out["cleanup"]["failed"]] == ["proxy"] and out["cleanup"]["proxy_restored"] is False
+    assert _note(tmp_path)["cleaned"] is True and _note(tmp_path)["proxy_restored"] is False
+    del ops.fail["restore_proxy"]
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert ops.read_proxy() == original and [t["step"] for t in recovery["taken_back"]] == ["proxy"]
+
+
+def test_after_a_crash_the_next_session_takes_the_proxy_original_from_the_note_not_from_the_machine(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    original = ops.read_proxy()
+    ops.set_proxy(net_system.PROXY_SERVER, list(net_system.PROXY_BYPASS))      # what the dead session left
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": True, "proxy": original, "proxy_restored": False}, f)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert _note(tmp_path)["proxy"] == original
+    r.stop()
+    assert ops.read_proxy() == original
+
+
+@pytest.mark.parametrize("proxy", [{"values": [], "keys": []}, "on", {"values": "x", "keys": []}])
+def test_a_note_whose_proxy_is_not_one_refuses_the_start(tmp_path, proxy):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False, "proxy": proxy}, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    with pytest.raises(net_system.SystemOpsError):
+        _start(_runner(tmp_path, ops=ops))
+    assert ops.calls == []
+
+
+def test_a_note_whose_proxy_mark_is_not_a_flag_refuses_the_start(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False, "proxy": ops.read_proxy(),
+                   "proxy_restored": "no"}, f)
+    with pytest.raises(net_system.SystemOpsError):
+        _start(_runner(tmp_path, ops=ops))
+    assert ops.calls == []

@@ -16,6 +16,10 @@ say what to send. This module is the part that reads and sends, and what it must
     sample reaches the fake servers and not that service (Ruling 154); an address that cannot get one, or is past
     ``max_specific``, is a reason the report is incomplete, naming the port and its owner. A prebound port that is
     held but not listened on (connections of the last session still closing) is tried again every ``retry_s``.
+  * **The proxy** (Ruling 178): one more TCP listener, on ``proxy_address`` (127.0.0.1) and ``PROXY_PORT`` alone,
+    where the system proxy points; it is the one listener whose connections come from the loopback, and the only one
+    of them served. A request through it is the contact of the name it names. A port that cannot be bound is said in
+    ``summary()["proxy"]``, and the runner then leaves the system proxy as it was.
   * **One thread per connection, bounded.** At most ``max_connections`` at once; past that a connection is accepted,
     closed and counted, so that a sample opening thousands cannot take the machine's threads. Every socket waits in
     steps of ``tick``, so a connection that is idle for ``idle_timeout`` is closed, ``drain()`` is asked while the
@@ -74,6 +78,8 @@ import net_servers
 
 ACCEPT_RANGE = "198.18.0.0/15"          # the fake internet's addresses; nothing else is answered
 BIND_ADDRESS = "0.0.0.0"
+PROXY_ADDRESS = net_servers.PROXY_HOST  # the proxy of the system proxy listens here, and only here (Ruling 178)
+PROXY_PORT = net_servers.PROXY_PORT
 MAX_CONNECTIONS = 256                   # connection threads at once (and FTP dials)
 MAX_PASSIVE = 64                        # FTP passive listeners open at once
 PASSIVE_WAIT_S = 60.0                   # a passive listener nobody connected to is closed after this
@@ -305,6 +311,7 @@ class Network:
         self._ftp = runner.servers.get("ftp")
         self._dns = runner.servers.get("dns")
         self._udp = runner.servers.get("udp")
+        self._proxy_server = runner.servers.get("proxy")
         self._guest_ip = runner.ctx.guest_ip
         self._clock = runner.clock
         self._log_line = runner._logger()
@@ -356,6 +363,11 @@ class Network:
         self._threads_left = 0
         self._started = False
         self._udp_gap_logged = False
+        self.proxy_address = PROXY_ADDRESS
+        self._proxy = None                  # the proxy's listener on the loopback (Ruling 178)
+        self._proxy_error = None
+        if self._proxy_server is not None:
+            self._proxy_server.on_inner.append(self._proxied)
 
     # --- start and stop ---------------------------------------------------------------------------------------------
 
@@ -367,6 +379,8 @@ class Network:
         self._watch_addresses()
         for port in self._tcp_prebound:
             self._bind_tcp(port, "prebound")
+        if self._proxy_server is not None:
+            self._bind_proxy()
         for port in self._udp_prebound:
             if port == net_resolve.DNS_PORT:
                 self._bind_udp(self._diverter.dns_address, port, "dns")
@@ -400,6 +414,8 @@ class Network:
             waiting[0].join(max(0.0, min(self.tick, end - time.monotonic())))
         with self._lock:
             listeners = list(self._listeners.values()) + list(self._specific.values())
+            if self._proxy is not None:
+                listeners.append(self._proxy)
             self._listeners.clear()
             self._specific.clear()
             self._pending = []
@@ -446,6 +462,39 @@ class Network:
     def listen(self, port):
         """``OnDemandPorts``' binder: a TCP listener on ``port``, True when it listens."""
         return self._bind_tcp(port, "on_demand")
+
+    def proxy_listening(self):
+        """Whether the proxy listens on the loopback: the runner sets the system proxy only then."""
+        with self._lock:
+            return self._proxy is not None
+
+    def proxy_port(self):
+        """The port the proxy really listens on (``PROXY_PORT`` in the guest; tests map it), or None."""
+        with self._lock:
+            return self._proxy.real_port if self._proxy is not None else None
+
+    def _bind_proxy(self):
+        """The proxy's listener: on the loopback alone, where the system proxy points; on every address it would be
+        a proxy for the LAN."""
+        try:
+            sock = self._open_tcp(self.proxy_address, self._port_map(PROXY_PORT))
+        except OSError as exc:
+            with self._lock:
+                self._proxy_error = _error_text(exc)
+            self._bind_failed(_TCP, PROXY_PORT, _error_text(exc), "proxy")
+            return False
+        listener = _Listener(sock, _TCP, PROXY_PORT, "proxy", self.proxy_address)
+        with self._lock:
+            if self._stopping.is_set():
+                _quiet_close(sock)
+                return False
+            self._proxy = listener
+            self._pending.append(listener)
+        return True
+
+    def _proxied(self, inner):
+        """A request through the proxy is a contact of the name it names, as a connection to its address is."""
+        self.contacts.note(inner.name or inner.local_ip, self._clock())
 
     def listen_passive(self, port):
         """``FtpServer``'s binder (Ruling 134): a listener on the passive ``port`` itself, before the 227 names it."""
@@ -707,7 +756,9 @@ class Network:
             return
         try:
             local = sock.getsockname()[:2]
-            inside = ipaddress.ip_address(local[0]) in self.accept_range
+            address = ipaddress.ip_address(local[0])
+            # the proxy is reached on the loopback, where the system proxy points; every other listener only in range
+            inside = address.is_loopback if listener.kind == "proxy" else address in self.accept_range
         except (OSError, ValueError):
             inside = False
         if not inside:
@@ -748,6 +799,8 @@ class Network:
             local_addr = (local[0], listener.port)
             if listener.kind == "passive":
                 conn = self._ftp.accept_data(local_addr, peer) if self._ftp is not None else None
+            elif listener.kind == "proxy":
+                conn = self._proxy_server.begin_exchange(local_addr, peer)
             else:
                 server = self._tcp_ports.get(listener.port)
                 conn = server.begin_exchange(local_addr, peer) if server is not None else None
@@ -755,7 +808,8 @@ class Network:
                 self._count("unrouted")
                 return
             self._count("served")
-            self.contacts.note(conn.name or local[0], self._clock())
+            if listener.kind != "proxy":        # a proxied request is the contact of its name (_proxied)
+                self.contacts.note(conn.name or local[0], self._clock())
             if self._serve(sock, conn, conn.greeting):
                 self._end_done(sock)
                 abort = _LINGER_SET             # ended by the server: drained, then reset
@@ -1046,8 +1100,8 @@ class Network:
         """``bind_address``, ``accept_range``, ``listening`` (``[{"protocol", "port", "kind"}]``), ``failed`` (what
         could not be bound and why), ``connections`` (``accepted``, ``served``, ``outside_range``, ``over_cap``,
         ``idle_closed``, ``unrouted``, ``active``, ``cap``), ``passive``, ``dials``, ``udp`` (``received``, ``answered``,
-        ``from_outside``, ``address_note``), ``contacts``, ``polls``, ``errors`` (by kind), ``background`` and
-        ``threads_left``."""
+        ``from_outside``, ``address_note``), ``contacts``, ``polls``, ``proxy`` (``address``, ``port``, ``listening``,
+        ``error``), ``errors`` (by kind), ``background`` and ``threads_left``."""
         with self._lock:
             c = dict(self._counts)
             listening = sorted(({"protocol": l.protocol, "port": l.port, "kind": l.kind}
@@ -1058,6 +1112,8 @@ class Network:
                     for e in self._held.values()]
             active, errors = self._active, dict(self._errors)
             udp_bound = any(l.kind == "udp" for l in self._listeners.values()) or self._udp_gap_logged
+            proxy = {"address": self.proxy_address, "port": PROXY_PORT, "listening": self._proxy is not None,
+                     "error": self._proxy_error}
         incomplete = held_incomplete(held)
         return {"bind_address": self.bind_address, "accept_range": str(self.accept_range), "listening": listening,
                 "failed": failed, "rebound": rebound, "held": held, "incomplete": incomplete,
@@ -1075,6 +1131,7 @@ class Network:
                 "contacts": self.contacts.summary(),
                 "polls": {"rule": c.get("rule_polls", 0), "isolation_problem": self._isolation_problem,
                           "syn_unread": c.get("syn_poll_unread", 0)},
+                "proxy": proxy,
                 "errors": errors, "background": self.background, "threads_left": self._threads_left}
 
 

@@ -786,3 +786,72 @@ def test_the_tcp_table_is_asked_in_the_connections_thread_from_the_clients_end(t
     assert args == (client[0], client[1], server[0], 80)  # the sample's end first (Ruling 88)
     [http] = [e for e in out["report"]["events"] if e["type"] == "http"]
     assert (http["pid"], http["process"], http["attribution"]) == (4242, "evil.exe", "observed")
+
+
+# --- the proxy of the system proxy (Ruling 178) ------------------------------------------------------------------------
+
+PROXIED = b"GET http://proxied.evil/gate?id=1 HTTP/1.1\r\nHost: proxied.evil\r\n\r\n"
+
+
+def _proxy(r):
+    return socket.create_connection(("127.0.0.1", r.net.proxy_port()), timeout=3)
+
+
+def test_the_proxy_listens_on_the_loopback_and_answers_an_absolute_request_for_the_name_of_its_uri(tmp_path):
+    # the accepted range is the fake internet's, as in the guest: the proxy is the one listener the loopback reaches
+    r = _session(tmp_path, accept_range="198.18.0.0/15")
+    assert r.net.proxy_listening() and r.net.proxy_port()
+    assert [c for c in r.ops.calls if c[0] == "set_proxy"]          # set once the listener listens
+    c = _proxy(r)
+    try:
+        c.sendall(PROXIED)
+        assert _recv_all(c, until=net_servers.NO_TASK) == net_servers.NO_TASK
+    finally:
+        c.close()
+    assert _wait(lambda: r.servers["proxy"].summary()["requests"] == 1)
+    out = r.stop()
+    [event] = [e for e in out["report"]["events"] if e["type"] == "http"]
+    assert event["dest"] == "proxied.evil" and event["path"] == "/gate"
+    session = out["report"]["session"]
+    assert session["proxy"]["set"] is True and session["proxy"]["listener"]["names"] == ["proxied.evil"]
+    assert session["network"]["proxy"] == {"address": "127.0.0.1", "port": net_system.PROXY_PORT,
+                                           "listening": True, "error": None}
+    assert session["network"]["contacts"]["destinations"] >= 1
+    assert out["cleanup"]["proxy_restored"] is True
+
+
+def test_a_connect_through_the_proxy_socket_is_tls_with_the_session_ca_for_that_host(tmp_path):
+    import ssl
+    r = _session(tmp_path)
+    c = _proxy(r)
+    try:
+        c.sendall(b"CONNECT tunnel.evil:443 HTTP/1.1\r\nHost: tunnel.evil:443\r\n\r\n")
+        assert _recv_all(c, until=b"\r\n\r\n").startswith(b"HTTP/1.1 200 ")
+        context = ssl.create_default_context(cadata=r.ca.pem)
+        tls = context.wrap_socket(c, server_hostname="tunnel.evil")
+        tls.sendall(b"GET /t HTTP/1.1\r\nHost: tunnel.evil\r\nConnection: close\r\n\r\n")
+        assert _recv_all(tls, until=net_servers.NO_TASK) == net_servers.NO_TASK
+        tls.close()
+    finally:
+        c.close()
+    out = r.stop()
+    assert [e["sni"] for e in out["report"]["events"] if e["type"] == "tls"] == ["tunnel.evil"]
+    assert [e["url"] for e in out["report"]["events"] if e["type"] == "http"] == ["https://tunnel.evil/t"]
+
+
+def test_a_proxy_port_that_cannot_be_bound_leaves_the_system_proxy_alone_and_the_report_says_so(tmp_path):
+    busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy.bind(("127.0.0.1", 0))
+    busy.listen(1)
+    taken = busy.getsockname()[1]
+    try:
+        r = _session(tmp_path, port_map=lambda port: taken if port == net_system.PROXY_PORT else 0)
+        assert not r.net.proxy_listening()
+        assert [c for c in r.ops.calls if c[0] in ("set_proxy", "restore_proxy")] == []
+        out = r.stop()
+    finally:
+        busy.close()
+    session = out["report"]["session"]
+    assert session["proxy"]["set"] is False and "could not be bound" in session["proxy"]["error"]
+    assert [i for i in session["incomplete"] if "system proxy" in i]
+    assert session["network"]["proxy"]["listening"] is False and session["network"]["proxy"]["error"]

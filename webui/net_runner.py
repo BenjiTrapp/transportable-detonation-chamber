@@ -123,6 +123,9 @@ IPV6_GAP = ("IPv6 connection attempts are not seen: the SYN-SENT rows are read f
             "attempt over IPv6 is in no list here (the isolation rule blocks it all the same).")
 ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: something removed it during the detonation"
                   % net_divert.ISOLATION_RULE)
+PROXY_NOT_SET = ("the system proxy (WinINet and WinHTTP) was not pointed at the fake internet's proxy %s: %s. Programs "
+                 "that follow it reached the fake servers only where they resolved the name through DNS"
+                 % (net_system.PROXY_SERVER, "%s"))
 
 IDLE, STARTING, RUNNING, STOPPING, RECOVERING = "idle", "starting", "running", "stopping", "recovering"
 
@@ -241,6 +244,14 @@ def _audit_left(data):
     return int(data["audit"]["value"])
 
 
+def _proxy_left(data):
+    """The system proxy's original a note holds that was not put back yet (whether or not its adapter was), else
+    None."""
+    if not data or data.get("proxy") is None or data.get("proxy_restored", True):
+        return None
+    return data["proxy"]
+
+
 def _error_text(exc):
     try:
         return str(exc) or exc.__class__.__name__
@@ -343,6 +354,10 @@ class SessionRunner:
         # not be read), whether this session tried to change it, whether failure auditing is on, since when, and why not
         self._audit = {"original": None, "changed": False, "enabled": False, "since": None, "error": None}
         self._audit_left = None         # the original a note not yet put back holds (a session that died)
+        # the system proxy (Ruling 178): its registry values before the session (None when they could not be read),
+        # whether this session tried to change them, whether they point at the proxy, and why not
+        self._proxy = {"original": None, "changed": False, "set": False, "error": None}
+        self._proxy_left = None
         self._wfp = None
 
     # --- the phases ---------------------------------------------------------------------------------------------------
@@ -742,10 +757,20 @@ class SessionRunner:
             took("audit", "the audit of Filtering Platform Connection set back to %d, what the note recorded before "
                           "the session changed it" % value)
 
+        def proxy():
+            # a note that cannot be read leaves the proxy as it is: its original is not known
+            original = _proxy_left(note) if unreadable is None else None
+            if original is None:
+                return
+            self._put_back_proxy(original)
+            took("proxy", "the system proxy (WinINet and WinHTTP) given back the registry values the note recorded "
+                          "before the session changed them")
+
         if index is not None:
             attempt("addresses", addresses)
         attempt("rule", rule)
         attempt("adapter", adapter)
+        attempt("proxy", proxy)
         attempt("audit", audit)
         attempt("ca", ca)
         if failed:
@@ -773,6 +798,7 @@ class SessionRunner:
                 raise SystemOpsError(self._no_adapter())
             original = self._read_note()
             self._audit_original()
+            self._proxy_original()
             self.ca = SessionCA(self.ops, state_path=self.ca_state_path)
             self.ca.install()
             self._log("session CA installed: %s" % self.ca.thumbprint)
@@ -789,6 +815,8 @@ class SessionRunner:
                 # After GuestDiverter.start(): DNS is bound on its address only now (Ruling 114).
                 self.net = self.network(self)
                 self.net.start()
+            # Last: the system proxy points at a listener that is there, and every way out of here puts it back.
+            self._set_proxy()
         except BaseException as exc:
             try:
                 self._log("start failed: %s" % _error_text(exc))
@@ -821,6 +849,8 @@ class SessionRunner:
                                                 if self.listen or self.network is not None else None),
                    "doh": net_servers.DohServer(ctx, dns=dns), "websocket": net_servers.WebSocketServer(ctx, dns=dns),
                    "udp": net_catchall.UdpResponder(ctx)}
+        servers["proxy"] = net_servers.ProxyServer(ctx, http=servers["http"])
+        servers["proxy"].on_inner.append(self._opened_conn)
         self.servers = servers
         for name, ports in net_servers.SERVICE_PORTS.items():
             for port in ports:
@@ -831,7 +861,7 @@ class SessionRunner:
         for name, server in list(servers.items()):
             if hasattr(server, "begin_exchange"):
                 ports = [p for p, s in self.tcp_ports.items() if s is server]
-                self._track(server, ports[0] if ports else 80)
+                self._track(server, ports[0] if ports else net_servers.PROXY_PORT if name == "proxy" else 80)
         self.ports = net_catchall.OnDemandPorts(prebound=net_servers.PREBOUND_TCP, bind=self._bind_on_demand,
                                                 clock=self.clock)
         # No passthrough address is exempt (Ruling 153): nothing is forwarded in this phase, so a connection to one
@@ -959,6 +989,14 @@ class SessionRunner:
         if data.get("audit") is not None and not _note_audit(data["audit"]) \
                 or not isinstance(data.get("audit_restored", False), bool):
             raise self._unreadable("its audit setting is not one of Filtering Platform Connection (0 to 3)")
+        if not isinstance(data.get("proxy_restored", True), bool):
+            raise self._unreadable("its mark of the system proxy is not true or false")
+        if data.get("proxy") is not None:
+            try:
+                net_system.checked_proxy_state(data["proxy"])
+            except ValueError as exc:
+                raise self._unreadable("its system proxy is not one the registry can be given back (%s)" % exc) \
+                    from exc
         if data["cleaned"]:
             return data
         try:
@@ -989,6 +1027,7 @@ class SessionRunner:
         None; one that cannot be read is an error (``_load_note``)."""
         data = self._load_note()
         self._audit_left = _audit_left(data)
+        self._proxy_left = _proxy_left(data)
         if data is None or data["cleaned"]:
             return None
         if data["index"] != self.index:
@@ -1005,7 +1044,10 @@ class SessionRunner:
                                           "audit": self._audit_note(),
                                           # nothing to put back until this session is about to change the setting
                                           # (or it holds the original of a session that died and did change it)
-                                          "audit_restored": not self._audit["changed"]})
+                                          "audit_restored": not self._audit["changed"],
+                                          # the same for the system proxy (marked before it is set, _set_proxy)
+                                          "proxy": self._proxy["original"],
+                                          "proxy_restored": not self._proxy["changed"]})
         except (OSError, SystemOpsError) as exc:
             raise SystemOpsError("cannot write the note of the adapter's addressing (%s): %s: %s; nothing of the "
                                  "adapter was changed" % (self.state_path, exc.__class__.__name__, exc)) from exc
@@ -1084,13 +1126,81 @@ class SessionRunner:
             self._log("the note could not be marked: the audit setting is back (%s)" % _error_text(exc))
 
     def _mark_note_audit(self, restored):
+        self._mark_note("audit_restored", restored)
+
+    def _mark_note(self, field, restored):
         text = self._note_text()
         if text is None:
             return
         data = json.loads(text)
-        data["audit_restored"] = bool(restored)
+        data[field] = bool(restored)
         _write_json(self.state_path, data)
         net_system.note_written(self.ops, self.state_path)
+
+    # --- the system proxy (Ruling 178) ---------------------------------------------------------------------------
+
+    def _proxy_original(self):
+        """The system proxy's registry values before the session: those a note of a session that died holds (what
+        the machine reads now may be that session's proxy), else what it reads now. Values that cannot be read are
+        left as they are, and the report says so."""
+        proxy = self._proxy
+        if self._proxy_left is not None:
+            proxy["original"] = self._proxy_left
+            proxy["changed"] = True     # the session that died changed it: it is put back whatever this one does
+            self._log("the system proxy is the one the note of the last session recorded, not what it reads now")
+            return
+        try:
+            proxy["original"] = self.ops.read_proxy()
+        except Exception as exc:        # noqa: BLE001 - the session runs without the proxy, and says so
+            proxy["error"] = "the system proxy could not be read: %s" % _error_text(exc)[:300]
+            self._log(proxy["error"])
+
+    def _set_proxy(self):
+        """WinINet (machine-wide) and WinHTTP pointed at the proxy listener, only once the note holds the original and
+        says it is to be put back, so that a stop, a failed start and the recovery give it back; and only while the
+        listener listens (a proxy nobody answers on would be every request of those programs refused)."""
+        proxy = self._proxy
+        if proxy["original"] is None:
+            return
+        if not self._note_written:
+            proxy["error"] = "the note of the adapter was not written, so the system proxy was not changed"
+            return
+        if self.net is not None and not self.net.proxy_listening():
+            proxy["error"] = "the proxy listener %s could not be bound" % net_system.PROXY_SERVER
+            self._log(proxy["error"])
+            return
+        if not proxy["changed"]:
+            try:
+                self._mark_note("proxy_restored", False)        # from here on a recovery puts it back
+            except Exception as exc:    # noqa: BLE001 - without the mark nothing could put it back: it is not changed
+                proxy["error"] = "the note could not be marked before the system proxy was changed: %s" \
+                    % _error_text(exc)
+                self._log(proxy["error"])
+                return
+        proxy["changed"] = True         # attempted: a set that failed half-way is put back all the same
+        try:
+            self.ops.set_proxy(net_system.PROXY_SERVER, list(net_system.PROXY_BYPASS))
+        except Exception as exc:        # noqa: BLE001 - DNS still leads every lookup here; the report says what not
+            proxy["error"] = "it could not be set: %s" % _error_text(exc)[:300]
+            self._log("the system proxy %s" % proxy["error"])
+            return
+        proxy["set"] = True
+        self._log("system proxy (WinINet machine-wide and WinHTTP) set to %s, bypassing %s"
+                  % (net_system.PROXY_SERVER, ";".join(net_system.PROXY_BYPASS)))
+
+    def _put_back_proxy(self, original):
+        self.ops.restore_proxy(original)
+        try:
+            self._mark_note("proxy_restored", True)
+        except Exception as exc:        # noqa: BLE001 - the proxy is back; a recovery would only restore it again
+            self._log("the note could not be marked: the system proxy is back (%s)" % _error_text(exc))
+
+    def _proxy_section(self):
+        proxy = self._proxy
+        server = self.servers.get("proxy")
+        return {"server": net_system.PROXY_SERVER, "bypass": list(net_system.PROXY_BYPASS),
+                "read": proxy["original"] is not None, "changed": proxy["changed"], "set": proxy["set"],
+                "error": proxy["error"], "listener": server.summary() if server is not None else None}
 
     def _read_wfp(self):
         """The 5157 events of the session's span, once at the stop (after the rule is gone: nothing more is blocked)."""
@@ -1205,7 +1315,7 @@ class SessionRunner:
         interrupt = []
         cleanup = {"connections_closed": 0, "capture_closed": self.writer is None, "addresses_left": 0,
                    "firewall_removed": True, "adapter_restored": True, "ca_removed": True, "note_cleaned": False,
-                   "audit_restored": True, "threads_left": 0, "failed": failed}
+                   "audit_restored": True, "proxy_restored": True, "threads_left": 0, "failed": failed}
 
         def attempt(step, action):
             try:
@@ -1260,6 +1370,12 @@ class SessionRunner:
                 self._put_back_audit(self._audit["original"])
                 cleanup["audit_restored"] = True
 
+        def proxy():
+            if self._proxy["changed"]:
+                cleanup["proxy_restored"] = False
+                self._put_back_proxy(self._proxy["original"])
+                cleanup["proxy_restored"] = True
+
         def note():
             if self._note_written and cleanup["adapter_restored"]:
                 self._clean_note()
@@ -1268,6 +1384,7 @@ class SessionRunner:
         attempt("sockets", sockets)
         attempt("connections", close_connections)
         attempt("capture", close_capture)
+        attempt("proxy", proxy)
         attempt("diverter", diverter)
         attempt("audit", audit)
         attempt("ca", ca)
@@ -1396,6 +1513,9 @@ class SessionRunner:
         network = self.net.summary() if self.net is not None else None
         if network is not None:
             incomplete.extend(network["incomplete"])
+        proxy = self._proxy_section()
+        if not proxy["set"]:
+            incomplete.append(PROXY_NOT_SET % (proxy["error"] or "it was not set"))
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
@@ -1412,6 +1532,7 @@ class SessionRunner:
             "gaps": ([] if blocked["audit"]["read"] else [IPV6_GAP]) + [net_catchall.UDP_GAP]
                     + (network["gaps"] if network is not None else []),
             "isolation": isolation,
+            "proxy": proxy,
             "ports": self.ports.summary(), "udp": self.servers["udp"].summary(),
             "catchall": [s.profile() for name, s in sorted(self.servers.items())
                          if name.startswith("catchall_") and s.profile()["connections"]],
@@ -1462,10 +1583,11 @@ class SessionRunner:
         for reason in section["incomplete"]:
             self._log("incomplete: %s" % reason)
         cleanup = section["cleanup"]
-        self._log("taken back: CA %s, firewall rule %s, adapter %s, addresses left %s"
+        self._log("taken back: CA %s, firewall rule %s, adapter %s, addresses left %s, system proxy %s"
                   % ("removed" if cleanup["ca_removed"] else "NOT removed",
                      "removed" if cleanup["firewall_removed"] else "NOT removed",
-                     "restored" if cleanup["adapter_restored"] else "NOT restored", cleanup["addresses_left"]))
+                     "restored" if cleanup["adapter_restored"] else "NOT restored", cleanup["addresses_left"],
+                     "restored" if cleanup["proxy_restored"] else "NOT restored"))
 
     def _write_artifacts(self, report):
         with open(os.path.join(self._dir, "events.json"), "w", encoding="utf-8") as f:
