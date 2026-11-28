@@ -1296,6 +1296,9 @@ class ProxyConnection(Connection):
         if inner.name is None and name:
             inner.name = name           # the shared address names nobody: the request did
         self._current, self._key = inner, key
+        # only the open ones (``feed`` holds the lock): a closed inner connection is written and needs nothing more
+        # (final review I4)
+        self._inners = [i for i in self._inners if not i.closed]
         self._inners.append(inner)
         self.server._note(name or address)
         for hook in list(self.server.on_inner):
@@ -1374,16 +1377,19 @@ class ProxyServer(_Server):
             self._counts[what] += 1
 
     def _note(self, target):
+        """List ``target`` once, up to ``MAX_PROXY_NAMES`` names and as many addresses; past that it is only counted
+        (each time it is asked for: what is not listed is not remembered either, so that a sample cannot make the
+        proxy's memory grow, final review I4)."""
         with self._lock:
             if target in self._names_seen:
                 return
-            self._names_seen.add(target)
             try:
                 ipaddress.ip_address(target)
                 listed = self._addresses
             except ValueError:
                 listed = self._names
             if len(listed) < MAX_PROXY_NAMES:
+                self._names_seen.add(target)
                 listed.append(target)
             else:
                 self._names_more += 1

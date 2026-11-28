@@ -266,3 +266,31 @@ def test_the_names_of_the_diverter_and_the_proxy_agree_on_spelling(proxied):
     conn.close()
     assert list(s.diverter.state()["names"]) == ["c2.evil"]
     assert isinstance(s.diverter, net_divert.GuestDiverter)
+
+
+def test_a_keep_alive_connection_that_switches_names_keeps_only_its_open_inner_connection(proxied):
+    """Final review I4: every name switch on one keep-alive connection closed the inner one before and kept it, with
+    its turns, for as long as the connection lived."""
+    s = proxied
+    conn = s.connect()
+    for n in range(30):
+        name = "n%d.evil" % n
+        assert conn.feed(_absolute("http://%s/" % name, name)) == net_servers.NO_TASK
+    assert len(s.inner) == 30 and all(i.closed for i in s.inner[:-1])
+    assert conn._inners == [s.inner[-1]]
+    conn.close()
+    assert s.inner[-1].closed
+
+
+def test_the_names_the_proxy_remembers_are_bounded_and_the_rest_counted(proxied, monkeypatch):
+    monkeypatch.setattr(net_servers, "MAX_PROXY_NAMES", 3)
+    s = proxied
+    for n in range(10):
+        s.proxy._note("n%d.evil" % n)
+        s.proxy._note("198.51.100.%d" % n)
+    s.proxy._note("n0.evil")                       # a listed one is not counted again
+    summary = s.proxy.summary()
+    assert summary["names"] == ["n0.evil", "n1.evil", "n2.evil"]
+    assert summary["addresses"] == ["198.51.100.0", "198.51.100.1", "198.51.100.2"]
+    assert summary["more"] == 14
+    assert len(s.proxy._names_seen) <= 2 * 3
