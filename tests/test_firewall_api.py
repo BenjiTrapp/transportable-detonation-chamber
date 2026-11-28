@@ -2535,3 +2535,108 @@ def test_a_cached_rule_list_never_renews_the_read_back_of_the_cut(client, fw, td
     assert any(r["name"] == "TDC-FW-ISO-cut" for r in client.get("/api/firewall/rules").json["rules"])   # the lag
     assert "List" not in fw.run.ops()
     assert client.get("/api/firewall/isolate").json["verified"] is False and "Get" in fw.run.ops()
+
+
+# ---- the FIREWALL tab beside a fake-internet session (G17, Ruling 182) -----------------------------------------
+
+FAKE_URL = "http://198.18.0.7/stage2.dll"
+
+
+class _Runner:
+    """What the FIREWALL tab asks of the session runner: whether a session is under way, and a claimed start."""
+
+    def __init__(self, under_way=True):
+        self.busy = under_way
+
+    def under_way(self):
+        return self.busy
+
+    def claim_start(self, mode, process, sha256, passthrough):
+        self.busy = True
+        return {"id": "s1", "phase": "starting", "mode": mode}
+
+
+def _session_report(note="the capture held 3 event(s)"):
+    return {"id": "ab" * 16, "filename": "capture.pcap", "sample_sha256": None, "note": note, "events": [],
+            "session": {"id": "s1", "mode": "isolated", "started": time.time() - 60, "stopped": time.time(),
+                        "incomplete": []}}
+
+
+@pytest.mark.parametrize("stage,state,word", [("isolated", "isolated", "ISOLATED"), ("cut", "cut", "CUT"),
+                                              ("cut_policy", "cut", "CUT")])
+def test_a_session_started_while_isolated_or_cut_runs_and_its_report_says_so(client, fw, tdc, monkeypatch,
+                                                                              stage, state, word):
+    fw.settings.set(isolated=True, outbound_before="Allow", stage=stage)
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    runner, status, error = tdc._net_claim_start("isolated", "x.exe", "", [])
+    assert error is None and status["id"] == "s1"                                 # noted, not refused
+    report = tdc._net_with_firewall(_session_report())
+    section = report["session"]["firewall"]
+    assert section["at_start"]["state"] == state and word in section["at_start"]["note"]
+    assert section["at_start"]["note"] in report["note"] and report["note"].startswith("the capture held")
+    assert report["session"]["incomplete"] == []                                  # isolation was stronger, not weaker
+
+
+def test_a_session_started_with_the_firewall_tab_open_has_no_note_of_it(client, fw, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    tdc._net_claim_start("isolated", "x.exe", "", [])
+    report = tdc._net_with_firewall(_session_report())
+    section = report["session"]["firewall"]
+    assert section["at_start"]["state"] is None and section["at_start"]["note"] is None
+    assert section["ask_skipped"] == [] and report["note"] == "the capture held 3 event(s)"
+
+
+def test_a_cut_rule_left_without_its_marker_is_named_as_the_cut_at_a_sessions_start(client, fw, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_fw_rules_cache", (time.monotonic(), [{"name": tdc.firewall_rules.CUT_RULE}]))
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    tdc._net_claim_start("isolated", "x.exe", "", [])
+    report = tdc._net_with_firewall(_session_report())
+    assert report["session"]["firewall"]["at_start"]["state"] == "cut"
+
+
+def test_an_ask_decision_for_the_fake_internet_while_a_session_runs_is_skipped_and_named(client, fw, tdc, monkeypatch):
+    logged = []
+    monkeypatch.setattr(tdc, "_fw_log_action", lambda method, by, status, finding=None, **f:
+                        logged.append((method, (finding or {}).get("url"), f.get("outcome"))))
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    tdc._net_claim_start("isolated", "x.exe", "", [])
+    seed(fw, url=FAKE_URL, dst="198.18.0.7", port=80)
+    open_window(monkeypatch, tdc)
+    sweep(tdc)
+    sweep(tdc)
+    assert fw.pending.open() == [] and not fw.run.rules                           # no decision, no loader block
+    assert logged == [("SKIP", FAKE_URL, "skipped")]                               # named once, not per sweep
+    report = tdc._net_with_firewall(_session_report())
+    [skipped] = report["session"]["firewall"]["ask_skipped"]
+    assert skipped["url"] == FAKE_URL and skipped["dst_ip"] == "198.18.0.7" and skipped["pid"] == 4812
+    assert "198.18.0.7" in report["note"] and "ASK" in report["note"]
+
+
+def test_an_ask_decision_for_a_real_address_while_a_session_runs_is_still_asked(client, fw, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=True))
+    seed(fw)
+    open_window(monkeypatch, tdc)
+    sweep(tdc)
+    assert [i["finding"]["url"] for i in fw.pending.open()] == [URL]
+
+
+def test_an_ask_decision_for_198_18_without_a_session_is_asked_as_before(client, fw, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    seed(fw, url=FAKE_URL, dst="198.18.0.7", port=80)
+    open_window(monkeypatch, tdc)
+    sweep(tdc)
+    assert [i["finding"]["url"] for i in fw.pending.open()] == [FAKE_URL]
+
+
+def test_the_session_runner_stores_its_report_with_the_firewall_tabs_section(client, fw, tdc, monkeypatch):
+    fw.settings.set(isolated=True, outbound_before="Allow", stage="isolated")
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    runner, status, error = tdc._net_claim_start("isolated", "x.exe", "", [])
+    assert error is None
+    runner.release_claim()
+    report = _session_report()
+    report["session"]["id"] = status["id"]
+    runner.store(report)
+    stored = tdc._net_reports.lookup("netreport", sha256=report["id"])
+    assert stored["session"]["firewall"]["at_start"]["state"] == "isolated"
+    assert "ISOLATED" in stored["note"]

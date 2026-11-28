@@ -528,6 +528,12 @@ class SessionRunner:
                 out["network"] = net.summary()
         return out
 
+    def under_way(self):
+        """Whether a session is being started, runs or is being stopped: its addresses may be on the adapter. Only the
+        phase, read under the lock (the FIREWALL tab asks this on every sweep, ``status()`` is more)."""
+        with self._lock:
+            return self._phase in (STARTING, RUNNING, STOPPING)
+
     # --- for the loops of Task 11b ----------------------------------------------------------------------------------
 
     def address_for(self, name):

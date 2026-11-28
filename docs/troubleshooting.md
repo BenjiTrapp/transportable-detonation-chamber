@@ -287,6 +287,20 @@ gone, and the report is marked `incomplete` with the reason. Treat what it
 holds after that point as a lower bound. For a hard isolation use the
 hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at boot.
 
+**The FIREWALL tab beside a session.** A session started while the FIREWALL
+tab's ISOLATED (`DefaultOutboundAction Block`) or CUT (the catch-all rule
+`TDC-FW-ISO-cut`) is on is not refused: isolation is then the stronger of the
+two. The report says so in `session.firewall.at_start` (and `at_stop`, when one
+was switched on during the run) and in its `note`; in `isolated+passthrough`
+the passthrough names cannot get out while it is on. The fake servers answer on
+this machine's own `198.18.0.0/15` addresses; should such a report hold no
+contact of the sample at all, switch ISOLATED off and run it again. While a
+session is under way the tab does not ask about, and does not block the loader
+of, a download from `198.18.0.0/15`: that is the session's own server answering.
+Each one skipped is listed in `session.firewall.ask_skipped`, named in the
+report's `note` and written to LOGS as `/internal/firewall/skip`. A download
+from any other address is asked about as before.
+
 ## How to run the Phase 2 smoke test
 
 `scripts/smoke-phase2.py` checks the fake internet on the VM end to end, with a

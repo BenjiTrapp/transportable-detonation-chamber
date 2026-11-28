@@ -9185,13 +9185,123 @@ _net_runner_lock = threading.Lock()
 
 
 def _net_new_runner():
-    return net_runner.SessionRunner(store=lambda report: _net_store_report(report),
+    return net_runner.SessionRunner(store=lambda report: _net_store_report(_net_with_firewall(report)),
                                     rules=_net_rules_file(), baseline=_net_baseline,
                                     sysmon_reader=_net_sysmon_connections,
                                     tree_provider=_net_sample_tree,
                                     own_hosts=net_runner.net_session.hosts_of(
                                         tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
                                         tool_updates.SYSMON_CONFIG_URL))
+
+
+# The FIREWALL tab beside a session (G17, Ruling 182). A session that starts while the tab's ISOLATED or CUT is on runs
+# (isolation is then the stronger of the two, not the weaker) and its report says so. While one is under way, a
+# download from the fake internet's addresses is the session's own server answering: the tab neither asks about it nor
+# blocks its loader, and the report names every one it skipped.
+_NET_FAKE_INTERNET = _ipaddress.ip_network("198.18.0.0/15")
+_NET_FW_SKIPPED_MAX = 200           # skipped ASK decisions a report lists; the rest are counted
+_NET_FW_WHAT = {"isolated": ("ISOLATED", "the default outbound action Block on every profile"),
+                "cut": ("CUT", "the catch-all outbound Block rule %s")}
+_NET_FW_NOTE = ("the FIREWALL tab's %s was on %s (%s): the session ran, and everything outbound but this machine's own "
+                "addresses stayed closed by it as well")
+_NET_FW_PASSTHROUGH = "; the passthrough names could not get out while it was on"
+_NET_FW_SKIP_NOTE = ("%d ASK decision(s) of the FIREWALL tab for the fake internet's addresses (198.18.0.0/15) were "
+                     "skipped while the session ran and no loader was blocked for them, as the session's own server "
+                     "answered them: %s")
+_net_fw_lock = threading.Lock()
+_net_fw = {"session": None, "mode": None, "at_start": None, "ask_skipped": [], "ask_skipped_more": 0,
+           "seen": set()}
+
+
+def _net_firewall_state():
+    """What the FIREWALL tab holds closed now, from what it keeps in memory (no PowerShell): "cut" while its cut rule
+    may stand or the cached rule list names it (a crash can leave one without a marker), "isolated" in ISOLATED's
+    thorough stage (DefaultOutboundAction Block), None when neither or when it cannot be told."""
+    try:
+        if _fw_cut_may_stand() or _fw_cut_rule_listed():
+            return "cut"
+        return "isolated" if _fw_settings.isolated else None
+    except Exception:               # noqa: BLE001 - a note of the report must never stop a session
+        return None
+
+
+def _net_firewall_note(state, when, mode):
+    if state is None:
+        return None
+    word, what = _NET_FW_WHAT[state]
+    if "%s" in what:
+        what = what % firewall_rules.CUT_RULE
+    return (_NET_FW_NOTE % (word, when, what)) + (_NET_FW_PASSTHROUGH if mode == "isolated+passthrough" else "")
+
+
+def _net_fw_record_start(status):
+    """At a claimed start: what the FIREWALL tab holds closed, kept for the session's report."""
+    mode = status.get("mode")
+    state = _net_firewall_state()
+    with _net_fw_lock:
+        _net_fw.update(session=status.get("id"), mode=mode, ask_skipped=[], ask_skipped_more=0, seen=set(),
+                       at_start={"state": state, "note": _net_firewall_note(state, "when the session started", mode)})
+
+
+def _net_session_under_way():
+    runner = _net_runner
+    try:
+        return bool(runner is not None and runner.under_way())
+    except Exception:               # noqa: BLE001 - the sweep goes on as without a session
+        return False
+
+
+def _net_fake_address(address):
+    try:
+        return _ipaddress.ip_address(str(address)) in _NET_FAKE_INTERNET
+    except ValueError:
+        return False
+
+
+def _net_fw_skip(finding, now):
+    """An ASK decision the FIREWALL tab does not open (a download from the fake internet while a session runs): kept
+    for the session's report and written to the log once per finding."""
+    with _net_fw_lock:
+        if finding.get("id") in _net_fw["seen"]:
+            return
+        _net_fw["seen"].add(finding.get("id"))
+        if len(_net_fw["ask_skipped"]) < _NET_FW_SKIPPED_MAX:
+            _net_fw["ask_skipped"].append({k: finding.get(k) for k in ("url", "dst_ip", "dst_port", "pid", "image",
+                                                                       "source", "observed_at")})
+        else:
+            _net_fw["ask_skipped_more"] += 1
+    _fw_log_action("SKIP", "detector", 200, finding, outcome="skipped",
+                   note="a download from the fake internet while a network session runs: not asked, not blocked")
+
+
+def _net_with_firewall(report):
+    """A session's report with ``session.firewall``: ``at_start`` and ``at_stop`` (``state`` "isolated", "cut" or
+    None, and a ``note``), ``ask_skipped`` (the downloads the tab did not ask about) and ``ask_skipped_more``; the
+    notes are added to the report's ``note``. Nothing of it is a reason the report is incomplete."""
+    session = report.get("session") if isinstance(report, dict) else None
+    if not isinstance(session, dict):
+        return report
+    with _net_fw_lock:
+        mine = _net_fw["session"] is not None and _net_fw["session"] == session.get("id")
+        at_start = dict(_net_fw["at_start"]) if mine and _net_fw["at_start"] else None
+        skipped = [dict(s) for s in _net_fw["ask_skipped"]] if mine else []
+        more = _net_fw["ask_skipped_more"] if mine else 0
+        mode = _net_fw["mode"] if mine else session.get("mode")
+    stop_state = _net_firewall_state()
+    at_stop = {"state": stop_state, "note": None}
+    if stop_state is not None and (at_start or {}).get("state") != stop_state:
+        at_stop["note"] = _net_firewall_note(stop_state, "when the session stopped", mode)
+    notes = [n for n in ((at_start or {}).get("note"), at_stop["note"]) if n]
+    if skipped or more:
+        named = ", ".join("%s (%s:%s, pid %s)" % (s["url"], s["dst_ip"], s["dst_port"], s["pid"]) for s in skipped[:10])
+        if len(skipped) + more > 10:
+            named += " and %d more" % (len(skipped) + more - 10)
+        notes.append(_NET_FW_SKIP_NOTE % (len(skipped) + more, named))
+    session["firewall"] = {"at_start": at_start, "at_stop": at_stop, "ask_skipped": skipped,
+                           "ask_skipped_more": more}
+    if notes:
+        report["note"] = "; ".join(([report["note"]] if report.get("note") else []) + notes)
+    return report
 
 
 def _net_session_runner():
@@ -9321,11 +9431,13 @@ def _net_claim_start(mode, process, sha256, passthrough):
     params = (mode, net_analyze.mask_report(process), sha256, passthrough)
     runner = _net_session_runner()
     try:
-        return runner, runner.claim_start(*params), None
+        status = runner.claim_start(*params)
     except net_runner.SessionBusy as e:
         return runner, None, _net_session_busy(e, runner)
     except ValueError as e:
         return runner, None, (jsonify({"error": str(e)}), 400)
+    _net_fw_record_start(status)
+    return runner, status, None
 
 
 def _net_run_start(runner):
@@ -15554,7 +15666,9 @@ def _fw_scan_downloads(now):
 
     The tag is never suppressed: every finding is remembered for ``Context.downloads``. Policy (``ask_mode``):
     ``detonation`` takes findings in a detonation window, ``all`` any finding of a process that is not TDC's own,
-    ``off`` none. A URL on an update host or from a process the web UI started is marked and never asked about."""
+    ``off`` none. A URL on an update host or from a process the web UI started is marked and never asked about, and
+    while a network session is under way neither is one to the fake internet's addresses (198.18.0.0/15): no
+    decision, no block of its loader, and the session's report names it (``_net_fw_skip``, G17)."""
     since = None if not _fw_scan_state["done"] else now - FIREWALL_FINDING_WINDOW_S
     events = _fw_store.events(since)
     if not events:
@@ -15586,6 +15700,9 @@ def _fw_scan_downloads(now):
             continue
         observed = firewall.epoch_of(finding.get("observed_at"))
         if observed is not None and now - observed > FIREWALL_FINDING_FRESH_S:
+            continue
+        if _net_fake_address(finding.get("dst_ip")) and _net_session_under_way():
+            _net_fw_skip(finding, now)          # the session's own server answered it (G17)
             continue
         _fw_open_decision(finding, now)
     if len(_fw_downloads) > FIREWALL_MARK_LIMIT:
