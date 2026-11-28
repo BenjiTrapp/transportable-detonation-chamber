@@ -14,7 +14,9 @@ prelude and the branch of its operation (the whole would pass the 32767 characte
 ``-EncodedCommand``; the only thing that varies between calls of an operation is a base64 JSON payload that the script decodes into
 data and hands to one cmdlet as parameters. Base64 cannot close the quotes around it, so nothing the caller gave can
 become code, and unlike ``firewall_rules.ps1`` there is no second file to deploy. ``-Command`` is never used with the
-values in it, for the reason ``firewall_rules`` gives: it joins its arguments into one line and parses it.
+values in it, for the reason ``firewall_rules`` gives: it joins its arguments into one line and parses it. The system
+proxy's registry values are read and written with ``winreg`` (no command line at all), and only WinHTTP's is set by
+``netsh winhttp set proxy``.
 
 What a failure looks like. A program that exits non-zero is a ``SystemOpsError`` with the first line of what it
 printed - netsh writes its errors to stdout, not stderr, so both are read. A value that cannot be what it must be
@@ -234,6 +236,24 @@ class SystemOps:
         Nothing logged is ``{"records": [], "read": 0}``; a log that cannot be read is a ``SystemOpsError``."""
         raise NotImplementedError
 
+    def read_proxy(self):
+        """The system proxy as the registry holds it, read at once and changing nothing (Ruling 178): every value of
+        ``PROXY_VALUES`` in both registry views and whether each key of ``PROXY_KEYS`` exists, as ``{"values":
+        [{"view", "key", "name", "type" (None when absent), "data"}], "keys": [{"view", "key", "existed"}]}``, which
+        is JSON and what ``restore_proxy`` takes. Read as values, never as the localised text netsh shows."""
+        raise NotImplementedError
+
+    def set_proxy(self, server, bypass):
+        """Point WinINet (machine-wide: ``ProxySettingsPerUser`` 0) and WinHTTP at ``server`` (``127.0.0.1:<port>``)
+        with ``bypass`` (a list such as ``PROXY_BYPASS``), in both registry views."""
+        raise NotImplementedError
+
+    def restore_proxy(self, state):
+        """Put every value and key back as ``state`` (what ``read_proxy`` returned) says, byte for byte: a value that
+        was absent is removed, a key that did not exist is removed once empty. Every value is attempted; one that does
+        not read back as the original is a ``SystemOpsError`` that names it."""
+        raise NotImplementedError
+
 
 # The audit subcategory "Filtering Platform Connection": its failure events are 5157, a connection the Windows Filtering
 # Platform blocked (Ruling 188). By GUID: the names are localised.
@@ -358,6 +378,321 @@ def audit_backup_value(text: str, guid: str) -> int:
 
 
 # --------------------------------------------------------------------------------------------------
+# The system proxy (Ruling 178)
+# --------------------------------------------------------------------------------------------------
+#
+# WinHTTP's default proxy is the value WinHttpSettings that ``netsh winhttp set proxy`` writes; WinINet is made
+# machine-wide by the policy "Make proxy settings per-machine (rather than per-user)", ProxySettingsPerUser 0 under
+# HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings (Microsoft Learn, HKLMProxyServer and
+# HKLMProxyEnable), with the proxy in HKLM's Internet Settings: ProxyEnable, ProxyServer and ProxyOverride, and the
+# binary DefaultConnectionSettings (and SavedLegacySettings, the same) under its Connections, which is what WinINet
+# reads. Each in the 64-bit view and in the 32-bit one (WOW6432Node), which 32-bit programs read: much malware is one.
+
+PROXY_HOST = "127.0.0.1"
+PROXY_PORT = 8899                   # free on the VM: 1337, 8000, 8080, 8888 and 9000 are taken, 8899 by nothing
+PROXY_SERVER = "%s:%d" % (PROXY_HOST, PROXY_PORT)
+PROXY_BYPASS = ("<local>", "localhost", "127.0.0.1", "[::1]")
+
+REG_NONE, REG_SZ, REG_EXPAND_SZ, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_QWORD = 0, 1, 2, 3, 4, 7, 11
+REGISTRY_VIEWS = ("64", "32")
+POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings"
+INTERNET_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings"
+CONNECTIONS_KEY = INTERNET_KEY + r"\Connections"
+# Parents first: a key the set made is removed by the restore once empty, children before parents.
+PROXY_KEYS = (r"SOFTWARE\Policies\Microsoft", r"SOFTWARE\Policies\Microsoft\Windows",
+              r"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion", POLICY_KEY, INTERNET_KEY, CONNECTIONS_KEY)
+PROXY_VALUES = ((POLICY_KEY, "ProxySettingsPerUser"), (INTERNET_KEY, "ProxyEnable"), (INTERNET_KEY, "ProxyServer"),
+                (INTERNET_KEY, "ProxyOverride"), (CONNECTIONS_KEY, "DefaultConnectionSettings"),
+                (CONNECTIONS_KEY, "SavedLegacySettings"), (CONNECTIONS_KEY, "WinHttpSettings"))
+WININET_VERSION = 0x46              # the first DWORD of DefaultConnectionSettings
+WININET_PROXY = 0x03                # its flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY, "use a proxy server"
+_PROXY_SERVER = re.compile(r"127\.0\.0\.1:([0-9]{1,5})")
+_BYPASS_ENTRY = re.compile(r"[A-Za-z0-9.:\[\]<>*_-]{1,100}")
+
+
+def _proxy_server(value: Any) -> str:
+    """A proxy on this machine's loopback: a caller's mistake must not point every program of it elsewhere."""
+    match = _PROXY_SERVER.fullmatch(value) if isinstance(value, str) else None
+    if not match or not 0 < int(match.group(1)) < 65536:
+        raise ValueError(f"not a proxy on the loopback (127.0.0.1:<port>): {str(value)[:40]!r}")
+    return value
+
+
+def _proxy_bypass(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 16 \
+            or not all(isinstance(v, str) and _BYPASS_ENTRY.fullmatch(v) for v in value):
+        raise ValueError(f"not a bypass list (1 to 16 names, no ';'): {str(value)[:60]!r}")
+    return list(value)
+
+
+def wininet_settings(server: str, bypass: str, counter: int) -> bytes:
+    """DefaultConnectionSettings for "use a proxy server": version, counter, flags, then the proxy, the bypass list and
+    the automatic configuration URL (none), each a DWORD length and ASCII, and 32 bytes of zeros."""
+    def text(value: str) -> bytes:
+        raw = value.encode("ascii")
+        return struct.pack("<I", len(raw)) + raw
+    return struct.pack("<III", WININET_VERSION, counter & 0xFFFFFFFF, WININET_PROXY) + text(server) + text(bypass) \
+        + text("") + b"\0" * 32
+
+
+def _winhttp_settings(server: str, bypass: str) -> bytes:
+    """What the fake writes where ``netsh winhttp set proxy`` writes WinHttpSettings: the Windows class never builds
+    this, netsh does."""
+    def text(value: str) -> bytes:
+        raw = value.encode("ascii")
+        return struct.pack("<I", len(raw)) + raw
+    return struct.pack("<III", 0x28, 0, WININET_PROXY) + text(server) + text(bypass)
+
+
+class MemoryRegistry:
+    """The registry keys and values the system proxy touches, in memory: the fake's machine, and the tests' for the
+    Windows class. ``values`` maps ``(view, key, name)`` to ``(type, data)`` as ``winreg`` gives them; ``keys`` holds
+    ``(view, key)``. Setting a value makes its key and the missing keys above it, as ``CreateKeyEx`` does."""
+
+    def __init__(self, keys=(), values=None):
+        self.keys = set(keys)
+        self.values = dict(values or {})
+
+    def key_exists(self, view, key):
+        return (view, key) in self.keys
+
+    def get(self, view, key, name):
+        return self.values.get((view, key, name))
+
+    def set(self, view, key, name, kind, data):
+        parts = key.split("\\")
+        for i in range(len(parts), 2, -1):
+            above = "\\".join(parts[:i])
+            if (view, above) in self.keys:
+                break
+            self.keys.add((view, above))
+        self.values[(view, key, name)] = (kind, data)
+
+    def delete(self, view, key, name):
+        self.values.pop((view, key, name), None)
+
+    def delete_key(self, view, key):
+        """Remove ``key`` when it holds no value and no key; else leave it."""
+        inside = key + "\\"
+        if any(v == view and (k == key or k.startswith(inside)) for v, k, _n in self.values) \
+                or any(v == view and k.startswith(inside) for v, k in self.keys):
+            return
+        self.keys.discard((view, key))
+
+
+class _WinRegistry:
+    """``MemoryRegistry``'s methods on HKEY_LOCAL_MACHINE, through ``winreg``, in the view asked for."""
+
+    def __init__(self):
+        import winreg
+        self._w = winreg
+
+    def _view(self, view):
+        return self._w.KEY_WOW64_64KEY if view == "64" else self._w.KEY_WOW64_32KEY
+
+    def key_exists(self, view, key):
+        try:
+            self._w.OpenKeyEx(self._w.HKEY_LOCAL_MACHINE, key, 0, self._w.KEY_READ | self._view(view)).Close()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def get(self, view, key, name):
+        try:
+            with self._w.OpenKeyEx(self._w.HKEY_LOCAL_MACHINE, key, 0, self._w.KEY_READ | self._view(view)) as h:
+                data, kind = self._w.QueryValueEx(h, name)
+        except FileNotFoundError:
+            return None
+        return kind, data
+
+    def set(self, view, key, name, kind, data):
+        with self._w.CreateKeyEx(self._w.HKEY_LOCAL_MACHINE, key, 0,
+                                 self._w.KEY_SET_VALUE | self._view(view)) as h:
+            self._w.SetValueEx(h, name, 0, kind, data)
+
+    def delete(self, view, key, name):
+        try:
+            with self._w.OpenKeyEx(self._w.HKEY_LOCAL_MACHINE, key, 0,
+                                   self._w.KEY_SET_VALUE | self._view(view)) as h:
+                self._w.DeleteValue(h, name)
+        except FileNotFoundError:
+            pass
+
+    def delete_key(self, view, key):
+        try:
+            with self._w.OpenKeyEx(self._w.HKEY_LOCAL_MACHINE, key, 0, self._w.KEY_READ | self._view(view)) as h:
+                subkeys, values, _ = self._w.QueryInfoKey(h)
+        except FileNotFoundError:
+            return
+        if subkeys == 0 and values == 0:
+            self._w.DeleteKeyEx(self._w.HKEY_LOCAL_MACHINE, key, self._view(view), 0)
+
+
+def _reg_entry(view: str, key: str, name: str, found: Any) -> Dict[str, Any]:
+    """One value as JSON: strings and numbers as they are, a list of strings as a list, anything else as hex."""
+    entry: Dict[str, Any] = {"view": view, "key": key, "name": name, "type": None, "data": None}
+    if found is None:
+        return entry
+    kind, data = found
+    if not isinstance(kind, int) or isinstance(kind, bool):
+        raise SystemOpsError(f"the registry value {name} has no type")
+    if kind in (REG_SZ, REG_EXPAND_SZ) and isinstance(data, str):
+        value: Any = data
+    elif kind in (REG_DWORD, REG_QWORD) and isinstance(data, int) and not isinstance(data, bool):
+        value = data
+    elif kind == REG_MULTI_SZ and isinstance(data, list) and all(isinstance(s, str) for s in data):
+        value = list(data)
+    elif kind not in (REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_QWORD, REG_MULTI_SZ) \
+            and (data is None or isinstance(data, (bytes, bytearray))):
+        value = bytes(data or b"").hex()
+    else:
+        raise SystemOpsError(f"the registry value {name} of type {kind} holds what that type cannot: {type(data)}")
+    entry.update(type=kind, data=value)
+    return entry
+
+
+def _reg_data(entry: Dict[str, Any]) -> Any:
+    """What ``set`` writes for an entry of ``_reg_entry``."""
+    kind, data = entry["type"], entry["data"]
+    if kind in (REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_QWORD):
+        return data
+    if kind == REG_MULTI_SZ:
+        return list(data)
+    return bytes.fromhex(data)
+
+
+def _checked_entry(entry: Any) -> Dict[str, Any]:
+    if not isinstance(entry, dict) or set(entry) != {"view", "key", "name", "type", "data"}:
+        raise ValueError("not a value of read_proxy")
+    kind, data = entry["type"], entry["data"]
+    if kind is None:
+        if data is not None:
+            raise ValueError("an absent value with data")
+        return entry
+    if isinstance(kind, bool) or not isinstance(kind, int) or not 0 <= kind <= 0xFFFF:
+        raise ValueError(f"not a registry type: {str(kind)[:20]!r}")
+    if kind in (REG_SZ, REG_EXPAND_SZ):
+        ok = isinstance(data, str)
+    elif kind == REG_DWORD:
+        ok = isinstance(data, int) and not isinstance(data, bool) and 0 <= data <= 0xFFFFFFFF
+    elif kind == REG_QWORD:
+        ok = isinstance(data, int) and not isinstance(data, bool) and 0 <= data < 2 ** 64
+    elif kind == REG_MULTI_SZ:
+        ok = isinstance(data, list) and all(isinstance(s, str) for s in data)
+    else:
+        ok = isinstance(data, str) and re.fullmatch(r"(?:[0-9a-f]{2})*", data) is not None
+    if not ok:
+        raise ValueError(f"the value {entry['name']} is not what a value of type {kind} holds")
+    return entry
+
+
+def checked_proxy_state(state: Any) -> Dict[str, Any]:
+    """``state`` if it is what ``read_proxy`` returns, else ``ValueError``: every value of ``PROXY_VALUES`` and every
+    key of ``PROXY_KEYS``, in both views, once. Restoring from anything else could leave the machine's proxy half
+    ours, so nothing is run on a state that is not understood."""
+    if not isinstance(state, dict) or set(state) != {"values", "keys"} \
+            or not isinstance(state["values"], list) or not isinstance(state["keys"], list):
+        raise ValueError("not a state of read_proxy")
+    values = [_checked_entry(e) for e in state["values"]]
+    if sorted((e["view"], e["key"], e["name"]) for e in values) != sorted(
+            (v, k, n) for v in REGISTRY_VIEWS for k, n in PROXY_VALUES):
+        raise ValueError("the state of read_proxy does not hold every proxy value of both views once")
+    for entry in state["keys"]:
+        if not isinstance(entry, dict) or set(entry) != {"view", "key", "existed"} \
+                or not isinstance(entry["existed"], bool):
+            raise ValueError("not a key of read_proxy")
+    if sorted((e["view"], e["key"]) for e in state["keys"]) != sorted(
+            (v, k) for v in REGISTRY_VIEWS for k in PROXY_KEYS):
+        raise ValueError("the state of read_proxy does not hold every proxy key of both views once")
+    return state
+
+
+def _read_proxy(registry: Any) -> Dict[str, Any]:
+    try:
+        keys = [{"view": v, "key": k, "existed": bool(registry.key_exists(v, k))}
+                for v in REGISTRY_VIEWS for k in PROXY_KEYS]
+        values = [_reg_entry(v, k, n, registry.get(v, k, n)) for v in REGISTRY_VIEWS for k, n in PROXY_VALUES]
+    except OSError as e:
+        raise SystemOpsError(f"the proxy settings cannot be read from the registry: {e}") from e
+    return {"values": values, "keys": keys}
+
+
+def _counter(state: Dict[str, Any], view: str) -> int:
+    """The counter of the view's DefaultConnectionSettings plus one, so that WinINet sees a change; 1 without one."""
+    for entry in state["values"]:
+        if (entry["view"], entry["key"], entry["name"]) == (view, CONNECTIONS_KEY, "DefaultConnectionSettings") \
+                and entry["type"] == REG_BINARY and len(entry["data"]) >= 16:
+            return struct.unpack("<I", bytes.fromhex(entry["data"])[4:8])[0] + 1
+    return 1
+
+
+def _apply_proxy(registry: Any, server: str, bypass: List[str], winhttp: Callable[[], None]) -> None:
+    """WinHTTP first (``winhttp`` writes the 64-bit view, which is then copied to the 32-bit one), then WinINet's
+    values, and the policy that makes them the machine's last."""
+    state = _read_proxy(registry)
+    override = ";".join(bypass)
+    winhttp()
+    try:
+        found = registry.get("64", CONNECTIONS_KEY, "WinHttpSettings")
+        if not found or found[0] != REG_BINARY or server.encode("ascii") not in bytes(found[1] or b""):
+            raise SystemOpsError("netsh winhttp set proxy reported success, but WinHttpSettings does not name %s"
+                                 % server)
+        registry.set("32", CONNECTIONS_KEY, "WinHttpSettings", REG_BINARY, bytes(found[1]))
+        for view in REGISTRY_VIEWS:
+            blob = wininet_settings(server, override, _counter(state, view))
+            registry.set(view, INTERNET_KEY, "ProxyEnable", REG_DWORD, 1)
+            registry.set(view, INTERNET_KEY, "ProxyServer", REG_SZ, server)
+            registry.set(view, INTERNET_KEY, "ProxyOverride", REG_SZ, override)
+            registry.set(view, CONNECTIONS_KEY, "DefaultConnectionSettings", REG_BINARY, blob)
+            registry.set(view, CONNECTIONS_KEY, "SavedLegacySettings", REG_BINARY, blob)
+        for view in REGISTRY_VIEWS:
+            registry.set(view, POLICY_KEY, "ProxySettingsPerUser", REG_DWORD, 0)
+    except OSError as e:
+        raise SystemOpsError(f"the proxy could not be written to the registry: {e}") from e
+
+
+def _restore_proxy(registry: Any, state: Dict[str, Any]) -> None:
+    state = checked_proxy_state(state)
+    failures: List[str] = []
+    for entry in state["values"]:
+        try:
+            if entry["type"] is None:
+                registry.delete(entry["view"], entry["key"], entry["name"])
+            else:
+                registry.set(entry["view"], entry["key"], entry["name"], entry["type"], _reg_data(entry))
+        except OSError as e:
+            failures.append("%s (%s-bit view): %s" % (entry["name"], entry["view"], e))
+    for entry in reversed(state["keys"]):
+        if not entry["existed"]:
+            try:
+                registry.delete_key(entry["view"], entry["key"])
+            except OSError as e:
+                failures.append("the key %s (%s-bit view): %s" % (entry["key"], entry["view"], e))
+    try:
+        now = _read_proxy(registry)
+    except SystemOpsError as e:
+        failures.append(str(e))
+    else:
+        wanted = {(e["view"], e["key"], e["name"]): e for e in state["values"]}
+        for entry in now["values"]:
+            if entry != wanted[(entry["view"], entry["key"], entry["name"])]:
+                failures.append("%s (%s-bit view) does not read back as before" % (entry["name"], entry["view"]))
+    if failures:
+        raise SystemOpsError("the system proxy could not be given back completely: " + "; ".join(failures[:8]))
+
+
+def _default_proxy_registry() -> MemoryRegistry:
+    """The fake's machine: Internet Settings with its Connections in both views, WinHTTP direct, no proxy policy."""
+    reg = MemoryRegistry(keys=[(v, k) for v in REGISTRY_VIEWS
+                               for k in (r"SOFTWARE\Policies\Microsoft", r"SOFTWARE\Policies\Microsoft\Windows",
+                                         INTERNET_KEY, CONNECTIONS_KEY)])
+    for view in REGISTRY_VIEWS:
+        reg.set(view, CONNECTIONS_KEY, "WinHttpSettings", REG_BINARY,
+                bytes.fromhex("1800000000000000010000000000000000000000"))
+    return reg
+
+
+# --------------------------------------------------------------------------------------------------
 # In-memory fake
 # --------------------------------------------------------------------------------------------------
 
@@ -389,7 +724,9 @@ class FakeSystemOps(SystemOps):
     a pid of 0 is answered as None, as the Windows class does. ``profiles_off`` is what
     ``add_firewall_rule`` reports and ``profile`` what ``network_profile`` answers. ``default_routes`` is the table
     ``default_routes()`` answers (by default one route on adapter 7), kept as ``default_routes_rows``. ``rules`` (name to spec) and ``cas`` (thumbprint to pem) hold what was written and
-    not yet removed.
+    not yet removed. ``registry`` (a ``MemoryRegistry``) is the machine's registry as far as the system proxy goes:
+    ``read_proxy``, ``set_proxy`` and ``restore_proxy`` work on it through the functions the Windows class uses, and
+    ``set_proxy`` writes WinHTTP's value where ``netsh winhttp set proxy`` would.
 
     **It refuses what ``WindowsSystemOps`` refuses**, with the same ``ValueError`` and by the same functions: an
     adapter index that is not a positive integer, an address that is not IPv4 or (for ``add_address``) not in
@@ -409,8 +746,10 @@ class FakeSystemOps(SystemOps):
                  security: Optional[Dict[str, Dict[str, Any]]] = None,
                  roots: Optional[Dict[str, str]] = None,
                  audit: Optional[Dict[str, int]] = None,
-                 wfp_events: Optional[List[Dict[str, Any]]] = None):
+                 wfp_events: Optional[List[Dict[str, Any]]] = None,
+                 registry: Optional[MemoryRegistry] = None):
         self.calls: List[tuple] = []
+        self.registry = registry if registry is not None else _default_proxy_registry()
         self.audit = {_guid(k): _audit_value(v) for k, v in (audit or {}).items()}
         self.wfp_events = list(wfp_events or [])
         self.security = {k: dict(v) for k, v in (security or {}).items()}
@@ -621,6 +960,23 @@ class FakeSystemOps(SystemOps):
                 inside.append(event)
         inside = inside[:cap]
         return {"records": _wfp_records(inside), "read": len(inside)}
+
+    def read_proxy(self):
+        # Not recorded: a read, like audit_policy. ``registry`` is the machine (a ``MemoryRegistry``).
+        failure = self.fail.get("read_proxy")
+        if failure is not None:
+            raise failure
+        return _read_proxy(self.registry)
+
+    def set_proxy(self, server, bypass):
+        self._did("set_proxy", server, list(bypass) if isinstance(bypass, (list, tuple)) else bypass)
+        server, bypass = _proxy_server(server), _proxy_bypass(bypass)
+        _apply_proxy(self.registry, server, bypass, lambda: self.registry.set(
+            "64", CONNECTIONS_KEY, "WinHttpSettings", REG_BINARY, _winhttp_settings(server, ";".join(bypass))))
+
+    def restore_proxy(self, state):
+        self._did("restore_proxy", state)
+        _restore_proxy(self.registry, state)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1525,7 +1881,8 @@ class WindowsSystemOps(SystemOps):
 
     ``run`` is the runner, ``run(args: list[str]) -> (returncode, stdout, stderr)`` (``firewall_rules.run_powershell``
     by default); ``read_tcp_table`` returns the raw table (``read_tcp_table`` by default), ``read_process_image(pid)``
-    a process's image (``read_process_image`` by default). All three are for the tests.
+    a process's image (``read_process_image`` by default), ``registry`` the registry of the system proxy (HKLM through
+    ``winreg`` by default, made at its first use; a ``MemoryRegistry`` in the tests). All four are for the tests.
     Raises ``RuntimeError`` when constructed off Windows.
 
     The addressing as ``read_addressing`` returns it::
@@ -1543,12 +1900,14 @@ class WindowsSystemOps(SystemOps):
 
     def __init__(self, run: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
                  read_tcp_table: Optional[Callable[[], bytes]] = None,
-                 read_process_image: Optional[Callable[[int], str]] = None):
+                 read_process_image: Optional[Callable[[int], str]] = None,
+                 registry: Any = None):
         if not _is_windows():
             raise RuntimeError("WindowsSystemOps needs Windows; use FakeSystemOps")
         self._run = run or run_powershell
         self._read_table = read_tcp_table or globals()["read_tcp_table"]
         self._read_image = read_process_image or globals()["read_process_image"]
+        self._registry = registry
 
     # -- running --
 
@@ -1883,6 +2242,28 @@ class WindowsSystemOps(SystemOps):
         if not isinstance(raw, list) or isinstance(read, bool) or not isinstance(read, int) or read < 0:
             raise SystemOpsError(f"cannot read the answer for {what}: no events or count")
         return {"records": _wfp_records(raw), "read": read}
+
+    # -- the system proxy (Ruling 178) --
+
+    def _proxy_registry(self):
+        if self._registry is None:
+            self._registry = _WinRegistry()
+        return self._registry
+
+    def read_proxy(self):
+        return _read_proxy(self._proxy_registry())
+
+    def set_proxy(self, server, bypass):
+        # WinHTTP through netsh, whose exit code is the only thing read of it (its words are localised): what it wrote
+        # is read back from WinHttpSettings and copied to the 32-bit view. WinINet's values are written directly.
+        server, bypass = _proxy_server(server), _proxy_bypass(bypass)
+        registry = self._proxy_registry()
+        _apply_proxy(registry, server, bypass, lambda: self._netsh(
+            "winhttp", "set", "proxy", "proxy-server=" + server, "bypass-list=" + ";".join(bypass)))
+
+    def restore_proxy(self, state):
+        # Byte for byte through the registry, not netsh winhttp reset or import: those write a default, not what was.
+        _restore_proxy(self._proxy_registry(), state)
 
     # -- the certificate --
 

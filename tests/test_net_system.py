@@ -1497,3 +1497,217 @@ def test_the_fake_answers_the_events_of_the_span_through_the_same_reader_and_hon
     assert got["read"] == 2 and [r["dest_port"] for r in got["records"]] == [80, 443]
     assert ops.wfp_blocked(0.0, 100.0, 1)["read"] == 1
     assert ops.calls == []
+
+
+# --------------------------------------------------------------------------------------------------
+# the system proxy, WinINet and WinHTTP machine-wide (Ruling 178, G1)
+# --------------------------------------------------------------------------------------------------
+
+POLICY, INTERNET, CONNECTIONS = net_system.POLICY_KEY, net_system.INTERNET_KEY, net_system.CONNECTIONS_KEY
+SERVER, BYPASS = net_system.PROXY_SERVER, list(net_system.PROXY_BYPASS)
+DIRECT = bytes.fromhex("1800000000000000010000000000000000000000")      # what a WinHTTP left at its default holds
+
+
+def _registry():
+    """A machine as it is after setup: Internet Settings and its Connections in both views, WinHTTP direct, no proxy
+    policy and no machine-wide WinINet proxy."""
+    reg = net_system.MemoryRegistry(keys=[(v, k) for v in ("64", "32")
+                                          for k in (r"SOFTWARE\Policies\Microsoft\Windows", INTERNET, CONNECTIONS)])
+    for view in ("64", "32"):
+        reg.set(view, CONNECTIONS, "WinHttpSettings", net_system.REG_BINARY, DIRECT)
+    return reg
+
+
+def _value(state, view, key, name):
+    [entry] = [e for e in state["values"] if (e["view"], e["key"], e["name"]) == (view, key, name)]
+    return entry
+
+
+def _windows_with(reg):
+    """WindowsSystemOps on the memory registry; its netsh writes the WinHTTP value as netsh would (64-bit view)."""
+    seen = []
+
+    def run(args):
+        seen.append(list(args))
+        if args[0].lower().endswith("netsh.exe") and args[1:3] == ["winhttp", "set"]:
+            reg.set("64", CONNECTIONS, "WinHttpSettings", net_system.REG_BINARY,
+                    b"\x28\0\0\0\0\0\0\0\x03\0\0\0" + bytes([len(SERVER), 0, 0, 0]) + SERVER.encode())
+        return 0, "", ""
+
+    return net_system.WindowsSystemOps(run=run, registry=reg), seen
+
+
+def test_the_proxy_is_the_loopback_listener_and_bypasses_only_local_names_and_the_loopback():
+    assert net_system.PROXY_SERVER == "127.0.0.1:8899" and net_system.PROXY_PORT == 8899
+    assert net_system.PROXY_BYPASS == ("<local>", "localhost", "127.0.0.1", "[::1]")
+
+
+def test_the_proxy_setting_is_read_from_the_registry_values_by_name_in_both_views():
+    ops = net_system.FakeSystemOps(registry=_registry())
+    state = ops.read_proxy()
+    assert ops.calls == []                                  # a read
+    names = {(e["view"], e["key"], e["name"]) for e in state["values"]}
+    assert names == {(v, k, n) for v in ("64", "32") for k, n in net_system.PROXY_VALUES}
+    assert _value(state, "64", CONNECTIONS, "WinHttpSettings") == {
+        "view": "64", "key": CONNECTIONS, "name": "WinHttpSettings", "type": net_system.REG_BINARY,
+        "data": DIRECT.hex()}
+    assert _value(state, "32", POLICY, "ProxySettingsPerUser")["type"] is None          # absent is said
+    assert {(k["view"], k["key"]): k["existed"] for k in state["keys"]}[("64", POLICY)] is False
+    json.dumps(state)                                       # it goes into the adapter's note as it is
+
+
+def test_setting_the_proxy_makes_wininet_machine_wide_and_points_wininet_and_winhttp_at_the_listener():
+    reg = _registry()
+    ops = net_system.FakeSystemOps(registry=reg)
+    ops.set_proxy(SERVER, BYPASS)
+    assert ops.calls == [("set_proxy", SERVER, BYPASS)]
+    for view in ("64", "32"):
+        assert reg.get(view, POLICY, "ProxySettingsPerUser") == (net_system.REG_DWORD, 0)
+        assert reg.get(view, INTERNET, "ProxyEnable") == (net_system.REG_DWORD, 1)
+        assert reg.get(view, INTERNET, "ProxyServer") == (net_system.REG_SZ, SERVER)
+        assert reg.get(view, INTERNET, "ProxyOverride") == (net_system.REG_SZ, "<local>;localhost;127.0.0.1;[::1]")
+        kind, blob = reg.get(view, CONNECTIONS, "DefaultConnectionSettings")
+        assert kind == net_system.REG_BINARY and reg.get(view, CONNECTIONS, "SavedLegacySettings") == (kind, blob)
+        assert blob[:4] == b"\x46\0\0\0" and blob[8:12] == b"\x03\0\0\0"           # "use a proxy server"
+        assert SERVER.encode() in blob and b"<local>;localhost;127.0.0.1;[::1]" in blob
+        assert SERVER.encode() in reg.get(view, CONNECTIONS, "WinHttpSettings")[1]
+
+
+def test_the_wininet_settings_blob_is_the_layout_windows_reads_and_counts_on_from_the_original():
+    blob = net_system.wininet_settings("127.0.0.1:8899", "<local>", 7)
+    assert blob == (b"\x46\x00\x00\x00" + b"\x07\x00\x00\x00" + b"\x03\x00\x00\x00" + b"\x0e\x00\x00\x00"
+                    + b"127.0.0.1:8899" + b"\x07\x00\x00\x00" + b"<local>" + b"\x00" * 4 + b"\x00" * 32)
+    reg = _registry()
+    reg.set("64", CONNECTIONS, "DefaultConnectionSettings", net_system.REG_BINARY,
+            net_system.wininet_settings("", "", 41)[:8] + b"\x01\0\0\0" + b"\0" * 44)
+    net_system.FakeSystemOps(registry=reg).set_proxy(SERVER, BYPASS)
+    assert reg.get("64", CONNECTIONS, "DefaultConnectionSettings")[1][4:8] == b"\x2a\0\0\0"   # 41 + 1
+    assert reg.get("32", CONNECTIONS, "DefaultConnectionSettings")[1][4:8] == b"\x01\0\0\0"
+
+
+def test_restoring_gives_back_every_value_byte_exact_and_removes_what_was_not_there():
+    reg = _registry()
+    reg.set("64", INTERNET, "ProxyServer", net_system.REG_SZ, "corp-proxy:3128")
+    reg.set("64", INTERNET, "ProxyEnable", net_system.REG_DWORD, 0)
+    reg.set("32", CONNECTIONS, "DefaultConnectionSettings", net_system.REG_BINARY, b"\x46\0\0\0\x09" + b"\0" * 7)
+    reg.set("64", INTERNET, "ProxyOverride", net_system.REG_MULTI_SZ, ["a", "b"])       # odd, but it is theirs
+    before = {k: v for k, v in reg.values.items()}
+    keys_before = set(reg.keys)
+    ops = net_system.FakeSystemOps(registry=reg)
+    original = ops.read_proxy()
+    ops.set_proxy(SERVER, BYPASS)
+    assert reg.values != before and reg.keys != keys_before
+    ops.restore_proxy(json.loads(json.dumps(original)))     # as it comes back from the note
+    assert reg.values == before and reg.keys == keys_before
+    assert ops.read_proxy() == original
+    assert ops.calls[-1] == ("restore_proxy", json.loads(json.dumps(original)))
+
+
+def test_a_restore_that_does_not_read_back_as_the_original_is_an_error():
+    class Stuck(net_system.MemoryRegistry):
+        def delete(self, view, key, name):
+            if name == "ProxyServer":
+                return                                      # something keeps the value
+            super().delete(view, key, name)
+
+    reg = Stuck(keys=_registry().keys, values=_registry().values)
+    ops = net_system.FakeSystemOps(registry=reg)
+    original = ops.read_proxy()
+    ops.set_proxy(SERVER, BYPASS)
+    with pytest.raises(net_system.SystemOpsError) as e:
+        ops.restore_proxy(original)
+    assert "ProxyServer" in str(e.value)
+    assert reg.get("64", INTERNET, "ProxyEnable") is None    # every other value went back all the same
+
+
+@pytest.mark.parametrize("server", ["10.0.0.1:8899", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:99999", "proxy:80",
+                                    " 127.0.0.1:8899", 8899, None])
+def test_a_proxy_that_is_not_one_on_the_loopback_changes_nothing(server):
+    reg = _registry()
+    values = dict(reg.values)
+    ops = net_system.FakeSystemOps(registry=reg)
+    with pytest.raises(ValueError):
+        ops.set_proxy(server, BYPASS)
+    assert reg.values == values
+
+
+@pytest.mark.parametrize("bypass", [[], "<local>", ["a;b"], ["x y"], ["ok", 3], ["z" * 200]])
+def test_a_bypass_list_that_is_not_one_changes_nothing(bypass):
+    reg = _registry()
+    values = dict(reg.values)
+    with pytest.raises(ValueError):
+        net_system.FakeSystemOps(registry=reg).set_proxy(SERVER, bypass)
+    assert reg.values == values
+
+
+def _broken_states():
+    state = net_system.FakeSystemOps(registry=_registry()).read_proxy()
+    out = [None, [], {}, dict(state, values=state["values"][1:]), dict(state, keys=state["keys"][1:])]
+    for change in ({"type": "1"}, {"type": net_system.REG_DWORD, "data": "1"}, {"type": net_system.REG_SZ, "data": 1},
+                   {"type": net_system.REG_BINARY, "data": "zz"}, {"type": None, "data": "x"}, {"name": "Other"},
+                   {"view": "16"}):
+        broken = json.loads(json.dumps(state))
+        broken["values"][0].update(change)
+        out.append(broken)
+    broken = json.loads(json.dumps(state))
+    broken["keys"][0]["existed"] = "yes"
+    out.append(broken)
+    return out
+
+
+@pytest.mark.parametrize("state", _broken_states())
+def test_a_state_that_is_not_what_read_proxy_returned_restores_nothing(state):
+    reg = _registry()
+    values, keys = dict(reg.values), set(reg.keys)
+    ops = net_system.FakeSystemOps(registry=reg)
+    with pytest.raises(ValueError):
+        ops.restore_proxy(state)
+    assert reg.values == values and reg.keys == keys
+    assert ops.calls == [("restore_proxy", state)]           # recorded first, like every refusal of the fake
+
+
+def test_the_fake_fails_on_demand_after_recording_and_before_any_change():
+    reg = _registry()
+    values = dict(reg.values)
+    ops = net_system.FakeSystemOps(registry=reg, fail={"set_proxy": net_system.SystemOpsError("denied"),
+                                                       "read_proxy": net_system.SystemOpsError("unreadable")})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.set_proxy(SERVER, BYPASS)
+    with pytest.raises(net_system.SystemOpsError):
+        ops.read_proxy()
+    assert reg.values == values and ops.calls == [("set_proxy", SERVER, BYPASS)]
+
+
+def test_the_windows_ops_set_winhttp_with_netsh_and_copy_it_to_the_32_bit_view_reading_no_text(win):
+    reg = _registry()
+    ops, seen = _windows_with(reg)
+    original = ops.read_proxy()
+    ops.set_proxy(SERVER, BYPASS)
+    assert seen == [[net_system.NETSH, "winhttp", "set", "proxy", "proxy-server=" + SERVER,
+                     "bypass-list=<local>;localhost;127.0.0.1;[::1]"]]
+    assert reg.get("32", CONNECTIONS, "WinHttpSettings") == reg.get("64", CONNECTIONS, "WinHttpSettings")
+    assert reg.get("64", POLICY, "ProxySettingsPerUser") == (net_system.REG_DWORD, 0)
+    ops.restore_proxy(original)
+    assert reg.get("64", CONNECTIONS, "WinHttpSettings") == (net_system.REG_BINARY, DIRECT)
+    assert len(seen) == 1                                    # the way back is the registry, byte for byte
+
+
+def test_a_netsh_that_succeeds_without_writing_the_winhttp_proxy_is_an_error_and_sets_no_wininet_value(win):
+    reg = _registry()
+    ops = net_system.WindowsSystemOps(run=lambda args: (0, "", ""), registry=reg)
+    with pytest.raises(net_system.SystemOpsError):
+        ops.set_proxy(SERVER, BYPASS)
+    assert reg.get("64", INTERNET, "ProxyServer") is None and reg.get("64", POLICY, "ProxySettingsPerUser") is None
+    ops = net_system.WindowsSystemOps(run=lambda args: (1, "Fehler", ""), registry=_registry())
+    with pytest.raises(net_system.SystemOpsError):
+        ops.set_proxy(SERVER, BYPASS)
+
+
+def test_a_registry_that_cannot_be_read_is_an_error_of_this_module(win):
+    class Denied(net_system.MemoryRegistry):
+        def get(self, view, key, name):
+            raise PermissionError(5, "Zugriff verweigert")
+
+    ops = net_system.WindowsSystemOps(run=lambda args: (0, "", ""), registry=Denied())
+    with pytest.raises(net_system.SystemOpsError):
+        ops.read_proxy()
