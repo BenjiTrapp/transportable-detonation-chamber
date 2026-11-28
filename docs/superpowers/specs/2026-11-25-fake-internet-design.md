@@ -530,6 +530,15 @@ Läufen kalibriert werden):
 > werden wollte, gibt es erst ab Phase 2. Dass die Zahlen im Code stehen,
 > heißt nur, dass der Vorschlag umgesetzt wurde — nicht, dass er geprüft ist.
 > Wer Phase 2 abschließt, soll sie an den ersten echten Läufen nachmessen.
+>
+> **Nachtrag (28.11., Abschluss Phase 2):** Nachgemessen ist nicht. Die acht
+> Gewichte sind weiter **unkalibriert** — so, wie die Tabelle sie vorschlug,
+> nie an Läufen gemessen. Die Kalibrierung wandert nach **Phase 3**
+> (Ruling 181): erst deren C2-Listener hält einen Beacon lange genug am Leben.
+> In Phase-2-Läufen bekommt die Probe nur die generische Antwort, und der
+> Beacon stirbt meist nach wenigen Kontakten; an diesen Läufen kalibriert,
+> passten die Gewichte sich dem falschen Verhalten an. Bis dahin rechnen die
+> Verdicts von Phase 2 mit den vorgeschlagenen Gewichten.
 
 **Doppelzählung muss verhindert werden, sonst bricht „ein Verdict" leise.**
 `_network_beaconing_for_pid` liefert heute schon `c2_beaconing` (3.0) aus

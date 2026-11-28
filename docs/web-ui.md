@@ -184,7 +184,9 @@ one, or open a stored report. The import takes a mode - *online* when the real
 internet answered the sample, *isolated* when the chamber's own server did, so
 an upload or a login there is an attempt and not a success - and optionally the
 SHA256 of the detonated sample, whose detonation results then carry the newest
-such report as `network` and score its findings in the verdict.
+such report as `network` and score its findings in the verdict. The weights of
+the network findings are proposed values, not yet calibrated on real runs; that
+waits for Phase 3, whose C2 listener keeps a beacon alive long enough.
 
 - **OVERVIEW** says what the rules in `rules/network/default.yaml` and the
   evidence model (source `network`, apart from live memory) found, and what
