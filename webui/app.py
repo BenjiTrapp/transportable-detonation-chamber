@@ -4834,9 +4834,10 @@ _NET_TREE_SLACK_S = 60          # the span read around the session's: a sample m
 _NET_STARTS_A_TASK = re.compile(r"\bschtasks(?:\.exe)?\b.*?/(?:create|run|change)\b|register-scheduledtask|"
                                 r"start-scheduledtask|set-scheduledtask|new-scheduledtaskaction|registertaskdefinition|"
                                 r"schedule\.service", re.I | re.S)
-# Only a create counts: a query of Win32_Process (recon) starts nothing.
+# Only a create counts: a query of Win32_Process (recon), its GetOwner or its Terminate starts nothing.
 _NET_STARTS_BY_WMI = re.compile(r"\bprocess\s+call\s+create\b|win32_process\b.*?\bcreate\b|"
-                                r"invoke-(?:cim|wmi)method\b.*?\bwin32_process\b|commandlineeventconsumer", re.I | re.S)
+                                r"invoke-(?:cim|wmi)method\b(?=.*?\bcreate\b).*?\bwin32_process\b|"
+                                r"commandlineeventconsumer", re.I | re.S)
 _NET_ENCODED_ARG = re.compile(r"(?:^|\s)[-/]e[a-z]*\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})", re.I)
 _NET_ENCODED_MAX = 4            # -EncodedCommand arguments decoded per command line
 # Programs Windows' own tasks and WMI calls start all the time: their name in a member's command line is not enough,
@@ -4989,6 +4990,7 @@ def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
         if kind:
             launched[key] = kind
     texts = {}
+    starts_found = {}           # (member, kind): whether its command line starts one that way, searched once (M5)
 
     def started_it(key, kind):
         began_at = _to_epoch(in_span[key].get("started") or in_span[key].get("first_seen")) or 0
@@ -5002,8 +5004,10 @@ def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
                 texts[member] = (str(node.get("command_line") or "") + "\n" + named, named)
             # the way it starts is read in the whole command line (schtasks.exe is its own argv[0]), the name in
             # what it was given
-            if starts.search(texts[member][0]) and _net_names_program(in_span[key].get("image"), texts[member][1],
-                                                                      in_span[key].get("command_line")):
+            if (member, kind) not in starts_found:
+                starts_found[(member, kind)] = starts.search(texts[member][0]) is not None
+            if starts_found[(member, kind)] and _net_names_program(in_span[key].get("image"), texts[member][1],
+                                                                   in_span[key].get("command_line")):
                 return True
         return False
 

@@ -1948,6 +1948,68 @@ def test_each_way_of_creating_a_process_through_win32_process_links_it(tdc, monk
     assert members[4300] == ("w.exe", "wmi")
 
 
+@pytest.mark.parametrize("call", [
+    "Invoke-CimMethod -ClassName Win32_Process -MethodName GetOwner -Filter \"Name='w.exe'\"",
+    "Invoke-WmiMethod -Class Win32_Process -Name Terminate -Filter \"Name='w.exe'\"",
+    "Get-CimInstance Win32_Process -Filter \"Name='w.exe'\" | Invoke-CimMethod -MethodName Terminate",
+])
+def test_a_win32_process_method_that_is_no_create_does_not_link_what_wmi_started(tdc, monkeypatch, call):
+    """B2 re-review / final review M7: GetOwner or Terminate plus a name in the command line pulled a WMI child into
+    the tree."""
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert 4300 not in members and 4110 in members
+
+
+def test_a_create_named_before_the_class_still_links_it(tdc, monkeypatch):
+    start = 1795773600.0
+    call = "Invoke-CimMethod -MethodName Create -ClassName Win32_Process -Arguments @{CommandLine='C:\\Users\\Public\\w.exe'}"
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "%s"' % call, 4072, r"C:\Users\Public\x.exe"),
+        _eid1(4300, _iso(start + 10), r"C:\Users\Public\w.exe", r"C:\Users\Public\w.exe", 3300,
+              r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE),
+    ]
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert members[4300] == ("w.exe", "wmi")
+
+
+def test_a_members_command_line_is_searched_once_per_way_however_many_children_wmi_and_the_scheduler_have(
+        tdc, monkeypatch):
+    """Final review M5: the searches were run again for every candidate and every pass, and a crafted 32 K command
+    line costs 0.2-0.3 s each; the stop could stay `stopping` for minutes."""
+    start = 1795773600.0
+    events = _sample_events(start) + [
+        _eid1(4110, _iso(start + 8), r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+              'powershell.exe -c "' + "x" * 2000 + '"', 4072, r"C:\Users\Public\x.exe")]
+    for n in range(40):
+        events.append(_eid1(5000 + n, _iso(start + 10 + n), r"C:\Windows\System32\w%d.exe" % n, "w%d.exe" % n, 3300,
+                            r"C:\Windows\System32\wbem\WmiPrvSE.exe", _WMIPRVSE))
+        events.append(_eid1(6000 + n, _iso(start + 10 + n), r"C:\Windows\System32\t%d.exe" % n, "t%d.exe" % n, 1400,
+                            r"C:\Windows\System32\svchost.exe", _SCHEDULE_SVCHOST))
+    searched = []
+
+    class Counting:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
+        def search(self, text):
+            searched.append(self.pattern.pattern[:10])
+            return self.pattern.search(text)
+
+    monkeypatch.setattr(tdc, "_NET_STARTS_BY_WMI", Counting(tdc._NET_STARTS_BY_WMI))
+    monkeypatch.setattr(tdc, "_NET_STARTS_A_TASK", Counting(tdc._NET_STARTS_A_TASK))
+    members, _ = _tree_of(tdc, monkeypatch, events, start)
+    assert set(members) == {4072, 4110}
+    assert len(searched) <= 2 * len(members), len(searched)
+
+
 def test_a_quoted_encoded_command_is_decoded_too(tdc, monkeypatch):
     # review M4
     start = 1795773600.0
