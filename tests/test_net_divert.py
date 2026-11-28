@@ -127,7 +127,10 @@ def test_the_map_is_answered_from_memory_not_from_the_adapter():
 
 
 def test_a_refused_address_falls_back_to_the_shared_one_and_says_so():   # Review Focus 2
-    d = _diverter(fail_adds_after=2)
+    # the shared address is the default one, which only the diverter puts on the adapter: that it is there is then
+    # the diverter's doing (with a shared address the adapter has already, the check was empty; triage 208)
+    d = _diverter(fail_adds_after=2, shared=None)
+    assert d.shared not in d.ops.present
     d.address_for("a.top"), d.address_for("b.top")
     assert d.address_for("c.top") == d.shared
     assert "c.top" in d.state()["shared_names"]
