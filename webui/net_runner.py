@@ -32,11 +32,13 @@ goes wrong is the order between them and what is left behind when one of them fa
     ``_load_note``, ``net_ca.clear_leftovers``), each whatever another does, and only reads when nothing is left.
   * **The sample does not outlive the isolation** (Ruling 196): before anything is taken back, the stop reads the
     sample's tree and ends its processes (``_end_sample``): the pid the agent said it started (``note_sample_process``)
-    and the tree's members with a pid, never TDC's own (``net_session.own_processes``), Windows' own
-    (``net_system.WINDOWS_PROCESSES``) or a process the sample only injected into, each through
-    ``SystemOps.terminate_process``, which leaves a pid alone that is another program's now. The report names each
-    (``session["sample_processes"]``); one that could not be ended is a failed step and makes the report incomplete,
-    and the take-back runs all the same: the machine must never be left without its network.
+    and the tree's members with a pid, never TDC's own (``net_session.own_processes``), Windows' own (by the full
+    path of its image, ``net_system.windows_own``: a svchost.exe outside %SystemRoot% is the sample's, Ruling 198) or
+    a process the sample only injected into, each through ``SystemOps.terminate_process``, which leaves a pid alone
+    that is another program's now. The report names each (``session["sample_processes"]``); every member of the tree
+    left running (spared, Windows' own, not the sample's any more, or one that could not be ended) makes the report
+    incomplete (``may_still_run``), one that could not be ended is a failed step as well, and the take-back runs all
+    the same: the machine must never be left without its network.
   * **The stop runs every step whatever one does** (the pattern of ``_exit_capture_watch`` in ``webui/app.py``):
     the connections still open, the capture, the diverter (addresses, rule, addressing and DNS), the CA, the note,
     then the analysis, the artifacts, the store and the pruning. Each failure is named in ``cleanup["failed"]`` and in
@@ -138,6 +140,9 @@ ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: someth
 SAMPLE_SLACK_S = 60      # a process of the sample started at most this long before the session (the tree's slack)
 SAMPLE_NOT_ENDED = ("%d process(es) of the sample could not be ended before the isolation was taken back (%s): if one "
                     "still runs, it now has the real network")
+SAMPLE_MAY_RUN = "%d %s (%s) may still run, now with the real network: %s"
+SAMPLE_WINDOWS_OWN = "one of Windows' own processes by its path (%s), never ended"
+SAMPLE_OTHER = "left alone, the pid is another program's now (%s: %s)"
 SAMPLE_NONE_KNOWN = ("no process of the sample was known at the stop (no pid from the agent, no tree with a pid), so "
                      "none was ended: if the sample still runs, it now has the real network")
 PROXY_NOT_SET = ("the system proxy (WinINet and WinHTTP) was not pointed at the fake internet's proxy %s: %s. Programs "
@@ -1515,8 +1520,8 @@ class SessionRunner:
                 spared = "one of TDC's own processes"
             elif member["why"] == "injected":
                 spared = "a process the sample injected into, not one it started"
-            elif pid <= net_system.LAST_SYSTEM_PID or name.lower() in net_system.WINDOWS_PROCESSES:
-                spared = "one of Windows' own processes"
+            elif pid <= net_system.LAST_SYSTEM_PID:
+                spared = "one of Windows' own processes"     # by its path otherwise: terminate_process decides
             elif not name:
                 spared = "its program is not known"
             if spared is not None:
@@ -1538,6 +1543,18 @@ class SessionRunner:
             else:
                 done["not_the_samples"].append(dict(entry, found=out.get("image"), reason=outcome))
             self._log("the sample's pid %d (%s): %s" % (pid, name, outcome))
+        left = []           # every member left running, each a reason the report is incomplete (Ruling 198)
+        for item in done["spared"]:
+            if item["pid"] not in own and item["pid"] > net_system.LAST_SYSTEM_PID:
+                left.append((item, item["reason"]))
+        for item in done["not_the_samples"]:
+            what = (SAMPLE_WINDOWS_OWN % item.get("found") if item["reason"] == net_system.WINDOWS_OWN else
+                    SAMPLE_OTHER % (item["reason"], item.get("found")))
+            left.append((item, what))
+        for item in done["failed"]:
+            left.append((item, "it could not be ended: %s" % item["error"]))
+        done["may_still_run"] = [SAMPLE_MAY_RUN % (item["pid"], item["process"] or "?", item["why"], what)
+                                 for item, what in left]
         if done["failed"]:
             note = SAMPLE_NOT_ENDED % (len(done["failed"]), ", ".join("%d %s" % (f["pid"], f["process"])
                                                                         for f in done["failed"]))
@@ -1551,15 +1568,24 @@ class SessionRunner:
 
     def _end(self, reason):
         info = self._info
+        early = []
         try:
             self.session.stop(reason)
             with self._lock:
                 asked = [c for c in self._controls if c["action"] == "stop"]
             self._log("stop: %s%s" % (reason, ", asked from %s%s" % (asked[-1]["source"], " (inside the guest)"
                                                                       if asked[-1]["guest"] else "") if asked else ""))
-            self._find_tree()
+            try:
+                self._find_tree()
+            except Exception as exc:    # noqa: BLE001 - not the provider's (that is caught inside): the stop goes on
+                early.append({"step": "tree", "error": _error_text(exc)[:500]})
+                self._log("the sample's tree could not be taken: %s" % _error_text(exc)[:500])
             if info.get("process") or info.get("sha256") or self._sample_procs:
-                self._end_sample()      # a session without a sample (a baseline's) has nothing to end
+                try:
+                    self._end_sample()  # a session without a sample (a baseline's) has nothing to end
+                except Exception as exc:    # noqa: BLE001 - the take-back and a report still come
+                    early.append({"step": "sample", "error": _error_text(exc)[:500]})
+                    self._log("ending the sample's processes failed: %s" % _error_text(exc)[:500])
         finally:
             # whatever the steps before did, the machine is given back (final review M4)
             cleanup = self._take_back()
@@ -1567,6 +1593,7 @@ class SessionRunner:
         failed = cleanup["failed"]
         if self._sample_ended is not None and self._sample_ended["failed"]:
             failed.insert(0, {"step": "sample", "error": self._sample_ended["note"][:500]})
+        failed[:0] = early
         self._wfp = self._read_wfp()
 
         def attempt(step, action):
@@ -1681,8 +1708,8 @@ class SessionRunner:
         if not proxy["set"]:
             incomplete.append(PROXY_NOT_SET % (proxy["error"] or "it was not set"))
         sample = self._sample_ended
-        if sample is not None and sample["failed"]:
-            incomplete.append(sample["note"])
+        if sample is not None:
+            incomplete.extend(sample["may_still_run"])
         with self._lock:
             controls = [dict(c) for c in self._controls]
         incomplete.extend(guest_controls(controls))

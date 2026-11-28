@@ -161,9 +161,6 @@ REFUSED = [
     ("terminate_process", (4242, "", 0.0)),
     ("terminate_process", (4242, None, 0.0)),
     ("terminate_process", (4242, "x\0.exe", 0.0)),
-    ("terminate_process", (4242, "svchost.exe", 0.0)),
-    ("terminate_process", (4242, r"C:\Windows\explorer.EXE", 0.0)),
-    ("terminate_process", (4242, "LSASS.exe", 0.0)),
     ("terminate_process", (4242, "x.exe", float("nan"))),
     ("terminate_process", (4242, "x.exe", "0")),
     ("terminate_process", (4242, "x.exe", None)),
@@ -1832,3 +1829,31 @@ def test_ending_a_process_off_windows_is_an_error_and_never_no_process(win):
     ops, _run = _ops()
     with pytest.raises(net_system.SystemOpsError):
         ops.terminate_process(4242, "x.exe", 0.0)
+
+
+@pytest.mark.parametrize("path,outcome", [
+    (r"C:\Windows\System32\svchost.exe", "windows_own"),
+    (r"c:\windows\system32\SVCHOST.EXE", "windows_own"),
+    (r"\\?\C:\Windows\System32\svchost.exe", "windows_own"),
+    (r"C:\Windows\SysWOW64\svchost.exe", "windows_own"),
+    (r"C:\Users\Public\svchost.exe", "terminated"),             # T1036.005: the name is no proof (Ruling 198)
+    (r"C:\Windows.old\System32\svchost.exe", "terminated"),
+    (r"C:\Windows\Temp\..\..\Users\svchost.exe", "terminated"),
+    (r"C:\Windows\System32\cmd.exe", "terminated"),             # a cmd.exe the sample started is the sample's
+])
+def test_windows_own_is_decided_by_the_path_of_the_image_not_its_name(win, path, outcome):
+    name = path.rsplit("\\", 1)[1]
+    fake = net_system.FakeSystemOps(processes={4242: {"image": path, "started": 1000.0}})
+    assert fake.terminate_process(4242, name, 990.0)["outcome"] == outcome
+    assert (4242 in fake.processes) is (outcome != "terminated")
+    api = _Processes({4242: [path, 1000.0, True]})
+    ops, _run = _ops()
+    ops._processes = api
+    assert ops.terminate_process(4242, name, 990.0)["outcome"] == outcome
+    assert (("terminate", 4242) in api.asked) is (outcome == "terminated")
+
+
+def test_explorer_in_the_windows_folder_itself_is_windows_own():
+    assert net_system.windows_own(r"C:\Windows\explorer.exe") is True
+    assert net_system.windows_own(r"C:\Windows\notepad.exe") is False         # not one of Windows' own processes
+    assert net_system.windows_own("") is False and net_system.windows_own(None) is False

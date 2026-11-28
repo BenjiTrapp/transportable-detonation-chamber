@@ -273,12 +273,16 @@ isolation back, it ends the sample's processes: the pid the agent said it
 started the sample as, and every member of the sample's process tree that has a
 pid. It never ends one of TDC's own processes (the web UI, the agent and the
 other services found at the start), one of Windows' own (`svchost.exe`,
-`explorer.exe`, `lsass.exe` and the like), or a process the sample only injected
-into; a pid that belongs to another program by now (another image, or started
-before the session) is left alone. The report lists each one under
-`session.sample_processes` (ended, no longer running, not the sample's, spared,
-failed). If one cannot be ended, the stop says so loudly: the report is
-incomplete, the step `sample` is in what the take-back left undone, and the
+`explorer.exe`, `lsass.exe` and the like, by the path of the running program
+under `%SystemRoot%`: a `svchost.exe` in `C:\Users\Public` is the sample's and
+is ended), or a process the sample only injected into; a pid that belongs to
+another program by now (another image, or started before the session) is left
+alone. The report lists each one under `session.sample_processes` (ended, no
+longer running, not the sample's, spared, failed). Every member of the tree that
+is left running makes the report incomplete ("... may still run, now with the
+real network"), and the panel's SAMPLE PROCESSES block shows it as a warning:
+an injected-into host still runs the sample's code. If one cannot be ended, the
+stop says so loudly: the step `sample` is in what the take-back left undone, and the
 isolation is still taken back, because the VM must never be left without its
 network. A sample whose processes are ended this way is no longer there for a
 memory scan after the session; the scans start at the submission, so they run

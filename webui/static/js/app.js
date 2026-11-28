@@ -16167,8 +16167,11 @@ function networkSessionSampleHtml(sample) {
         .filter(([, v]) => v.length);
     let html = `<div class="net-section-label">SAMPLE PROCESSES</div><div class="net-note">${escapeHtml(networkText(p.note))}</div>`;
     html += rows.length ? `<div class="net-meta">${rows.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(v.join(', '))}</span>`).join('')}</div>` : '';
-    const failed = networkList(p.failed);
-    if (failed.length) {
+    // every member left running (Ruling 198): spared, Windows' own, not the sample's any more, not ended
+    const left = networkList(p.may_still_run).map(networkText).filter(Boolean);
+    if (left.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">STILL RUNNING?</span>${networkItemsHtml(left)}</div>`;
+    } else if (networkList(p.failed).length) {
         html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">STILL RUNNING?</span><div>${escapeHtml(networkText(p.note))}</div></div>`;
     }
     return html;

@@ -2137,6 +2137,13 @@ def test_what_the_recovery_could_not_take_back_is_shown_in_the_idle_view_as_text
     assert "net-session-recovery" not in clean
 
 
+def test_the_warning_of_a_member_left_running_raised_the_asset_version():
+    """Ruling 198 changed app.js."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=175"' not in html, "app.js changed, its version did not"
+
+
 def test_the_sample_processes_and_the_verdict_wording_raised_the_asset_version():
     """Final review (I3, M2) changed app.js."""
     with open(INDEX_HTML, encoding="utf-8") as fh:
@@ -2230,7 +2237,9 @@ def _session_report(**over):
                              "spared": [{"pid": OTHER_PID, "process": "svchost.exe", "why": "injected",
                                          "reason": "a process the sample injected into, not one it started"}],
                              "note": "1 process(es) of the sample ended before the isolation was taken back, 1 no "
-                                     "longer running"},
+                                     "longer running",
+                             "may_still_run": ["900 svchost.exe (injected) may still run, now with the real network: "
+                                               "a process the sample injected into, not one it started"]},
     }
     iocs = [{"type": "domain", "value": "c2.evil", "count": 2, "first_ts": 1, "sources": ["http"]},
             {"type": "ip", "value": "203.0.113.9", "count": 3, "first_ts": 1010.0, "sources": ["blocked"],
@@ -2256,7 +2265,14 @@ def test_the_overview_names_the_sample_processes_the_stop_ended_and_says_loudly_
     block = _tags_removed(_overview_section(_pane(_render(_session_report()), "overview"), "SAMPLE PROCESSES"))
     assert "ENDED 4242 x.exe" in block and "NO LONGER RUNNING 4300 rundll32.exe" in block
     assert "SPARED 900 svchost.exe (a process the sample injected into, not one it started)" in block
-    assert "1 process(es) of the sample ended" in block and "STILL RUNNING?" not in block
+    assert "1 process(es) of the sample ended" in block
+    # Ruling 198: a member left running (here an injected-into host) is a warning, not a quiet line
+    warning = block[block.index("STILL RUNNING?"):]
+    assert "900 svchost.exe (injected) may still run, now with the real network" in warning
+    report = _session_report()
+    report["session"]["sample_processes"]["may_still_run"] = []
+    assert "STILL RUNNING?" not in _tags_removed(_overview_section(_pane(_render(report), "overview"),
+                                                                   "SAMPLE PROCESSES"))
     report = _session_report()
     report["session"]["sample_processes"].update(
         failed=[{"pid": SAMPLE_PID, "process": "x.exe", "error": "TerminateProcess failed (5)"}],
@@ -2396,7 +2412,7 @@ def test_every_value_of_a_session_report_is_drawn_as_text():
         tree={"members": [{"pid": evil, "process": evil, "why": evil}], "note": evil, "error": evil, "complete": False})
     s["cleanup"].update(failed=[{"step": evil, "error": evil}], addresses_left=evil)
     s["sample_processes"].update(note=evil, failed=[{"pid": evil, "process": evil, "error": evil}],
-                                 spared=[{"pid": evil, "process": evil, "reason": evil}])
+                                 spared=[{"pid": evil, "process": evil, "reason": evil}], may_still_run=[evil])
     report["iocs"][1].update(value=evil, port=evil, process=evil, pid=evil, passthrough=True)
     report["incomplete"] = [evil]
     for html in [_render(report), _panel({"network": report})]:

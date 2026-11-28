@@ -186,8 +186,9 @@ class SystemOps:
         (compared without regard to case) and it started no earlier than the Unix time ``since``. Returns ``{"pid",
         "outcome", "image", "started"}``, ``outcome`` ``"terminated"`` (it was ended and has exited),
         ``"not_running"`` (no such process, or it had exited), ``"other_image"`` or ``"older"`` (the pid is another
-        process's now: it is left alone), ``image``/``started`` what was found (None when nothing was). Windows' own
-        processes (``WINDOWS_PROCESSES``) and the pids 0 to 4 are a ``ValueError``, whatever a caller was told; a
+        process's now: it is left alone), ``"windows_own"`` (one of Windows' own by its full path under %SystemRoot%,
+        ``windows_own``: left alone), ``image``/``started`` what was found (None when nothing was). The pids 0 to 4 are
+        a ``ValueError``, whatever a caller was told; a
         process that cannot be opened or ended, or that still runs after ``TERMINATE_WAIT_MS``, is a
         ``SystemOpsError``. No program is started: the calls are kernel32's (``end_process``)."""
         raise NotImplementedError
@@ -1048,8 +1049,9 @@ def _pid(pid: Any) -> int:
 
 
 # Ending a sample's process (Ruling 196). Windows' own processes are never ended, whatever a tree names: the system's,
-# its services' hosts, the shell's and Defender's and Sysmon's. A cmd.exe or powershell.exe the sample started is the
-# sample's and is not among them.
+# its services' hosts, the shell's and Defender's and Sysmon's - one of these names whose image is under %SystemRoot%
+# (``windows_own``; the name alone proves nothing, a sample can call itself svchost.exe, T1036.005, Ruling 198). A
+# cmd.exe or powershell.exe the sample started is the sample's and is not among them.
 WINDOWS_PROCESSES = frozenset((
     "system", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe",
     "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "explorer.exe", "dwm.exe",
@@ -1062,6 +1064,24 @@ WINDOWS_PROCESSES = frozenset((
 LAST_SYSTEM_PID = 4             # 0 is the idle process, 4 the System process
 TERMINATE_WAIT_MS = 5000        # how long an ended process is given to exit
 TERMINATED, NOT_RUNNING, OTHER_IMAGE, OLDER = "terminated", "not_running", "other_image", "older"
+WINDOWS_OWN = "windows_own"
+SYSTEM_ROOT = os.environ.get("SystemRoot") or r"C:\Windows"
+
+
+def _windows_path(value: Any) -> str:
+    text = str(value or "").strip()
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return ntpath.normcase(ntpath.normpath(text)) if text else ""
+
+
+def windows_own(image: Any) -> bool:
+    """Whether a process of the full image path ``image`` is one of Windows' own: one of ``WINDOWS_PROCESSES`` whose
+    image is under %SystemRoot% (System32, SysWOW64, WinSxS, the folder itself). The same name anywhere else is not."""
+    path = _windows_path(image)
+    root = _windows_path(SYSTEM_ROOT)
+    return bool(path) and path.startswith(root + "\\") and ntpath.basename(path) in WINDOWS_PROCESSES
 
 
 def _image_name(value: Any) -> str:
@@ -1070,15 +1090,16 @@ def _image_name(value: Any) -> str:
 
 def _terminable(pid: Any, image: Any, since: Any) -> Tuple[int, str, float]:
     """``(pid, image, since)`` of a process that may be ended, or ``ValueError``: a pid of the system (0 to 4), an
-    image that is no file name or one of ``WINDOWS_PROCESSES``, a ``since`` that is no finite Unix time."""
+    image that is no file name, a ``since`` that is no finite Unix time. Whether it is Windows' own is decided by the
+    path the process has (``termination_check``), not by this name."""
     pid = _pid(pid)
     if pid <= LAST_SYSTEM_PID:
         raise ValueError(f"pid {pid} is the system's and is never ended")
     if not isinstance(image, str) or not image.strip() or len(image) > MAX_PATH_CHARS or "\0" in image:
         raise ValueError(f"the image of a process to end must be its file name, not {str(image)[:40]!r}")
     name = _image_name(image)
-    if not name or name in WINDOWS_PROCESSES:
-        raise ValueError(f"{name or image!r} is one of Windows' own processes and is never ended")
+    if not name:
+        raise ValueError(f"the image of a process to end must be its file name, not {str(image)[:40]!r}")
     if isinstance(since, bool) or not isinstance(since, (int, float)) or not math.isfinite(since):
         raise ValueError(f"since must be a Unix time, not {since!r}")
     return pid, name, float(since)
@@ -1086,9 +1107,12 @@ def _terminable(pid: Any, image: Any, since: Any) -> Tuple[int, str, float]:
 
 def termination_check(found_image: Any, found_started: Any, image: str, since: float) -> Optional[str]:
     """None when the process found at a pid is the one to end, else why not: ``OTHER_IMAGE`` (another program has
-    the pid now, or its image could not be read), ``OLDER`` (it started before ``since``, or when cannot be told)."""
+    the pid now, or its image could not be read), ``WINDOWS_OWN`` (its full path makes it one of Windows' own,
+    ``windows_own``), ``OLDER`` (it started before ``since``, or when cannot be told)."""
     if _image_name(found_image) != _image_name(image):
         return OTHER_IMAGE
+    if windows_own(found_image):
+        return WINDOWS_OWN
     if isinstance(found_started, bool) or not isinstance(found_started, (int, float)) or found_started < since:
         return OLDER
     return None

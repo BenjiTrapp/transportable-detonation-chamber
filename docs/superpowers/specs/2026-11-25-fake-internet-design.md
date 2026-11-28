@@ -294,12 +294,15 @@ Sample mit Adminrechten entfernbar.
 > Fake-Internet erkennt und still wartet, bekäme nach dem Ruhe-Ende das echte
 > Internet. Darum beendet der Stop **vor** der Rücknahme der Isolation die
 > Prozesse des Samples: die pid, die der Agent meldet, und die Baum-Mitglieder
-> mit pid — nie TDCs eigene Prozesse, nie Windows' eigene
-> (`net_system.WINDOWS_PROCESSES`), nie einen Prozess, in den das Sample nur
+> mit pid — nie TDCs eigene Prozesse, nie Windows' eigene (nach dem vollen
+> Pfad des Images unter `%SystemRoot%`, `net_system.windows_own`; ein
+> `svchost.exe` anderswo ist das Samples, Ruling 198), nie einen Prozess, in den das Sample nur
 > injiziert hat; eine pid, die inzwischen einem anderen Programm gehört (anderes
 > Image oder älter als die Session), bleibt stehen. Der Report nennt jeden
-> (`session.sample_processes`). Scheitert das Beenden, ist der Report
-> unvollständig und der Schritt `sample` steht unter den Fehlern; die Rücknahme
+> (`session.sample_processes`). Jedes Baum-Mitglied, das weiterläuft
+> (verschont, Windows' eigenes, inzwischen nicht mehr das Samples, nicht
+> beendbar), macht den Report unvollständig. Scheitert das Beenden, steht
+> zudem der Schritt `sample` unter den Fehlern; die Rücknahme
 > läuft trotzdem, die VM bleibt nie ohne Netz.
 
 > **Nachtrag (28.11., Final Review I2, Ruling 195):** Die Session-Routen haben

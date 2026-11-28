@@ -2354,17 +2354,69 @@ def r_started(out):
 
 def test_tdcs_own_windows_own_and_injected_into_processes_are_never_ended(tmp_path):
     own = os.getpid()
-    r, ops = _ending_runner(tmp_path, {}, [(own, "python.exe", "child"), (AGENT_PID, "DetonatorAgent.exe", "child"),
-                                           (900, "svchost.exe", "child"), (901, "Explorer.EXE", "injected"),
-                                           (902, "notepad.exe", "injected"), (4, "System", "child"),
-                                           (None, "named.exe", "child"), (903, "", "child")])
+    now = time.time()
+    r, ops = _ending_runner(tmp_path, {900: {"image": r"C:\Windows\System32\svchost.exe", "started": now}},
+                            [(own, "python.exe", "child"), (AGENT_PID, "DetonatorAgent.exe", "child"),
+                             (900, "svchost.exe", "child"), (901, "Explorer.EXE", "injected"),
+                             (902, "notepad.exe", "injected"), (4, "System", "child"),
+                             (None, "named.exe", "child"), (903, "", "child")])
     out = r.stop()
-    assert _calls(ops, "terminate_process") == []
+    assert [c[1] for c in _calls(ops, "terminate_process")] == [900]     # Windows' own is decided by its path
+    assert 900 in ops.processes
     spared = {p["pid"]: p["reason"] for p in out["report"]["session"]["sample_processes"]["spared"]}
     assert spared == {own: "one of TDC's own processes", AGENT_PID: "one of TDC's own processes",
-                      900: "one of Windows' own processes", 901: "a process the sample injected into, not one it started",
+                      901: "a process the sample injected into, not one it started",
                       902: "a process the sample injected into, not one it started", 4: "one of Windows' own processes",
                       903: "its program is not known"}
+    [windows] = out["report"]["session"]["sample_processes"]["not_the_samples"]
+    assert windows["pid"] == 900 and windows["reason"] == "windows_own"
+
+
+def test_a_windows_name_outside_systemroot_is_the_samples_and_is_ended(tmp_path):
+    """Ruling 198 (N1, T1036.005): a sample named svchost.exe in C:\\Users\\Public was spared as Windows' own."""
+    now = time.time()
+    r, ops = _ending_runner(tmp_path, {SAMPLE_PID: {"image": r"C:\Users\Public\svchost.exe", "started": now},
+                                       4300: {"image": r"C:\Users\Public\Explorer.EXE", "started": now}},
+                            [(SAMPLE_PID, "svchost.exe", "sample"), (4300, "Explorer.EXE", "child")])
+    out = r.stop()
+    section = out["report"]["session"]["sample_processes"]
+    assert [p["pid"] for p in section["terminated"]] == [SAMPLE_PID, 4300] and ops.processes == {}
+    assert section["may_still_run"] == [] and not any("may still run" in x for x in out["report"]["incomplete"])
+
+
+@pytest.mark.parametrize("member,processes,detail", [
+    ((900, "svchost.exe", "child"), {900: {"image": r"C:\Windows\System32\svchost.exe"}}, "Windows' own"),
+    ((901, "explorer.exe", "injected"), {}, "injected into"),
+    ((SAMPLE_PID, "x.exe", "sample"), {SAMPLE_PID: {"image": r"C:\Program Files\other.exe"}}, "other_image"),
+])
+def test_every_member_of_the_tree_that_is_left_running_makes_the_report_incomplete(tmp_path, member, processes,
+                                                                                   detail):
+    """Ruling 198 (N1): an injected-into host (the sample's code runs on in it), Windows' own by path and a pid left
+    alone as not the sample's were silent."""
+    for entry in processes.values():
+        entry.setdefault("started", time.time())
+    r, _ops = _ending_runner(tmp_path, processes, [member])
+    out = r.stop()
+    reason = "%d %s (%s) may still run, now with the real network" % member
+    [found] = [x for x in out["report"]["incomplete"] if x.startswith(reason)]
+    assert detail in found
+    section = out["report"]["session"]["sample_processes"]
+    assert section["may_still_run"] == [found]
+    assert out["cleanup"]["firewall_removed"] and out["cleanup"]["adapter_restored"]
+
+
+def test_a_tree_read_that_fails_outside_the_provider_still_gives_the_machine_back_and_a_report(tmp_path, monkeypatch):
+    """Ruling 198 (Minor): a failure of _find_tree itself, not of its provider, failed the stop outright."""
+    r, ops = _ending_runner(tmp_path, {}, [(SAMPLE_PID, "x.exe", "sample")])
+
+    def broken(tree, error=None):
+        raise RuntimeError("set_tree in pieces")
+
+    monkeypatch.setattr(r.session.traffic, "set_tree", broken)
+    out = r.stop()
+    assert ops.rules == {} and out["cleanup"]["adapter_restored"]
+    assert any(f["step"] == "tree" and "set_tree in pieces" in f["error"] for f in out["cleanup"]["failed"])
+    assert out["report"]["id"] and os.path.isfile(os.path.join(out["dir"], "report.json"))
 
 
 def test_a_pid_another_program_has_now_is_left_alone_and_named(tmp_path):
