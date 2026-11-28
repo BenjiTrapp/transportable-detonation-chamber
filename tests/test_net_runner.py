@@ -17,6 +17,7 @@ import pytest
 
 import memory_evidence
 import net_analyze
+import net_divert
 import net_runner
 import net_servers
 import net_session
@@ -2503,3 +2504,18 @@ def test_a_request_is_from_inside_the_guest_from_the_loopback_the_fake_internet_
     r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
     _start(r)
     assert r.from_guest(source) is guest
+
+
+def test_a_session_is_analysed_trusting_its_own_dns_server(tmp_path, monkeypatch):
+    # fix round 1 of Ruling 199: TDC's DNS wrote the session's answers, whatever the baseline learned
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
+    _start(r)
+    seen = {}
+    real = net_analyze.analyze_pcap
+
+    def spy(*a, **k):
+        seen.update(k)
+        return real(*a, **k)
+    monkeypatch.setattr(net_analyze, "analyze_pcap", spy)
+    r.stop()
+    assert seen["resolvers"] == (net_divert.DEFAULT_DNS,)

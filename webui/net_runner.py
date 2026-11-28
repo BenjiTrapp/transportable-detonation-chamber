@@ -1647,7 +1647,8 @@ class SessionRunner:
         return net_analyze.analyze_pcap(os.path.join(self._dir, "capture.pcap"), rules=self.rules,
                                         baseline=self.baseline, process=self._info["process"], mode=ANALYSIS_MODE,
                                         extra_events=recorded, attribute=self.attribution.apply,
-                                        classify=self.session.classify_events)
+                                        classify=self.session.classify_events,
+                                        resolvers=(self.diverter.dns_address,) if self.diverter is not None else None)
 
     def _find_tree(self):
         """The sample's process tree, asked for once at the stop, before the isolation is taken back (its processes

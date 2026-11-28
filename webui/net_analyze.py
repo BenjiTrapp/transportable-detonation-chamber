@@ -907,7 +907,7 @@ def _remap(hits, positions):
 
 
 def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", extra_events=None, attribute=None,
-                 classify=None):
+                 classify=None, resolvers=None):
     """The network report of a capture (see the module docstring).
 
     ``rules`` is None (``rules/network/default.yaml``), a list of rule files or
@@ -932,6 +932,13 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     connection, ``(proto, (src, sport), (dst, dport))``, where the guest's
     address is None on an extra event; None for an event of no connection. A
     hook that raises is a line in ``errors``.
+
+    ``resolvers`` are DNS servers whose answers the caller vouches for: a
+    session's own DNS server, which wrote every answer the session gave
+    (``net_runner``). Their answers count whatever the baseline learned (a
+    baseline recorded in sessions learned no resolver, the session's being on
+    loopback, Ruling 199), and only theirs and the baseline's: a session's
+    capture is not judged by the share rule. None for an imported capture.
 
     ``classify(events, ends)`` (a session's ``net_session.Session.classify_events``)
     is called right after ``attribute``, with the same arguments, and puts an
@@ -983,6 +990,9 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
             learned = baseline.learned_resolvers()
         except Exception as exc:
             errors.append(_failure("net_baseline", exc))
+    if resolvers:
+        vouched = {net_dns._address(r) for r in resolvers} - {None}
+        learned = frozenset(vouched | set(learned or ()))
 
     try:
         behavior = list(net_behavior.analyze([e for e in base + decoded if _scored(e)], resolvers=learned))

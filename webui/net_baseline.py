@@ -118,7 +118,7 @@ def fake_internet_event(event):
     if not isinstance(event, dict):
         return False
     dests = event.get("dests") if isinstance(event.get("dests"), (list, tuple)) else ()
-    return fake_internet_address(event.get("dest")) or any(fake_internet_address(d) for d in dests)
+    return fake_internet_address(_name(event.get("dest"))) or any(fake_internet_address(_name(d)) for d in dests)
 
 
 def _name(value):
@@ -258,7 +258,7 @@ class NetBaseline:
     @staticmethod
     def _empty():
         return {"created": None, "updated": None, "key_version": KEY_VERSION, "keys": {},
-                "dests": {}, "resolvers": {}}
+                "dests": {}, "resolvers": {}, "session_resolvers": []}
 
     def _stale(self):
         # a file without a version was not written by this module's scheme
@@ -274,6 +274,8 @@ class NetBaseline:
                 raise ValueError("not a network baseline")
             data.setdefault("dests", {})
             data.setdefault("resolvers", {})
+            if not isinstance(data.get("session_resolvers"), list):
+                data["session_resolvers"] = []
             if not (isinstance(data["dests"], dict) and isinstance(data["resolvers"], dict)):
                 # a file edited by hand (null, a string, a list): its fields would give a set
                 # of characters or raise, so it is treated as stale and replaced on the next add
@@ -300,8 +302,12 @@ class NetBaseline:
     @staticmethod
     def _purge(data):
         """Drop from ``data`` what no clean machine did: keys and destinations at an address of
-        the fake internet and loopback resolvers. Returns how many entries went."""
+        the fake internet and loopback resolvers (kept by name in ``session_resolvers``, see
+        ``learned_resolvers``). Returns how many entries went."""
         dropped = 0
+        resolvers = data.get("resolvers")
+        if isinstance(resolvers, dict):
+            _note_session_resolvers(data, [k for k in resolvers if _loopback(k)])
         for field, unwanted in (("keys", lambda k, v: isinstance(v, dict)
                                  and fake_internet_address(v.get("dest"))),
                                 ("dests", lambda k, v: fake_internet_address(k)),
@@ -368,6 +374,7 @@ class NetBaseline:
                     entry["count"] = entry.get("count", 1) + 1
                 if dest:
                     dests[dest[:255]] = dests.get(dest[:255], 0) + 1
+            _note_session_resolvers(self._data, sorted(skipped_resolvers))
             self._data["created"] = self._data.get("created") or now
             self._data["updated"] = now
             self.save()
@@ -391,15 +398,27 @@ class NetBaseline:
         (``net_dns.trusted_lookups``), or None when this baseline knows nothing
         (stale or never captured): then a capture is judged on its own. A
         baseline that learned keys but no resolver gives an empty set, and no
-        answer of a capture is believed."""
+        answer of a capture is believed.
+
+        Also None when the only resolvers its captures had were loopback ones
+        (``session_resolvers``: the fake internet's own DNS, never learned): it
+        learned nothing about the resolvers of a real network, so an imported
+        capture is judged by its own share rule, and a session vouches for its
+        DNS server itself (``net_analyze.analyze_pcap``'s ``resolvers``). An
+        imported pcap of a machine with a loopback stub resolver (systemd-resolved
+        on 127.0.0.53, a local dnsmasq) teaches no resolver for the same reason,
+        and its baseline judges later imports by their share rule."""
         with self._lock:
             if self._stale() or not self._data.get("keys"):
                 return None
-            return frozenset(self._data.get("resolvers") or {})
+            learned = frozenset(self._data.get("resolvers") or {})
+            if not learned and self._data.get("session_resolvers"):
+                return None
+            return learned
 
     def knows_dest(self, dest):
         """Did the clean VM talk to this destination at all, whatever it did there?"""
-        if self._stale() or fake_internet_address(dest):
+        if self._stale() or fake_internet_address(_name(dest)):
             return False
         return _name(dest) in (self._data.get("dests") or {})
 
@@ -430,6 +449,15 @@ class NetBaseline:
             out["note"] = ("Baseline was captured with key scheme v%s and is ignored; capture "
                            "it again on a clean system." % stored_version)
         return out
+
+
+def _note_session_resolvers(data, servers):
+    known = data.get("session_resolvers")
+    if not isinstance(known, list):
+        known = data["session_resolvers"] = []
+    for server in servers:
+        if server not in known and len(known) < 16:
+            known.append(server)
 
 
 def resolved_addresses(events, resolvers=None):

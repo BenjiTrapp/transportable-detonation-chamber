@@ -1635,7 +1635,8 @@ def test_a_session_capture_teaches_the_baseline_names_not_its_addresses(tmp_path
     assert data["key_version"] == 3
     assert not bl.knows_event({"type": "conn", "dest": "198.18.1.1", "port": 443})
     assert bl.knows_event({"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"})
-    assert bl.learned_resolvers() == frozenset()
+    # its only resolver was the session's own: nothing is known of a real network's (fix round 1)
+    assert bl.learned_resolvers() is None
 
 
 def test_a_loopback_resolver_is_not_learned_but_a_real_one_is(tmp_path):
@@ -1643,7 +1644,7 @@ def test_a_loopback_resolver_is_not_learned_but_a_real_one_is(tmp_path):
     for server in ("::1", "127.0.0.53"):
         bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": server,
                  "answers": ["192.0.2.1"]}])
-    assert bl.learned_resolvers() == frozenset()
+    assert bl.learned_resolvers() is None and bl.count == 1
     bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": RESOLVER,
              "answers": ["192.0.2.1"]}])
     assert bl.learned_resolvers() == frozenset((RESOLVER,))
@@ -1683,3 +1684,63 @@ def test_an_analysis_with_such_a_baseline_keeps_the_connection_as_evidence(tmp_p
                    "dests": {"198.18.1.1": 1}, "resolvers": {}}, fh)
     bl = net_baseline.NetBaseline(path)
     assert bl.knows_event(dict(conn, ts=5.0, sport=49200)) is False
+
+
+def test_an_address_of_the_fake_internet_with_a_trailing_dot_is_not_learned(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    assert bl.add([{"type": "conn", "dest": "198.18.1.1.", "port": 443}]) == 0
+    assert not bl.knows_dest("198.18.1.1.")
+
+
+def _checkin_capture():
+    """A sample's one lookup through the capture's resolver, its check-ins, and an OCSP request."""
+    cap = Capture()
+    cap.dns(1.0, "evil.top")
+    for i in range(12):
+        cap.web(100.0 + i * 60, "evil.top", b"POST /gate.php HTTP/1.1\r\nHost: evil.top\r\nContent-Length: 4"
+                b"\r\n\r\nping", _ok(b"ok"), lookup=False)
+    _ocsp(cap, 50.0, 640)
+    return cap
+
+
+def test_a_session_trusts_its_own_resolver_with_a_baseline_that_learned_none(tmp_path):
+    # fix round 1: a baseline with keys and no resolver believed no answer of a session, and its
+    # behaviour was named by the session's addresses; the session's own DNS wrote those answers
+    bl = net_baseline.NetBaseline(str(tmp_path / "nodns.json"))
+    clean = Capture()
+    _ocsp(clean, 5.0, 600, "198.51.100.9")
+    bl.add(net_analyze.analyze_pcap(_write(tmp_path, clean, "clean.pcap"))["events"])
+    assert bl.count and bl.learned_resolvers() == frozenset()
+    path = _write(tmp_path, _checkin_capture())
+    r = net_analyze.analyze_pcap(path, baseline=bl, resolvers=(RESOLVER,))
+    assert _uploads(r) == [(640, "known")]
+    assert [(f["kind"], f["dest"]) for f in r["evidence_findings"]] == [("c2_checkin", "evil.top")]
+    assert r["evidence_findings"][0]["addresses"]
+    # without its resolver vouched for, the same capture is judged as before (Ruling 77)
+    before = net_analyze.analyze_pcap(path, baseline=bl)
+    assert _uploads(before) == [(640, None)]
+
+
+def test_an_import_with_a_baseline_learned_only_from_sessions_is_judged_as_without_one(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    bl.add(_session_events())
+    assert bl.count and bl.learned_resolvers() is None
+    path = _write(tmp_path, _checkin_capture())
+    r = net_analyze.analyze_pcap(path, baseline=bl)
+    plain = net_analyze.analyze_pcap(path)
+    assert r["evidence_findings"] == plain["evidence_findings"] and r["iocs"] == plain["iocs"]
+    assert ("c2_checkin", "evil.top") in [(f["kind"], f["dest"]) for f in r["evidence_findings"]]
+
+
+def test_a_baseline_on_the_vm_that_lost_its_loopback_resolver_to_the_purge_judges_imports_alone(tmp_path):
+    path = str(tmp_path / "bl.json")
+    name = {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3,
+                   "keys": {net_baseline.event_key(name): {"type": "tls", "dest": name["dest"], "port": 443,
+                                                           "first_seen": "x", "count": 1}},
+                   "dests": {name["dest"]: 1}, "resolvers": {"127.0.0.1": 3}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert bl.count == 1 and bl.learned_resolvers() is None
+    bl.add([])
+    assert net_baseline.NetBaseline(path).learned_resolvers() is None
