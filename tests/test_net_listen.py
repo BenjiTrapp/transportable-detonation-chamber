@@ -308,18 +308,33 @@ def test_a_client_that_never_reads_does_not_stall_the_stop(tmp_path):
     c.connect(("127.0.0.1", r.net.port_of(80)))
     c.settimeout(0.3)
     burst = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n" * 4000
+    # A partial send leaves the rest of the buffer to send next: starting again at byte 0 would cut a request in the
+    # stream, which the server rightly ends (and resets) - the flaky failure of the final review (Ruling 194).
+    view = memoryview(burst)
     end = time.monotonic() + 5
     try:
         while time.monotonic() < end:
-            c.send(burst)                       # until the server's answers fill both buffers and it stops reading
+            view = view[c.send(view):] or memoryview(burst)    # until the answers fill both buffers, unread
     except socket.timeout:
         pass
-    try:
+    network_stop = r.net.stop
+    took = []
+
+    def timed_stop():
         started = time.monotonic()
-        r.stop()
-        assert time.monotonic() - started < 3
+        try:
+            return network_stop()
+        finally:
+            took.append(time.monotonic() - started)
+
+    r.net.stop = timed_stop
+    try:
+        out = r.stop()
     finally:
         c.close()
+    # only the end of the connections is timed, not the analysis of what they sent (Ruling 194)
+    assert len(took) == 1 and took[0] < 3, took
+    assert out["report"]["session"]["network"]["threads_left"] == 0
     assert _net_threads() == []
 
 
