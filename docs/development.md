@@ -44,6 +44,15 @@ instead: read that list before adding a page.
 `tests/samples/pipesim.c` is a harmless named-pipe sample (build it with
 `zig cc`).
 
+The fake internet has an end-to-end check against a running VM as well,
+`scripts/smoke-phase2.py`: it runs on the host after `make deploy`, needs Go
+(it builds its harmless test program at each run) and `pywinrm`, and reads the
+session's capture with `webui/.venv`, which has `dpkt`
+(`python3 -m venv webui/.venv` and `webui/.venv/bin/pip install -r
+webui/requirements.txt`). `python3 scripts/smoke-phase2.py --dry-run` builds the
+program and touches nothing. What it checks and how to undo what it leaves is in
+[How to run the Phase 2 smoke test](troubleshooting.md#how-to-run-the-phase-2-smoke-test).
+
 ## Developer Experience
 
 - **`make deploy-restart`**: Edit locally, push to VM, restart Flask in one command

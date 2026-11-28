@@ -61,6 +61,22 @@ into one verdict with the evidence that made it.
 The tab a feature lives in is in [Web UI Tabs](#web-ui-tabs), the long version
 in [the guide](docs/README.md).
 
+A detonation can run against the real internet or a **fake internet** of the
+chamber's own, chosen by the submission's Network mode. In `isolated`, servers
+of TDC's own answer whatever
+the sample contacts: DNS, HTTP and HTTPS (DNS-over-HTTPS and WebSocket
+included), SMTP, IMAP, POP3, FTP, and a catch-all for the other TCP ports,
+reached through a certificate authority of the session's own and the system
+proxy, while a hard-coded address is seen (the TCP table and the Windows
+Filtering Platform's audit) and blocked, never answered. `isolated+passthrough`
+records the names that should go out and, in this phase, forwards nothing;
+`online`, the default, changes nothing. The NETWORK tab's SESSION panel shows
+the time left with STOP and EXTEND; a session ends by itself when the sample
+goes quiet, takes everything back, and what a killed one left is taken back at
+the next start of the Web UI. It leaves a report and a `capture.pcap` that the
+network analysis reads like an imported capture
+([Fake internet](docs/web-ui.md#fake-internet-the-isolated-session)).
+
 **Detonation with a verdict** — one submission runs the sample, arms the
 exit-time dump and scores every finding into a verdict, here the live-memory
 evidence of a sample that exited before the live scan
