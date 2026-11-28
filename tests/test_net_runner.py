@@ -730,6 +730,68 @@ def test_a_blocked_attempt_is_listed_with_the_source_and_the_gaps_are_named(tmp_
     assert "IPv6" in net_runner.IPV6_GAP
 
 
+def _blocking_session(tmp_path, mode="isolated", passthrough=()):
+    """A session whose sample (SAMPLE_PID, x.exe, its tree) and svchost each tried an address of their own."""
+    ops = net_system.FakeSystemOps(images={SAMPLE_PID: r"C:\Users\Public\x.exe",
+                                           SVCHOST_PID: r"C:\Windows\System32\svchost.exe"})
+    r = _runner(tmp_path, ops=ops, tree_provider=_tree_provider([], (SAMPLE_PID, "x.exe", "sample")))
+    _start(r, mode=mode, passthrough=passthrough)
+    guest = r.diverter.state()["address"]
+    ops.syn_sent_rows = [(guest, 50020, "203.0.113.9", 4444, SAMPLE_PID),
+                         (guest, 50021, "203.0.113.50", 443, SAMPLE_PID),
+                         (guest, 50022, "198.51.100.7", 443, SVCHOST_PID)]
+    assert r.poll_syn_sent()["blocked"] == 3
+    return r
+
+
+def test_the_samples_blocked_hard_coded_addresses_are_indicators_with_port_process_and_source(tmp_path):
+    """G2 (Review Focus 1, S119-121): a hard-coded address the isolation blocked is an indicator of the report, with
+    its port, its process and where it was seen; a process outside the sample's tree is listed, not an indicator."""
+    report = _blocking_session(tmp_path, mode="isolated+passthrough", passthrough=["203.0.113.50"]).stop()["report"]
+    blocked = [i for i in report["iocs"] if i.get("source") == "blocked"]
+    assert [(i["type"], i["value"], i["port"], i["pid"], i["process"], i["passthrough"]) for i in blocked] == [
+        ("ip", "203.0.113.9", 4444, SAMPLE_PID, "x.exe", False),
+        ("ip", "203.0.113.50", 443, SAMPLE_PID, "x.exe", True)]
+    assert all(i["sources"] == ["blocked"] and i["count"] == 1 and i["public"] is False and i["first_ts"]
+               for i in blocked)
+    assert "198.51.100.7" not in {i["value"] for i in report["iocs"]}
+    attempts = {a["dest"]: a for a in report["session"]["blocked"]["attempts"]}
+    assert attempts["198.51.100.7"]["process"] == "svchost.exe"
+    assert attempts["198.51.100.7"]["origin"] == "unattributed" and "outside" in attempts["198.51.100.7"]["origin_reason"]
+    assert attempts["203.0.113.9"]["origin"] == "sample"
+    json.dumps(report)
+
+
+def test_a_public_blocked_address_is_said_to_be_public(tmp_path):
+    ops = _SampleOwns()
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    guest = r.diverter.state()["address"]
+    ops.syn_sent_rows = [(guest, 50030, "8.8.4.4", 53, SAMPLE_PID)]
+    r.poll_syn_sent()
+    [ioc] = [i for i in r.stop()["report"]["iocs"] if i.get("source") == "blocked"]
+    assert (ioc["value"], ioc["public"], ioc["process"]) == ("8.8.4.4", True, "x.exe")
+    assert "by its name only" in ioc["origin_reason"]
+
+
+def test_the_poll_names_the_process_of_a_blocked_attempt_and_an_image_that_cannot_be_read_names_none(tmp_path):
+    class Ops(net_system.FakeSystemOps):
+        def process_image(self, pid):
+            if pid == 77:
+                raise OSError("access denied")
+            return super().process_image(pid)
+
+    ops = Ops(images={SAMPLE_PID: r"C:\Users\Public\x.exe"})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    guest = r.diverter.state()["address"]
+    ops.syn_sent_rows = [(guest, 50040, "203.0.113.9", 443, SAMPLE_PID), (guest, 50041, "203.0.113.9", 443, 77),
+                         (guest, 50042, "203.0.113.9", 443, None)]
+    assert r.poll_syn_sent() == {"bound": [], "blocked": 3, "error": ""}
+    attempts = r.stop()["report"]["session"]["blocked"]["attempts"]
+    assert [(a["pid"], a["process"]) for a in attempts] == [(SAMPLE_PID, "x.exe"), (77, None), (None, None)]
+
+
 def test_a_syn_sent_poll_that_raises_is_counted_and_not_raised(tmp_path):
     r = _runner(tmp_path)
     _start(r)

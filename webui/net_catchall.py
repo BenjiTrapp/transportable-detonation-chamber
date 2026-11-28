@@ -55,6 +55,7 @@ Nothing here does I/O of its own, as in ``net_servers``. Nothing a guest sends r
 import collections
 import ipaddress
 import math
+import ntpath
 import struct
 import threading
 import time
@@ -412,7 +413,8 @@ def decide_syn_sent(rows, bound, guest_ips=(), seen=(), exempt=(), own_pids=()):
 
 class SynSentWatch:
     """Reads the TCP table's SYN-SENT rows through ``ops`` and acts on them: a port of the fake internet is bound on
-    demand by ``ports``, an attempt to an outside address is given to ``diverter.note_blocked`` with its pid.
+    demand by ``ports``, an attempt to an outside address is given to ``diverter.note_blocked`` with its pid and the
+    name of its image (None when it cannot be read).
 
     ``poll()`` is the runner's to call in its loop, often (a refused SYN to a local address is retried for about a
     second, and a port bound within that second takes the retry). An attempt is acted on once: rows still there on
@@ -451,9 +453,19 @@ class SynSentWatch:
                     if self.ports.bind_on_demand(rport, dest=rip, pid=pid, at=at):
                         bound.append(rport)
                 elif self.diverter is not None:
-                    self.diverter.note_blocked(rip, rport, pid=pid, at=at)
+                    self.diverter.note_blocked(rip, rport, pid=pid, process=self._image(pid), at=at)
                     blocked += 1
             return {"bound": bound, "blocked": blocked, "error": ""}
+
+    def _image(self, pid):
+        """The file name of ``pid``'s image, asked while its SYN is still unanswered, or None: the pid is the
+        answer, the name a convenience (a process that ended, or one this program may not open, names none)."""
+        if pid is None:
+            return None
+        try:
+            return ntpath.basename(self.ops.process_image(pid) or "") or None
+        except Exception:       # noqa: BLE001 - one odd row must not cost the rest of the poll
+            return None
 
 
 # --- UDP -----------------------------------------------------------------------------------------------------------

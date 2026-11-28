@@ -37,7 +37,8 @@ goes wrong is the order between them and what is left behind when one of them fa
   * **The report claims nothing that did not happen.** What the capture cannot carry is in ``report["session"]``:
     the DNS server's summary, the names without an address of their own, a passthrough name that got no answer (in
     this phase nothing is forwarded), the attempts the isolation refused and how they were seen (and that an empty
-    list is "none seen", not "none made"), the gaps of what can be seen at all, the connections whose TLS could not be
+    list is "none seen", not "none made"; the sample's are indicators too, ``blocked_iocs``), the gaps of what can be
+    seen at all, the connections whose TLS could not be
     set up, what the capture writer and the recorder dropped, every extension of the session, and every reason the
     report is incomplete, which ``memory_evidence.network_incomplete`` carries into the verdict. The machine's own
     address is not an indicator: an active FTP data connection makes it a destination in the capture.
@@ -156,6 +157,27 @@ def _passthrough_addresses(entries):
         except ValueError:
             pass                        # a name: its address is not known in this phase, nothing is resolved
     return found
+
+
+def blocked_iocs(attempts):
+    """The report's indicators of the attempts the isolation blocked (Review Focus 1): an address the sample chose
+    with no DNS and no proxy is an ``ip`` indicator with its ``port``, ``pid``, ``process``, ``source`` "blocked"
+    and whether it was on the passthrough allowlist. Only the sample's attempts (and unclassified ones, which are
+    scored as in the analysis); the others stay listed in ``session.blocked``."""
+    out = []
+    for attempt in attempts:
+        if attempt.get("origin") not in (None, net_analyze.SCORED_ORIGIN):
+            continue
+        try:
+            public = ipaddress.ip_address(attempt["dest"]).is_global
+        except ValueError:
+            continue
+        out.append({"type": "ip", "value": attempt["dest"], "count": attempt.get("count", 1),
+                    "first_ts": attempt.get("first"), "sources": ["blocked"], "public": public,
+                    "source": "blocked", "port": attempt.get("port"), "pid": attempt.get("pid"),
+                    "process": attempt.get("process"), "passthrough": bool(attempt.get("passthrough")),
+                    "origin_reason": attempt.get("origin_reason")})
+    return out
 
 
 def _error_text(exc):
@@ -958,6 +980,7 @@ class SessionRunner:
         report["iocs"] = [i for i in report.get("iocs") or []
                           if not (i.get("type") == "ip" and i.get("value") == guest_ip)]
         report["session"] = self._section(info, reason, cleanup, isolation)
+        report["iocs"].extend(blocked_iocs(report["session"]["blocked"]["attempts"]))
         traffic = self.session.summarise(report.get("events") or [], classify_missing=False)
         traffic.pop("events")
         report["session"]["traffic"] = traffic
@@ -1036,6 +1059,7 @@ class SessionRunner:
             attempt["passthrough"] = attempt["dest"] in addresses
             if attempt["passthrough"]:
                 attempt["note"] = PASSTHROUGH_ADDRESS_NOTE
+            attempt["origin"], attempt["origin_reason"] = self._origin_of_attempt(attempt)
         with self._open_lock:
             errors = [dict(e) for e in self._conn_errors]
             errors_count = len(errors) + self._conn_errors_more
@@ -1070,6 +1094,17 @@ class SessionRunner:
             "network": network,
             "cleanup": cleanup,
         }
+
+    def _origin_of_attempt(self, attempt):
+        """Whose a blocked attempt is, as an event of its process would be (``net_session.Traffic``): the origin and
+        why. A classification that fails leaves it unclassified (None), which is scored, as in the analysis."""
+        probe = {"type": "conn_failed", "dest": attempt["dest"], "port": attempt["port"], "pid": attempt["pid"],
+                 "process": attempt["process"] or ""}
+        try:
+            self.session.classify_events([probe], lambda event: None)
+        except Exception as exc:        # noqa: BLE001 - the tree is the provider's; a failure must not lose the attempt
+            return None, "not classified: %s" % _error_text(exc)[:200]
+        return probe["origin"], probe["origin_reason"]
 
     def _log_summary(self, section):
         capture = section["capture"]
