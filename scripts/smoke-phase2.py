@@ -71,6 +71,9 @@ NOTES_DIR = r"C:\ProgramData\TDC\network"
 PROBE_NAME = "tdc-smoke-probe.exe"
 ABORT_PROCESS = "tdc-smoke-abort.exe"
 ABORT_NAME = "abort.smoke-probe.example"
+PROBE_LOOKUP = "updates.smoke-probe.example"        # the probe's first lookup (scripts/smoke/phase2-probe/main.go)
+FTP_PASSIVE = (50000, 50999)                         # net_servers' passive ports
+LISTEN_PORTS = (9000, 8000, 8080, 1337, 8888)        # the web UI, Detonator, the agent, LitterBox, theZoo
 HARDCODED_IP, HARDCODED_PORT = "203.0.113.7", 443
 FAKE_RANGE = re.compile(r"^198\.(18|19)\.")
 APIPA = re.compile(r"^169\.254\.")
@@ -197,14 +200,19 @@ if (-not $task) { exit 0 }
 Say 'dead man switch: start'
 try {
     $rules = @(Get-NetFirewallRule -Name 'TDC-NET-ISOLATE*' -ErrorAction SilentlyContinue)
-    foreach ($r in $rules) { Remove-NetFirewallRule -Name $r.Name -ErrorAction Stop; Say ('removed rule ' + $r.Name) }
+    foreach ($r in $rules) {
+        try { Remove-NetFirewallRule -Name $r.Name -ErrorAction Stop; Say ('removed rule ' + $r.Name) }
+        catch { Say ('rule ' + $r.Name + ': ' + $_.Exception.Message) }
+    }
 } catch { Say ('rules: ' + $_.Exception.Message) }
 try {
     $fake = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.SkipAsSource -and ([string]$_.IPAddress -match '^198\.(18|19)\.') })
     foreach ($a in $fake) {
-        Remove-NetIPAddress -InputObject $a -Confirm:$false -ErrorAction Stop
-        Say ('removed address ' + $a.IPAddress + ' on ' + $a.InterfaceIndex)
+        try {
+            Remove-NetIPAddress -InputObject $a -Confirm:$false -ErrorAction Stop
+            Say ('removed address ' + $a.IPAddress + ' on ' + $a.InterfaceIndex)
+        } catch { Say ('address ' + $a.IPAddress + ': ' + $_.Exception.Message) }
     }
 } catch { Say ('addresses: ' + $_.Exception.Message) }
 try {
@@ -236,8 +244,10 @@ try {
         $_.Subject -match '(^|,\s*)CN="?TDC fake internet, session CA [0-9a-f]{8}"?\s*(,|$)' -and
         $_.Subject -match '(^|,\s*)O="?Detonation Chamber"?\s*(,|$)' })
     foreach ($c in $cas) {
-        Remove-Item -LiteralPath ('Cert:\LocalMachine\Root\' + $c.Thumbprint) -ErrorAction Stop
-        Say ('removed CA ' + $c.Thumbprint)
+        try {
+            Remove-Item -LiteralPath ('Cert:\LocalMachine\Root\' + $c.Thumbprint) -ErrorAction Stop
+            Say ('removed CA ' + $c.Thumbprint)
+        } catch { Say ('CA ' + $c.Thumbprint + ': ' + $_.Exception.Message) }
     }
 } catch { Say ('cas: ' + $_.Exception.Message) }
 Say 'dead man switch: done, unregistering'
@@ -259,9 +269,62 @@ $r = Get-ScheduledTask -TaskName '@@TASK@@'
 
 GUEST_DIR_PS = r"""$ErrorActionPreference = 'Stop'
 $d = '@@DIR@@'
-if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+$made = $false
+if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null; $made = $true }
 & (Join-Path $env:SystemRoot 'System32\icacls.exe') $d /inheritance:r /grant:r '*@@SYSTEM@@:(OI)(CI)F' '*@@ADMINS@@:(OI)(CI)F' | Out-Null
-'ok ' + $LASTEXITCODE
+'ok ' + $LASTEXITCODE + ' ' + $made
+"""
+
+# Removes the folder only while no dead man's switch is registered: its script lives there.
+REMOVE_DIR_PS = r"""if (Get-ScheduledTask -TaskName '@@TASK@@' -ErrorAction SilentlyContinue) { 'kept' }
+else { Remove-Item -LiteralPath '@@DIR@@' -Recurse -Force -ErrorAction SilentlyContinue; 'removed' }"""
+
+# Cheap reads that answer VM questions directly. wevtutil runs through Start-Process with its streams redirected to
+# files, so its exit code and the raw bytes of stdout and stderr (a BOM, UTF-16) are what Windows wrote; nothing
+# translated is parsed. Get-NetTCPSetting and Get-NetTCPConnection give numbers, not text.
+QUESTIONS_PS = r"""$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$o = [ordered]@{ errors = @() }
+function Fail($what, $err) { $script:o.errors += ($what + ': ' + [string]$err.Exception.Message) }
+function Head($bytes) { return (($bytes | Select-Object -First 4 | ForEach-Object { $_.ToString('x2') }) -join '') }
+function Wevtutil($argline) {
+    $base = Join-Path '@@DIR@@' ('wev-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\wevtutil.exe') -ArgumentList $argline `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput ($base + '.out') -RedirectStandardError ($base + '.err') `
+            -ErrorAction Stop
+        $so = [IO.File]::ReadAllBytes($base + '.out'); $se = [IO.File]::ReadAllBytes($base + '.err')
+        return [ordered]@{ exit = $p.ExitCode; stdout_bytes = $so.Length; stderr_bytes = $se.Length
+                           stdout_head = (Head $so); stderr_head = (Head $se) }
+    } finally { Remove-Item -LiteralPath ($base + '.out'), ($base + '.err') -Force -ErrorAction SilentlyContinue }
+}
+$log = 'Microsoft-Windows-Sysmon/Operational'
+try {
+    $q = "*[System[(EventID=3) and TimeCreated[@SystemTime>='2099-01-01T00:00:00.000Z']]]"
+    $o.wevtutil_empty = Wevtutil ('qe ' + $log + ' "/q:' + $q + '" /rd:false /c:1 /f:xml /uni:true')
+} catch { Fail 'wevtutil_empty' $_ }
+try {
+    $since = [DateTime]::UtcNow.AddMinutes(-30).ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
+    $q = "*[System[(EventID=3) and TimeCreated[@SystemTime>='" + $since + "']]]"
+    $o.wevtutil_rd_false = Wevtutil ('qe ' + $log + ' "/q:' + $q + '" /rd:false /c:2 /f:xml /uni:true')
+    $o.wevtutil_rd_false.since = $since
+} catch { Fail 'wevtutil_rd_false' $_ }
+try { $o.wevtutil_error = Wevtutil 'qe TDC-No-Such-Log /c:1 /f:xml /uni:true' } catch { Fail 'wevtutil_error' $_ }
+try {
+    $o.dynamic_ports = @(Get-NetTCPSetting -ErrorAction Stop | Where-Object { $_.DynamicPortRangeStartPort } |
+        ForEach-Object { [ordered]@{ setting = [string]$_.SettingName; start = [int]$_.DynamicPortRangeStartPort
+                                     count = [int]$_.DynamicPortRangeNumberOfPorts } })
+} catch { Fail 'dynamic_ports' $_ }
+try {
+    $o.listen = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
+        Where-Object { @(9000, 8000, 8080, 1337, 8888) -contains [int]$_.LocalPort } | ForEach-Object {
+            $name = $null
+            try { $name = [string](Get-Process -Id $_.OwningProcess -ErrorAction Stop).ProcessName } catch { }
+            [ordered]@{ port = [int]$_.LocalPort; address = [string]$_.LocalAddress; pid = [int]$_.OwningProcess
+                        process = $name } })
+} catch { Fail 'listen' $_ }
+ConvertTo-Json -Compress -Depth 5 -InputObject $o
 """
 
 KILL_WEBUI_PS = r"""$ErrorActionPreference = 'Stop'
@@ -304,6 +367,22 @@ def guest_dir_script(directory=GUEST_DIR):
     return render(GUEST_DIR_PS, DIR=directory, SYSTEM=SID_SYSTEM, ADMINS=SID_ADMINISTRATORS)
 
 
+def remove_dir_script(directory=GUEST_DIR, task=DEADMAN_TASK):
+    return render(REMOVE_DIR_PS, DIR=directory, TASK=task)
+
+
+def questions_script(directory=GUEST_DIR):
+    return render(QUESTIONS_PS, DIR=directory)
+
+
+def guest_dir_result(out):
+    """(ok, made) of the folder script's answer: ok only when icacls exited 0; made when this run created it."""
+    m = re.match(r"^ok (\d+) (True|False)$", (out or "").strip())
+    if not m:
+        return False, False
+    return m.group(1) == "0", m.group(2) == "True"
+
+
 def ps_quote(text):
     """A PowerShell single-quoted literal."""
     return "'" + str(text).replace("'", "''") + "'"
@@ -332,6 +411,9 @@ def as_list(value):
     """PowerShell 5.1 gives one element as itself and none as null: always a list here."""
     if value is None:
         return []
+    if isinstance(value, dict) and set(value) == {"value", "Count"}:
+        # an array that ConvertTo-Json wrote as an object (5.1's extended type data on Object[])
+        return as_list(value["value"])
     if isinstance(value, list):
         return value
     return [value]
@@ -510,6 +592,11 @@ def report_checks(report):
     out = []
     for kind in REQUIRED_TYPES:
         out.append(("the report holds %s events" % kind, types.get(kind, 0) > 0, "%d" % types.get(kind, 0), True))
+    smoke_get = [e for e in events if e.get("type") == "http" and str(e.get("path") or "").split("?")[0] == "/smoke"]
+    out.append(("the probe's GET /smoke is an http event", bool(smoke_get), "%d" % len(smoke_get), True))
+    lookup = [e for e in events if e.get("type") == "dns"
+              and str(e.get("query") or "").lower().rstrip(".") == PROBE_LOOKUP]
+    out.append(("the probe's lookup of %s is a dns event" % PROBE_LOOKUP, bool(lookup), "%d" % len(lookup), True))
     https = [e for e in events if e.get("type") == "http" and str(e.get("path") or "").startswith("/tls-")]
     out.append(("HTTPS was decrypted (the probe trusted the session CA: /tls-get, /tls-post seen as http)",
                 bool(https), sorted({"%s %s" % (e.get("method"), e.get("path")) for e in https}) or "none", True))
@@ -574,147 +661,288 @@ def probe_lines(text):
     return list(dict.fromkeys(found))
 
 
+QUESTIONS = (
+    "DHCP round trip through a session leaves the lease intact",
+    "after a session: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+    "after a forced abort and the recovery: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+    "web UI 9000 and WinRM 5985 reachable throughout",
+    "an isolated session yields http, https (tls) and dns events and a readable capture.pcap",
+    "(a) a firewall-blocked connect appears as a SYN_SENT row",
+    "(b) how long Windows retries a refused SYN to a local 198.18 address",
+    "the default-route read worked and the session kept the adapter's own address",
+    "Get-NetConnectionProfile while the adapter is static",
+    "the rule query's answer when the rule is missing (found at start)",
+    "the isolation rule holds (effective, profiles off, lost)",
+    "listening on 0.0.0.0 receives connections to the skipassource 198.18 addresses (getsockname)",
+    "which UDP ports were bindable (W32Time/NetBT/IKEEXT/SSDP hold some)",
+    "port 53 on 127.0.0.1 bindable next to the DNS Client",
+    "the DNS server answered on the loopback",
+    "back-to-back sessions: the prebound ports bind again in the second session",
+    "the source address of UDP to the guest's own 198.18 address",
+    "a rebind after a client that never reads",
+    "an active FTP dial under the rule",
+    "FTP passive ports 50000-50999 lie inside the dynamic port range",
+    "Sysmon EID 3 is logged for the local 198.18 connections",
+    "Sysmon EID 3 for UDP to the local DNS",
+    "Sysmon's write delay of EID 3 against the read at the stop",
+    "Sysmon fields Initiated, SourcePort and DestinationIp of the sample's record",
+    "Sysmon UtcTime against the capture's timestamps (within 5 s)",
+    "wevtutil qe with no match exits 0",
+    "wevtutil /rd:false with a time filter",
+    "a BOM in wevtutil's UTF-16 stderr",
+    "GetExtendedTcpTable names the sample's connections",
+    "two table rows per local connection during the accept",
+    "OpenProcess/QueryFullProcessImageNameW names the sample's process",
+    "the LISTEN rows of 9000, 8000, 8080, 1337 and 8888 name their services' pids",
+    "NCSI, Windows Update and Defender connections are attributed (set aside, not unattributed)",
+    "Go's default TLS verification (Windows root store) trusts the session CA",
+    "how long a stop takes (the 90 s ipconfig /renew bound)",
+    "what a killed web UI leaves (before the recovery)",
+    "the recovery at the start of the web UI takes back a killed session",
+    "restore_addressing from the note right after a start gets the lease back",
+    "firewall_rule_state on a fresh boot before the adapter has a connection profile",
+    "the recovery thread has the rights a session has",
+    "x64 behaves as ARM64",
+)
+
+
 def answer_questions(data):
-    """The VM questions of vm-questions.md that this run can measure: ``[{"question", "status", "value"}]``,
-    status ANSWERED or NOT MEASURED."""
-    out = []
+    """Every VM question of vm-questions.md and of the task reports' "Windows facts" (``QUESTIONS``, in that order),
+    each ``{"question", "status", "value"}``: ANSWERED with what this run measured, or NOT MEASURED with why. None is
+    ever left out: a question whose data is missing says so."""
+    answers = {}
 
-    def say(question, value=None, why=None):
-        if why is None:
-            out.append({"question": question, "status": "ANSWERED", "value": value})
-        else:
-            out.append({"question": question, "status": "NOT MEASURED", "value": why})
+    def yes(question, value):
+        answers[question] = {"question": question, "status": "ANSWERED", "value": value}
 
+    def no(question, why):
+        answers[question] = {"question": question, "status": "NOT MEASURED", "value": why}
+
+    q = dict(enumerate(QUESTIONS))
     report = data.get("report") or {}
     session = report.get("session") or {}
-    before = data.get("before")
-    after = data.get("after_session")
-    after_abort = data.get("after_abort")
+    events = [e for e in report.get("events") or [] if isinstance(e, dict)]
+    before, after, after_abort = data.get("before"), data.get("after_session"), data.get("after_abort")
+    guest = data.get("guest_questions") or {}
+    abort = data.get("abort") or {}
+    no_report = "no report was fetched"
+
+    # 0-4: the goal minimum
     if before and after:
         ok, value = lease_check(before, after)
-        say("DHCP round trip through a session leaves the lease intact", "%s - %s" % ("yes" if ok else "NO", value))
+        yes(q[0], "%s - %s" % ("yes" if ok else "NO", value))
     else:
-        say("DHCP round trip through a session leaves the lease intact", why="no BEFORE/AFTER pair was read")
-    for label, state in (("after a session", after), ("after a forced abort and the recovery", after_abort)):
-        q = "%s: no 198.18 address, no %s rule, no session CA" % (label, ISOLATION_RULE)
+        no(q[0], "no BEFORE/AFTER pair was read")
+    for i, state in ((1, after), (2, after_abort)):
         if state:
             left = leftovers(state)
-            say(q, "clean" if not (left["fake"] or left["rules"] or left["cas"]) else "LEFT: %s" % left)
+            yes(q[i], "clean" if not (left["fake"] or left["rules"] or left["cas"]) else "LEFT: %s" % left)
         else:
-            say(q, why="not reached in this run")
+            no(q[i], "not reached in this run")
     monitor = data.get("monitor")
     if monitor:
-        say("web UI 9000 and WinRM 5985 reachable throughout",
-            {p: {"longest_unexpected_s": s["longest_unexpected_s"], "outages": len(s["outages"])}
-             for p, s in monitor.items()})
+        yes(q[3], {p: {"longest_unexpected_s": s["longest_unexpected_s"], "outages": len(s["outages"])}
+                   for p, s in monitor.items()})
     else:
-        say("web UI 9000 and WinRM 5985 reachable throughout", why="the monitor did not run")
+        no(q[3], "the monitor did not run")
     if report:
-        types = event_types(report)
-        say("an isolated session yields http, https (tls) and dns events and a readable capture.pcap",
-            {"types": dict(types), "analyze_pcap": {k: (data.get("analysis") or {}).get(k)
-                                                    for k in ("format", "errors", "events")}})
-        blocked = session.get("blocked") or {}
-        attempts = [a for a in blocked.get("attempts") or [] if isinstance(a, dict)]
-        hard = [a for a in attempts if a.get("dest") == HARDCODED_IP]
-        say("(a) a firewall-blocked connect appears as a SYN_SENT row",
-            ("yes: %s:%s seen %s time(s), process %s" % (HARDCODED_IP, hard[0].get("port"), hard[0].get("count"),
-                                                         hard[0].get("process")))
+        analysis = data.get("analysis") or {}
+        yes(q[4], {"types": dict(event_types(report)),
+                   "analyze_pcap": {k: analysis.get(k) for k in ("format", "errors", "events")}})
+    else:
+        no(q[4], no_report)
+
+    # 5-6: SYN_SENT
+    blocked = session.get("blocked") or {}
+    if report:
+        hard = [a for a in blocked.get("attempts") or [] if isinstance(a, dict) and a.get("dest") == HARDCODED_IP]
+        yes(q[5], ("yes: %s:%s seen %s time(s), process %s" % (HARDCODED_IP, hard[0].get("port"), hard[0].get("count"),
+                                                               hard[0].get("process")))
             if hard else "no row seen in %s poll(s) (%s poll errors); note: %s"
             % (blocked.get("polls"), blocked.get("poll_errors"), blocked.get("note")))
-        attribution = session.get("attribution") or {}
-        sysmon = attribution.get("sysmon") or {}
-        conns = attribution.get("connections") or {}
-        if not attribution:
-            say("Sysmon EID 3 is logged for the local 198.18 connections",
-                why="the report has no session.attribution section")
+    else:
+        no(q[5], no_report)
+    no(q[6], "the probe dials no 198.18 port without a listener")
+
+    # 7-11: the adapter and the rule
+    own = own_addresses(before or {})
+    kept = (session.get("addressing") or {}).get("address")
+    if report and before:
+        if own and kept == own[0][0]:
+            yes(q[7], "yes: adapter %s, the session kept %s, BEFORE had %s" % (before.get("index"), kept, own[0][0]))
         else:
-            say("Sysmon EID 3 is logged for the local 198.18 connections",
-                "records %s, read %s, error %s; connections observed %s, correlated %s, ambiguous %s, no owner %s"
-                % (sysmon.get("records"), sysmon.get("read"), sysmon.get("error"), conns.get("observed"),
-                   conns.get("correlated"), conns.get("ambiguous"), conns.get("none")))
-            table = attribution.get("table") or {}
-            say("GetExtendedTcpTable names the sample's connections",
-                "asked %s, observed %s, no row %s, own pid %s, failed %s"
-                % (table.get("asked"), table.get("observed"), table.get("no_row"), table.get("own_pid"),
-                   table.get("failed")))
-        network = session.get("network") or {}
+            yes(q[7], "NO: the session kept %s, BEFORE had %s" % (kept, own[0][0] if own else "no address"))
+    else:
+        no(q[7], "needs the report and the BEFORE state")
+    during = data.get("during")
+    if during:
+        yes(q[8], "profile %s while dhcp %s, DNS %s (before %s)" % (during.get("profile"), during.get("dhcp"),
+                                                                 during.get("dns"), (before or {}).get("profile")))
+    else:
+        no(q[8], "no state was read during a session")
+    isolation = session.get("isolation") or {}
+    if isolation:
+        found = isolation.get("found_at_start")
+        yes(q[9], ("yes: the query answered %s rule(s) at the start, where there was none, without an error" % found)
+            if found == 0 else "found_at_start %r" % (found,))
+        yes(q[10], {k: isolation.get(k) for k in ("found_at_start", "found_at_stop", "effective", "profiles_off",
+                                                  "lost")})
+    else:
+        no(q[9], "the report has no session.isolation section")
+        no(q[10], "the report has no session.isolation section")
+
+    # 11-19: the listeners
+    network = session.get("network") or {}
+    to_fake = [e for e in events if e.get("type") in ("http", "tls", "conn") and FAKE_RANGE.match(str(e.get("dest")))]
+    if report:
+        connections = network.get("connections") or {}
+        yes(q[11], "%s: %d event(s) to 198.18 addresses were served; listeners accepted %s, served %s"
+            % ("yes" if to_fake else "no", len(to_fake), connections.get("accepted"), connections.get("served")))
+    else:
+        no(q[11], no_report)
+    if network:
         listening = [l for l in network.get("listening") or [] if isinstance(l, dict)]
         udp = sorted(l.get("port") for l in listening if l.get("protocol") == "udp")
         failed = network.get("failed") or []
-        if network:
-            say("which UDP ports were bindable (W32Time/NetBT/IKEEXT/SSDP hold some)",
-                {"bound": udp, "failed": failed})
-            say("127.0.0.1:53 / port 53 bindable next to the DNS Client", "yes" if 53 in udp else
-                "NO: %s" % [f for f in failed if isinstance(f, dict) and f.get("port") == 53])
-        else:
-            say("which UDP ports were bindable", why="the report has no network section")
-        isolation = session.get("isolation") or {}
-        if isolation:
-            say("the isolation rule's state query (found at start/stop, effective, profiles off)",
-                {k: isolation.get(k) for k in ("found_at_start", "found_at_stop", "effective", "profiles_off",
-                                                "lost")})
-        else:
-            say("the isolation rule's state query", why="the report has no session.isolation section")
-        dns = session.get("dns") or {}
-        say("the default-route read worked (the session found its adapter)",
-            "yes: the session ran on adapter %s (address %s)" % ((before or {}).get("index"),
-                                                                (session.get("addressing") or {}).get("address")))
-        if dns:
-            say("the DNS server answered on the loopback", {k: dns.get(k) for k in dns if k != "passthrough"})
-        else:
-            say("the DNS server answered on the loopback", why="the report has no session.dns section")
+        yes(q[12], {"bound": udp, "failed": failed})
+        yes(q[13], "yes" if 53 in udp else "NO: %s" % [f for f in failed if isinstance(f, dict) and f.get("port") == 53])
     else:
-        say("an isolated session yields http, https (tls) and dns events", why="no report was fetched")
-    during = data.get("during")
-    if during:
-        say("Get-NetConnectionProfile while the adapter is static",
-            "profile %s (before %s)" % (during.get("profile"), (before or {}).get("profile")))
+        no(q[12], "the report has no session.network section")
+        no(q[13], "the report has no session.network section")
+    dns = session.get("dns") or {}
+    if dns:
+        yes(q[14], {k: dns.get(k) for k in dns if k != "passthrough"})
     else:
-        say("Get-NetConnectionProfile while the adapter is static", why="no state was read during a session")
-    probe = data.get("probe_lines") or []
-    tls = [l for l in probe if l.startswith(("PROBE https_get", "PROBE https_post"))]
-    if tls:
-        say("Go's default TLS verification (Windows root store) trusts the session CA", tls)
-    elif report:
-        https = [e for e in report.get("events") or [] if isinstance(e, dict) and e.get("type") == "http"
-                 and str(e.get("path") or "").startswith("/tls-")]
-        say("Go's default TLS verification (Windows root store) trusts the session CA",
-            "from the report: %s" % ("yes, the HTTPS requests were decrypted" if https else
-                                     "no decrypted HTTPS request in the report"))
-    else:
-        say("Go's default TLS verification (Windows root store) trusts the session CA", why="no probe output, no report")
-    stop = data.get("stop_seconds")
-    if stop is not None:
-        say("how long a stop takes (the 90 s ipconfig /renew bound)", "%.1f s for DELETE /api/network/session" % stop)
-    else:
-        say("how long a stop takes (the 90 s ipconfig /renew bound)",
-            why="the session ended on its own; the stop ran inside the web UI")
-    abort = data.get("abort") or {}
+        no(q[14], "the report has no session.dns section")
     if abort.get("status_network"):
         net = abort["status_network"]
-        say("back-to-back sessions: the prebound ports bind again in the second session",
-            {"failed": net.get("failed"), "listening": len(net.get("listening") or [])})
+        yes(q[15], {"failed": net.get("failed"), "listening": len(net.get("listening") or [])})
     else:
-        say("back-to-back sessions: the prebound ports bind again", why="no second session in this run")
+        no(q[15], "no second session in this run")
+    no(q[16], "the probe sends no UDP but DNS")
+    no(q[17], "not exercised by the probe")
+    no(q[18], "the probe does no FTP")
+    ranges = [r for r in as_list(guest.get("dynamic_ports")) if isinstance(r, dict) and r.get("start")]
+    if ranges:
+        inside = all(r["start"] <= FTP_PASSIVE[0] and FTP_PASSIVE[1] < r["start"] + r["count"] for r in ranges)
+        yes(q[19], "%s: %s" % ("yes" if inside else "no", ", ".join(
+            "%s %d-%d" % (r.get("setting"), r["start"], r["start"] + r["count"] - 1) for r in ranges)))
+    else:
+        no(q[19], "the dynamic port range was not read (%s)" % (guest.get("errors") or "no guest read"))
+
+    # 20-27: Sysmon and wevtutil
+    attribution = session.get("attribution") or {}
+    sysmon = attribution.get("sysmon") or {}
+    conns = attribution.get("connections") or {}
+    if attribution:
+        yes(q[20], "records %s, read %s, error %s; connections observed %s, correlated %s, ambiguous %s, no owner %s"
+            % (sysmon.get("records"), sysmon.get("read"), sysmon.get("error"), conns.get("observed"),
+               conns.get("correlated"), conns.get("ambiguous"), conns.get("none")))
+    else:
+        no(q[20], "the report has no session.attribution section")
+    no(q[21], "the report's counts do not separate UDP to the local DNS from TCP")
+    if sysmon.get("read"):
+        stopped = session.get("stopped")
+        until = sysmon.get("complete_until")
+        yes(q[22], "the read covered up to %s, the session stopped at %s (%s); cut at %s"
+            % (until, stopped, "covered" if until and stopped and until >= stopped else "NOT covered",
+               sysmon.get("cut_at")))
+    else:
+        no(q[22], "Sysmon was not read in this run")
+    if attribution:
+        yes(q[23], ("yes: %s connection(s) correlated by Sysmon records" % conns.get("correlated"))
+            if conns.get("correlated") else "unconfirmed: no connection was correlated by a Sysmon record")
+    else:
+        no(q[23], "the report has no session.attribution section")
+    no(q[24], "the report keeps no per-record time difference")
+    empty, rd, err = guest.get("wevtutil_empty"), guest.get("wevtutil_rd_false"), guest.get("wevtutil_error")
+    if isinstance(empty, dict):
+        yes(q[25], "%s: exit %s, %s byte(s) of stdout, %s of stderr"
+            % ("yes" if empty.get("exit") == 0 else "NO", empty.get("exit"), empty.get("stdout_bytes"),
+               empty.get("stderr_bytes")))
+    else:
+        no(q[25], "wevtutil was not run (%s)" % (guest.get("errors") or "no guest read"))
+    if isinstance(rd, dict):
+        yes(q[26], "exit %s, %s byte(s) of stdout (head %s) since %s"
+            % (rd.get("exit"), rd.get("stdout_bytes"), rd.get("stdout_head"), rd.get("since")))
+    else:
+        no(q[26], "wevtutil was not run (%s)" % (guest.get("errors") or "no guest read"))
+    if isinstance(err, dict):
+        yes(q[27], "exit %s, stderr %s byte(s), head %s (%s)"
+            % (err.get("exit"), err.get("stderr_bytes"), err.get("stderr_head"),
+               "a UTF-16 LE BOM" if str(err.get("stderr_head") or "").startswith("fffe") else "no BOM"))
+    else:
+        no(q[27], "wevtutil was not run (%s)" % (guest.get("errors") or "no guest read"))
+
+    # 28-32: owners
+    table = attribution.get("table") or {}
+    if table:
+        yes(q[28], "asked %s, observed %s, no row %s, own pid %s, failed %s"
+            % (table.get("asked"), table.get("observed"), table.get("no_row"), table.get("own_pid"),
+               table.get("failed")))
+    else:
+        no(q[28], "the report has no attribution table")
+    no(q[29], "the report counts owners, not table rows")
+    sample = sorted({"%s %s" % (e.get("pid"), e.get("process")) for e in events
+                     if str(e.get("process") or "").lower().endswith(PROBE_NAME)})
+    if report:
+        yes(q[30], ("yes: %s" % sample) if sample else "no event names %s" % PROBE_NAME)
+    else:
+        no(q[30], no_report)
+    listen = [l for l in as_list(guest.get("listen")) if isinstance(l, dict)]
+    traffic = session.get("traffic") or {}
+    if listen or traffic.get("own"):
+        yes(q[31], {"listen": [{k: l.get(k) for k in ("port", "address", "pid", "process")} for l in listen],
+                    "missing": [p for p in LISTEN_PORTS if p not in {l.get("port") for l in listen}],
+                    "own_services": (traffic.get("own") or {}).get("services")})
+    else:
+        no(q[31], "neither the LISTEN rows nor the report's own services were read")
+    if traffic:
+        yes(q[32], {"set_aside": traffic.get("set_aside"), "unattributed": traffic.get("unattributed")})
+    else:
+        no(q[32], "the report has no session.traffic section")
+
+    # 33-34
+    probe = data.get("probe_lines") or []
+    tls = [l for l in probe if l.startswith(("PROBE https_get", "PROBE https_post"))]
+    https = [e for e in events if e.get("type") == "http" and str(e.get("path") or "").startswith("/tls-")]
+    if tls:
+        yes(q[33], tls)
+    elif report:
+        yes(q[33], "from the report: %s" % ("yes, the HTTPS requests were decrypted" if https else
+                                            "no decrypted HTTPS request in the report"))
+    else:
+        no(q[33], "no probe output, no report")
+    if data.get("stop_seconds") is not None:
+        yes(q[34], "%.1f s for DELETE /api/network/session" % data["stop_seconds"])
+    else:
+        no(q[34], "the session ended on its own; the stop ran inside the web UI")
+
+    # 35-39: the forced abort and the recovery
     if abort.get("killed_state"):
-        left = leftovers(abort["killed_state"])
-        say("what a killed web UI leaves (before the recovery)", left)
-    if abort.get("recovery"):
-        rec = abort["recovery"]
-        say("the recovery at the start of the web UI takes back a killed session",
-            {"ran": rec.get("ran"), "taken_back": rec.get("taken_back"), "failed": rec.get("failed"),
-             "seconds_to_ran": abort.get("recovery_seconds")})
-    for question, why in (
-            ("(b) how long Windows retries a refused SYN to a local 198.18 address",
-             "the probe dials no 198.18 port without a listener"),
-            ("the source address of UDP to the guest's own 198.18 address", "the probe sends no UDP but DNS"),
-            ("an active FTP dial under the rule", "the probe does no FTP"),
-            ("Sysmon EID 3 for UDP to the local DNS", "not separated from TCP in the report's counts"),
-            ("a rebind after a client that never reads", "not exercised by the probe"),
-            ("x64 behaves as ARM64", "this run is on one VM only")):
-        say(question, why=why)
-    return out
+        yes(q[35], leftovers(abort["killed_state"]))
+    else:
+        no(q[35], "no forced abort in this run")
+    recovery = abort.get("recovery") or {}
+    if recovery:
+        yes(q[36], {"ran": recovery.get("ran"), "taken_back": recovery.get("taken_back"),
+                    "failed": recovery.get("failed"), "seconds_to_ran": abort.get("recovery_seconds")})
+    else:
+        no(q[36], "no forced abort in this run")
+    if recovery and before and after_abort:
+        ok, value = lease_check(before, after_abort)
+        yes(q[37], "%s after a web UI restart (not a boot): %s" % ("yes" if ok else "NO", value))
+    else:
+        no(q[37], "no forced abort with a state read after the recovery")
+    no(q[38], "the run restarts the web UI, it does not reboot the VM")
+    if recovery:
+        yes(q[39], "%s: ran %s, %d step(s) taken back, failed %s"
+            % ("yes" if recovery.get("ran") and not recovery.get("failed") else "NO", recovery.get("ran"),
+               len(recovery.get("taken_back") or []), recovery.get("failed")))
+    else:
+        no(q[39], "no forced abort in this run")
+    no(q[40], "this run is on one VM only")
+    return [answers[question] for question in QUESTIONS]
 
 
 # --- the host side: processes, the web UI, the guest ----------------------------------------------------------------
@@ -973,6 +1201,7 @@ class SmokeRun:
         self.data = {"started": time.time(), "vm_ip": args.vm_ip, "out": self.out, "phases": [], "errors": []}
         self.changed = False            # the guest was changed (the switch or a session): clean up on failure
         self.session_live = False       # a session of ours may be under way
+        self.created_dir = False        # this run made GUEST_DIR (only then may it remove it)
 
     # helpers
 
@@ -1029,7 +1258,10 @@ class SmokeRun:
         self.goarch = self.args.goarch or {"ARM64": "arm64", "AMD64": "amd64"}.get(arch)
         self.check("the guest's architecture is known", bool(self.goarch), "%s -> %s" % (arch, self.goarch))
         out = self.guest.ps_ok(guest_dir_script(), "making %s" % GUEST_DIR)
-        self.check("%s made (SYSTEM and Administrators only, by SID)" % GUEST_DIR, out.startswith("ok"), out)
+        made_ok, self.created_dir = guest_dir_result(out)
+        self.check("%s made (SYSTEM and Administrators only, by SID; icacls exit 0)" % GUEST_DIR, made_ok, out)
+        if not made_ok:
+            return False
         self.guest.push(STATE_SCRIPT, STATE_PS)
         before = self.state("before")
         self.data["before"] = before
@@ -1304,13 +1536,39 @@ class SmokeRun:
         if self.changed and self.guest is not None:
             try:
                 self.run_deadman_now(why)
-                self.guest.ps("Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue"
-                              % ps_quote(GUEST_DIR))
+                self.remove_guest_dir()
             except Exception as e:      # noqa: BLE001
                 fires = (self.data.get("deadman") or {}).get("fires")
                 self.data["errors"].append("the dead man's switch could not be run now (%s); it fires at %s"
                                            % (e, fires))
                 print("[!] the guest could not be cleaned up now: the dead man's switch fires at %s" % fires)
+        elif self.guest is not None:
+            # before the switch was armed only the folder of the state script was made
+            try:
+                self.remove_guest_dir()
+            except Exception as e:      # noqa: BLE001
+                self.data["errors"].append("%s could not be removed: %s" % (GUEST_DIR, e))
+
+    def remove_guest_dir(self):
+        """Remove GUEST_DIR only when this run made it, and (in the same command) only while no dead man's switch is
+        registered: an armed switch of an earlier run keeps its script there. True when it was removed."""
+        if self.guest is None or not self.created_dir:
+            self.data["guest_dir"] = "kept: this run did not make it"
+            return False
+        out = self.guest.ps(remove_dir_script())[1].strip()
+        self.data["guest_dir"] = out
+        return out == "removed"
+
+    def read_guest_questions(self):
+        """The cheap guest reads that answer VM questions (QUESTIONS_PS); a failure is recorded, never raised."""
+        try:
+            path = GUEST_DIR + r"\questions.ps1"
+            self.guest.push(path, questions_script())
+            code, out, err = self.guest.run_file(path)
+            self.data["guest_questions"] = parse_ps_json(out)
+        except Exception as e:      # noqa: BLE001 - answers, not checks
+            self.data["guest_questions"] = {"errors": ["the guest reads failed: %s" % e]}
+        self.save("guest-questions.json", self.data["guest_questions"])
 
     def finish(self):
         """The clean end: repair what is left (unless --no-repair), then remove the switch and its folder."""
@@ -1325,11 +1583,12 @@ class SmokeRun:
                 self.data["after_repair"] = self.state("after-repair")
             self.guest.ps("Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue"
                           % ps_quote(DEADMAN_TASK))
-            self.guest.ps("Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue"
-                          % ps_quote(GUEST_DIR))
             code, out, _ = self.guest.ps("if (Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue) "
                                          "{ 'present' } else { 'gone' }" % ps_quote(DEADMAN_TASK))
-            self.check("the dead man's switch is unregistered at the clean end", out.strip() == "gone", out.strip())
+            gone = out.strip() == "gone"
+            self.check("the dead man's switch is unregistered at the clean end", gone, out.strip())
+            if gone:                    # its script stays while it is armed
+                self.remove_guest_dir()
         except Exception as e:      # noqa: BLE001
             self.data["errors"].append("the clean end failed: %s" % e)
             print("[!] the clean end failed (%s); the dead man's switch stays armed" % e)
@@ -1339,14 +1598,14 @@ class SmokeRun:
         try:
             if not self.preflight():
                 if self.guest is not None:      # only the folder of the state script was made: it goes again
-                    self.guest.ps("Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue"
-                                  % ps_quote(GUEST_DIR))
+                    self.remove_guest_dir()
                 print("[!] preflight failed: nothing was changed on the guest")
                 return False
             self.arm_deadman()
             self.isolated_run()
             self.phase("e. AFTER the session")
             self.after("AFTER the session", "after_session")
+            self.read_guest_questions()
             if self.args.skip_abort:
                 print("[*] --skip-abort: no forced abort")
             else:
@@ -1395,7 +1654,8 @@ def dry_run(args):
     except Exception as e:      # noqa: BLE001
         checks.add("the probe builds (go vet, go build windows/%s)" % goarch, False, str(e))
     scripts = {"state.ps1": STATE_PS, "deadman.ps1": deadman_script(7, True), "register.ps1": register_script(),
-               "guest-dir.ps1": guest_dir_script()}
+               "guest-dir.ps1": guest_dir_script(), "questions.ps1": questions_script(),
+               "remove-dir.ps1": remove_dir_script()}
     for name, text in scripts.items():
         with open(os.path.join(out, name), "w", encoding="ascii") as f:
             f.write(text)

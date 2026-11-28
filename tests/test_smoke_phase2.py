@@ -335,7 +335,7 @@ def test_the_dead_mans_switch_touches_only_an_adapter_a_session_left_static_with
 def test_the_guest_scripts_are_ascii_and_locale_independent():
     scripts = [smoke.STATE_PS, smoke.deadman_script(7, True), smoke.register_script(), smoke.guest_dir_script(),
                smoke.KILL_WEBUI_PS, smoke.ARCH_PS, smoke.render(smoke.LOOKUP_PS, NAME=smoke.ABORT_NAME),
-               smoke.AGENT_LOG_PS]
+               smoke.AGENT_LOG_PS, smoke.questions_script(), smoke.remove_dir_script()]
     for text in scripts:
         text.encode("ascii")                          # PowerShell 5.1 reads a .ps1 without BOM as ANSI
         assert "@@" not in text
@@ -352,7 +352,8 @@ def test_the_guest_scripts_parse(tmp_path):
     scripts = {"state.ps1": smoke.STATE_PS, "deadman.ps1": smoke.deadman_script(7, True),
                "register.ps1": smoke.register_script(), "dir.ps1": smoke.guest_dir_script(),
                "kill.ps1": smoke.KILL_WEBUI_PS, "lookup.ps1": smoke.render(smoke.LOOKUP_PS, NAME="a.example"),
-               "log.ps1": smoke.AGENT_LOG_PS, "arch.ps1": smoke.ARCH_PS}
+               "log.ps1": smoke.AGENT_LOG_PS, "arch.ps1": smoke.ARCH_PS, "questions.ps1": smoke.questions_script(),
+               "remove.ps1": smoke.remove_dir_script()}
     for name, text in scripts.items():
         (tmp_path / name).write_text(text, encoding="ascii")
     probe = ("foreach ($f in Get-ChildItem -LiteralPath '%s' -Filter *.ps1) { $t = $null; $e = $null; "
@@ -389,3 +390,243 @@ def test_the_probe_vets_and_builds_for_windows_arm64(tmp_path):
     exe = smoke.build_probe(str(tmp_path), "arm64")
     with open(exe, "rb") as f:
         assert f.read(2) == b"MZ"
+
+
+# --- fix round 1 ----------------------------------------------------------------------------------------------------
+
+# Every VM question of vm-questions.md and of the task reports' "Windows facts", in the order the run answers them.
+# A question dropped from answer_questions fails here: none may go missing silently.
+CATALOGUE = [
+    "DHCP round trip through a session leaves the lease intact",
+    "after a session: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+    "after a forced abort and the recovery: no 198.18 address, no TDC-NET-ISOLATE rule, no session CA",
+    "web UI 9000 and WinRM 5985 reachable throughout",
+    "an isolated session yields http, https (tls) and dns events and a readable capture.pcap",
+    "(a) a firewall-blocked connect appears as a SYN_SENT row",
+    "(b) how long Windows retries a refused SYN to a local 198.18 address",
+    "the default-route read worked and the session kept the adapter's own address",
+    "Get-NetConnectionProfile while the adapter is static",
+    "the rule query's answer when the rule is missing (found at start)",
+    "the isolation rule holds (effective, profiles off, lost)",
+    "listening on 0.0.0.0 receives connections to the skipassource 198.18 addresses (getsockname)",
+    "which UDP ports were bindable (W32Time/NetBT/IKEEXT/SSDP hold some)",
+    "port 53 on 127.0.0.1 bindable next to the DNS Client",
+    "the DNS server answered on the loopback",
+    "back-to-back sessions: the prebound ports bind again in the second session",
+    "the source address of UDP to the guest's own 198.18 address",
+    "a rebind after a client that never reads",
+    "an active FTP dial under the rule",
+    "FTP passive ports 50000-50999 lie inside the dynamic port range",
+    "Sysmon EID 3 is logged for the local 198.18 connections",
+    "Sysmon EID 3 for UDP to the local DNS",
+    "Sysmon's write delay of EID 3 against the read at the stop",
+    "Sysmon fields Initiated, SourcePort and DestinationIp of the sample's record",
+    "Sysmon UtcTime against the capture's timestamps (within 5 s)",
+    "wevtutil qe with no match exits 0",
+    "wevtutil /rd:false with a time filter",
+    "a BOM in wevtutil's UTF-16 stderr",
+    "GetExtendedTcpTable names the sample's connections",
+    "two table rows per local connection during the accept",
+    "OpenProcess/QueryFullProcessImageNameW names the sample's process",
+    "the LISTEN rows of 9000, 8000, 8080, 1337 and 8888 name their services' pids",
+    "NCSI, Windows Update and Defender connections are attributed (set aside, not unattributed)",
+    "Go's default TLS verification (Windows root store) trusts the session CA",
+    "how long a stop takes (the 90 s ipconfig /renew bound)",
+    "what a killed web UI leaves (before the recovery)",
+    "the recovery at the start of the web UI takes back a killed session",
+    "restore_addressing from the note right after a start gets the lease back",
+    "firewall_rule_state on a fresh boot before the adapter has a connection profile",
+    "the recovery thread has the rights a session has",
+    "x64 behaves as ARM64",
+]
+
+
+def _full_report():
+    report = _report(events=_report()["events"] + [
+        {"type": "http", "method": "GET", "path": "/smoke", "dest": "198.18.0.5", "pid": 77,
+         "process": r"C:\Users\Public\Downloads\tdc-smoke-probe.exe"}])
+    report["session"].update({
+        "addressing": {"address": "192.168.64.4"},
+        "isolation": {"found_at_start": 0, "found_at_stop": 1, "effective": True, "profiles_off": [], "lost": False},
+        "network": {"listening": [{"protocol": "udp", "port": 53}, {"protocol": "udp", "port": 123}],
+                    "failed": [{"protocol": "udp", "port": 137, "error": "in use"}],
+                    "connections": {"accepted": 9, "served": 9}},
+        "dns": {"queries": 4, "answered": 4},
+        "stopped": 1795000300.0,
+        "attribution": {"table": {"asked": 9, "observed": 8, "no_row": 1, "own_pid": 0, "failed": 0},
+                        "sysmon": {"reader": True, "read": True, "records": 5, "error": None,
+                                   "complete_until": 1795000301.0, "cut_at": None},
+                        "connections": {"observed": 8, "correlated": 1, "ambiguous": 0, "none": 0}},
+        "traffic": {"set_aside": {"housekeeping": 3, "own": 2}, "unattributed": {"without_process": 0,
+                                                                                  "outside_tree": 0},
+                    "own": {"services": [{"port": 9000, "pid": 4242}], "error": None}},
+    })
+    return report
+
+
+def _full_data():
+    return {"before": _state(), "after_session": _state(), "after_abort": _state(), "report": _full_report(),
+            "analysis": {"format": "pcap", "errors": [], "events": 9},
+            "monitor": {"9000": {"longest_unexpected_s": 0.0, "outages": []}},
+            "during": _state(dhcp=False, dns=["127.0.0.1"]),
+            "abort": {"status_network": {"failed": [], "listening": [1]}, "killed_state": _state(),
+                      "recovery": {"ran": True, "failed": [], "taken_back": [{"step": "rule", "what": "x"}]},
+                      "recovery_seconds": 12.0},
+            "guest_questions": {
+                "wevtutil_empty": {"exit": 0, "stdout_bytes": 0, "stderr_bytes": 0, "stderr_head": ""},
+                "wevtutil_rd_false": {"exit": 0, "stdout_bytes": 2048, "stderr_bytes": 0, "stdout_head": "fffe3c00"},
+                "wevtutil_error": {"exit": 15007, "stderr_bytes": 80, "stderr_head": "fffe4500"},
+                "dynamic_ports": [{"setting": "Internet", "start": 49152, "count": 16384}],
+                "listen": [{"port": 9000, "pid": 4242, "process": "python"}], "errors": []}}
+
+
+def test_the_questions_are_the_catalogue_whatever_was_measured():
+    for data in (_full_data(), {}):
+        answers = smoke.answer_questions(data)
+        assert [a["question"] for a in answers] == CATALOGUE
+        assert all(a["status"] in ("ANSWERED", "NOT MEASURED") and a["value"] for a in answers), answers
+
+
+def _answer(data, question):
+    return next(a for a in smoke.answer_questions(data) if a["question"] == question)
+
+
+def test_the_questions_are_answered_from_the_report_and_the_guest_reads():
+    data = _full_data()
+    getsockname = _answer(data, CATALOGUE[11])
+    assert getsockname["status"] == "ANSWERED" and getsockname["value"].startswith("yes")
+    ftp = _answer(data, CATALOGUE[19])
+    assert ftp["status"] == "ANSWERED" and ftp["value"].startswith("yes") and "49152" in ftp["value"]
+    assert _answer(data, CATALOGUE[25])["value"].startswith("yes")
+    assert _answer(data, CATALOGUE[26])["status"] == "ANSWERED"
+    assert "fffe" in _answer(data, CATALOGUE[27])["value"]
+    assert "4242" in str(_answer(data, CATALOGUE[31])["value"])
+    assert "tdc-smoke-probe.exe" in str(_answer(data, CATALOGUE[30])["value"])
+    assert _answer(data, CATALOGUE[9])["value"].startswith("yes")
+    assert _answer(data, CATALOGUE[37])["status"] == "ANSWERED"
+    assert _answer(data, CATALOGUE[38])["status"] == "NOT MEASURED"
+    # outside the range, and a range that could not be read
+    data["guest_questions"]["dynamic_ports"] = [{"setting": "Internet", "start": 52000, "count": 1000}]
+    assert _answer(data, CATALOGUE[19])["value"].startswith("no")
+    data["guest_questions"] = {}
+    assert _answer(data, CATALOGUE[19])["status"] == "NOT MEASURED"
+    assert _answer(data, CATALOGUE[25])["status"] == "NOT MEASURED"
+
+
+def test_the_default_route_answer_compares_the_sessions_address_with_before():
+    data = _full_data()
+    assert _answer(data, CATALOGUE[7])["value"].startswith("yes")
+    data["report"]["session"]["addressing"]["address"] = "192.168.64.77"
+    value = _answer(data, CATALOGUE[7])["value"]
+    assert value.startswith("NO") and "192.168.64.77" in value and "192.168.64.4" in value
+
+
+def test_the_report_must_hold_the_probes_own_requests():
+    checks = _by_name(smoke.report_checks(_report()))
+    assert checks["the probe's GET /smoke is an http event"][0]
+    assert checks["the probe's lookup of updates.smoke-probe.example is a dns event"][0]
+    events = [e for e in _report()["events"] if e.get("path") != "/smoke" and e["type"] != "dns"] + \
+        [{"type": "dns", "query": "other.example"}]
+    checks = _by_name(smoke.report_checks(_report(events=events)))
+    ok, _, mandatory = checks["the probe's GET /smoke is an http event"]
+    assert not ok and mandatory
+    ok, _, mandatory = checks["the probe's lookup of updates.smoke-probe.example is a dns event"]
+    assert not ok and mandatory
+
+
+def test_icacls_must_have_exited_0():
+    assert smoke.guest_dir_result("ok 0 True") == (True, True)
+    assert smoke.guest_dir_result("ok 0 False") == (True, False)
+    assert smoke.guest_dir_result("ok 5 True") == (False, True)
+    assert smoke.guest_dir_result("") == (False, False)
+
+
+def test_powershell_value_count_wrappers_are_unwrapped():
+    assert smoke.as_list({"value": [1, 2], "Count": 2}) == [1, 2]
+    assert smoke.as_list({"value": {"a": 1}, "Count": 1}) == [{"a": 1}]
+    assert smoke.as_list({"value": 1, "other": 2}) == [{"value": 1, "other": 2}]
+
+
+def test_the_dead_mans_switch_tries_each_item_on_its_own():
+    text = smoke.deadman_script(7, True)
+    for loop in ("foreach ($r in $rules) {", "foreach ($a in $fake) {", "foreach ($c in $cas) {"):
+        body = text[text.index(loop) + len(loop):]
+        assert body.lstrip().startswith("try {"), loop
+
+
+class _FakeGuest:
+    def __init__(self, switch_present=False):
+        self.calls = []
+        self.switch_present = switch_present
+
+    def ps(self, script):
+        self.calls.append(script)
+        if "Remove-Item" in script:
+            return 0, "kept" if self.switch_present else "removed", ""
+        if "Get-ScheduledTask" in script:
+            return 0, "present" if self.switch_present else "gone", ""
+        return 0, "", ""
+
+
+def _run_with(guest, created):
+    class Args:
+        vm_ip, vm_user, vm_pass, out = "192.0.2.1", "u", "p", None
+        goarch, session_bound, deadman_minutes, skip_abort, no_repair, dry_run = None, 240, 45, False, False, False
+    import tempfile
+    Args.out = tempfile.mkdtemp(prefix="tdc-smoke-test-")
+    run = smoke.SmokeRun(Args())
+    run.checks.echo = False
+    run.guest = guest
+    run.created_dir = created
+    return run
+
+
+def test_the_folder_goes_only_when_this_run_made_it_and_no_switch_is_registered():
+    guest = _FakeGuest()
+    _run_with(guest, created=False).remove_guest_dir()
+    assert not any("Remove-Item" in c for c in guest.calls)          # an earlier run's folder is left alone
+    guest = _FakeGuest()
+    assert _run_with(guest, created=True).remove_guest_dir() is True
+    remove = next(c for c in guest.calls if "Remove-Item" in c)
+    assert "Get-ScheduledTask -TaskName 'TDC-Smoke-DeadMan'" in remove   # checked in the same command
+    assert remove.index("Get-ScheduledTask") < remove.index("Remove-Item")
+    guest = _FakeGuest(switch_present=True)
+    assert _run_with(guest, created=True).remove_guest_dir() is False
+
+
+def test_the_clean_end_removes_the_folder_only_after_the_switch_is_gone(monkeypatch):
+    guest = _FakeGuest(switch_present=True)
+    run = _run_with(guest, created=True)
+    run.changed = True
+    monkeypatch.setattr(run, "state", lambda name: _state())
+    run.finish()
+    assert not any("Remove-Item" in c for c in guest.calls)
+    assert any(i["name"].startswith("the dead man's switch is unregistered") and not i["ok"] for i in run.checks.items)
+    guest = _FakeGuest()
+    run = _run_with(guest, created=True)
+    run.changed = True
+    monkeypatch.setattr(run, "state", lambda name: _state())
+    run.finish()
+    assert any("Remove-Item" in c for c in guest.calls)
+
+
+def test_an_exception_before_the_switch_is_armed_cleans_the_folder(monkeypatch):
+    guest = _FakeGuest()
+    run = _run_with(guest, created=True)
+
+    def preflight():
+        run.guest = guest
+        run.created_dir = True
+        raise RuntimeError("the state read failed")
+    monkeypatch.setattr(run, "preflight", preflight)
+    assert run.run() is False
+    assert any("Remove-Item" in c for c in guest.calls)
+
+
+def test_the_guest_question_reads_parse_and_are_locale_independent():
+    text = smoke.QUESTIONS_PS
+    text.encode("ascii")
+    assert "/rd:false" in text and "2099-01-01T00:00:00.000Z" in text and "TDC-No-Such-Log" in text
+    assert "DynamicPortRangeStartPort" in text and "Get-NetTCPConnection -State Listen" in text
+    assert "netsh" not in text                     # its output is translated
+    assert "InvariantCulture" in text
