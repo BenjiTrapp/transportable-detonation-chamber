@@ -278,7 +278,7 @@ class Session:
     def incomplete(self):
         """The reasons the report must say it is incomplete, as a copy; empty when nothing is missing."""
         with self._lock:
-            return ["isolation lost %.0f s into the session: %s" % (ts - self._started, reason)
+            return ["isolation found lost %.0f s into the session: %s" % (ts - self._started, reason)
                     for ts, reason in self._lost]
 
     def state(self):

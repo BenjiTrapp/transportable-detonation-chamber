@@ -5463,8 +5463,9 @@ def _compute_verdict(results, matching_alerts):
     if incomplete:
         verdict["incomplete"] = True
         verdict["incomplete_reasons"] = incomplete
-        reasons.append("Network capture only partly analysed (" + "; ".join(incomplete)
-                       + ") - what was cut is not in this verdict")
+        # not only a cut capture: a lost isolation or a stop from inside the guest is a reason too (final review M2)
+        reasons.append("Network analysis incomplete (" + "; ".join(incomplete)
+                       + ") - not everything the sample did is in this verdict")
         if isinstance(results.get("memory_evidence"), dict):
             results["memory_evidence"]["incomplete"] = incomplete
     return verdict

@@ -731,7 +731,9 @@ def test_a_cut_capture_makes_the_verdict_visibly_incomplete(client, tdc, tmp_pat
     v = d["verdict"]
     assert v["incomplete"] is True and v["label"] == "CLEAN"
     assert any("more than 50 events" in line for line in v["incomplete_reasons"])
-    assert any("only partly analysed" in r and "not in this verdict" in r for r in v["reasons"])
+    assert any(r.startswith("Network analysis incomplete (") and
+               r.endswith(") - not everything the sample did is in this verdict") for r in v["reasons"])
+    assert not any("only partly analysed" in r for r in v["reasons"])   # a lost isolation is no cut capture (M2)
     assert d["memory_evidence"]["incomplete"] == v["incomplete_reasons"]
     assert [f["kind"] for f in d["memory_evidence"]["findings"]] == ["c2_checkin"]
 

@@ -333,6 +333,13 @@ def test_isolation_lost_names_the_reason_and_is_listed_once_per_reason():
     assert "adapter changed" in reasons[1]
 
 
+def test_the_time_of_a_lost_isolation_is_when_it_was_found_lost_not_when_it_was_lost():
+    """Final review M2: the time is the noticing one's (the stop's, when only the end check saw it)."""
+    s = _session(now=10.0)
+    s.note_isolation_lost(42.0, "rule TDC-NET-ISOLATE is gone")
+    assert s.incomplete() == ["isolation found lost 32 s into the session: rule TDC-NET-ISOLATE is gone"]
+
+
 def test_incomplete_returns_a_copy():
     s = _session(now=0.0)
     s.note_isolation_lost(1.0, "gone")

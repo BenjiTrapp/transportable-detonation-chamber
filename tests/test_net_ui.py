@@ -57,7 +57,7 @@ REPORT_FNS = [
     "networkSessionOf", "networkOriginHtml", "networkAttributionHtml", "networkOriginHeads", "networkOriginCells",
     "networkList", "networkItemsHtml", "networkWho", "networkSessionBlockedHtml", "networkSessionTrafficHtml",
     "networkSessionNamesHtml", "networkSessionPortsHtml", "networkSessionCleanupHtml", "networkSessionHtml",
-    "networkSessionClock", "networkSessionSeconds",
+    "networkSessionClock", "networkSessionSeconds", "networkSessionSampleHtml",
 ]
 RACE_FNS = ["networkOpenReport", "networkTabShown", "networkRefreshReports", "networkSelectReport",
             "networkRefreshBaseline", "networkFillSelect", "networkText", "networkJson", "networkShowReport",
@@ -1125,6 +1125,8 @@ def test_an_incomplete_verdict_says_so_and_never_reads_nothing_found():
             json.dumps({"label": "CLEAN", "reasons": []}))), PRELUDE)
     (badge, reasons), (badge2, reasons2), (none, clean) = out
     assert "INCOMPLETE" in badge and "a &lt;cut&gt;" in badge and "<cut>" not in badge
+    assert "network analysis is incomplete" in badge and "Not everything the sample did" in badge   # M2
+    assert "only partly analysed" not in badge
     assert "No malicious indicators detected" not in reasons and "incomplete" in reasons
     assert "INCOMPLETE" in badge2 and reasons2 == "Network capture only partly analysed"
     assert none == "" and clean == "No malicious indicators detected"
@@ -2121,6 +2123,13 @@ def test_what_the_recovery_could_not_take_back_is_shown_in_the_idle_view_as_text
     assert "net-session-recovery" not in clean
 
 
+def test_the_sample_processes_and_the_verdict_wording_raised_the_asset_version():
+    """Final review (I3, M2) changed app.js."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=174"' not in html, "app.js changed, its version did not"
+
+
 def test_the_recovery_view_raised_the_asset_version():
     """Task 19 fix changed app.js (the recovering phase and what the recovery could not take back)."""
     with open(INDEX_HTML, encoding="utf-8") as fh:
@@ -2201,6 +2210,13 @@ def _session_report(**over):
         "cleanup": {"connections_closed": 2, "capture_closed": True, "addresses_left": 0, "firewall_removed": True,
                     "adapter_restored": False, "ca_removed": True, "note_cleaned": False,
                     "failed": [{"step": "adapter", "error": "netsh refused"}]},
+        "sample_processes": {"terminated": [{"pid": SAMPLE_PID, "process": "x.exe", "why": "agent"}],
+                             "not_running": [{"pid": CHILD_PID, "process": "rundll32.exe", "why": "child"}],
+                             "not_the_samples": [], "failed": [],
+                             "spared": [{"pid": OTHER_PID, "process": "svchost.exe", "why": "injected",
+                                         "reason": "a process the sample injected into, not one it started"}],
+                             "note": "1 process(es) of the sample ended before the isolation was taken back, 1 no "
+                                     "longer running"},
     }
     iocs = [{"type": "domain", "value": "c2.evil", "count": 2, "first_ts": 1, "sources": ["http"]},
             {"type": "ip", "value": "203.0.113.9", "count": 3, "first_ts": 1010.0, "sources": ["blocked"],
@@ -2218,6 +2234,24 @@ def _overview_section(overview, label):
     rest = overview[start + 1:]
     end = rest.find('<div class="net-section-label">')
     return overview[start:start + 1 + end] if end >= 0 else overview[start:]
+
+
+@needs_node
+def test_the_overview_names_the_sample_processes_the_stop_ended_and_says_loudly_which_it_could_not():
+    """Ruling 196: what the stop did to the sample's processes before it gave the network back."""
+    block = _tags_removed(_overview_section(_pane(_render(_session_report()), "overview"), "SAMPLE PROCESSES"))
+    assert "ENDED 4242 x.exe" in block and "NO LONGER RUNNING 4300 rundll32.exe" in block
+    assert "SPARED 900 svchost.exe (a process the sample injected into, not one it started)" in block
+    assert "1 process(es) of the sample ended" in block and "STILL RUNNING?" not in block
+    report = _session_report()
+    report["session"]["sample_processes"].update(
+        failed=[{"pid": SAMPLE_PID, "process": "x.exe", "error": "TerminateProcess failed (5)"}],
+        note="1 process(es) of the sample could not be ended before the isolation was taken back (4242 x.exe): if "
+             "one still runs, it now has the real network")
+    block = _tags_removed(_overview_section(_pane(_render(report), "overview"), "SAMPLE PROCESSES"))
+    assert "STILL RUNNING?" in block and "COULD NOT BE ENDED 4242 x.exe: TerminateProcess failed (5)" in block
+    report["session"]["sample_processes"] = None
+    assert "SAMPLE PROCESSES" not in _pane(_render(report), "overview")
 
 
 @needs_node
@@ -2347,6 +2381,8 @@ def test_every_value_of_a_session_report_is_drawn_as_text():
         "reasons": [{"reason": evil, "events": evil}], "processes": [{"pid": evil, "process": evil, "events": evil}]},
         tree={"members": [{"pid": evil, "process": evil, "why": evil}], "note": evil, "error": evil, "complete": False})
     s["cleanup"].update(failed=[{"step": evil, "error": evil}], addresses_left=evil)
+    s["sample_processes"].update(note=evil, failed=[{"pid": evil, "process": evil, "error": evil}],
+                                 spared=[{"pid": evil, "process": evil, "reason": evil}])
     report["iocs"][1].update(value=evil, port=evil, process=evil, pid=evil, passthrough=True)
     report["incomplete"] = [evil]
     for html in [_render(report), _panel({"network": report})]:

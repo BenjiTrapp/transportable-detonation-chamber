@@ -15481,12 +15481,13 @@ function logsTabShown() {
     runLogsSearch({ silent: true });
 }
 
-// A verdict built on a capture cut by a cap or a budget (verdict.incomplete): what was cut
-// may hold the C2, so the label is a lower bound and a CLEAN is no "nothing found".
+// A verdict whose network analysis is incomplete (verdict.incomplete): a capture cut by a cap or a
+// budget, a lost isolation, a stop from inside the guest - the label is a lower bound and a CLEAN is
+// no "nothing found".
 function verdictIncompleteHtml(v) {
     if (!v || !v.incomplete) return '';
     const why = Array.isArray(v.incomplete_reasons) ? v.incomplete_reasons.map(networkText).join('; ') : '';
-    return ` <span class="det-verdict-incomplete" title="${escapeHtml('The network capture was only partly analysed' + (why ? ': ' + why : '') + '. What was cut is not in this verdict.')}">INCOMPLETE</span>`;
+    return ` <span class="det-verdict-incomplete" title="${escapeHtml('The network analysis is incomplete' + (why ? ': ' + why : '') + '. Not everything the sample did is in this verdict.')}">INCOMPLETE</span>`;
 }
 
 // The reasons line of a verdict banner, escaped
@@ -16150,7 +16151,26 @@ function networkSessionHtml(report) {
     html += extensions.length
         ? networkItemsHtml(extensions.map(e => `${networkTime(e.ts)} +${networkSessionSeconds(e.seconds)} s: ${networkText(e.reason)}${e.operator ? ' (operator)' : ''}${e.capped ? ' (capped)' : ''}`))
         : '<div class="net-empty">No extension.</div>';
+    html += networkSessionSampleHtml(s.sample_processes);
     html += networkSessionCleanupHtml(s.cleanup);
+    return html;
+}
+
+// What the stop did to the sample's processes before it gave the network back (Ruling 196)
+function networkSessionSampleHtml(sample) {
+    const p = sample && typeof sample === 'object' ? sample : null;
+    if (!p) return '';
+    const named = list => networkList(list).filter(e => typeof e === 'object')
+        .map(e => `${networkText(e.pid)} ${networkText(e.process)}${e.reason ? ' (' + networkText(e.reason) + ')' : ''}${e.error ? ': ' + networkText(e.error) : ''}`);
+    const rows = [['Ended', named(p.terminated)], ['No longer running', named(p.not_running)],
+        ['Not the sample\'s (left alone)', named(p.not_the_samples)], ['Spared', named(p.spared)], ['Could not be ended', named(p.failed)]]
+        .filter(([, v]) => v.length);
+    let html = `<div class="net-section-label">SAMPLE PROCESSES</div><div class="net-note">${escapeHtml(networkText(p.note))}</div>`;
+    html += rows.length ? `<div class="net-meta">${rows.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(v.join(', '))}</span>`).join('')}</div>` : '';
+    const failed = networkList(p.failed);
+    if (failed.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">STILL RUNNING?</span><div>${escapeHtml(networkText(p.note))}</div></div>`;
+    }
     return html;
 }
 
