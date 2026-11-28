@@ -168,8 +168,18 @@ or the 30 min cap):
   the lowest metric; without a default route a start is refused and says so.
 - **198.18.0.0/15 addresses** (one per faked name, `skipassource`) on the
   adapter, and **one firewall rule**, `TDC-NET-ISOLATE`, that blocks outbound
-  traffic to everything else. A WinRM or web UI session that was open before the
-  rule stays up; a new connection out of the VM does not work.
+  traffic to everything else. A new connection to the web UI or WinRM works
+  during the session; a request that is open while the rule is written or the
+  adapter is switched (measured: the start, the stop and a submission that
+  started a session never got their answer) does not, so the start and the stop
+  run in the background and answer 202 at once. A new connection out of the VM
+  does not work.
+- **The audit of Filtering Platform Connection**
+  (`{0CCE9226-69AE-11D9-BED3-505054503030}`): failure auditing is switched on so
+  that the connections the rule blocks are logged (Security event 5157). The
+  setting it had is written into `session_adapter.json` before it is changed and
+  put back at the end; `auditpol /get /subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}`
+  shows it.
 - **The session CA** in the machine's *Root* store, noted by thumbprint in
   `C:\ProgramData\TDC\network\session_ca.json` before it goes in.
 
@@ -178,7 +188,7 @@ reported `failed` steps) can leave any of these. The web UI takes them back
 when it starts (in the background; a session start meanwhile is refused with
 409 until it is done), and the next start of a session cleans up first as well: the
 rule and the leftover addresses are removed, the original addressing is taken
-from the note, and the CA the note names is removed. `GET /api/network/session`
+from the note, the audit setting the note recorded is put back, and the CA the note names is removed. `GET /api/network/session`
 says in `recovery` what the start of the web UI took back and which step failed,
 and in `last` what the end of the last session could not do (`failed`). A note
 that cannot be read leaves the adapter as it is (it is named in
@@ -269,10 +279,14 @@ The script:
    if the adapter was on DHCP before and is now static with DNS 127.0.0.1.
 3. checks ports 9000 and 5985 every second for the whole run. An outage of more
    than 3 s fails, except for the web UI while the run has killed it itself.
-4. submits the program through `/api/submit` with netmode `isolated` and waits
-   for the session to end. After 240 s (`--session-bound`) it stops the session
-   itself. It then checks the report for `dns`, `http` and `tls` events, for the
-   decrypted HTTPS requests and for the hard-coded address. It fetches
+4. submits the program through `/api/submit` with netmode `isolated` (it answers
+   202 at once), follows `GET /api/network/session` until the submission is
+   done, and waits for the session to end. After 240 s (`--session-bound`) it stops the session
+   itself (a 202 too; the stop's length is measured to the idle status). A
+   WinRM call that fails on its connection is tried once more. It then checks the report for `dns`, `http` and `tls` events, for the
+   decrypted HTTPS requests and for the hard-coded address (mandatory once the
+   WFP audit was read). It also compares the audit setting of Filtering Platform
+   Connection before and after. It fetches
    `capture.pcap`, `events.json`, `report.json` and `session.log`, and reads the
    capture with `net_analyze.analyze_pcap` on the host.
 5. compares the state after the session with the state before.

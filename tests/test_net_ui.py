@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+import sys
 from html.parser import HTMLParser
 
 import pytest
@@ -1293,7 +1294,7 @@ def submit_world(tdc, machine, monkeypatch):  # noqa: F811
     world.agent_calls = []
     world.agent_answer = lambda url, **kw: _Agent()
     world.iocs = []
-    real_start = machine.start
+    real_start = machine.run_start
 
     def start(*a, **kw):
         world.order.append("session")
@@ -1307,7 +1308,7 @@ def submit_world(tdc, machine, monkeypatch):  # noqa: F811
                                machine.ops_.rules.copy()))
         return world.agent_answer(url, **kw)
 
-    monkeypatch.setattr(machine, "start", start)
+    monkeypatch.setattr(machine, "run_start", start)
     monkeypatch.setattr(tdc.requests, "post", post)
     monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (world.order.append("arm"), (True, None))[1])
     monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: world.order.append("watch"))
@@ -1322,7 +1323,30 @@ def submit_world(tdc, machine, monkeypatch):  # noqa: F811
 def _submit(client, name="a.exe", **fields):
     data = dict({"target": "agent"}, **fields)
     data["file"] = (io.BytesIO(SAMPLE_BYTES), name)
-    return client.post("/api/submit", data=data, content_type="multipart/form-data")
+    r = client.post("/api/submit", data=data, content_type="multipart/form-data")
+    _settle()
+    return r
+
+
+def _settle():
+    """Wait for the background work of an isolated submission or a session route (Ruling 187)."""
+    assert sys.modules["app"]._net_jobs_wait(30)
+
+
+def _submitted(client, **fields):
+    """An isolated submission: its 202 at once, then (once its background work ended) GET's ``submission``."""
+    r = _submit(client, **fields)
+    assert r.status_code == 202, r.get_json()
+    submission = client.get("/api/network/session").get_json()["submission"]
+    assert submission["id"] == r.get_json()["submission"]["id"]
+    return r, submission
+
+
+def _session_started(client, **body):
+    r = client.post("/api/network/session", json=dict({"mode": "isolated"}, **body))
+    _settle()
+    assert r.status_code == 202
+    return client.get("/api/network/session").get_json()
 
 
 def _nothing_ran(world):
@@ -1341,11 +1365,28 @@ def test_submitting_with_online_starts_no_session(client, submit_world):
     assert "session" not in submit_world.order and submit_world.order.count("agent") == 2
 
 
-def test_submitting_with_isolated_starts_a_session_before_the_agent_is_called(client, submit_world):
-    r = _submit(client, netmode="isolated")
-    assert r.status_code == 200
-    body = r.get_json()
+def test_submitting_with_isolated_answers_202_at_once_and_starts_the_session_before_the_agent_is_called(
+        client, submit_world):
+    """Ruling 187 (V1): the session's start would cut the answer off, so the answer is 202 with the submission's id,
+    the session is starting, and nothing has run yet; the result is GET /api/network/session's ``submission``."""
+    seen = []
+    real = submit_world.machine.run_start
+
+    def run_start():
+        seen.append(list(submit_world.order))
+        return real()
+
+    submit_world.machine.run_start = run_start
+    r, submission = _submitted(client, netmode="isolated")
+    accepted = r.get_json()
+    assert r.headers["Connection"] == "close" and seen == [[]], "nothing ran before the answer"
+    assert accepted["submission"]["phase"] == "pending" and accepted["submission"]["id"]
+    assert accepted["network_session"]["mode"] == "isolated" and accepted["network_session"]["id"]
+    assert accepted["file_info"]["name"] == "a.exe" and "agent" not in accepted
+    assert submission["phase"] == "done" and submission["status"] == 200 and submission["error"] is None
+    body = submission["results"]
     assert submit_world.order[:3] == ["session", "arm", "agent"], submit_world.order
+    assert "record" in submit_world.order, "a sample that ran is in the history"
     phase, mode, names, rules = submit_world.at_agent[0]
     assert (phase, mode, names) == ("running", "isolated", []) and rules, "the session stood, the firewall blocked"
     session = body["network_session"]
@@ -1356,13 +1397,15 @@ def test_submitting_with_isolated_starts_a_session_before_the_agent_is_called(cl
     assert status["sha256"] == body["file_info"]["sha256"] and status["process"] == "a.exe"
     assert body["agent"]["status"] == 200 and body["file_info"]["agent_pid"] == 4812
     assert status["running"] is True, "the session goes on after the submission answered"
+    assert session["id"] == accepted["network_session"]["id"] == submission["session_id"]
 
 
 def test_the_passthrough_names_are_split_and_reach_the_session(client, submit_world):
-    r = _submit(client, netmode="isolated+passthrough", passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")
-    assert r.status_code == 200
+    r, submission = _submitted(client, netmode="isolated+passthrough",
+                               passthrough="ts.example.org, 203.0.113.5:443\nmore.example\t x.example")
     names = ["ts.example.org", "203.0.113.5:443", "more.example", "x.example"]
     assert r.get_json()["network_session"]["passthrough"] == names
+    assert submission["results"]["network_session"]["passthrough"] == names
     assert submit_world.machine.status()["mode"] == "isolated+passthrough"
     assert submit_world.at_agent[0][2] == names
 
@@ -1391,7 +1434,7 @@ def test_more_than_one_netmode_is_a_400_and_nothing_runs(client, submit_world, m
 
 
 def test_a_busy_session_refuses_the_isolated_submission_with_409_and_runs_nothing(client, submit_world):
-    first = client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"}).get_json()
+    first = _session_started(client, process="other.exe")
     calls = list(submit_world.machine.ops_.calls)
     r = _submit(client, netmode="isolated")
     assert r.status_code == 409
@@ -1407,7 +1450,7 @@ def test_a_busy_session_refuses_the_isolated_submission_with_409_and_runs_nothin
 def test_an_online_submission_while_a_session_runs_is_a_409_and_runs_nothing(client, submit_world, target, fields):
     """G3 (Ruling 180, in the spirit of Ruling 160): the sample of an online submission would run inside the isolated
     network of the session under way, a mode nobody chose for it; it is refused with the reason, whatever the target."""
-    first = client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"}).get_json()
+    first = _session_started(client, process="other.exe")
     calls = list(submit_world.machine.ops_.calls)
     r = _submit(client, target=target, **fields)
     assert r.status_code == 409
@@ -1446,8 +1489,9 @@ def test_an_online_submission_while_the_recovery_runs_is_a_409_naming_it(client,
 
 
 def test_an_online_submission_after_the_session_ended_runs_as_before(client, submit_world):
-    client.post("/api/network/session", json={"mode": "isolated", "process": "other.exe"})
-    assert client.delete("/api/network/session").status_code == 200
+    _session_started(client, process="other.exe")
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
     r = _submit(client)
     assert r.status_code == 200 and "network_session" not in r.get_json()
     assert submit_world.order.count("agent") == 1
@@ -1470,8 +1514,10 @@ def test_an_online_submission_never_makes_the_runner(client, tdc, monkeypatch):
 
 def test_a_failed_session_start_fails_the_submission_and_the_sample_never_runs(client, submit_world):
     submit_world.machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
-    r = _submit(client, netmode="isolated")
-    assert r.status_code == 500 and "a CA note of an earlier session is left" in r.get_json()["error"]
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and submission["status"] == 500
+    assert "a CA note of an earlier session is left" in submission["error"] and "not run" in submission["error"]
+    assert submission["results"]["error"] == submission["error"]
     assert submit_world.agent_calls == [] and submit_world.iocs == []
     assert "arm" not in submit_world.order and "record" not in submit_world.order
     assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
@@ -1479,8 +1525,8 @@ def test_a_failed_session_start_fails_the_submission_and_the_sample_never_runs(c
 
 def test_an_unexpected_failure_of_the_session_start_does_not_run_the_sample_either(client, submit_world):
     submit_world.machine.ops_.fail["read_addressing"] = KeyError("boom")
-    r = _submit(client, netmode="isolated")
-    assert r.status_code == 500 and "KeyError" in r.get_json()["error"]
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "KeyError" in submission["error"]
     assert submit_world.agent_calls == [] and submit_world.machine.status()["phase"] == "idle"
 
 
@@ -1488,10 +1534,11 @@ def test_a_failed_agent_call_stops_the_session_and_reports_the_error(client, sub
     def down(url, **kw):
         raise ConnectionError("agent unreachable")
     submit_world.agent_answer = down
-    r = _submit(client, netmode="isolated")
-    assert r.status_code == 502
-    got = r.get_json()
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and submission["status"] == 502
+    got = submission["results"]
     assert "agent unreachable" in got["error"] and got["agent"]["status"] == 502
+    assert submission["error"] == got["error"]
     assert got["network_session"]["stopped"] is True and got["network_session"]["report_id"]
     status = submit_world.machine.status()
     assert status["phase"] == "idle" and status["last"]["reason"]
@@ -1506,8 +1553,8 @@ def test_an_agent_that_answers_with_an_error_status_stops_the_session_too(client
         def json(self):
             return {}
     submit_world.agent_answer = lambda url, **kw: Refused()
-    r = _submit(client, netmode="isolated")
-    assert r.status_code == 502 and r.get_json()["agent"]["status"] == 500
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["status"] == 502 and submission["results"]["agent"]["status"] == 500
     assert submit_world.machine.status()["phase"] == "idle" and not submit_world.machine.ops_.rules
 
 
@@ -1530,9 +1577,35 @@ def test_without_the_session_packages_an_isolated_submission_is_a_503_and_runs_n
     assert _submit(client).status_code == 200, "online needs none of them"
 
 
+def test_a_failure_of_the_submission_before_the_agent_was_called_stops_the_session(client, submit_world, tdc,
+                                                                                  monkeypatch):
+    """Ruling 160 in the background: what fails before the sample ran leaves nothing to observe, and the machine is
+    given back; the submission says so."""
+    def broken(*a, **kw):
+        raise OSError("the IOC list is locked")
+
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", broken)
+    r, submission = _submitted(client, netmode="isolated")
+    assert submission["phase"] == "failed" and "the IOC list is locked" in submission["error"]
+    assert "network session was stopped" in submission["error"]
+    assert submit_world.agent_calls == [] and submit_world.machine.status()["phase"] == "idle"
+    assert not submit_world.machine.ops_.rules and not submit_world.machine.ops_.cas
+
+
+def test_the_submission_in_the_status_is_the_newest_and_online_ones_never_touch_it(client, submit_world):
+    first = _submitted(client, netmode="isolated")[1]
+    assert client.delete("/api/network/session").status_code == 202
+    _settle()
+    assert _submit(client).status_code == 200                       # online: no submission of its own
+    assert client.get("/api/network/session").get_json()["submission"]["id"] == first["id"]
+    second = _submitted(client, netmode="isolated")[1]
+    assert second["id"] != first["id"] and second["phase"] == "done"
+
+
 def test_a_password_in_the_file_name_is_in_no_session_answer(client, submit_world):
-    r = _submit(client, name="x.exe --password=hunter2zz", netmode="isolated")
+    r, submission = _submitted(client, name="x.exe --password=hunter2zz", netmode="isolated")
     assert "hunter2zz" not in json.dumps(r.get_json()["network_session"])
+    assert "hunter2zz" not in json.dumps(submission["results"]["network_session"])
     assert "hunter2zz" not in json.dumps(submit_world.machine.status())
 
 
@@ -2346,3 +2419,140 @@ def test_the_session_report_view_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=171"' not in html, "app.js changed, its version did not"
+
+
+# --- the 202 of the start, the stop and an isolated submission (Ruling 187, V1) ------------------------------------
+
+@needs_node
+def test_a_stop_answered_202_says_it_is_stopping_and_the_idle_answer_brings_its_end():
+    ended = dict(IDLE, last={"id": RUNNING["id"], "report_id": "R-7", "reason": "operator", "failed": [],
+                             "stored": True, "incomplete": ["port 1337 by pid 6140 (7 address(es))"]})
+    stopping = dict(RUNNING, phase="stopping", running=False, busy=True)
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(202, %s), ok(%s), ok(%s)];
+        await networkSessionStopSession();
+        const during = live();
+        await fire();
+        console.log(JSON.stringify({ during, after: live(), calls: calls.map(c => c.method), pending: pending().length,
+                                     extra }));
+    """ % (json.dumps(RUNNING), json.dumps(dict(stopping, session_id=RUNNING["id"])), json.dumps(stopping),
+           json.dumps(ended)))
+    assert "Stopping" in _tags_removed(out["during"]) and "R-7" not in out["during"]
+    after = _tags_removed(out["after"])
+    assert "Session stopped (operator)" in after and "R-7" in after and "port 1337" in after
+    assert re.search(r"networkOpenReport\(", out["after"])
+    assert out["calls"] == ["GET", "DELETE", "GET", "GET"] and out["pending"] == 0
+    assert out["extra"] == ["reports"], "the stored report is listed"
+
+
+@needs_node
+def test_a_stop_that_fails_outright_on_the_web_ui_is_said_once_the_session_is_idle():
+    failed = dict(IDLE, last=None, last_stop_error="KeyError: 'boom'")
+    out = _session(r"""
+        answers = [ok(%s)];
+        await networkSessionPoll();
+        answers = [say(202, { phase: 'stopping', session_id: %s }), ok(%s)];
+        await networkSessionStopSession();
+        console.log(JSON.stringify(live()));
+    """ % (json.dumps(RUNNING), json.dumps(RUNNING["id"]), json.dumps(failed)))
+    assert "could not be stopped cleanly" in out and "boom" in out and "net-session-note-error" in out
+
+
+@needs_node
+def test_the_blocked_attempts_say_which_source_saw_each():
+    html = _run_node(REPORT_FNS, r"""
+        console.log(JSON.stringify(networkSessionBlockedHtml({ note: 'n', attempts: [
+            { dest: '203.0.113.7', port: 443, pid: 7, process: 'x.exe', count: 2, first: 1, sources: ['wfp-audit'], protocol: 'tcp' },
+            { dest: '8.8.8.8', port: 53, pid: 7, process: 'x.exe', count: 1, first: 1, sources: ['syn-sent', 'wfp-audit'], protocol: 'udp' }] })));
+    """, PRELUDE)
+    text = _tags_removed(html)
+    assert "seen by the WFP audit (5157)" in text and "seen by the SYN-SENT rows and the WFP audit (5157)" in text
+    assert "protocol udp" in text and text.count("protocol") == 1
+
+
+SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml"]
+
+
+def _submit_page(script, answers):
+    """submitSample against a fake page: the file input, the fields, the result box, and a fetch that answers from
+    `answers` in order (the last repeats); timers run at once. Prints what the script puts out."""
+    head = r"""
+        const els = {
+            'file-input': { files: [{ name: 'a.exe' }] }, 'submit-target': { value: 'agent' },
+            'submit-netmode': { value: 'isolated' }, 'submit-passthrough': { value: '' },
+            'submit-btn': { disabled: false, textContent: 'Detonate' },
+            'submit-result': { className: '', innerHTML: '', textContent: '' } };
+        globalThis.document = { getElementById: id => els[id] };
+        globalThis.FormData = class { constructor() { this.parts = []; } append(k, v) { this.parts.push([k, v]); } };
+        globalThis.LoadingSpinner = { start() {}, stop() {} };
+        const seen = { rendered: null, kicks: 0, refreshed: 0, html: [] };
+        function renderDetonationResults(data, container) { seen.rendered = data; container.innerHTML = 'RESULTS'; }
+        function networkSessionKick() { seen.kicks++; }
+        function refreshSubmissions() { seen.refreshed++; }
+        const calls = [];
+        let answers = ANSWERS;
+        globalThis.fetch = async (url, opts) => {
+            calls.push([(opts && opts.method) || 'GET', url]);
+            const a = answers.length > 1 ? answers.shift() : answers[0];
+            if (a.reject) throw new Error(a.reject);
+            return { ok: a.status < 400, status: a.status, json: async () => a.body };
+        };
+        globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); fn(); return 0; };
+    """.replace("ANSWERS", json.dumps(answers))
+    return _run_node(SUBMIT_FNS, head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });",
+                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000;")
+
+
+ACCEPTED = {"submission": {"id": "S1", "phase": "pending"}, "network_session": {"id": "N1", "mode": "isolated"},
+            "file_info": {"name": "a.exe", "sha256": "ab" * 32, "size": 9}}
+
+
+@needs_node
+def test_an_isolated_submission_answered_202_follows_the_status_until_done_and_renders_its_results():
+    results = {"network_session": {"id": "N1", "mode": "isolated"}, "agent": {"status": 200},
+               "file_info": {"name": "a.exe", "agent_pid": 4812}}
+    answers = [{"status": 202, "body": ACCEPTED},
+               {"status": 200, "body": dict(IDLE, phase="starting", submission={"id": "S1", "phase": "pending"})},
+               {"reject": "Failed to fetch"},                      # the adapter is being switched
+               {"status": 200, "body": dict(RUNNING, submission={"id": "S1", "phase": "done", "results": results})}]
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls, cls: els['submit-result'].className, btn: els['submit-btn'] }));
+    """, answers)
+    assert out["calls"] == [["POST", "/api/submit"], ["GET", "/api/network/session"], ["GET", "/api/network/session"],
+                            ["GET", "/api/network/session"]]
+    assert out["seen"]["rendered"] == results and "success" in out["cls"]
+    following = " ".join(out["seen"]["html"])
+    assert "network session is starting" in following.lower() and "could not be read" in following
+    assert out["seen"]["kicks"] >= 1 and out["btn"]["disabled"] is False
+
+
+@needs_node
+def test_an_isolated_submission_that_failed_in_the_background_shows_its_error():
+    failed = {"id": "S1", "phase": "failed", "error": "the network session could not be started: CA refused",
+              "results": {"error": "the network session could not be started: CA refused"}}
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, cls: els['submit-result'].className }));
+    """, [{"status": 202, "body": ACCEPTED}, {"status": 200, "body": dict(IDLE, submission=failed)}])
+    assert out["seen"]["rendered"] is None and "error" in out["cls"] and "CA refused" in out["text"]
+
+
+@needs_node
+def test_an_online_submission_is_rendered_from_its_own_answer_as_before():
+    body = {"agent": {"status": 200}, "file_info": {"name": "a.exe", "agent_pid": 1}}
+    out = _submit_page(r"""
+        els['submit-netmode'].value = 'online';
+        await submitSample();
+        console.log(JSON.stringify({ seen, calls }));
+    """, [{"status": 200, "body": body}])
+    assert out["calls"] == [["POST", "/api/submit"]] and out["seen"]["rendered"] == body
+
+
+def test_the_202_handling_raised_the_asset_version():
+    """Wave V (Ruling 187, Ruling 188) changed app.js: the Submit tab follows a 202, the panel's STOP too."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=172"' not in html, "app.js changed, its version did not"

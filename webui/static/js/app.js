@@ -9453,6 +9453,52 @@ function submitNetmodeChanged() {
     document.getElementById('submit-passthrough-group').hidden = !passthrough;
 }
 
+// An isolated submission answered 202 (Ruling 187): the session is starting on the web UI and the sample runs once
+// it stands. Follow GET /api/network/session until its `submission` is no longer pending, saying what the session
+// is doing meanwhile; a read that fails (the guest's adapter is being switched) is tried again. Returns the
+// submission ({phase: 'done', results} or {phase: 'failed', error, results}).
+const SUBMIT_FOLLOW_MS = 2000;
+const SUBMIT_FOLLOW_MAX_MS = 20 * 60 * 1000;     // the session's start budget, the agent and LitterBox's analyses
+
+function submitFollowHtml(accepted, status, note) {
+    const ns = accepted.network_session || {};
+    const phase = status && typeof status === 'object' ? networkText(status.phase) : '';
+    const doing = phase === 'starting' ? 'The network session is starting (the adapter, the isolation rule, the session CA); the sample runs once it stands.'
+        : phase === 'running' ? 'The network session runs; the sample is being submitted.'
+        : phase ? `The network session is ${phase}.` : 'The network session is starting.';
+    return `<div class="submit-follow" role="status">`
+        + `<div>Submitted: ${escapeHtml(networkText(accepted.file_info && accepted.file_info.name) || 'the sample')} (${escapeHtml(networkText(ns.mode) || 'isolated')}).</div>`
+        + `<div>${escapeHtml(doing)}</div>`
+        + (note ? `<div class="net-note">${escapeHtml(note)}</div>` : '')
+        + '</div>';
+}
+
+async function submitFollow(accepted, container) {
+    const id = networkText(accepted.submission && accepted.submission.id);
+    const started = Date.now();
+    let status = null, note = '';
+    container.innerHTML = submitFollowHtml(accepted, status, note);
+    for (;;) {
+        await new Promise(resolve => setTimeout(resolve, SUBMIT_FOLLOW_MS));
+        try {
+            const resp = await fetch('/api/network/session');
+            status = await resp.json();
+            note = '';
+            const submission = status && status.submission;
+            if (submission && networkText(submission.id) === id && submission.phase !== 'pending') return submission;
+            if (submission && networkText(submission.id) !== id) {
+                return { phase: 'failed', error: 'another submission took the place of this one in the status' };
+            }
+        } catch (e) {
+            note = `The status could not be read (${e.message}); asking again.`;
+        }
+        if (Date.now() - started > SUBMIT_FOLLOW_MAX_MS) {
+            return { phase: 'failed', error: 'the submission did not end within 20 minutes: see the Network tab and the submission history' };
+        }
+        container.innerHTML = submitFollowHtml(accepted, status, note);
+    }
+}
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
@@ -9479,10 +9525,19 @@ async function submitSample() {
     try {
         LoadingSpinner.start();
         const resp = await fetch('/api/submit', { method: 'POST', body: formData });
-        const data = await resp.json();
+        let data = await resp.json();
+        let ok = resp.ok;
+        if (resp.status === 202 && data && data.submission) {
+            // An isolated submission (Ruling 187): the answer comes at once, the session's start, the agent and the
+            // rest run on the web UI, and GET /api/network/session says when they are done.
+            networkSessionKick();
+            const end = await submitFollow(data, result);
+            ok = end.phase === 'done';
+            data = end.results || { error: end.error || 'the submission did not end' };
+        }
         LoadingSpinner.stop();
 
-        if (resp.ok) {
+        if (ok) {
             result.className = 'submit-result visible success';
             renderDetonationResults(data, result);
         } else {
@@ -15925,6 +15980,9 @@ function networkSessionBlockedHtml(blocked) {
             const notes = [];
             if (a.passthrough) notes.push('on the passthrough allowlist');
             if (a.note) notes.push(networkText(a.note));
+            const seen = networkList(a.sources).map(networkText).filter(Boolean);
+            if (seen.length) notes.push(`seen by ${seen.map(x => x === 'wfp-audit' ? 'the WFP audit (5157)' : x === 'syn-sent' ? 'the SYN-SENT rows' : x).join(' and ')}`);
+            if (a.protocol && a.protocol !== 'tcp') notes.push(`protocol ${networkText(a.protocol)}`);
             html += `<tr>
                 <td class="net-mono">${escapeHtml(networkText(a.dest))}</td>
                 <td data-sort-value="${sortNumberValue(a.port)}">${escapeHtml(networkText(a.port))}</td>
@@ -16424,7 +16482,7 @@ function networkTabShown() {
 // and it ends by itself with the first answer that says idle (the reaper ended the session).
 const NETWORK_SESSION_POLL_MS = 2000;
 const NETWORK_SESSION_EXTEND_CHOICES = [60, 300, 600];
-const networkSessionState = { status: null, error: '', timer: null, inFlight: false, again: false, busy: false, seconds: 300, note: null, controls: null };
+const networkSessionState = { status: null, error: '', timer: null, inFlight: false, again: false, busy: false, seconds: 300, note: null, controls: null, stopping: '' };
 
 // Seconds as m:ss (h:mm:ss from an hour); '\u2014' for what is no number
 function networkSessionClock(seconds) {
@@ -16587,6 +16645,16 @@ function networkSessionApply(data) {
     s.status = data;
     s.error = '';
     if (s.note && s.note.sessionId && data.running && data.id !== s.note.sessionId) s.note = null;
+    // a STOP answered 202 (Ruling 187): its end is the idle answer's `last`, or why it failed
+    if (s.stopping && !data.busy) {
+        const last = data.last && typeof data.last === 'object' ? data.last : null;
+        if (last && networkText(last.id) === s.stopping) {
+            s.note = Object.assign(networkSessionStopWords(last), { sessionId: s.stopping });
+        } else if (data.last_stop_error) {
+            s.note = { text: `The session could not be stopped cleanly: ${networkText(data.last_stop_error)}`, error: true, sessionId: s.stopping };
+        }
+        s.stopping = '';
+    }
     // a session that ended (stopped, or by itself) has stored its report: list it
     if (was && was.busy && !data.busy) networkRefreshReports();
     networkSessionDraw();
@@ -16639,6 +16707,9 @@ function networkSessionShown() {
 }
 
 function networkSessionExtendWords(data, asked) {
+    if (data.granted === undefined && data.phase) {
+        return { text: 'The extension was asked for; the panel follows the session.', error: false };
+    }
     const granted = Number(data.granted);
     const requested = data.requested === undefined ? asked : data.requested;
     if (data.capped && !(granted > 0)) {
@@ -16696,7 +16767,14 @@ async function networkSessionStopSession() {
     networkSessionDraw();
     const id = s.status && s.status.id ? s.status.id : '';
     try {
-        s.note = networkSessionStopWords(await networkSessionCall('DELETE', '/api/network/session'));
+        const data = await networkSessionCall('DELETE', '/api/network/session');
+        if (data.phase === 'stopping' && data.report_id === undefined) {
+            // 202: the stop runs on the web UI (Ruling 187); the polling brings its end
+            s.stopping = networkText(data.session_id || data.id) || id;
+            s.note = { text: 'Stopping: the web UI is taking everything back and making the report; this panel shows its end.', error: false };
+        } else {
+            s.note = networkSessionStopWords(data);
+        }
     } catch (e) {
         s.note = { text: `The session could not be stopped: ${e.message}`, error: true };
     } finally {

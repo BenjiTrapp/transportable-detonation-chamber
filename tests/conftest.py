@@ -77,7 +77,11 @@ def tdc(app_module, monkeypatch, tmp_path):
     m.set_log_store(m.log_store.LogStore(persist_dir=str(tmp_path / "logs")))
     # the own dashboards of a test are a file of its own, never webui/dashboards.json
     m.set_dashboard_store(m.dashboards.DashboardStore(str(tmp_path / "dashboards.json")))
+    # the session routes' background work starts at once (no server sends the 202 here) and none is left over
+    monkeypatch.setattr(m, "_NET_ANSWER_WAIT_S", 0.0)
+    monkeypatch.setattr(m, "_net_submission", None)
     yield m
+    assert m._net_jobs_wait(60), "the background work of a session route did not end"
     m.set_log_store(None)
     m.set_dashboard_store(None)
 

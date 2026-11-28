@@ -11,6 +11,7 @@ import datetime
 import atexit
 import base64
 import bisect
+import copy
 import json
 import logging
 import logging.handlers
@@ -4126,7 +4127,68 @@ def _submit_agent_failed(results, network_session, file_bytes, filename, sha256)
     results["network_session"] = summary
     results["error"] = error
     results["file_info"] = {"name": filename, "size": len(file_bytes), "sha256": sha256}
-    return _net_session_json(results), 502
+    return net_analyze.mask_report(results), 502
+
+
+def _submit_isolated(params, target, filename, file_bytes, sha256):
+    """An isolated submission (Ruling 187): the session's start is claimed now (409 and 400 as before, nothing run),
+    the answer is 202 with the submission's `id`, and the session's start, the agent and the rest of the submission
+    run in the background. Their result is GET /api/network/session's `submission` and, when the sample ran, the
+    submission history as before."""
+    global _net_submission
+    runner, status, failure = _net_claim_start(*params)
+    if failure:
+        return failure
+    file_info = {"name": filename, "size": len(file_bytes), "sha256": sha256}
+    submission = {"id": uuid.uuid4().hex, "phase": "pending", "session_id": status.get("id"), "started": time.time(),
+                  "target": target, "file_info": file_info, "results": None, "error": None, "status": None}
+    with _net_submission_lock:
+        _net_submission = submission
+    body = {"submission": dict(submission), "network_session": _submit_session_summary(status),
+            "file_info": dict(file_info)}
+    return _net_accepted(body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes,
+                                                            sha256))
+
+
+def _submit_finish(submission_id, phase, results, status, error=None):
+    """Put the end of the isolated submission `submission_id` into GET's `submission` (a newer one is left alone)."""
+    with _net_submission_lock:
+        current = _net_submission
+        if current is None or current.get("id") != submission_id:
+            return
+        current.update(phase=phase, results=net_analyze.mask_report(results) if results is not None else None,
+                       status=status, error=error, ended=time.time())
+
+
+def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sha256):
+    """The background half of an isolated submission. The session first: one that fails to start ends the
+    submission and the sample is never run (Ruling 160); an agent that fails stops the session (502, as before)."""
+    status, error = _net_run_start(runner)
+    if error is not None:
+        error = "the network session could not be started: %s; the sample was not run" % error
+        _submit_finish(submission_id, "failed", {"error": error, "dir": runner.status().get("last_start_dir")}, 500,
+                       error)
+        return
+    network_session = _submit_session_summary(status)
+    results = {"network_session": network_session}
+    try:
+        results, code = _submit_run(results, target, filename, file_bytes, sha256, network_session)
+    except Exception as e:
+        print(f"[network] the isolated submission failed: {type(e).__name__}: {e}")
+        error = "the submission failed (%s: %s)" % (type(e).__name__, e)
+        if "agent" not in results:
+            # the sample never ran: nothing is left to observe, and the machine is given back
+            try:
+                runner.stop()
+                error += "; the sample was not run and the network session was stopped"
+            except Exception as stop_error:
+                error += "; the network session could NOT be stopped (%s): stop it from the Network tab" % stop_error
+        _submit_finish(submission_id, "failed", dict(results, error=error), 500, error)
+        return
+    if code == 200:
+        _submit_finish(submission_id, "done", results, code)
+    else:
+        _submit_finish(submission_id, "failed", results, code, results.get("error"))
 
 
 @app.route("/api/submit", methods=["POST"])
@@ -4144,19 +4206,21 @@ def api_submit():
     filename = file.filename
     file_sha256 = hashlib.sha256(file_bytes).hexdigest()
 
-    # The network mode is settled, and its session started, before anything else runs: a refused or failed
-    # submission leaves no trace, and the sample never runs in another mode than the one chosen.
+    # The network mode is settled before anything else runs: a refused submission leaves no trace, and the sample
+    # never runs in another mode than the one chosen. An isolated one runs in the background (its session's start
+    # would cut this request's answer off, Ruling 187).
     netmode, params, refused = _submit_network_mode(target, filename, file_sha256)
     if refused:
         return refused
-    network_session = None
     if params:
-        status, failure = _net_start_session(*params)
-        if failure:
-            return failure
-        network_session = _submit_session_summary(status)
-        results["network_session"] = network_session
+        return _submit_isolated(params, target, filename, file_bytes, file_sha256)
+    results, _code = _submit_run(results, target, filename, file_bytes, file_sha256, None)
+    return jsonify(results)
 
+
+def _submit_run(results, target, filename, file_bytes, file_sha256, network_session):
+    """The submission after its network mode was settled (and its session runs, `network_session` its summary, or
+    None for online): (results, 200), or (results, 502) for an isolated one whose agent did not start the sample."""
     # Compute file hash and auto-feed to Rustinel IOC list
     ioc_result = _add_hash_to_ioc(file_sha256, filename)
     results["ioc_feed"] = ioc_result
@@ -4317,7 +4381,7 @@ def api_submit():
     # Record submission in history
     _record_submission(filename, file_sha256, len(file_bytes), target, results)
 
-    return jsonify(results)
+    return results, 200
 
 
 @app.route("/api/submissions")
@@ -8931,11 +8995,22 @@ def api_network_baseline_capture():
 # One session runs at a time on this machine, so the routes keep ONE SessionRunner at module level, made at the
 # first request (importing this module needs no Windows: the runner reaches the machine only when a session starts).
 # A test replaces `_net_runner` with a runner of its own.
+#
+# The start and the stop run in the background (Ruling 187): a request that is open while the isolation rule is written
+# or the adapter is switched never gets its answer (measured on the VM: POST, DELETE and /api/submit all timed out,
+# though the guest had finished). So POST and DELETE claim the phase, answer 202 at once and with `Connection: close`,
+# and the work starts once the answer has gone out (`call_on_close`, at most `_NET_ANSWER_WAIT_S` later); the client
+# follows GET. An isolated /api/submit does the same, its result in GET's `submission`.
 
 _NET_SESSION_MODES = ("isolated", "isolated+passthrough")
 _NET_PASSTHROUGH_MAX = 100          # names on the allowlist
 _NET_PASSTHROUGH_NAME_MAX = 255     # a DNS name, or an address with a port
 _NET_NO_SESSION = "no network session is running"
+_NET_ANSWER_WAIT_S = 2.0            # the longest the background work waits for its 202 to have been sent
+_net_jobs = []                      # the background threads of the session routes and of isolated submissions
+_net_jobs_lock = threading.Lock()
+_net_submission = None              # the isolated submission under way, or the last one (GET's `submission`)
+_net_submission_lock = threading.Lock()
 _net_runner = None
 _net_runner_lock = threading.Lock()
 
@@ -9069,33 +9144,86 @@ def _net_session_busy(exc, runner):
     return _net_session_json({"error": str(exc), "busy": True, "session": session}), 409
 
 
-def _net_start_session(mode, process, sha256, passthrough):
-    """Start the session of validated parameters (see `_net_session_params`): (status, None) when it runs, else
-    (None, (response, code)) - the 409 of a busy session, the 400 of what the runner refused, the 500 of a machine
-    that did not take it, after the runner took back what it had done. The route and /api/submit both start here."""
+def _net_claim_start(mode, process, sha256, passthrough):
+    """Claim the start of validated parameters (see `_net_session_params`): (runner, status, None) with the phase
+    `starting` and nothing changed yet, else (runner, None, (response, code)) - the 409 of a busy session, the 400 of
+    what the runner refused. The route and /api/submit both start here; `_net_run_start` does the rest."""
     # masked before it is kept: the process reaches the status, the report, its files and the session's log
     params = (mode, net_analyze.mask_report(process), sha256, passthrough)
     runner = _net_session_runner()
     try:
-        return runner.start(*params), None
+        return runner, runner.claim_start(*params), None
     except net_runner.SessionBusy as e:
-        return None, _net_session_busy(e, runner)
+        return runner, None, _net_session_busy(e, runner)
     except ValueError as e:
-        return None, (jsonify({"error": str(e)}), 400)
+        return runner, None, (jsonify({"error": str(e)}), 400)
+
+
+def _net_run_start(runner):
+    """The claimed start, run: (status, None) when the session runs, else (None, error text). A failure is the
+    runner's `last_start_error` too, after it took back what it had done; the machine's own text is kept unchanged."""
+    try:
+        return runner.run_start(), None
     except net_system.SystemOpsError as e:
-        # the machine refused (the CA note of an earlier session, a firewall that will not take the rule ...): its
-        # text is the answer, unchanged; what was done has been taken back
-        return None, (_net_session_json({"error": str(e), "dir": runner.status().get("last_start_dir")}), 500)
+        return None, str(e)
     except Exception as e:
         print(f"[network] session start failed: {type(e).__name__}: {e}")
-        return None, (_net_session_json({"error": "the session could not be started (%s: %s)" % (type(e).__name__, e),
-                                         "dir": runner.status().get("last_start_dir")}), 500)
+        return None, "the session could not be started (%s: %s)" % (type(e).__name__, e)
+
+
+def _net_accepted(body, then):
+    """The 202 of a route whose work runs in the background: `body` masked, the connection closed after it (the next
+    poll is a new connection), and `then()` started in a thread once the answer has been sent."""
+    sent = threading.Event()
+    response = _net_session_json(body)
+    response.status_code = 202
+    response.headers["Connection"] = "close"
+    response.call_on_close(sent.set)
+
+    def work():
+        sent.wait(_NET_ANSWER_WAIT_S)
+        then()
+
+    _net_background(work)
+    return response
+
+
+def _net_background(work):
+    """Run `work()` in a daemon thread in the app's context; what it raises is said in the web UI's log."""
+    def run():
+        try:
+            with app.app_context():
+                work()
+        except BaseException as e:      # noqa: BLE001 - nothing of this thread may die silently
+            print(f"[network] background work failed: {type(e).__name__}: {e}")
+
+    thread = threading.Thread(target=run, name="net-session-work", daemon=True)
+    with _net_jobs_lock:
+        _net_jobs[:] = [j for j in _net_jobs if j.is_alive()]
+        _net_jobs.append(thread)
+    thread.start()
+    return thread
+
+
+def _net_jobs_wait(timeout=60.0):
+    """Wait until the background work of the session routes has ended (for the tests); True when it has."""
+    deadline = time.time() + timeout
+    while True:
+        with _net_jobs_lock:
+            alive = [j for j in _net_jobs if j.is_alive()]
+        if not alive:
+            return True
+        if time.time() >= deadline:
+            return False
+        for job in alive:
+            job.join(max(0.0, min(1.0, deadline - time.time())))
 
 
 @app.route("/api/network/session", methods=["POST"])
 def api_network_session_start():
     """Start a fake-internet session. JSON body: `mode` (required: isolated|isolated+passthrough), `process`,
-    `sha256` (the detonated sample, 64 hex digits or empty), `passthrough` (names, only with isolated+passthrough)"""
+    `sha256` (the detonated sample, 64 hex digits or empty), `passthrough` (names, only with isolated+passthrough).
+    Answers 202 with the status (phase starting) and starts it in the background: follow GET"""
     unavailable = _net_session_unavailable()
     if unavailable:
         return unavailable
@@ -9105,22 +9233,25 @@ def api_network_session_start():
     params, why = _net_session_params(data)
     if params is None:
         return jsonify({"error": why}), 400
-    status, failure = _net_start_session(*params)
+    runner, status, failure = _net_claim_start(*params)
     if failure:
         return failure
-    return _net_session_json(status)
+    return _net_accepted(status, lambda: _net_run_start(runner))
 
 
 @app.route("/api/network/session", methods=["GET"])
 def api_network_session_status():
     """The session under way: `phase`, `running`, `mode`, `remaining`, `deadline`, `events`, `log` (every extension)
-    and the rest of its state. With none: 200, `phase` idle, `running` false, and `last` (the session that ended)"""
+    and the rest of its state. With none: 200, `phase` idle, `running` false, and `last` (the session that ended).
+    `submission`: the isolated submission under way or the last one"""
     unavailable = _net_session_unavailable()
     if unavailable:
         return unavailable
     status = _net_session_runner().status()
     if status.get("phase") == "idle":
         status["message"] = _NET_NO_SESSION
+    with _net_submission_lock:
+        status["submission"] = copy.deepcopy(_net_submission) if _net_submission else None
     return _net_session_json(status)
 
 
@@ -9175,27 +9306,29 @@ def api_network_session_extend():
 
 @app.route("/api/network/session", methods=["DELETE"])
 def api_network_session_stop():
-    """Stop the session, take everything back and keep the report. Answers `report_id` (fetch it from
-    /api/network/report), `stored`, `reason`, `incomplete` and what the take-back did (`cleanup`, `failed`)"""
+    """Stop the session, take everything back and keep the report. Answers 202 with the status (phase stopping) and
+    stops it in the background; once GET says idle, its `last` holds `report_id` (fetch it from /api/network/report),
+    `reason`, `stored`, `incomplete` and `failed` (what the take-back could not do)"""
     unavailable = _net_session_unavailable()
     if unavailable:
         return unavailable
     runner = _net_session_runner()
     try:
-        out = runner.stop()
+        status = runner.claim_stop()
     except net_runner.NoSession:
         return jsonify({"error": _NET_NO_SESSION}), 404
     except net_runner.SessionBusy as e:
         return _net_session_busy(e, runner)
+    return _net_accepted(dict(status, session_id=status.get("id")), lambda: _net_run_stop(runner))
+
+
+def _net_run_stop(runner):
+    """The claimed stop, run; a stop that fails outright is the runner's `last_stop_error`."""
+    try:
+        return runner.run_stop()
     except Exception as e:
         print(f"[network] session stop failed: {type(e).__name__}: {e}")
-        return jsonify({"error": "the session could not be stopped cleanly (%s)" % type(e).__name__}), 500
-    failed = out["cleanup"].get("failed") or []
-    return _net_session_json({
-        "report_id": out["report_id"], "session_id": out["id"], "reason": out["reason"], "dir": out["dir"],
-        "stored": not any(f.get("step") == "store" for f in failed),
-        "incomplete": out["report"].get("incomplete") or [],
-        "cleanup": out["cleanup"], "failed": failed})
+        return None
 
 
 @app.route("/api/memory/evidence", methods=["POST"])

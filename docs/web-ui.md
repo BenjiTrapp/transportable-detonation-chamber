@@ -230,6 +230,19 @@ and the loopback.
 included) is refused with 409 while one runs, starts or stops. A submission in an
 isolated mode starts its session before the agent is called.
 
+**The start and the stop run in the background.** A request that is open while
+the session writes its isolation rule or switches the adapter never gets its
+answer (measured on the VM: the start, the stop and the submission all timed
+out, though the guest had finished). So `POST` and `DELETE /api/network/session`
+answer 202 at once, and an isolated submission answers 202 with the id of the
+submission; the work starts once that answer has gone out. The Submit tab then
+says that the session is starting and follows `GET /api/network/session` until
+the submission is done, and draws its results as for an online submission (an
+error when the session could not be started, and the sample was not run, or the
+agent failed, and the session was stopped). The NETWORK tab's STOP says
+"Stopping" and shows the end (the report, what the take-back left undone) once
+the session is idle. An online submission answers at its end, as before.
+
 **How long a session lasts** (the NETWORK tab's **SESSION** panel shows the time
 left, the events and every extension with its reason):
 

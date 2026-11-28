@@ -105,14 +105,20 @@ def test_the_api_page_documents_each_session_route_exactly_once():
     session = next(r for r in rows if "`/api/network/session`" in r)
     extend = next(r for r in rows if "`/api/network/session/extend`" in r)
     # start: the body, and every status
-    for part in ("`mode`", "`process`", "`sha256`", "`passthrough`", "isolated+passthrough", "400", "409", "500", "503"):
+    # start: the body, and every status; the 202 of Ruling 187 and where a refused start is said
+    for part in ("`mode`", "`process`", "`sha256`", "`passthrough`", "isolated+passthrough", "202", "400", "409", "503",
+                 "Connection: close", "`last_start_dir`"):
         assert part in session, part
-    # status: the fields of the phases and of the session that ended
-    for part in ("`phase`", "`remaining`", "`deadline`", "`hard_cap_at`", "`log`", "`last`", "`last_start_error`"):
+    # status: the fields of the phases, of the session that ended and of an isolated submission
+    for part in ("`phase`", "`remaining`", "`deadline`", "`hard_cap_at`", "`log`", "`last`", "`last_start_error`",
+                 "`last_stop_error`", "`submission`"):
         assert part in session, part
-    # stop: what it answers, and the 404 of a stop without a session
+    # stop: what it answers, where its end is, and the 404 of a stop without a session
     for part in ("`report_id`", "`session_id`", "`dir`", "`stored`", "`cleanup`", "`failed`", "404"):
         assert part in session, part
+    submit = next(line for line in _doc("api.md").splitlines() if "`/api/submit`" in line and line.startswith("|"))
+    for part in ("202", "`submission`", "`pending`", "`done`", "`failed`", "409", "400", "500", "502"):
+        assert part in submit, part
     # extend: the body and the answers, the cap included
     for part in ("`seconds`", "`granted`", "`requested`", "`capped`", "`cap_remaining`", "`hard_cap_at`", "409", "404",
                  "400", "stopped"):
@@ -1897,6 +1903,18 @@ def test_a_redeploy_stops_the_network_session_before_it_kills_the_web_ui():
     assert "DELETE" in line and "-TimeoutSec" in line and "127.0.0.1" in line
     assert "try {" in script[stop - 200:stop] and "catch" in script[stop:stop + 300]     # best effort
     assert stop < script.index("Stop-ScheduledTask") and stop < script.index("Stop-Process")
+
+
+def test_a_redeploy_waits_for_the_stop_that_runs_in_the_background():
+    """Ruling 187: DELETE answers 202 and the stop runs on the web UI. Killing it right after the answer would kill
+    the stop half-way (the adapter static, the rule, the CA, the audit setting left): the script waits, bounded,
+    until the status says nothing is starting, running or stopping, and stops a session that started meanwhile."""
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    stop = script.index("/api/network/session")
+    wait = script[stop:script.index("Stop-ScheduledTask")]
+    assert "-Method GET" in wait and "AddMinutes(3)" in wait and "Start-Sleep" in wait
+    assert "'starting'" in wait and "'stopping'" in wait and "'running'" in wait and "-Method DELETE" in wait
+    assert "catch { break }" in wait                                # a web UI that is down ends the wait
 
 
 def test_a_deploy_makes_the_folder_of_the_notes_with_an_acl_only_system_and_administrators_may_write():

@@ -281,6 +281,7 @@ class SessionRunner:
         self._last = None
         self._last_start_error = None
         self._last_start_dir = None
+        self._last_stop_error = None
         self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
         self._adapter_error = None
         self._reset()
@@ -329,7 +330,14 @@ class SessionRunner:
         digits, or "" for none) whose process is ``process``; ``passthrough`` lists the names not to fake (only with
         ``isolated+passthrough``). Returns ``status()``. ``ValueError`` for what is not one of those,
         ``SessionBusy`` while another session is under way; anything that fails on the machine is raised as it was,
-        after what was done has been taken back, and its text is in ``session.log`` and ``status()``."""
+        after what was done has been taken back, and its text is in ``session.log`` and ``status()``. The two halves,
+        ``claim_start`` and ``run_start``, are for a caller that answers between them (Ruling 187)."""
+        self.claim_start(mode, process, sha256, passthrough)
+        return self.run_start()
+
+    def claim_start(self, mode, process, sha256, passthrough):
+        """The first half of ``start``: the input checked and the ``starting`` phase taken, nothing changed on the
+        machine. Returns ``status()``. ``ValueError`` and ``SessionBusy`` as ``start``."""
         if mode not in MODES:
             raise ValueError("mode must be one of %s for a session, not %r" % (", ".join(MODES), mode))
         names = [str(n).strip() for n in (passthrough or []) if str(n).strip()]
@@ -345,6 +353,11 @@ class SessionRunner:
             self._info = {"id": uuid.uuid4().hex, "mode": mode, "process": str(process or ""), "sha256": sha256,
                           "passthrough": names, "started": float(self.clock())}
             self._last_start_error = None
+        return self.status()
+
+    def run_start(self):
+        """The second half of ``start``, after ``claim_start``: the machine taken over. Returns ``status()``; raises
+        what ``start`` raises, the phase back to idle and the error in ``last_start_error``."""
         try:
             self._begin()
         except BaseException as exc:
@@ -369,8 +382,15 @@ class SessionRunner:
         """End the session for ``reason`` and take everything back (see the module). Returns ``id``, ``report_id``,
         ``dir``, ``report``, ``reason`` and ``cleanup`` (``connections_closed``, ``capture_closed``,
         ``addresses_left`` (None when it could not be told), ``firewall_removed``, ``adapter_restored``,
-        ``ca_removed`` (no CA of the session is in the store), ``note_cleaned`` and ``failed``, the steps that failed
-        as ``{"step", "error"}``). ``NoSession`` when none runs, ``SessionBusy`` while one starts or stops."""
+        ``audit_restored``, ``ca_removed`` (no CA of the session is in the store), ``note_cleaned`` and ``failed``, the
+        steps that failed as ``{"step", "error"}``). ``NoSession`` when none runs, ``SessionBusy`` while one starts or
+        stops. The two halves are ``claim_stop`` and ``run_stop``."""
+        self.claim_stop()
+        return self.run_stop(reason)
+
+    def claim_stop(self):
+        """The first half of ``stop``: the ``stopping`` phase taken, nothing ended yet. Returns ``status()``;
+        ``NoSession`` and ``SessionBusy`` as ``stop``."""
         with self._lock:
             if self._phase == IDLE:
                 raise NoSession("no network session is running")
@@ -380,12 +400,26 @@ class SessionRunner:
             if self._phase != RUNNING:
                 raise self._busy("stopped")
             self._phase = STOPPING
+            self._last_stop_error = None
+        return self.status()
+
+    def run_stop(self, reason=net_session.END_OPERATOR):
+        """The second half of ``stop``, after ``claim_stop``: returns what ``stop`` returns. Its end is in
+        ``status()["last"]`` (with ``stored`` and ``incomplete``); a stop that fails outright says why in
+        ``last_stop_error``."""
         try:
             out = self._end(str(reason))
+            failed = list(out["cleanup"]["failed"])
             with self._lock:
                 self._last = {"id": out["id"], "report_id": out["report_id"], "dir": out["dir"],
-                              "reason": out["reason"], "failed": list(out["cleanup"]["failed"])}
+                              "reason": out["reason"], "failed": failed,
+                              "stored": not any(f.get("step") == "store" for f in failed),
+                              "incomplete": list(out["report"].get("incomplete") or [])}
             return out
+        except BaseException as exc:
+            with self._lock:
+                self._last_stop_error = "%s: %s" % (exc.__class__.__name__, _error_text(exc))
+            raise
         finally:
             with self._lock:
                 self._phase = IDLE
@@ -396,8 +430,9 @@ class SessionRunner:
         """``phase`` (idle, starting, running, stopping), ``running``, ``busy``; while a session is under way its
         ``id``, ``mode``, ``process``, ``sha256``, ``passthrough``, ``dir`` and ``started``, and once it runs what
         ``Session.state()`` says (``remaining``, ``deadline``, ``events``, ``log``, ``incomplete`` ...).
-        ``last`` is the last session that ended (``id``, ``report_id``, ``dir``, ``reason``, ``failed``), and
-        ``last_start_error`` / ``last_start_dir`` say why the last start failed and where its log is. ``recovery`` is
+        ``last`` is the last session that ended (``id``, ``report_id``, ``dir``, ``reason``, ``failed``, ``stored``,
+        ``incomplete``), ``last_start_error`` / ``last_start_dir`` say why the last start failed and where its log is,
+        and ``last_stop_error`` why the last stop failed outright. ``recovery`` is
         what ``recover()`` did when the web UI started (``ran``, ``at``, ``taken_back``, ``failed``); while it runs
         the phase is ``recovering``."""
         with self._lock:
@@ -405,6 +440,7 @@ class SessionRunner:
             out = {"phase": phase, "running": phase == RUNNING, "busy": phase != IDLE,
                    "last": dict(self._last) if self._last else None,
                    "last_start_error": self._last_start_error, "last_start_dir": self._last_start_dir,
+                   "last_stop_error": self._last_stop_error,
                    "recovery": dict(self._recovery, taken_back=[dict(t) for t in self._recovery["taken_back"]],
                                     failed=[dict(f) for f in self._recovery["failed"]])}
             directory = self._dir

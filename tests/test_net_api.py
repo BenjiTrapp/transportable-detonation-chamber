@@ -33,6 +33,7 @@ import base64
 import io
 import json
 import os
+import sys
 import types
 
 import pytest
@@ -989,6 +990,7 @@ def machine(tdc, tmp_path, monkeypatch):
     runner.clock_ = clock
     runner.ops_ = ops
     yield runner
+    _settle()
     if runner.status()["busy"]:
         try:
             runner.stop()
@@ -996,15 +998,51 @@ def machine(tdc, tmp_path, monkeypatch):
             pass
 
 
+def _settle():
+    """Wait for the background work of the session routes (Ruling 187: the start and the stop answer 202 at once)."""
+    assert sys.modules["app"]._net_jobs_wait(30)
+
+
 def _start(client, **body):
+    """POST the start and wait for the session to have started (or failed to): the answer of the POST."""
     body.setdefault("mode", "isolated")
-    return client.post(SESSION, json=body)
+    r = client.post(SESSION, json=body)
+    _settle()
+    return r
 
 
-def test_starting_a_session_answers_with_its_deadline_and_mode(client, machine):
+def _started(client, **body):
+    """A session started through the route: 202 at once, then running, as GET says."""
+    r = _start(client, **body)
+    assert r.status_code == 202, r.get_json()
+    return client.get(SESSION).get_json()
+
+
+def _stop(client):
+    """DELETE and wait for the stop: (the 202's answer, the session that ended as GET's ``last`` says)."""
+    r = client.delete(SESSION)
+    _settle()
+    return r, client.get(SESSION).get_json()["last"]
+
+
+def test_starting_a_session_answers_202_at_once_and_then_runs_with_its_deadline_and_mode(client, machine):
+    """Ruling 187 (V1): the answer is made before the machine is changed - a request open while the rule is written
+    and the adapter switched never got its answer - with the connection closed after it; the start runs behind."""
+    seen = []
+    real = machine.run_start
+
+    def run_start():
+        seen.append(dict(machine.ops_.cas))             # nothing was installed when the answer was made
+        return real()
+
+    machine.run_start = run_start
     r = _start(client, process="x.exe", sha256=SAMPLE)
-    assert r.status_code == 200
-    got = r.get_json()
+    assert r.status_code == 202 and r.headers["Connection"] == "close"
+    answer = r.get_json()
+    assert answer["phase"] == "starting" and answer["busy"] is True and answer["running"] is False
+    assert answer["mode"] == "isolated" and answer["id"] and seen == [{}]
+    got = client.get(SESSION).get_json()
+    assert got["id"] == answer["id"]
     assert got["running"] is True and got["phase"] == "running"
     assert got["mode"] == "isolated" and got["process"] == "x.exe" and got["sha256"] == SAMPLE
     assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S)
@@ -1013,14 +1051,13 @@ def test_starting_a_session_answers_with_its_deadline_and_mode(client, machine):
 
 
 def test_a_session_may_start_in_passthrough_mode_with_names(client, machine):
-    r = _start(client, mode="isolated+passthrough", passthrough=["example.org", "203.0.113.5:443"])
-    assert r.status_code == 200
-    assert r.get_json()["mode"] == "isolated+passthrough"
-    assert r.get_json()["passthrough"] == ["example.org", "203.0.113.5:443"]
+    got = _started(client, mode="isolated+passthrough", passthrough=["example.org", "203.0.113.5:443"])
+    assert got["mode"] == "isolated+passthrough" and got["running"] is True
+    assert got["passthrough"] == ["example.org", "203.0.113.5:443"]
 
 
 def test_a_second_start_answers_409_and_names_the_running_session(client, machine):
-    first = _start(client, process="x.exe", sha256=SAMPLE).get_json()
+    first = _started(client, process="x.exe", sha256=SAMPLE)
     r = _start(client, process="y.exe")
     assert r.status_code == 409
     got = r.get_json()
@@ -1031,7 +1068,7 @@ def test_a_second_start_answers_409_and_names_the_running_session(client, machin
 
 
 def test_the_status_carries_the_remaining_seconds_and_every_extension(client, machine):
-    _start(client)
+    _started(client)
     machine.clock_.now += 100
     got = client.get(SESSION).get_json()
     assert got["remaining"] == pytest.approx(net_session.START_BUDGET_S - 100)
@@ -1044,7 +1081,7 @@ def test_the_status_carries_the_remaining_seconds_and_every_extension(client, ma
 
 
 def test_extend_answers_the_seconds_granted(client, machine):
-    _start(client)
+    _started(client)
     r = client.post(EXTEND, json={"seconds": 120})
     assert r.status_code == 200
     got = r.get_json()
@@ -1055,7 +1092,7 @@ def test_extend_answers_the_seconds_granted(client, machine):
 def test_extend_refuses_more_than_the_hard_cap(client, machine):
     """Ruling 158: capped -> 200 with the seconds the cap left and ``capped``; nothing left to grant -> 409 with
     the time left to the cap."""
-    _start(client)
+    _started(client)
     left = net_session.HARD_CAP_S - net_session.START_BUDGET_S
     r = client.post(EXTEND, json={"seconds": left + 600})
     assert r.status_code == 200
@@ -1072,13 +1109,23 @@ def test_extend_refuses_more_than_the_hard_cap(client, machine):
     assert client.get(SESSION).get_json()["remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
 
 
-def test_stopping_answers_with_the_report_id_and_the_report_is_readable(client, machine, tdc):
-    _start(client, process="x.exe", sha256=SAMPLE)
-    r = client.delete(SESSION)
-    assert r.status_code == 200
-    got = r.get_json()
+def test_stopping_answers_202_at_once_and_the_report_id_follows_in_the_status(client, machine, tdc):
+    started = _started(client, process="x.exe", sha256=SAMPLE)
+    seen = []
+    real = machine.run_stop
+
+    def run_stop(*a):
+        seen.append(dict(machine.ops_.rules))           # the rule still stood when the answer was made
+        return real(*a)
+
+    machine.run_stop = run_stop
+    r, got = _stop(client)
+    assert r.status_code == 202 and r.headers["Connection"] == "close"
+    answer = r.get_json()
+    assert answer["phase"] == "stopping" and answer["session_id"] == started["id"] and seen and seen[0]
+    assert got["id"] == started["id"]
     assert _hex32(got["report_id"]) and got["reason"] == "operator" and got["stored"] is True
-    assert got["cleanup"]["failed"] == [] and got["failed"] == []
+    assert got["failed"] == [] and got["incomplete"] == []
     report = client.get("/api/network/report?id=" + got["report_id"])
     assert report.status_code == 200
     body = report.get_json()
@@ -1094,10 +1141,10 @@ def _hex32(value):
 
 
 def test_a_stop_leaves_the_machine_as_it_was_and_the_next_start_works(client, machine):
-    _start(client)
-    assert client.delete(SESSION).status_code == 200
+    _started(client)
+    assert _stop(client)[0].status_code == 202
     assert machine.ops_.rules == {} and machine.ops_.cas == {}
-    assert _start(client).status_code == 200
+    assert _started(client)["running"] is True
 
 
 def test_without_a_session_the_status_says_so(client, machine):
@@ -1127,14 +1174,16 @@ def test_the_status_shows_what_the_recovery_at_the_start_of_tdc_took_back_and_wh
     assert machine.ops_.rules == {}
 
 
-def test_a_start_on_a_machine_without_a_default_route_is_a_500_that_names_it(client, tdc, tmp_path, monkeypatch):
+def test_a_start_on_a_machine_without_a_default_route_fails_and_the_status_names_it(client, tdc, tmp_path, monkeypatch):
     ops = net_system.FakeSystemOps(default_routes=[])
     runner = net_runner.SessionRunner(
         ops=ops, artifact_root=str(tmp_path / "network"), state_path=str(tmp_path / "session_adapter.json"),
         ca_state_path=str(tmp_path / "session_ca.json"), network=None)
     monkeypatch.setattr(tdc, "_net_runner", runner)
     r = _start(client)
-    assert r.status_code == 500 and "default route" in r.get_json()["error"]
+    assert r.status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "default route" in got["last_start_error"]
     assert ops.cas == {} and ops.rules == {}
 
 
@@ -1169,7 +1218,7 @@ def test_a_start_while_the_recovery_runs_answers_409_naming_it(client, machine):
     finally:
         release.set()
         thread.join(10)
-    assert _start(client).status_code == 200
+    assert _started(client)["running"] is True
 
 
 def test_stopping_or_extending_without_a_session_is_404(client, machine):
@@ -1182,18 +1231,17 @@ def test_stopping_or_extending_without_a_session_is_404(client, machine):
 def test_the_status_of_a_failed_start_says_why(client, machine):
     machine.ops_.fail["install_ca"] = net_system.SystemOpsError("a CA note of an earlier session is left")
     r = _start(client)
-    assert r.status_code == 500
-    assert r.get_json()["error"] == "a CA note of an earlier session is left"
+    assert r.status_code == 202 and r.get_json()["phase"] == "starting"
     got = client.get(SESSION).get_json()
     assert got["phase"] == "idle" and got["last_start_error"] == "a CA note of an earlier session is left"
 
 
-def test_an_unexpected_failure_at_start_is_a_500_that_names_it_and_changes_nothing(client, machine):
+def test_an_unexpected_failure_at_start_names_it_in_the_status_and_changes_nothing(client, machine):
     machine.ops_.fail["read_addressing"] = KeyError("boom")
-    r = _start(client)
-    assert r.status_code == 500
-    assert "KeyError" in r.get_json()["error"]
-    assert client.get(SESSION).get_json()["phase"] == "idle"
+    assert _start(client).status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "boom" in got["last_start_error"]
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}
 
 
 @pytest.mark.parametrize("body, why", [
@@ -1256,7 +1304,7 @@ def test_the_sample_hash_may_be_written_in_capitals(client, machine):
 @pytest.mark.parametrize("seconds", [0, -5, True, False, "60", None, [60], {"s": 1}, float("nan"),
                                      float("inf"), 10 ** 400])
 def test_extend_with_bad_seconds_is_a_400_and_changes_nothing(client, machine, seconds):
-    _start(client)
+    _started(client)
     before = client.get(SESSION).get_json()["deadline"]
     r = client.post(EXTEND, json={"seconds": seconds})
     assert r.status_code == 400 and "seconds" in r.get_json()["error"]
@@ -1264,7 +1312,7 @@ def test_extend_with_bad_seconds_is_a_400_and_changes_nothing(client, machine, s
 
 
 def test_extend_without_seconds_or_with_a_body_that_is_no_object_is_a_400(client, machine):
-    _start(client)
+    _started(client)
     assert client.post(EXTEND, json={}).status_code == 400
     assert client.post(EXTEND, data=b"[5]", content_type="application/json").status_code == 400
     assert client.post(EXTEND).status_code == 400
@@ -1273,11 +1321,11 @@ def test_extend_without_seconds_or_with_a_body_that_is_no_object_is_a_400(client
 def test_a_password_in_the_process_field_is_in_no_answer_of_the_session(client, machine):
     secret = "hunter2secret"
     r = _start(client, process="x.exe --password=%s" % secret)
-    assert r.status_code == 200 and secret not in r.get_data(as_text=True)
+    assert r.status_code == 202 and secret not in r.get_data(as_text=True)
     assert secret not in client.get(SESSION).get_data(as_text=True)
-    out = client.delete(SESSION)
-    assert secret not in out.get_data(as_text=True)
-    assert secret not in client.get("/api/network/report?id=" + out.get_json()["report_id"]).get_data(as_text=True)
+    out, last = _stop(client)
+    assert secret not in out.get_data(as_text=True) and secret not in client.get(SESSION).get_data(as_text=True)
+    assert secret not in client.get("/api/network/report?id=" + last["report_id"]).get_data(as_text=True)
 
 
 def test_a_session_that_is_stopping_or_starting_is_409_for_the_others(client, machine):
@@ -1546,7 +1594,7 @@ def test_a_sessions_check_in_and_the_sysmon_beacon_to_the_same_fake_address_coun
     Observed by its pid, the check-in needs no second signal."""
     sample_pid = 4242
     machine.ops_.images[sample_pid] = r"C:\Users\Public\evil.exe"
-    assert _start(client, process="evil.exe", sha256=SAMPLE).status_code == 200
+    assert _started(client, process="evil.exe", sha256=SAMPLE)["running"] is True
     guest = machine.diverter.state()["address"]
     address = machine.address_for("c2.evil")
     assert address.startswith("198.18.")
@@ -1557,7 +1605,7 @@ def test_a_sessions_check_in_and_the_sysmon_beacon_to_the_same_fake_address_coun
         conn = machine.servers["http"].begin_exchange((address, 80), (guest, sport), ts=base + 60 * i)
         conn.feed(b"POST /gate.php HTTP/1.1\r\nHost: c2.evil\r\nContent-Length: 11\r\n\r\nid=42&st=ok")
         conn.close()
-    stopped = client.delete(SESSION).get_json()
+    stopped = _stop(client)[1]
     report = client.get("/api/network/report?id=" + stopped["report_id"]).get_json()
     checkins = [f for f in report["evidence_findings"] if f["kind"] == "c2_checkin"]
     assert checkins and all(f["pid"] == sample_pid and f["process"] == "evil.exe" for f in checkins), checkins
@@ -1571,3 +1619,55 @@ def test_a_sessions_check_in_and_the_sysmon_beacon_to_the_same_fake_address_coun
     assert checkin["absorbed"] == [{"kind": "c2_beaconing", "source": "sysmon-network"}]
     assert [(f["kind"], f.get("superseded_by")) for f in ev["suppressed"]] == [("c2_beaconing", "c2_checkin")]
     assert ev["score"] == 4.0
+
+
+# --- the start and the stop in the background (Ruling 187, V1) --------------------------------------------------
+
+def test_the_background_work_waits_until_the_answer_has_been_sent(tdc, monkeypatch):
+    """The 202 must be out before the rule and the adapter change: the work starts when the server closes the answer
+    (``call_on_close``), and after `_NET_ANSWER_WAIT_S` at the latest."""
+    monkeypatch.setattr(tdc, "_NET_ANSWER_WAIT_S", 30.0)
+    ran = threading.Event()
+    with tdc.app.test_request_context("/api/network/session", method="POST"):
+        response = tdc._net_accepted({"phase": "starting"}, ran.set)
+    assert response.status_code == 202 and response.headers["Connection"] == "close"
+    assert not ran.wait(0.3), "the work ran before the answer was sent"
+    response.close()                                    # what the server does once the body is written
+    assert ran.wait(5)
+    _settle()
+    monkeypatch.setattr(tdc, "_NET_ANSWER_WAIT_S", 0.05)
+    late = threading.Event()
+    with tdc.app.test_request_context("/api/network/session", method="POST"):
+        tdc._net_accepted({}, late.set)                 # never closed: it runs anyway, a moment later
+    assert late.wait(5)
+    _settle()
+
+
+def test_a_stop_while_the_session_is_still_starting_is_409_and_a_stop_that_fails_says_so_in_the_status(client, machine):
+    release = threading.Event()
+    real = machine.run_start
+
+    def slow():
+        release.wait(10)
+        return real()
+
+    machine.run_start = slow
+    client.post(SESSION, json={"mode": "isolated"})
+    try:
+        r = client.delete(SESSION)
+        assert r.status_code == 409 and r.get_json()["busy"] is True
+        assert client.get(SESSION).get_json()["phase"] == "starting"
+    finally:
+        release.set()
+        _settle()
+    real_end = machine._end
+
+    def broken(reason):
+        real_end(reason)
+        raise KeyError("boom")
+
+    machine._end = broken
+    assert _stop(client)[0].status_code == 202
+    got = client.get(SESSION).get_json()
+    assert got["phase"] == "idle" and "KeyError" in got["last_stop_error"]
+    assert machine.ops_.rules == {} and machine.ops_.cas == {}

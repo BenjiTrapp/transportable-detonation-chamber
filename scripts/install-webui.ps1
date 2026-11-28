@@ -27,10 +27,24 @@ $sourceDir = "C:\vagrant\webui"  # Synced from host via Vagrant
 # with TDC's DNS, outbound blocked and the session CA trusted until the web UI is
 # back. So ask it to stop first, best effort (404 when none runs, nothing at all
 # when the web UI is down); the web UI's start takes back whatever is still left.
+# The stop answers 202 at once and runs on the web UI: wait (at most 3 min) until
+# the status says no session is starting, running or stopping any more.
 try {
     Invoke-RestMethod -Method DELETE -Uri "http://127.0.0.1:9000/api/network/session" -TimeoutSec 30 -ErrorAction Stop | Out-Null
-    Write-Host "[*] Stopped the running network session" -ForegroundColor Gray
+    Write-Host "[*] Stopping the running network session" -ForegroundColor Gray
 } catch { }
+$stopUntil = (Get-Date).AddMinutes(3)
+while ((Get-Date) -lt $stopUntil) {
+    try {
+        $status = Invoke-RestMethod -Method GET -Uri "http://127.0.0.1:9000/api/network/session" -TimeoutSec 15 -ErrorAction Stop
+    } catch { break }
+    if ([string]$status.phase -eq 'running') {
+        try { Invoke-RestMethod -Method DELETE -Uri "http://127.0.0.1:9000/api/network/session" -TimeoutSec 30 -ErrorAction Stop | Out-Null } catch { }
+    } elseif ([string]$status.phase -ne 'starting' -and [string]$status.phase -ne 'stopping') {
+        break
+    }
+    Start-Sleep -Seconds 2
+}
 Stop-ScheduledTask -TaskName "DetonationChamberUI" -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'DetonationChamberUI' } |

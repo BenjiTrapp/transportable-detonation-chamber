@@ -1960,3 +1960,70 @@ def test_the_log_says_why_sysmon_was_not_read(tmp_path):
     sysmon = out["report"]["session"]["attribution"]["sysmon"]
     assert sysmon["read"] is False and "not needed" in sysmon["not_read"]
     assert "Sysmon not needed: the TCP table named the owner of every connection" in _log(out)
+
+
+# --- the start and the stop in two halves, for the routes' background (Ruling 187, V1) ------------------------------
+
+def test_a_claimed_start_is_starting_and_busy_and_has_changed_nothing_until_it_runs(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    status = r.claim_start(mode="isolated", process="x.exe", sha256=SHA, passthrough=[])
+    assert status["phase"] == "starting" and status["busy"] is True and status["id"] and status["mode"] == "isolated"
+    assert ops.calls == [] and not os.path.exists(r.artifact_root)
+    with pytest.raises(net_session.SessionBusy):
+        _start(r)
+    with pytest.raises(net_session.SessionBusy):
+        r.claim_stop()
+    running = r.run_start()
+    assert running["phase"] == "running" and running["id"] == status["id"] and ops.rules
+
+
+@pytest.mark.parametrize("mode, sha256", [("online", SHA), ("isolated", "abc")])
+def test_a_claim_with_bad_input_is_a_value_error_and_claims_nothing(tmp_path, mode, sha256):
+    r = _runner(tmp_path)
+    with pytest.raises(ValueError):
+        r.claim_start(mode=mode, process="x.exe", sha256=sha256, passthrough=[])
+    assert r.status()["phase"] == "idle"
+
+
+def test_a_claimed_start_that_fails_ends_idle_with_its_error_in_the_status(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={"install_ca": net_system.SystemOpsError("store refused")})
+    r = _runner(tmp_path, ops=ops)
+    r.claim_start(mode="isolated", process="x.exe", sha256=SHA, passthrough=[])
+    with pytest.raises(net_system.SystemOpsError):
+        r.run_start()
+    status = r.status()
+    assert status["phase"] == "idle" and status["last_start_error"] == "store refused"
+
+
+def test_a_claimed_stop_is_stopping_and_its_end_is_in_last_with_what_the_answer_of_a_stop_said(tmp_path):
+    r = _runner(tmp_path)
+    started = _start(r)
+    with pytest.raises(net_session.NoSession):
+        _runner(tmp_path / "other").claim_stop()
+    status = r.claim_stop()
+    assert status["phase"] == "stopping" and status["id"] == started["id"]
+    with pytest.raises(net_session.SessionBusy):
+        r.claim_stop()
+    out = r.run_stop()
+    last = r.status()["last"]
+    assert r.status()["phase"] == "idle" and last["id"] == started["id"] and last["report_id"] == out["report_id"]
+    assert last["reason"] == "operator" and last["stored"] is True and last["failed"] == []
+    assert last["incomplete"] == (out["report"].get("incomplete") or []) and r.status()["last_stop_error"] is None
+
+
+def test_a_stop_that_fails_outright_says_so_in_the_status_and_leaves_no_session(tmp_path):
+    r = _runner(tmp_path)
+    _start(r)
+    r.claim_stop()
+    real = r._end
+
+    def broken(reason):
+        real(reason)                    # everything is taken back, then something fails outright
+        raise KeyError("boom")
+
+    r._end = broken
+    with pytest.raises(KeyError):
+        r.run_stop()
+    status = r.status()
+    assert status["phase"] == "idle" and "KeyError" in status["last_stop_error"]
