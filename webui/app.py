@@ -9074,9 +9074,26 @@ def api_network_baseline():
 
 @app.route("/api/network/baseline/capture", methods=["POST"])
 def api_network_baseline_capture():
-    """Record what a capture of the clean VM holds as the network baseline. Params: `file`"""
+    """Record what a capture of the clean VM holds as the network baseline. Params: `file`, or `report`: the id of a
+    stored session's report, whose artifacts folder's capture.pcap is learned (G12)"""
+    if request.is_json:
+        data = request.get_json(silent=True)
+        report_id = data.get("report") if isinstance(data, dict) else None
+    else:
+        # the form is read under the upload's limit, as _net_analyze_upload reads it
+        limit = NET_UPLOAD_MAX + _NET_FORM_ALLOWANCE
+        if (request.content_length or 0) > limit:
+            return _net_too_large()
+        request.max_content_length = limit
+        try:
+            report_id = request.args.get("report") or request.form.get("report")
+        except RequestEntityTooLarge:
+            return _net_too_large()
     # the capture is analyzed without the baseline: all of it is learned
-    report, error = _net_analyze_upload(None)
+    if report_id:
+        report, error = _net_analyze_session_capture(report_id)
+    else:
+        report, error = _net_analyze_upload(None)
     if error:
         return error
     events = report.get("events") or []
@@ -9095,7 +9112,51 @@ def api_network_baseline_capture():
         "added": added, "count": _net_baseline.count, "previous_count": before,
         "events_seen": len(events), "learned": learned, "baseline": _net_baseline.stats(),
         "truncated": bool(report.get("truncated")), "errors": report.get("errors") or [],
-        "note": report.get("note") or ""}))
+        "note": report.get("note") or "", "report": report_id or None}))
+
+
+def _net_analyze_session_capture(report_id):
+    """The analysis, without the baseline, of the capture.pcap a stored session's report has in its artifacts folder:
+    a clean isolated session (no sample) becomes the baseline of the VM (G12, Ruling 182). Returns (report, error
+    response): 400 for an id that is none, a file uploaded as well, a report that is no session's or a folder outside
+    the artifact root; 404 for a report or capture.pcap no longer kept; 409 for a session that ran a sample (its
+    traffic would be learned as the clean VM's)."""
+    if net_analyze is None or net_runner is None:
+        return None, (jsonify({"error": NET_ANALYZE_ERROR or NET_SESSION_ERROR}), 503)
+    if not isinstance(report_id, str) or not _NET_REPORT_ID.fullmatch(report_id):
+        return None, (jsonify({"error": "invalid report id"}), 400)
+    if request.files:
+        return None, (jsonify({"error": "give either a file or a report, not both"}), 400)
+    stored = _net_reports.lookup("netreport", sha256=report_id)
+    if stored is None:
+        return None, (jsonify({"error": "no such report"}), 404)
+    session = stored.get("session") if isinstance(stored.get("session"), dict) else None
+    folder = str((session or {}).get("dir") or "")
+    if not folder:
+        return None, (jsonify({"error": "the report is not a fake-internet session's: it has no artifacts folder"}),
+                      400)
+    if stored.get("sample_sha256"):
+        return None, (jsonify({"error": "the session ran a sample (%s): only a session without one can be the "
+                                        "baseline" % stored["sample_sha256"]}), 409)
+    root = _net_runner.artifact_root if _net_runner is not None else net_runner.ARTIFACT_ROOT
+    name = os.path.basename(folder.rstrip("\\/"))
+    if not net_runner._FOLDER.fullmatch(name) or \
+            os.path.normcase(os.path.abspath(os.path.dirname(folder.rstrip("\\/")))) != \
+            os.path.normcase(os.path.abspath(root)):
+        return None, (jsonify({"error": "the report's folder is not a session folder in the artifact root (%s)"
+                                        % root}), 400)
+    path = os.path.join(root, name, "capture.pcap")
+    if not os.path.isfile(path):
+        return None, (jsonify({"error": "the session's capture.pcap is no longer kept (%s)" % path}), 404)
+    try:
+        report = net_analyze.analyze_pcap(path, rules=_net_rules_file(), baseline=None,
+                                          process=stored.get("process") or "", mode=net_runner.ANALYSIS_MODE)
+    except Exception as e:
+        return None, (jsonify({"error": "the capture could not be analyzed (%s)" % type(e).__name__}), 500)
+    if not report.get("format"):
+        return None, (jsonify({"error": "the session's capture.pcap is not a readable pcap (%s)"
+                                        % (report.get("note") or "")}), 400)
+    return report, None
 
 
 # --- Network analysis: the session of the fake internet ---------------------------------------------------

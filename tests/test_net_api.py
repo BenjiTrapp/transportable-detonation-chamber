@@ -403,6 +403,77 @@ def test_a_baseline_capture_says_when_its_capture_was_cut_short(client, tmp_path
     assert body["added"] <= body["events_seen"] and "errors" in body and body["note"]
 
 
+# --- a baseline from a stored session's capture (G12, Ruling 182) --------------------------------------------------
+
+def _stored_session(tdc, monkeypatch, tmp_path, sample=None, folder="20261128T005630Z_nosample", pcap=True):
+    """A session's report as the runner stores it, its artifacts folder under an artifact root of the test's own."""
+    import shutil
+    root = tmp_path / "network"
+    directory = root / folder
+    directory.mkdir(parents=True)
+    if pcap:
+        shutil.copy(_pcap_with_ncsi(tmp_path), str(directory / "capture.pcap"))
+    monkeypatch.setattr(net_runner, "ARTIFACT_ROOT", str(root))
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    report = {"id": "ab" * 16, "filename": "capture.pcap", "sample_sha256": sample, "mode": "isolated",
+              "events": [], "session": {"id": "s1", "mode": "isolated", "dir": str(directory)}}
+    tdc._net_store_report(report)
+    return report
+
+
+def test_a_baseline_is_learned_from_a_stored_sessions_capture(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["report"] == report["id"] and body["count"] >= 1 and body["added"] == body["count"]
+    assert any(item["dest"] == "www.msftconnecttest.com" for item in body["learned"])
+    assert client.get("/api/network/baseline").get_json()["count"] == body["count"]
+    again = client.post("/api/network/baseline/capture", data={"report": report["id"]}).get_json()
+    assert again["added"] == 0 and again["events_seen"] == body["events_seen"] > 0
+
+
+def test_a_baseline_is_not_learned_from_a_session_that_ran_a_sample(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path, sample="cd" * 32, folder="20261128T005630Z_cdcdcdcdcdcd")
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 409 and "sample" in r.get_json()["error"]
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_from_a_report_refuses_what_is_no_sessions_capture(client, tdc, tmp_path, monkeypatch):
+    url = "/api/network/baseline/capture"
+    assert client.post(url, json={"report": "../../x"}).status_code == 400
+    assert client.post(url, json={"report": "ef" * 16}).status_code == 404
+    imported = _upload(client, _pcap_with_ncsi(tmp_path)).get_json()
+    r = client.post(url, json={"report": imported["id"]})
+    assert r.status_code == 400 and "session" in r.get_json()["error"]
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    with open(_pcap_with_ncsi(tmp_path), "rb") as fh:
+        both = client.post(url, data={"report": report["id"], "file": (io.BytesIO(fh.read()), "c.pcap")},
+                           content_type=MULTIPART)
+    assert both.status_code == 400
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_from_a_report_reads_only_a_capture_in_the_artifact_root(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    outside = tmp_path / "elsewhere" / "20261128T005630Z_nosample"
+    outside.mkdir(parents=True)
+    import shutil
+    shutil.copy(str(tmp_path / "network" / "20261128T005630Z_nosample" / "capture.pcap"), str(outside))
+    report["session"]["dir"] = str(outside)
+    tdc._net_reports.put("netreport", report, sha256=report["id"])
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 400 and "artifact" in r.get_json()["error"]
+    assert client.get("/api/network/baseline").get_json()["count"] == 0
+
+
+def test_a_baseline_from_a_report_whose_capture_was_pruned_says_so(client, tdc, tmp_path, monkeypatch):
+    report = _stored_session(tdc, monkeypatch, tmp_path, pcap=False)
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 404 and "capture.pcap" in r.get_json()["error"]
+
+
 def test_the_rules_next_to_the_app_win_over_the_parent_directory(tdc):
     app_dir = os.path.dirname(os.path.abspath(tdc.__file__))
     candidates = tdc._net_rules_candidates()
