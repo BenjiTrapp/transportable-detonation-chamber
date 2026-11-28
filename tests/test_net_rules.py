@@ -672,6 +672,51 @@ def test_a_correlation_works_in_a_capture_that_knows_no_process():
     assert "chain" in _ids(rs.evaluate(evs))
 
 
+def test_with_pids_a_correlation_needs_the_same_process_not_only_the_same_name():
+    """G10 (Phase 1 Rulings 39 and 44): once a session knows the pid, two instances of one name are two processes;
+    a download of one and a beacon of the other complete no chain."""
+    rs = _rules(_CHAIN)
+    evs = [net_events.NetEvent("download", 1.0, process="a.exe", pid=100, kind="pe"),
+           net_events.NetEvent("beacon", 2.0, process="a.exe", pid=200)]
+    hits = rs.evaluate(evs)
+    assert "chain" not in _ids(hits)
+    assert sorted(_ids(hits)) == ["bc", "dl"], "the single rules still fire by the name, as before"
+
+
+def test_with_pids_a_correlation_fires_per_process_and_names_its_pid():
+    rs = _rules(_CHAIN)
+    evs = []
+    for pid in (100, 200):
+        evs += [net_events.NetEvent("download", 1.0, process="a.exe", pid=pid, kind="pe"),
+                net_events.NetEvent("beacon", 2.0, process="a.exe", pid=pid)]
+    chains = [h for h in rs.evaluate(evs) if h["rule_id"] == "chain"]
+    assert [(h["process"], h["pid"], h["count"]) for h in chains] == [("a.exe", 100, 2), ("a.exe", 200, 2)]
+    assert [[e["index"] for e in h["events"]] for h in chains] == [[0, 1], [2, 3]]
+    json.dumps(chains)
+
+
+def test_an_event_without_a_pid_correlates_by_its_name_only_with_others_without_one():
+    rs = _rules(_CHAIN)
+    named = [net_events.NetEvent("download", 1.0, process="a.exe", kind="pe"),
+             net_events.NetEvent("beacon", 2.0, process="a.exe")]
+    [chain] = [h for h in rs.evaluate(named) if h["rule_id"] == "chain"]
+    assert (chain["process"], chain["pid"]) == ("a.exe", None)
+    mixed = [net_events.NetEvent("download", 1.0, process="a.exe", pid=100, kind="pe"),
+             net_events.NetEvent("beacon", 2.0, process="a.exe")]
+    assert "chain" not in _ids(rs.evaluate(mixed))
+
+
+def test_a_single_rule_counts_by_the_name_across_pids_and_names_a_pid_only_when_there_is_one():
+    rs = _rules("rules:\n  - {id: n, name: n, event: dns, match: {nxdomain: true}, count_gte: 3}")
+    evs = [net_events.NetEvent("dns", float(i), dest="x", nxdomain=True, process="a.exe", pid=100 + i % 2)
+           for i in range(4)]
+    [hit] = rs.evaluate(evs)
+    assert (hit["process"], hit["count"], hit["pid"]) == ("a.exe", 4, None)
+    assert [e["index"] for e in hit["events"]] == [0, 1, 2, 3]
+    one = [net_events.NetEvent("dns", float(i), dest="x", nxdomain=True, process="a.exe", pid=100) for i in range(3)]
+    assert rs.evaluate(one)[0]["pid"] == 100
+
+
 def test_known_good_events_do_not_complete_a_correlation():
     rs = _rules("lists: {known_good: [ok.top]}\n" + _CHAIN)
     evs = [net_events.NetEvent("download", 1.0, kind="pe"),

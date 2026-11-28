@@ -27,7 +27,9 @@
 #     beacon retry. It never hides download, upload or decoded. The name on an event is
 #     the sample's own Host header, SNI or lookup, so a rule on a download does not rely
 #     on it: a PE fetched "from" a Windows Update host still fires net.exe_download.
-#   * A correlation rule (requires) says the same process did all of it. It does not check
+#   * A correlation rule (requires) says the same process did all of it: the same pid and
+#     name where the events carry a pid (a fake-internet session), the same name where
+#     they do not (an imported capture). It does not check
 #     the order in time.
 
 lists:

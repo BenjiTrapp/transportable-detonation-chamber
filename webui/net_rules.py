@@ -944,15 +944,17 @@ class RuleHit(dict):
 
     Plain dict for the same reason. ``events`` names where it matched (``index`` is
     the position in the list given to ``evaluate``) without copying the events.
+    ``pid`` is the process's pid when every event it counted carried that one, else None.
     """
 
-    def __init__(self, rule, process, count, events, via=()):
+    def __init__(self, rule, process, count, events, via=(), pid=None):
         super().__init__()
         self["rule_id"] = rule["id"]
         for key in ("name", "description", "severity", "role", "behavior", "attack",
                     "family", "kind"):
             self[key] = list(rule[key]) if key == "attack" else rule[key]
         self["process"] = process
+        self["pid"] = pid
         self["count"] = count
         self["events"] = events
         self["via"] = list(via)
@@ -1086,7 +1088,7 @@ class RuleSet:
     def evaluate(self, events):
         """The hits of every rule over ``events``, rules in the order they were
         loaded, then the correlations. The events are not changed."""
-        seen = {}               # rule position -> process -> [count, event references]
+        seen = {}               # rule position -> (pid or None, process) -> [count, event references]
         hidden = self._known.hides if self._known else None
         unknown = {}            # rule position -> [events skipped, reasons]
         _run.left, _run.spent = REGEX_BUDGET_S, False
@@ -1098,11 +1100,17 @@ class RuleSet:
         hits, by_rule = Hits(), {}
         for position in sorted(seen):
             rule = self.rules[position]
-            for process, (count, refs) in seen[position].items():
+            by_name = {}
+            for key, (count, refs) in seen[position].items():
+                by_name.setdefault(key[1], []).append((key, count, refs))
                 if count >= rule["count_gte"]:
-                    hit = RuleHit(rule, process, count, refs)
-                    hits.append(hit)
-                    by_rule.setdefault(rule["id"], {})[process] = hit
+                    by_rule.setdefault(rule["id"], {})[key] = RuleHit(rule, key[1], count, refs, pid=key[0])
+            for process, keys in by_name.items():
+                count = sum(k[1] for k in keys)
+                if count >= rule["count_gte"]:
+                    refs = sorted((r for k in keys for r in k[2]), key=lambda r: r["index"])[:MAX_HIT_EVENTS]
+                    pids = {k[0][0] for k in keys}
+                    hits.append(RuleHit(rule, process, count, refs, pid=pids.pop() if len(pids) == 1 else None))
         hits.extend(self._correlate(by_rule))
         hits.budget_spent = spent
         hits.regex_engine = self.regex_engine
@@ -1140,26 +1148,31 @@ class RuleSet:
                     continue
                 if matched:
                     process = event.get("process")
-                    entry = seen.setdefault(rule._position, {}).setdefault(
-                        process if isinstance(process, str) else "", [0, []])
+                    pid = event.get("pid")
+                    key = (pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+                           process if isinstance(process, str) else "")
+                    entry = seen.setdefault(rule._position, {}).setdefault(key, [0, []])
                     entry[0] += 1
                     if len(entry[1]) < MAX_HIT_EVENTS:
                         entry[1].append(_reference(index, event))
 
     def _correlate(self, by_rule):
+        """The correlation rules, per process: by ``(pid, process)`` where the events carry a pid (a session knows
+        which process did it, so two instances of one name are two processes; Phase 1 Rulings 39 and 44), and by
+        the name alone where they do not (a capture)."""
         chains = []
         for rule in self._chains:
             processes = []
-            for process in dict.fromkeys(p for per in by_rule.values() for p in per):
-                parts = [[by_rule[i][process] for i in group
-                          if i in by_rule and process in by_rule[i]]
+            for key in dict.fromkeys(k for per in by_rule.values() for k in per):
+                parts = [[by_rule[i][key] for i in group
+                          if i in by_rule and key in by_rule[i]]
                          for group in rule["requires"]]
                 if all(parts):
-                    processes.append((process, [h for group in parts for h in group]))
-            for process, members in processes:
+                    processes.append((key, [h for group in parts for h in group]))
+            for (pid, process), members in processes:
                 refs = [e for h in members for e in h["events"]][:MAX_HIT_EVENTS]
                 chains.append(RuleHit(rule, process, sum(h["count"] for h in members), refs,
-                                      via=[h["rule_id"] for h in members]))
+                                      via=[h["rule_id"] for h in members], pid=pid))
         return chains
 
 
