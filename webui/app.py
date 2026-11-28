@@ -9636,7 +9636,7 @@ def api_network_session_extend():
     try:
         if phase != "running":
             raise runner._busy("extended")
-        granted = runner.extend(seconds)
+        granted = runner.extend(seconds, source=request.remote_addr)
     except net_runner.NoSession:
         return jsonify({"error": _NET_NO_SESSION}), 404
     except net_runner.SessionBusy as e:
@@ -9673,15 +9673,18 @@ def api_network_session_stop():
         return jsonify({"error": _NET_NO_SESSION}), 404
     except net_runner.SessionBusy as e:
         return _net_session_busy(e, runner)
-    return _net_accepted_or_release(runner, dict(status, session_id=status.get("id")), lambda: _net_run_stop(runner))
+    source = request.remote_addr
+    return _net_accepted_or_release(runner, dict(status, session_id=status.get("id")),
+                                    lambda: _net_run_stop(runner, source))
 
 
-def _net_run_stop(runner):
-    """The claimed stop, run; a stop that fails outright is the runner's `last_stop_error`."""
+def _net_run_stop(runner, source=None):
+    """The claimed stop, run; a stop that fails outright is the runner's `last_stop_error`. `source` is the address
+    the stop was asked from: one inside the guest ends the session as `guest` (Ruling 195)."""
     try:
-        return runner.run_stop()
+        return runner.run_stop(source=source)
     except Exception as e:
-        print(f"[network] session stop failed: {type(e).__name__}: {e}")
+        net_runner._say(f"[network] session stop failed: {type(e).__name__}: {e}")
         return None
 
 

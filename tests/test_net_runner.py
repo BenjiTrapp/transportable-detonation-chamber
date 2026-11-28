@@ -2440,3 +2440,14 @@ def test_an_interrupt_before_the_take_back_still_gives_the_machine_back(tmp_path
     assert _calls(r.ops, "restore_addressing") and _calls(r.ops, "restore_proxy")
     assert _note(tmp_path)["cleaned"] is True
     assert r.status()["phase"] == "idle"
+
+
+@pytest.mark.parametrize("source,guest", [("127.0.0.1", True), ("127.8.9.1", True), ("::1", True),
+                                          ("::ffff:127.0.0.1", True), ("198.19.255.255", True), (GUEST, True),
+                                          ("192.168.64.1", False), ("10.0.0.1", False), ("198.20.0.1", False),
+                                          ("fe80::1%12", False), ("", False), ("nonsense", False), (None, False)])
+def test_a_request_is_from_inside_the_guest_from_the_loopback_the_fake_internet_or_the_guests_address(
+        tmp_path, source, guest):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
+    _start(r)
+    assert r.from_guest(source) is guest

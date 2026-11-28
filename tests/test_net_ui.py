@@ -39,7 +39,7 @@ import pytest
 import net_runner
 import net_system
 from test_frontend import ROOT, SOURCE, _function_source, _run_node, needs_node
-from test_net_api import machine  # noqa: F401  (the fixture: the module's runner on a fake machine)
+from test_net_api import client, machine  # noqa: F401  (fixtures: the operator's client, the runner on a fake machine)
 
 INDEX_HTML = os.path.join(ROOT, "webui", "templates", "index.html")
 STYLE_CSS = os.path.join(ROOT, "webui", "static", "css", "style.css")

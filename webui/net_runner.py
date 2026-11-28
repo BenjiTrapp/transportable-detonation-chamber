@@ -276,6 +276,28 @@ def _error_text(exc):
         return exc.__class__.__name__
 
 
+GUEST_STOP = "the session was stopped from inside the guest (a request from %s): possibly by the sample"
+GUEST_EXTEND = ("the session was extended from inside the guest (%d request(s) from %s, %g s granted): possibly by "
+                "the sample")
+
+
+def guest_controls(controls):
+    """The reasons a report is incomplete for the stops and extensions asked for from inside the guest (Ruling
+    195): one per kind and source address."""
+    reasons, extends = [], {}
+    for c in controls:
+        if not c.get("guest"):
+            continue
+        if c["action"] == "stop":
+            reasons.append(GUEST_STOP % c["source"])
+        else:
+            count, seconds = extends.get(c["source"], (0, 0.0))
+            extends[c["source"]] = (count + 1, seconds + float(c.get("seconds") or 0.0))
+    for source, (count, seconds) in sorted(extends.items()):
+        reasons.insert(0, GUEST_EXTEND % (count, source, seconds))
+    return reasons
+
+
 def _say(line):
     """One line to the web UI's log (stdout), written so that its encoding cannot fail (a redirected stdout on Windows
     has the locale's codepage and strict errors) and so that nothing it raises is the caller's."""
@@ -376,6 +398,7 @@ class SessionRunner:
         self._proxy = {"original": None, "changed": False, "set": False, "error": None}
         self._proxy_left = None
         self._wfp = None
+        self._controls = []             # the stops and extensions the routes asked for, with their source
         self._sample_procs = []         # what the agent said it started: [{"pid", "process", "why"}]
         self._sample_ended = None       # what ``_end_sample`` did, for the report
 
@@ -463,6 +486,33 @@ class SessionRunner:
             self._claim_running = False
         return self.status()
 
+    def from_guest(self, source):
+        """Whether a request from the address ``source`` came from inside the guest (Ruling 195): the loopback, the
+        fake internet's range or the guest's own address. A sample without admin rights can send one; the isolation
+        exempts the loopback."""
+        try:
+            address = ipaddress.ip_address(str(source or "").split("%", 1)[0])
+        except ValueError:
+            return False
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if address.is_loopback or (address.version == 4 and address in net_system.FAKE_INTERNET):
+            return True
+        ctx = self.ctx
+        return ctx is not None and str(address) == str(getattr(ctx, "guest_ip", None))
+
+    def _control(self, action, source, seconds=None):
+        """Note a stop or an extension asked for from ``source`` (None: from within TDC); True when from the guest."""
+        if source is None:
+            return False
+        guest = self.from_guest(source)
+        entry = {"action": action, "source": str(source)[:64], "guest": guest, "ts": float(self.clock())}
+        if seconds is not None:
+            entry["seconds"] = seconds
+        with self._lock:
+            self._controls.append(entry)
+        return guest
+
     def stop(self, reason=net_session.END_OPERATOR):
         """End the session for ``reason`` and take everything back (see the module). Returns ``id``, ``report_id``,
         ``dir``, ``report``, ``reason`` and ``cleanup`` (``connections_closed``, ``capture_closed``,
@@ -488,18 +538,21 @@ class SessionRunner:
             self._last_stop_error = None
         return self.status()
 
-    def run_stop(self, reason=net_session.END_OPERATOR):
+    def run_stop(self, reason=net_session.END_OPERATOR, source=None):
         """The second half of ``stop``, after ``claim_stop``: returns what ``stop`` returns. Its end is in
-        ``status()["last"]`` (with ``stored`` and ``incomplete``); a stop that fails outright says why in
-        ``last_stop_error``."""
+        ``status()["last"]`` (with ``stored``, ``incomplete`` and ``source``); a stop that fails outright says why in
+        ``last_stop_error``. ``source`` is the address the stop was asked from (a route's): one from inside the guest
+        (``from_guest``) ends the session for ``END_GUEST`` and makes its report incomplete (Ruling 195)."""
         with self._lock:
             self._claim_running = True
         try:
+            if self._control("stop", source):
+                reason = net_session.END_GUEST
             out = self._end(str(reason))
             failed = list(out["cleanup"]["failed"])
             with self._lock:
                 self._last = {"id": out["id"], "report_id": out["report_id"], "dir": out["dir"],
-                              "reason": out["reason"], "failed": failed,
+                              "reason": out["reason"], "failed": failed, "source": source,
                               "stored": not any(f.get("step") == "store" for f in failed),
                               "incomplete": list(out["report"].get("incomplete") or [])}
             return out
@@ -591,14 +644,20 @@ class SessionRunner:
     def bind_on_demand(self, port, reason=net_catchall.REASON_SYN_SENT, dest=None, pid=None, at=None):
         return self.ports.bind_on_demand(port, reason=reason, dest=dest, pid=pid, at=at)
 
-    def extend(self, seconds, reason="operator"):
+    def extend(self, seconds, reason="operator", source=None):
         """The operator's extension (``Session.extend(..., operator=True)``): the seconds granted. ``NoSession`` when
-        none runs (a stop may come between the caller's look at ``status()`` and this call)."""
+        none runs (a stop may come between the caller's look at ``status()`` and this call). ``source`` is the address
+        it was asked from: one from inside the guest is granted all the same, logged as ``guest`` and makes the report
+        incomplete (Ruling 195)."""
         session = self.session
         if session is None:
             raise NoSession("no network session is running")
+        if source is not None and self.from_guest(source):
+            reason = "guest (a request from %s)" % str(source)[:64]
         granted = session.extend(seconds, reason, operator=True)
-        self._log("extension: %s +%g s (asked %g s)" % (reason, granted, seconds))
+        self._control("extend", source, granted)
+        self._log("extension: %s +%g s (asked %g s%s)" % (reason, granted, seconds,
+                                                         ", from %s" % source if source is not None else ""))
         return granted
 
     def note_sample_process(self, pid, image):
@@ -1494,7 +1553,10 @@ class SessionRunner:
         info = self._info
         try:
             self.session.stop(reason)
-            self._log("stop: %s" % reason)
+            with self._lock:
+                asked = [c for c in self._controls if c["action"] == "stop"]
+            self._log("stop: %s%s" % (reason, ", asked from %s%s" % (asked[-1]["source"], " (inside the guest)"
+                                                                      if asked[-1]["guest"] else "") if asked else ""))
             self._find_tree()
             if info.get("process") or info.get("sha256") or self._sample_procs:
                 self._end_sample()      # a session without a sample (a baseline's) has nothing to end
@@ -1621,6 +1683,9 @@ class SessionRunner:
         sample = self._sample_ended
         if sample is not None and sample["failed"]:
             incomplete.append(sample["note"])
+        with self._lock:
+            controls = [dict(c) for c in self._controls]
+        incomplete.extend(guest_controls(controls))
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
@@ -1645,6 +1710,7 @@ class SessionRunner:
             "attribution": self.attribution.summary(),
             "network": network,
             "sample_processes": sample,
+            "controls": controls,
             "cleanup": cleanup,
         }
 

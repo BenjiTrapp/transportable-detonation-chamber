@@ -1070,6 +1070,18 @@ class _Clock:
         return self.now
 
 
+# The operator's browser runs on the host: its requests come from the guest's gateway, not from inside the guest
+# (a session control from inside the guest is a stop or an extension possibly by the sample, Ruling 195).
+OPERATOR = "10.0.0.1"
+
+
+@pytest.fixture
+def client(tdc):
+    c = tdc.app.test_client()
+    c.environ_base["REMOTE_ADDR"] = OPERATOR
+    return c
+
+
 @pytest.fixture
 def machine(tdc, tmp_path, monkeypatch):
     """The module's one runner replaced by one on a fake machine: its artifacts, adapter note and CA note are the
@@ -1204,14 +1216,57 @@ def test_extend_refuses_more_than_the_hard_cap(client, machine):
     assert client.get(SESSION).get_json()["remaining"] == pytest.approx(net_session.HARD_CAP_S - 10)
 
 
+@pytest.mark.parametrize("source", ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.0.0.5", "198.18.0.7"])
+def test_a_stop_from_inside_the_guest_runs_but_ends_as_guest_and_the_report_says_so(client, machine, tdc, source):
+    """Final review I2, Ruling 195: a sample without admin rights can ask for the stop through the loopback (the
+    isolation exempts it); it is done, but it is not the operator's, and the report is incomplete."""
+    _started(client, process="x.exe", sha256=SAMPLE)
+    r = client.delete(SESSION, environ_base={"REMOTE_ADDR": source})
+    _settle()
+    assert r.status_code == 202
+    last = client.get(SESSION).get_json()["last"]
+    assert last["reason"] == "guest" and last["source"] == source
+    reason = net_runner.GUEST_STOP % source
+    assert reason in last["incomplete"]
+    report = client.get("/api/network/report?id=" + last["report_id"]).get_json()
+    assert report["session"]["end_reason"] == "guest" and reason in report["session"]["incomplete"]
+    assert report["session"]["controls"][-1]["source"] == source and report["session"]["controls"][-1]["guest"]
+    assert machine.ops_.rules == {}                 # the machine is given back as at any stop
+    with open(os.path.join(last["dir"], "session.log"), encoding="utf-8") as f:
+        assert "stop: guest, asked from %s (inside the guest)" % source in f.read()
+
+
+def test_the_operators_stop_and_extension_are_recorded_with_their_source_and_change_nothing_else(client, machine):
+    _started(client, process="x.exe", sha256=SAMPLE)
+    assert client.post(EXTEND, json={"seconds": 60}).status_code == 200
+    _r, last = _stop(client)
+    assert last["reason"] == "operator" and last["source"] == OPERATOR and last["incomplete"] == []
+    report = client.get("/api/network/report?id=" + last["report_id"]).get_json()
+    assert [(c["action"], c["source"], c["guest"]) for c in report["session"]["controls"]] == [
+        ("extend", OPERATOR, False), ("stop", OPERATOR, False)]
+
+
+def test_an_extension_from_inside_the_guest_is_granted_logged_as_guest_and_makes_the_report_incomplete(client,
+                                                                                                   machine):
+    _started(client, process="x.exe", sha256=SAMPLE)
+    for _ in range(2):
+        r = client.post(EXTEND, json={"seconds": 60}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        assert r.status_code == 200 and r.get_json()["granted"] == 60
+    state = client.get(SESSION).get_json()
+    assert [e["reason"] for e in state["log"] if e["operator"]] == ["guest (a request from 127.0.0.1)"] * 2
+    _r, last = _stop(client)
+    assert last["reason"] == "operator"
+    assert last["incomplete"] == [net_runner.GUEST_EXTEND % (2, "127.0.0.1", 120)]
+
+
 def test_stopping_answers_202_at_once_and_the_report_id_follows_in_the_status(client, machine, tdc):
     started = _started(client, process="x.exe", sha256=SAMPLE)
     seen = []
     real = machine.run_stop
 
-    def run_stop(*a):
+    def run_stop(*a, **kw):
         seen.append(dict(machine.ops_.rules))           # the rule still stood when the answer was made
-        return real(*a)
+        return real(*a, **kw)
 
     machine.run_stop = run_stop
     r, got = _stop(client)

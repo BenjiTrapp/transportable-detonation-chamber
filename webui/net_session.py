@@ -68,6 +68,7 @@ END_QUIET = "quiet"
 END_BUDGET = "budget"
 END_HARD_CAP = "hard_cap"
 END_OPERATOR = "operator"
+END_GUEST = "guest"             # a stop asked for from inside the guest: possibly by the sample (Ruling 195)
 
 
 def _number(value, what):
