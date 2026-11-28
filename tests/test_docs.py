@@ -178,10 +178,39 @@ def test_troubleshooting_says_what_a_session_changes_on_the_adapter():
         assert part in section, part
     assert "C:\\DetonationChamberUI\\session_" not in section     # a redeploy deletes that folder (Ruling 176)
     assert net_divert.ISOLATION_RULE == "TDC-NET-ISOLATE"
-    # off Windows (a run on the host) the notes are beside the web UI, and they are the ones that are ignored
+    # off Windows (a run on the host) the notes are written beside the web UI: only that .gitignore ignores them is
+    # checked here, not where they are written
     gitignore = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read()
     for name in ("session_adapter.json", "session_ca.json"):
         assert "webui/" + name in gitignore, name
+
+
+def test_troubleshooting_names_the_fallbacks_of_the_final_review():
+    """Final review: rmdir without /s for an emptied folder (Task 19), deleting the adapter note after a repair by
+    hand and the empty CA note (Task 17), a stop from inside the guest (I2) and the sample's processes (I3)."""
+    page = " ".join(_h2_section(_doc("troubleshooting.md"), "## A network session left the machine changed").split())
+    fallback = page[page.index("still answer \"Access is denied\""):]
+    assert fallback.index("rmdir C:\\ProgramData\\TDC\\network") < fallback.index("then `rmdir C:\\ProgramData\\TDC`")
+    assert "without `/s`" in fallback[:400]
+    assert "delete `C:\\ProgramData\\TDC\\network\\session_adapter.json`" in page
+    assert "A `session_ca.json` that is empty" in page and "then delete the note" in page
+    for part in ("ends the session as `guest`", "session.controls", "possibly by the sample", "session.sample_processes",
+                 "failed step `sample`", "Stop-Process -Id <pid> -Force"):
+        assert part in page, part
+    web = " ".join(_doc("web-ui.md").split())
+    for part in ("ends the session as `guest` instead of `operator`", "session.sample_processes", "spared",
+                 "never be left without its network"):
+        assert part in web, part
+
+
+def test_the_api_page_names_every_step_the_recovery_reports():
+    """Final review M6: `proxy` was missing from the recovery's steps in docs/api.md."""
+    import inspect
+    import net_runner
+    steps = re.findall(r'attempt\("(\w+)"', inspect.getsource(net_runner.SessionRunner._recover))
+    assert set(steps) >= {"addresses", "rule", "adapter", "proxy", "audit", "ca"}, steps
+    listed = _doc("api.md").split("`taken_back` (`step` ", 1)[1].split(", and `what`)", 1)[0]
+    assert set(re.findall(r"`(\w+)`", listed)) == set(steps), listed
 
 
 def test_every_deploy_path_uploads_the_new_network_modules():

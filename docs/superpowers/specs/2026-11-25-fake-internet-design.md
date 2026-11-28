@@ -289,6 +289,28 @@ Sample mit Adminrechten entfernbar.
 > Broadcast und Link-Local), mit den SYN-SENT-Zeilen zusammengeführt und sind
 > die Indikatoren der blockierten Adressen.
 
+> **Nachtrag (28.11., Final Review I3, Ruling 196):** Die Spec sagte nicht, was
+> mit dem Sample am Ende der Session geschieht. Ein Sample, das das
+> Fake-Internet erkennt und still wartet, bekäme nach dem Ruhe-Ende das echte
+> Internet. Darum beendet der Stop **vor** der Rücknahme der Isolation die
+> Prozesse des Samples: die pid, die der Agent meldet, und die Baum-Mitglieder
+> mit pid — nie TDCs eigene Prozesse, nie Windows' eigene
+> (`net_system.WINDOWS_PROCESSES`), nie einen Prozess, in den das Sample nur
+> injiziert hat; eine pid, die inzwischen einem anderen Programm gehört (anderes
+> Image oder älter als die Session), bleibt stehen. Der Report nennt jeden
+> (`session.sample_processes`). Scheitert das Beenden, ist der Report
+> unvollständig und der Schritt `sample` steht unter den Fehlern; die Rücknahme
+> läuft trotzdem, die VM bleibt nie ohne Netz.
+
+> **Nachtrag (28.11., Final Review I2, Ruling 195):** Die Session-Routen haben
+> keine Anmeldung, und die Isolationsregel nimmt das Loopback aus: ein Sample
+> **ohne** Adminrechte kann `DELETE /api/network/session` aufrufen. Eine
+> Steuerung (Stop oder Verlängerung) aus dem Gast selbst (Loopback, die eigene
+> Adresse, `198.18.0.0/15`) wird ausgeführt — ein Bediener an der VM-Konsole
+> darf es —, aber mit ihrer Quelladresse protokolliert, als `end_reason`
+> `guest`, und der Report ist unvollständig („die Session wurde aus dem Gast
+> beendet/verlängert — womöglich vom Sample").
+
 ### Die Fake-Server
 
 Ein Thread-Pool im UI-Prozess, Fake-Server für HTTP, HTTPS, SMTP, FTP, IMAP,

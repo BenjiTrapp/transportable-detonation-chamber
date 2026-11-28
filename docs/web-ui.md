@@ -257,6 +257,17 @@ left, the events and every extension with its reason):
   (by 60 s, 300 s or 600 s) adds time, up to the cap, and holds the quiet end
   off until the new deadline.
 
+**A stop or an extension from inside the guest.** The session routes have no
+login, and the isolation lets the loopback through, so a program in the VM
+without admin rights can stop or extend the session itself. Such a request
+(from the loopback, the guest's own address or `198.18.0.0/15`) is carried
+out, since an operator at the VM's console may do the same, but the stop ends
+the session as `guest` instead of `operator`, the log and the report's
+`session.controls` name the address it came from, and the report is
+incomplete ("the session was stopped from inside the guest ... possibly by the
+sample"). A stop or an extension from the host's browser is recorded with its
+address too and changes nothing else.
+
 **The sample does not outlive the isolation.** Before the stop takes the
 isolation back, it ends the sample's processes: the pid the agent said it
 started the sample as, and every member of the sample's process tree that has a

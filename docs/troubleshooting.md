@@ -228,7 +228,10 @@ empty it without changing any access list and without following a junction in it
 (one to `C:\Windows` would otherwise take system files along), in an elevated
 prompt: `mkdir %TEMP%\tdc-empty`, `robocopy %TEMP%\tdc-empty C:\ProgramData\TDC
 /MIR /B /XJ` (`/B`: backup rights, past the access list; `/XJ`: junctions are
-skipped), `rmdir /s /q C:\ProgramData\TDC`, `rmdir %TEMP%\tdc-empty`, and redeploy. A note that changes while it is
+skipped), `rmdir /s /q C:\ProgramData\TDC`, `rmdir %TEMP%\tdc-empty`, and redeploy. Should `rmdir /s /q` still
+answer "Access is denied", remove the emptied folders one by one without `/s`, innermost first:
+`rmdir C:\ProgramData\TDC\network`, then `rmdir C:\ProgramData\TDC` (without `/s` `rmdir` removes only an
+empty folder and follows nothing). A note that changes while it is
 checked is refused as well, and so is a note that others could write before TDC
 set its folder's access list back (the folder is then left as found, and the
 CA note beside it is still read: only TDC session CAs are ever removed). A noted thumbprint whose certificate is not a
@@ -279,6 +282,14 @@ address=<ip> mask=<mask> gateway=<gw>` and its DNS with `set dnsservers`. If the
 VM has no network at all, do that from the console (RDP and WinRM need the
 address).
 
+Once the adapter, the audit setting and the proxy are back by hand, delete
+`C:\ProgramData\TDC\network\session_adapter.json`: a note not marked cleaned
+is the record of a session that died, and the next start would put the adapter
+back to what it holds. A `session_ca.json` that is empty or cannot be read
+refuses the start (500, its path in the error) rather than being read as "no
+CA": look for a TDC session CA in the store (the `Get-ChildItem` above), delete
+any with `certutil -delstore Root <thumbprint>`, then delete the note.
+
 **The isolation can be removed by the sample.** The rule is the guest's own
 firewall, and a sample with administrator rights can delete it (or switch the
 firewall profile off). That is an accepted weakness, not a fault: the run goes on
@@ -286,6 +297,22 @@ with the real internet in reach, the session sees at the end that the rule is
 gone, and the report is marked `incomplete` with the reason. Treat what it
 holds after that point as a lower bound. For a hard isolation use the
 hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at boot.
+
+**A stop or an extension from inside the guest.** The session routes have no
+login, and the rule lets the loopback through, so a program in the VM without
+admin rights can stop or extend the session (`DELETE /api/network/session`).
+It is carried out, but a stop from the loopback, the guest's own address or
+`198.18.0.0/15` ends the session as `guest` (not `operator`), the log and the
+report's `session.controls` name the address, and the report is `incomplete`
+("possibly by the sample"). An operator at the VM's own console gets the same
+marking; stop from the host's browser to avoid it.
+
+**The sample's processes at the end.** Before the stop gives the network back
+it ends the sample's processes (the agent's pid for it and its tree's), never
+TDC's own, Windows' own or one the sample only injected into; the report lists
+them in `session.sample_processes`. One that could not be ended is the failed
+step `sample` and makes the report `incomplete`: it may still run, now with the
+real network. End it by hand (`Stop-Process -Id <pid> -Force`) or revert the VM.
 
 **The FIREWALL tab beside a session.** A session started while the FIREWALL
 tab's ISOLATED (`DefaultOutboundAction Block`) or CUT (the catch-all rule
