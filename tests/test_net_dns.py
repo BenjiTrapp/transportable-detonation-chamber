@@ -516,3 +516,18 @@ def test_with_learned_resolvers_only_their_answers_count():
     # a learned resolver is still no resolver where the capture sent traffic to it
     conn = net_events.NetEvent("conn", 2.0, dest=RESOLVER, port=80)
     assert net_dns.trusted_lookups(events + [conn], [RESOLVER]) == []
+
+
+def test_a_sessions_own_resolver_is_believed_though_the_capture_talks_to_it_on_another_port():
+    # Fix round 2 of Ruling 199: the system proxy listens on 127.0.0.1:8899, the session's DNS on 127.0.0.1:53
+    events = [_lookup("evil.top", ["198.18.1.1"], server="127.0.0.1"),
+              net_events.NetEvent("conn", 2.0, dest="127.0.0.1", port=8899)]
+    assert net_dns.trusted_lookups(events, ["127.0.0.1"]) == []        # a learned one: the rule stays
+    own = net_dns.with_own_resolvers(frozenset(), ["127.0.0.1"])
+    assert [e["dest"] for e in net_dns.trusted_lookups(events, own)] == ["evil.top"]
+    assert own == frozenset(("127.0.0.1",)) and own.own == frozenset(("127.0.0.1",))
+    # the learned ones beside it keep the rule
+    events.append(_lookup("a.example", ["198.51.100.1"]))
+    events.append(net_events.NetEvent("conn", 3.0, dest=RESOLVER, port=80))
+    both = net_dns.with_own_resolvers([RESOLVER], ["127.0.0.1"])
+    assert [e["dest"] for e in net_dns.trusted_lookups(events, both)] == ["evil.top"]

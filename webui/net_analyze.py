@@ -938,7 +938,9 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
     (``net_runner``). Their answers count whatever the baseline learned (a
     baseline recorded in sessions learned no resolver, the session's being on
     loopback, Ruling 199), and only theirs and the baseline's: a session's
-    capture is not judged by the share rule. None for an imported capture.
+    capture is not judged by the share rule. They are believed even where the
+    capture connected to them on another port (the system proxy on
+    127.0.0.1:8899, Ruling 178). None for an imported capture.
 
     ``classify(events, ends)`` (a session's ``net_session.Session.classify_events``)
     is called right after ``attribute``, with the same arguments, and puts an
@@ -991,8 +993,7 @@ def analyze_pcap(path, rules=None, baseline=None, process="", mode="online", ext
         except Exception as exc:
             errors.append(_failure("net_baseline", exc))
     if resolvers:
-        vouched = {net_dns._address(r) for r in resolvers} - {None}
-        learned = frozenset(vouched | set(learned or ()))
+        learned = net_dns.with_own_resolvers(learned, resolvers)
 
     try:
         behavior = list(net_behavior.analyze([e for e in base + decoded if _scored(e)], resolvers=learned))

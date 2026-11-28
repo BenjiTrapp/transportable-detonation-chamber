@@ -1744,3 +1744,26 @@ def test_a_baseline_on_the_vm_that_lost_its_loopback_resolver_to_the_purge_judge
     assert bl.count == 1 and bl.learned_resolvers() is None
     bl.add([])
     assert net_baseline.NetBaseline(path).learned_resolvers() is None
+
+
+def test_a_session_whose_proxy_is_on_its_resolvers_address_still_names_its_check_ins(tmp_path, monkeypatch):
+    # Fix round 2: WinINet talks to the system proxy on 127.0.0.1:8899 (Ruling 178); the session's DNS is
+    # 127.0.0.1 too, and a resolver the capture connects to on another port was believed no more
+    import test_net_default_rules as rules_capture
+    monkeypatch.setattr(rules_capture, "RESOLVER", "127.0.0.1")
+    bl = net_baseline.NetBaseline(str(tmp_path / "nodns.json"))
+    clean = Capture()
+    _ocsp(clean, 5.0, 600, "198.51.100.9")
+    bl.add(net_analyze.analyze_pcap(_write(tmp_path, clean, "clean.pcap"))["events"])
+    cap = _checkin_capture()
+    cap.tcp(30.0, "127.0.0.1", 8899, [("c", b"CONNECT evil.top:443 HTTP/1.1\r\nHost: evil.top:443\r\n\r\n"),
+                                      ("s", b"HTTP/1.1 200 Connection established\r\n\r\n")])
+    path = _write(tmp_path, cap)
+    events = net_analyze.analyze_pcap(path)["events"]
+    assert any(e["type"] == "dns" and e.get("server") == "127.0.0.1" for e in events)
+    assert any(e.get("dest") == "127.0.0.1" and e.get("port") == 8899 for e in events)
+    for baseline in (bl, None):
+        r = net_analyze.analyze_pcap(path, baseline=baseline, resolvers=("127.0.0.1",))
+        checkins = [f for f in r["evidence_findings"] if f["kind"] == "c2_checkin"]
+        assert [f["dest"] for f in checkins] == ["evil.top"] and checkins[0]["addresses"]
+    assert _uploads(net_analyze.analyze_pcap(path, baseline=bl, resolvers=("127.0.0.1",))) == [(640, "known")]
