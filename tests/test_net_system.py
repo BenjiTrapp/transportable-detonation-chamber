@@ -80,6 +80,9 @@ CALLS = [
     ("path_security", (["C:\\ProgramData\\TDC"],)),
     ("secure_dirs", (["C:\\ProgramData\\TDC"],)),
     ("ca_subject", ("A" * 40,)),
+    ("audit_policy", (net_system.WFP_CONNECTION_AUDIT,)),
+    ("set_audit_policy", (net_system.WFP_CONNECTION_AUDIT, False, True)),
+    ("wfp_blocked", (0.0, 1.0, 100)),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -137,6 +140,19 @@ REFUSED = [
     ("secure_dirs", (["relative\\TDC\\network"],)),
     ("ca_subject", ("AB",)),
     ("ca_subject", ("G" * 40,)),
+    ("audit_policy", ("Filtering Platform Connection",)),
+    ("audit_policy", ("{0CCE9226-69AE-11D9-BED3}",)),
+    ("audit_policy", (None,)),
+    ("set_audit_policy", ("Filtering Platform Connection", False, True)),
+    ("set_audit_policy", (net_system.WFP_CONNECTION_AUDIT, "enable", True)),
+    ("set_audit_policy", (net_system.WFP_CONNECTION_AUDIT, False, 1)),
+    ("wfp_blocked", (5.0, 1.0, 10)),
+    ("wfp_blocked", (0.0, float("nan"), 10)),
+    ("wfp_blocked", (0.0, float("inf"), 10)),
+    ("wfp_blocked", ("0", 1.0, 10)),
+    ("wfp_blocked", (0.0, 1.0, 0)),
+    ("wfp_blocked", (0.0, 1.0, True)),
+    ("wfp_blocked", (0.0, 1.0, net_system.WFP_MAX_CAP + 1)),
 ]
 
 
@@ -157,7 +173,8 @@ def test_the_fake_refuses_what_the_windows_ops_refuse(method, args):
 
 
 @pytest.mark.parametrize("method,args", [r for r in REFUSED if r[0] not in ("tcp_owner", "firewall_rule_state", "process_image",
-                                                                      "path_security", "secure_dirs", "ca_subject")],
+                                                                      "path_security", "secure_dirs", "ca_subject",
+                                                                      "audit_policy", "wfp_blocked")],
                          ids=lambda v: v if isinstance(v, str) else "")
 def test_a_call_the_fake_refuses_is_recorded_first_so_a_test_can_see_what_was_attempted(method, args):
     ops = net_system.FakeSystemOps()
@@ -1258,3 +1275,136 @@ def test_the_fake_says_a_link_is_a_link_and_never_secures_one(tmp_path):
     assert not (target / "network").exists() and ops.secured == []
     planted = net_system.FakeSystemOps(security={str(target): {"reparse": True}})
     assert planted.path_security([str(target)])[0]["reparse"] is True
+
+
+# --------------------------------------------------------------------------------------------------
+# the WFP audit (Ruling 188): the setting of "Filtering Platform Connection" and its 5157 events
+# --------------------------------------------------------------------------------------------------
+
+GUID = net_system.WFP_CONNECTION_AUDIT
+# what auditpol /backup writes on a German Windows: the names and the words are the machine's, the GUID and the number
+# are not
+BACKUP_DE = (
+    "Computername,Richtlinienziel,Unterkategorie,Unterkategorie-GUID,Inklusionseinstellung,Exklusionseinstellung,"
+    "Einstellungswert\r\n"
+    "VM,System,Anmelden,{0CCE9215-69AE-11D9-BED3-505054503030},Erfolg und Fehler,,3\r\n"
+    "VM,System,Filterplattformverbindung,{0cce9226-69ae-11d9-bed3-505054503030},Fehler,,2\r\n"
+    "VM,System,Option:CrashOnAuditFail,,Deaktiviert,,0\r\n")
+
+
+def _event(ts, **data):
+    base = {"ProcessID": "4242", "Application": "\\device\\harddiskvolume3\\users\\public\\probe.exe",
+            "Direction": "%%14593", "SourceAddress": "192.168.64.4", "SourcePort": "50123",
+            "DestAddress": "203.0.113.7", "DestPort": "443", "Protocol": "6", "FilterRTID": "70412",
+            "LayerName": "%%14611", "LayerRTID": "48"}
+    base.update(data)
+    return {"time": net_system.system_time(ts).replace("Z", "1234Z"), "data": base}
+
+
+def test_the_audit_setting_is_read_by_guid_and_number_whatever_the_language():
+    assert net_system.audit_backup_value(BACKUP_DE, GUID) == 2
+    assert net_system.audit_backup_value(BACKUP_DE, "{0CCE9215-69AE-11D9-BED3-505054503030}") == 3
+    # a subcategory without a row audits nothing
+    assert net_system.audit_backup_value(BACKUP_DE, "{0CCE9227-69AE-11D9-BED3-505054503030}") == 0
+    with pytest.raises(ValueError):
+        net_system.audit_backup_value(BACKUP_DE.replace(",Fehler,,2", ",Fehler,,Fehler"), GUID)
+    with pytest.raises(ValueError):
+        net_system.audit_backup_value(BACKUP_DE.replace(",Fehler,,2", ",Fehler,,7"), GUID)
+
+
+def test_the_windows_ops_read_the_setting_from_a_backup_in_a_folder_of_their_own_and_remove_it(win):
+    seen = []
+
+    def run(args):
+        seen.append(list(args))
+        path = args[2][len("/file:"):]
+        with open(path, "wb") as f:
+            f.write(b"\xff\xfe" + BACKUP_DE.encode("utf-16-le"))
+        return 0, "", ""
+
+    ops = net_system.WindowsSystemOps(run=run)
+    assert ops.audit_policy(GUID.lower()) == 2
+    [args] = seen
+    assert args[0].lower().endswith("auditpol.exe") and args[1] == "/backup" and args[2].startswith("/file:")
+    assert not os.path.exists(os.path.dirname(args[2][len("/file:"):]))       # the folder is gone again
+
+
+@pytest.mark.parametrize("answer", [(1, "", "Zugriff verweigert"), (0, "", "")])
+def test_an_audit_setting_that_cannot_be_read_is_an_error_and_never_no_auditing(win, answer):
+    # a failing auditpol, and one that says it worked but wrote no file
+    ops, run = _ops({"auditpol.exe": [answer]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.audit_policy(GUID)
+
+
+def test_the_setting_is_set_by_guid_with_both_halves_said(win):
+    ops, run = _ops()
+    ops.set_audit_policy(GUID, False, True)
+    ops.set_audit_policy(GUID.lower(), True, False)
+    assert [c[1:] for c in run.calls] == [
+        ["/set", "/subcategory:" + GUID, "/success:disable", "/failure:enable"],
+        ["/set", "/subcategory:" + GUID, "/success:enable", "/failure:disable"]]
+    ops, _ = _ops({"auditpol.exe": [(5, "", "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.set_audit_policy(GUID, False, True)
+
+
+def test_the_fake_keeps_the_setting_records_the_set_and_not_the_read():
+    ops = net_system.FakeSystemOps(audit={GUID: 1})
+    assert ops.audit_policy(GUID) == 1
+    ops.set_audit_policy(GUID, True, True)
+    assert ops.audit_policy(GUID.lower()) == 3
+    assert ops.calls == [("set_audit_policy", GUID, True, True)]
+    assert net_system.FakeSystemOps().audit_policy(GUID) == 0
+    ops.fail["audit_policy"] = net_system.SystemOpsError("auditpol: no")
+    with pytest.raises(net_system.SystemOpsError):
+        ops.audit_policy(GUID)
+
+
+def test_an_event_is_read_by_the_names_of_its_fields_and_an_outbound_one_says_so():
+    record = net_system.wfp_record("2026-11-28T00:57:35.1234567Z", _event(0)["data"])
+    assert record == {"ts": pytest.approx(1795827455.1234567), "pid": 4242,
+                      "application": "\\device\\harddiskvolume3\\users\\public\\probe.exe", "direction": "outbound",
+                      "protocol": 6, "source_ip": "192.168.64.4", "source_port": 50123, "dest_ip": "203.0.113.7",
+                      "dest_port": 443, "filter_rtid": 70412}
+    assert net_system.wfp_record("2026-11-28T00:57:35Z", dict(_event(0)["data"], Direction="%%14592"))["direction"] \
+        == "inbound"
+    for bad in ({"ProcessID": "x"}, {"DestPort": "70000"}, {"DestAddress": "evil"}, {"Protocol": ""}):
+        with pytest.raises(ValueError):
+            net_system.wfp_record("2026-11-28T00:57:35Z", dict(_event(0)["data"], **bad))
+    with pytest.raises(ValueError):
+        net_system.wfp_record("28.11.2026 00:57:35", _event(0)["data"])
+
+
+def test_the_windows_ops_read_5157_of_the_span_oldest_first_and_bounded_in_one_call(win):
+    events = [_event(1000.0), {"time": "garbage", "data": {}}, _event(1001.0, DestAddress="2001:db8::7")]
+    ops, run = _ops({"powershell.exe": [(0, json.dumps({"events": events, "read": 3}), "")]})
+    got = ops.wfp_blocked(999.5, 1002.0, 50)
+    assert got["read"] == 3 and [r["dest_ip"] for r in got["records"]] == ["203.0.113.7", "2001:db8::7"]
+    payload = _payload_of(run.calls[0])
+    assert payload == {"op": "wfp_blocked", "start": "1970-01-01T00:16:39.500Z", "end": "1970-01-01T00:16:42.000Z",
+                       "cap": 50}
+    block = _op_block("wfp_blocked")
+    assert "-Oldest" in block and "-MaxEvents ([int]$p.cap)" in block and "EventID=5157" in block
+    assert "NoMatchingEventsFound" in block and "-LogName Security" in block
+    # a single event, and none at all, are what ConvertTo-Json makes of them
+    ops, _ = _ops({"powershell.exe": [(0, json.dumps({"events": events[0], "read": 1}), "")]})
+    assert len(ops.wfp_blocked(0.0, 2000.0, 5)["records"]) == 1
+    ops, _ = _ops({"powershell.exe": [(0, json.dumps({"events": None, "read": 0}), "")]})
+    assert ops.wfp_blocked(0.0, 2000.0, 5) == {"records": [], "read": 0}
+
+
+@pytest.mark.parametrize("out", ["{}", '{"events": [], "read": "3"}', '{"events": 5, "read": 1}'])
+def test_an_answer_about_the_blocked_connections_that_cannot_be_read_is_an_error(win, out):
+    ops, _ = _ops({"powershell.exe": [(0, out, "")]})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.wfp_blocked(0.0, 1.0, 5)
+
+
+def test_the_fake_answers_the_events_of_the_span_through_the_same_reader_and_honours_the_cap():
+    ops = net_system.FakeSystemOps(wfp_events=[_event(10.0), _event(20.0, DestPort="80"), _event(30.0),
+                                               {"time": "2026", "data": {}}])
+    got = ops.wfp_blocked(15.0, 35.0, 10)
+    assert got["read"] == 2 and [r["dest_port"] for r in got["records"]] == [80, 443]
+    assert ops.wfp_blocked(0.0, 100.0, 1)["read"] == 1
+    assert ops.calls == []

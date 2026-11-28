@@ -52,6 +52,7 @@ methods it offers (``poll_syn_sent``, ``should_end``, ``stop``) and binds the po
 
 import ipaddress
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -103,6 +104,21 @@ BLOCKED_SOURCE = "Seen through " + SYN_SENT_SOURCE + "."
 BLOCKED_NONE = ("none seen. The source is " + SYN_SENT_SOURCE + ". Whether a connection the firewall blocks shows "
                 "as SYN-SENT on Windows is not established, so an empty list does not say that the sample used no "
                 "address of its own.")
+WFP_AUDIT_SOURCE = ("the Windows Filtering Platform's audit of the connections it blocked (Security event 5157, the "
+                    "failure audit of the subcategory Filtering Platform Connection, switched on for the session), "
+                    "read at the stop: every outbound connection the isolation refused, TCP and UDP, IPv4 and IPv6")
+BLOCKED_SOURCE_AUDIT = ("Seen through " + SYN_SENT_SOURCE + ", and through " + WFP_AUDIT_SOURCE + ". Connections to "
+                        "the fake internet (198.18.0.0/15), the loopback, the machine's own address and this program's "
+                        "own are not listed.")
+BLOCKED_NONE_AUDIT = ("none seen. The sources are " + SYN_SENT_SOURCE + ", and " + WFP_AUDIT_SOURCE + ": no "
+                      "process of this machine connected to an address outside the fake internet and the loopback "
+                      "while the session ran.")
+WFP_AUDIT_UNUSED = " The WFP audit (Security 5157) could not be used: %s."
+WFP_AUDIT_CUT = ("the WFP audit read (Security 5157) reached its cap of %d event(s): blocked connections after %s are "
+                 "not listed")
+WFP_AUDIT_MAX = 5000                    # 5157 events read at the stop, oldest first
+_PROTOCOLS = {6: "tcp", 17: "udp"}
+_FAKE_INTERNET = ipaddress.ip_network("198.18.0.0/15")
 IPV6_GAP = ("IPv6 connection attempts are not seen: the SYN-SENT rows are read from the IPv4 TCP table only, so an "
             "attempt over IPv6 is in no list here (the isolation rule blocks it all the same).")
 ISOLATION_GONE = ("the isolation rule %s was gone when the session ended: something removed it during the detonation"
@@ -180,6 +196,20 @@ def blocked_iocs(attempts):
     return out
 
 
+def _note_audit(value):
+    """Whether ``value`` is the audit setting a note keeps: ``{"guid": Filtering Platform Connection's, "value": 0-3}``."""
+    return (isinstance(value, dict) and value.get("guid") == net_system.WFP_CONNECTION_AUDIT
+            and isinstance(value.get("value"), int) and not isinstance(value.get("value"), bool)
+            and 0 <= value["value"] <= 3)
+
+
+def _audit_left(data):
+    """The audit setting a note holds that was not put back yet (whether or not its adapter was), else None."""
+    if not data or data.get("audit") is None or data.get("audit_restored"):
+        return None
+    return int(data["audit"]["value"])
+
+
 def _error_text(exc):
     try:
         return str(exc) or exc.__class__.__name__
@@ -228,8 +258,9 @@ class SessionRunner:
 
     def __init__(self, ops=None, index=None, artifact_root=ARTIFACT_ROOT, state_path=None, ca_state_path=None,
                  clock=time.time, store=None, rules=None, baseline=None, listen=None, keep=NETWORK_KEEP,
-                 network=_sockets, sysmon_reader=None, tree_provider=None, own_hosts=()):
+                 network=_sockets, sysmon_reader=None, tree_provider=None, own_hosts=(), wfp_cap=WFP_AUDIT_MAX):
         self.ops = ops
+        self.wfp_cap = int(wfp_cap)
         self.index = index
         self.artifact_root = artifact_root
         self.state_path = state_path or net_system.note_path("session_adapter.json", __file__)
@@ -275,6 +306,11 @@ class SessionRunner:
         self._dir = None
         self._log_lock = threading.Lock()
         self._note_written = False
+        # the audit of Filtering Platform Connection: its setting before the session (``original``, None when it could
+        # not be read), whether this session tried to change it, whether failure auditing is on, since when, and why not
+        self._audit = {"original": None, "changed": False, "enabled": False, "since": None, "error": None}
+        self._audit_left = None         # the original a note not yet put back holds (a session that died)
+        self._wfp = None
 
     # --- the phases ---------------------------------------------------------------------------------------------------
 
@@ -607,10 +643,20 @@ class SessionRunner:
             for thumbprint in net_ca.clear_leftovers(ops, self.ca_state_path):
                 took("ca", "session CA %s taken out of the machine's trusted roots" % thumbprint)
 
+        def audit():
+            # a note that cannot be read leaves the setting as it is: its original is not known
+            value = _audit_left(note) if unreadable is None else None
+            if value is None:
+                return
+            self._put_back_audit(value)
+            took("audit", "the audit of Filtering Platform Connection set back to %d, what the note recorded before "
+                          "the session changed it" % value)
+
         if index is not None:
             attempt("addresses", addresses)
         attempt("rule", rule)
         attempt("adapter", adapter)
+        attempt("audit", audit)
         attempt("ca", ca)
         if failed:
             _say("[network] recovery at the start of the web UI: %d step(s) failed (%s); see above"
@@ -636,12 +682,14 @@ class SessionRunner:
             if self.index is None:
                 raise SystemOpsError(self._no_adapter())
             original = self._read_note()
+            self._audit_original()
             self.ca = SessionCA(self.ops, state_path=self.ca_state_path)
             self.ca.install()
             self._log("session CA installed: %s" % self.ca.thumbprint)
             self.diverter = net_divert.GuestDiverter(self.ops, self.index, original=original,
                                                      on_saved=self._write_note)
             self.diverter.start()
+            self._enable_audit()
             guest_ip = self.diverter.state()["address"]
             self._log("adapter %s static with %s, isolation rule %s written, DNS on %s"
                       % (self.index, guest_ip, net_divert.ISOLATION_RULE, self.diverter.dns_address))
@@ -818,6 +866,9 @@ class SessionRunner:
         if not isinstance(data, dict) or not isinstance(data.get("cleaned"), bool) \
                 or not isinstance(data.get("index"), int):
             raise self._unreadable("it is not a note of an adapter's addressing")
+        if data.get("audit") is not None and not _note_audit(data["audit"]) \
+                or not isinstance(data.get("audit_restored", False), bool):
+            raise self._unreadable("its audit setting is not one of Filtering Platform Connection (0 to 3)")
         if data["cleaned"]:
             return data
         try:
@@ -847,6 +898,7 @@ class SessionRunner:
         """The original addressing a session that died recorded, or None. No file, or a file marked cleaned, is
         None; one that cannot be read is an error (``_load_note``)."""
         data = self._load_note()
+        self._audit_left = _audit_left(data)
         if data is None or data["cleaned"]:
             return None
         if data["index"] != self.index:
@@ -859,7 +911,8 @@ class SessionRunner:
         try:
             net_system.secure_note_dir(self.ops, self.state_path)
             _write_json(self.state_path, {"index": self.index, "addressing": addressing, "cleaned": False,
-                                          "written": float(self.clock()), "session": self._info["id"]})
+                                          "written": float(self.clock()), "session": self._info["id"],
+                                          "audit": self._audit_note(), "audit_restored": False})
         except (OSError, SystemOpsError) as exc:
             raise SystemOpsError("cannot write the note of the adapter's addressing (%s): %s: %s; nothing of the "
                                  "adapter was changed" % (self.state_path, exc.__class__.__name__, exc)) from exc
@@ -875,6 +928,156 @@ class SessionRunner:
         _write_json(self.state_path, data)
         net_system.note_written(self.ops, self.state_path)
 
+    # --- the audit of the Windows Filtering Platform (Ruling 188) ----------------------------------------------------
+
+    def _audit_original(self):
+        """The setting of Filtering Platform Connection before the session: the one a note of a session that died
+        holds (what the machine reads now may be what that session switched on), else what it reads now. One that
+        cannot be read is left as it is, and the report says so."""
+        audit = self._audit
+        if self._audit_left is not None:
+            audit["original"] = self._audit_left
+            self._log("the audit setting of Filtering Platform Connection is the one the note of the last session "
+                      "recorded (%d), not what it reads now" % self._audit_left)
+            return
+        try:
+            audit["original"] = int(self.ops.audit_policy(net_system.WFP_CONNECTION_AUDIT))
+        except Exception as exc:        # noqa: BLE001 - the session runs without the audit, and says so
+            audit["error"] = "the audit setting could not be read: %s" % _error_text(exc)[:300]
+            self._log(audit["error"])
+
+    def _audit_note(self):
+        original = self._audit["original"]
+        return None if original is None else {"guid": net_system.WFP_CONNECTION_AUDIT, "value": original}
+
+    def _enable_audit(self):
+        """Failure auditing of Filtering Platform Connection on, success left as it was: only once the note holds the
+        original, so that a stop, a failed start and the recovery can put it back."""
+        audit = self._audit
+        original = audit["original"]
+        if original is None:
+            return
+        if not self._note_written:
+            audit["error"] = "the note of the adapter was not written, so the audit setting was not changed"
+            return
+        audit["since"] = float(self.clock())
+        if original & net_system.AUDIT_FAILURE:
+            audit["enabled"] = True
+            return
+        audit["changed"] = True         # attempted: a set that failed half-way is put back all the same
+        try:
+            self.ops.set_audit_policy(net_system.WFP_CONNECTION_AUDIT, bool(original & net_system.AUDIT_SUCCESS),
+                                      True)
+        except Exception as exc:        # noqa: BLE001 - the isolation holds without it; the report says so
+            audit["error"] = "failure auditing could not be switched on: %s" % _error_text(exc)[:300]
+            self._log(audit["error"])
+            return
+        audit["enabled"] = True
+        self._log("failure auditing of Filtering Platform Connection switched on (was %d)" % original)
+
+    def _put_back_audit(self, value):
+        self.ops.set_audit_policy(net_system.WFP_CONNECTION_AUDIT, bool(value & net_system.AUDIT_SUCCESS),
+                                  bool(value & net_system.AUDIT_FAILURE))
+        try:
+            text = self._note_text()
+            if text is not None:
+                data = json.loads(text)
+                data["audit_restored"] = True
+                _write_json(self.state_path, data)
+                net_system.note_written(self.ops, self.state_path)
+        except Exception as exc:        # noqa: BLE001 - the setting is back; a recovery would only set it again
+            self._log("the note could not be marked: the audit setting is back (%s)" % _error_text(exc))
+
+    def _read_wfp(self):
+        """The 5157 events of the session's span, once at the stop (after the rule is gone: nothing more is blocked)."""
+        audit = self._audit
+        if not audit["enabled"] or audit["since"] is None:
+            return None
+        start = max(0.0, audit["since"] - 1.0)
+        try:
+            return self.ops.wfp_blocked(start, max(start, float(self.clock())), self.wfp_cap)
+        except Exception as exc:        # noqa: BLE001 - the SYN-SENT rows are still there; the report says why
+            audit["error"] = "the blocked connections could not be read: %s" % _error_text(exc)[:300]
+            self._log(audit["error"])
+            return None
+
+    def _blocked(self, info, guest_ip):
+        """The blocked attempts of both sources, merged (dest, port and pid), and what the report says of them."""
+        addresses = _passthrough_addresses(info["passthrough"])
+        state = self.diverter.state()
+        attempts = self.diverter.blocked_attempts()
+        overflow = state["blocked_overflow"]
+        for attempt in attempts:
+            attempt.update(source="syn-sent", sources=["syn-sent"], protocol="tcp")
+        index = {(a["dest"], a["port"], a["pid"]): a for a in attempts}
+        audit, wfp = self._audit, self._wfp
+        records = (wfp or {}).get("records") or []
+        read = (wfp or {}).get("read") or 0
+        kept = 0
+        own = os.getpid()
+        for record in records:
+            try:
+                dest = ipaddress.ip_address(record["dest_ip"])
+            except (KeyError, ValueError):
+                continue
+            if record.get("direction") != "outbound" or dest.is_loopback or dest.is_unspecified \
+                    or (dest.version == 4 and dest in _FAKE_INTERNET) or str(dest) == guest_ip \
+                    or record.get("pid") == own:
+                continue
+            kept += 1
+            pid = record.get("pid") or None
+            key = (str(dest), record["dest_port"], pid)
+            entry = index.get(key)
+            if entry is None:
+                if len(attempts) >= net_divert.MAX_BLOCKED:
+                    overflow += 1
+                    continue
+                application = record.get("application") or ""
+                entry = {"dest": str(dest), "port": record["dest_port"], "pid": pid,
+                         "process": ntpath.basename(application) or None, "answered": False, "count": 0,
+                         "first": record["ts"], "last": record["ts"], "source": "wfp-audit", "sources": [],
+                         "protocol": _PROTOCOLS.get(record.get("protocol"), str(record.get("protocol")))}
+                attempts.append(entry)
+                index[key] = entry
+            if "wfp-audit" not in entry["sources"]:
+                entry["sources"].append("wfp-audit")
+                if entry["source"] == "syn-sent":
+                    entry["audit_count"] = 0
+            if entry["source"] == "wfp-audit":
+                entry["count"] += 1
+            else:
+                entry["audit_count"] = entry.get("audit_count", 0) + 1
+            entry["first"] = min(entry["first"], record["ts"])
+            entry["last"] = max(entry["last"], record["ts"])
+        for attempt in attempts:
+            attempt["passthrough"] = attempt["dest"] in addresses
+            if attempt["passthrough"]:
+                attempt["note"] = PASSTHROUGH_ADDRESS_NOTE
+            attempt["origin"], attempt["origin_reason"] = self._origin_of_attempt(attempt)
+        used = wfp is not None
+        cut_at = self.wfp_cap if used and read >= self.wfp_cap else None
+        incomplete = []
+        if cut_at is not None:
+            last = max([r.get("ts") or 0.0 for r in records] or [audit["since"] or 0.0])
+            incomplete.append(WFP_AUDIT_CUT % (cut_at, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last))))
+        if used:
+            note = BLOCKED_SOURCE_AUDIT if attempts else BLOCKED_NONE_AUDIT
+            if cut_at is not None:
+                note += " " + incomplete[0][0].upper() + incomplete[0][1:] + "."
+            audit_note = "%d event(s) read, %d kept as attempts%s" % (
+                read, kept, ", cut at the cap of %d" % cut_at if cut_at is not None else "")
+        else:
+            why = audit["error"] or "the audit was not switched on"
+            note = (BLOCKED_SOURCE if attempts else BLOCKED_NONE) + WFP_AUDIT_UNUSED % why
+            audit_note = why
+        section = {"attempts": attempts, "overflow": overflow, "note": note, "polls": self._polls,
+                   "poll_errors": self._poll_errors,
+                   "audit": {"subcategory": net_system.WFP_CONNECTION_AUDIT, "original": audit["original"],
+                             "changed": audit["changed"], "enabled": audit["enabled"], "read": used,
+                             "events": read, "kept": kept, "cut_at": cut_at, "cap": self.wfp_cap,
+                             "error": audit["error"], "note": audit_note}}
+        return section, incomplete
+
     # --- taking back, for the stop and for a start that failed ------------------------------------------------------
 
     def _take_back(self):
@@ -883,7 +1086,7 @@ class SessionRunner:
         interrupt = []
         cleanup = {"connections_closed": 0, "capture_closed": self.writer is None, "addresses_left": 0,
                    "firewall_removed": True, "adapter_restored": True, "ca_removed": True, "note_cleaned": False,
-                   "threads_left": 0, "failed": failed}
+                   "audit_restored": True, "threads_left": 0, "failed": failed}
 
         def attempt(step, action):
             try:
@@ -932,6 +1135,12 @@ class SessionRunner:
                 self.ca.remove()
                 cleanup["ca_removed"] = True
 
+        def audit():
+            if self._audit["changed"]:
+                cleanup["audit_restored"] = False
+                self._put_back_audit(self._audit["original"])
+                cleanup["audit_restored"] = True
+
         def note():
             if self._note_written and cleanup["adapter_restored"]:
                 self._clean_note()
@@ -941,6 +1150,7 @@ class SessionRunner:
         attempt("connections", close_connections)
         attempt("capture", close_capture)
         attempt("diverter", diverter)
+        attempt("audit", audit)
         attempt("ca", ca)
         attempt("note", note)
         if interrupt:
@@ -956,6 +1166,7 @@ class SessionRunner:
         cleanup = self._take_back()
         interrupt = cleanup.pop("interrupt", None)
         failed = cleanup["failed"]
+        self._wfp = self._read_wfp()
 
         def attempt(step, action):
             try:
@@ -1054,12 +1265,8 @@ class SessionRunner:
             incomplete.append("the recorder dropped %d decrypted event(s) past its cap of %d"
                               % (recorder["dropped"], recorder["cap"]))
         addresses = _passthrough_addresses(info["passthrough"])
-        attempts = self.diverter.blocked_attempts()
-        for attempt in attempts:
-            attempt["passthrough"] = attempt["dest"] in addresses
-            if attempt["passthrough"]:
-                attempt["note"] = PASSTHROUGH_ADDRESS_NOTE
-            attempt["origin"], attempt["origin_reason"] = self._origin_of_attempt(attempt)
+        blocked, blocked_incomplete = self._blocked(info, state["address"])
+        incomplete.extend(blocked_incomplete)
         with self._open_lock:
             errors = [dict(e) for e in self._conn_errors]
             errors_count = len(errors) + self._conn_errors_more
@@ -1081,9 +1288,7 @@ class SessionRunner:
                            "unaddressed": [{"name": n, "reason": state["unaddressed_reason"]}
                                            for n in state["unaddressed_names"]]},
             "connections": {"opened": opened, "errors": errors_count, "error_list": errors},
-            "blocked": {"attempts": attempts, "overflow": state["blocked_overflow"],
-                        "note": BLOCKED_SOURCE if attempts else BLOCKED_NONE,
-                        "polls": self._polls, "poll_errors": self._poll_errors},
+            "blocked": blocked,
             "gaps": [IPV6_GAP, net_catchall.UDP_GAP] + (network["gaps"] if network is not None else []),
             "isolation": isolation,
             "ports": self.ports.summary(), "udp": self.servers["udp"].summary(),

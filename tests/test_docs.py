@@ -119,6 +119,11 @@ def test_the_api_page_documents_each_session_route_exactly_once():
         assert part in extend, part
 
 
+def net_system_guid():
+    import net_system
+    return net_system.WFP_CONNECTION_AUDIT
+
+
 def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
     """Task 17: the modes, the session control and what a session does not do are in docs/web-ui.md, with the numbers
     of the code, so that a page that says 300 s cannot outlive a change of START_BUDGET_S."""
@@ -128,7 +133,8 @@ def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
     section = " ".join(_h2_section(page, "## Network analysis").split())     # a line break is not a gap in a phrase
     for part in ("`online`", "`isolated`", "`isolated+passthrough`", "One session at a time", "NETWORK tab",
                  "STOP", "EXTEND", "udp", "198.18.0.0/15", r"C:\dumps\network", "capture.pcap", "events.json",
-                 "report.json", "session.log", "SYN_SENT", "not verified", "hard-coded", "incomplete", "Session CA"):
+                 "report.json", "session.log", "SYN_SENT", "not verified", "hard-coded", "incomplete", "Session CA",
+                 "5157", "Filtering Platform Connection", net_system_guid()):
         assert part in section, part
     # the numbers are the code's
     assert (net_session.START_BUDGET_S, net_session.QUIET_S, net_session.QUIET_EARLIEST_S,

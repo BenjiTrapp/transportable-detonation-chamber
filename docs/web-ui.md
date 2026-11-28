@@ -275,10 +275,23 @@ aside, the capture or the recorder dropped something, or the capture was cut.
   socket bound to every address, so in the capture its destination is the shared
   address, not the one the sample sent it to (a named gap).
 - **A hard-coded IP address** (no DNS, no proxy) is seen and blocked, never
-  answered. The address, port and process come from the SYN_SENT rows of the TCP
-  table, read during the session; whether Windows shows a connection the firewall
-  blocks as SYN_SENT is not verified, so an empty list says "none seen" and not
-  "none made". IPv6 attempts are blocked and not seen. The sample's attempts
+  answered. The address, port and process come from two sources: the SYN_SENT
+  rows of the TCP table, read during the session (that Windows shows a
+  connection the firewall blocks as SYN_SENT is not verified: on the test VM it
+  never did), and the Windows Filtering
+  Platform's audit of the connections it blocked (Security event 5157). For the
+  session the failure audit of the subcategory Filtering Platform Connection
+  (`{0CCE9226-69AE-11D9-BED3-505054503030}`) is switched on; its setting before
+  is kept in the adapter's note and put back at the stop, after a failed start
+  and by the recovery at the web UI's start. The events of the session's span
+  (outbound, to an address outside `198.18.0.0/15` and the loopback, at most
+  5000, oldest first; a read that reaches the cap makes the report
+  `incomplete`) are read at the stop and merged with the SYN_SENT rows by
+  address, port and pid; each attempt says which source saw it (`sources`
+  `syn-sent`, `wfp-audit`). With the audit read, an empty list is "none seen" by
+  both; without it (the setting could not be read or changed, the log could not
+  be read) the note says why and that the SYN_SENT rows alone cannot say "none
+  made". The sample's attempts
   are indicators of the report (`ip`, with the port, the process and the source
   `blocked`), listed in IOCs and in the Submit panel; those of other processes
   are listed in the session block of OVERVIEW only.

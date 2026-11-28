@@ -55,6 +55,7 @@ POWERSHELL = ntpath.join(_SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe
 NETSH = ntpath.join(_SYSTEM32, "netsh.exe")
 CERTUTIL = ntpath.join(_SYSTEM32, "certutil.exe")
 IPCONFIG = ntpath.join(_SYSTEM32, "ipconfig.exe")
+AUDITPOL = ntpath.join(_SYSTEM32, "auditpol.exe")
 
 CA_STORE = "Root"          # the machine's Trusted Root Certification Authorities
 
@@ -211,6 +212,149 @@ class SystemOps:
         (``CN="TDC fake internet, session CA 1a2b3c4d", O=Detonation Chamber``), or None when there is none."""
         raise NotImplementedError
 
+    def audit_policy(self, guid):
+        """The system audit setting of the subcategory ``guid`` (``{XXXXXXXX-...}``), read at once and changing
+        nothing: the number Windows keeps for it, ``AUDIT_SUCCESS`` (1) and ``AUDIT_FAILURE`` (2) or-ed, 0 for none.
+        Read by GUID and as a number, never as the localised words auditpol shows. An answer that cannot be read is a
+        ``SystemOpsError``, never "no auditing"."""
+        raise NotImplementedError
+
+    def set_audit_policy(self, guid, success, failure):
+        """Set the system audit setting of the subcategory ``guid``: success and failure auditing on (True) or off
+        (False), both said explicitly."""
+        raise NotImplementedError
+
+    def wfp_blocked(self, start_ts, end_ts, cap):
+        """The Windows Filtering Platform's "connection blocked" audit events (Security, event 5157) logged between two
+        Unix times, oldest first and at most ``cap`` of them: ``{"records": [record], "read": n}``, ``read`` the number
+        of events the log gave (``cap`` when the read was cut). A record is ``{"ts", "pid", "application",
+        "direction" ("outbound", "inbound" or the raw value), "protocol" (the IP protocol number), "source_ip",
+        "source_port", "dest_ip", "dest_port", "filter_rtid"}`` (``wfp_record``); an event that is not one is left out.
+        Nothing logged is ``{"records": [], "read": 0}``; a log that cannot be read is a ``SystemOpsError``."""
+        raise NotImplementedError
+
+
+# The audit subcategory "Filtering Platform Connection": its failure events are 5157, a connection the Windows Filtering
+# Platform blocked (Ruling 188). By GUID: the names are localised.
+WFP_CONNECTION_AUDIT = "{0CCE9226-69AE-11D9-BED3-505054503030}"
+AUDIT_SUCCESS, AUDIT_FAILURE = 1, 2
+WFP_BLOCKED_EVENT = 5157
+WFP_OUTBOUND = "%%14593"            # the Direction of 5157 for an outbound connection (%%14592 is inbound)
+WFP_INBOUND = "%%14592"
+_GUID = re.compile(r"\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}")
+_SYSTEM_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z")
+WFP_MAX_CAP = 100000
+
+
+def _guid(value: Any) -> str:
+    if not isinstance(value, str) or not _GUID.fullmatch(value):
+        raise ValueError(f"not a GUID in braces: {str(value)[:50]!r}")
+    return value.upper()
+
+
+def _flag(value: Any, what: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{what} must be True or False, not {str(value)[:20]!r}")
+    return value
+
+
+def _audit_value(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= AUDIT_SUCCESS | AUDIT_FAILURE:
+        raise ValueError(f"not an audit setting (0 to 3): {str(value)[:20]!r}")
+    return value
+
+
+def _span(start_ts: Any, end_ts: Any, cap: Any) -> Tuple[float, float, int]:
+    times = []
+    for value in (start_ts, end_ts):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value \
+                or value in (float("inf"), float("-inf")) or value < 0:
+            raise ValueError(f"not a Unix time: {str(value)[:30]!r}")
+        times.append(float(value))
+    if times[0] > times[1]:
+        raise ValueError("the span ends before it starts")
+    if isinstance(cap, bool) or not isinstance(cap, int) or not 0 < cap <= WFP_MAX_CAP:
+        raise ValueError(f"the cap must be 1 to {WFP_MAX_CAP}, not {str(cap)[:20]!r}")
+    return times[0], times[1], cap
+
+
+def system_time(ts: float) -> str:
+    """A Unix time as the event log's SystemTime in an XPath filter (UTC, milliseconds)."""
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(float(ts), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_system_time(text: Any) -> float:
+    """The event log's SystemTime (``2026-11-28T00:57:35.1234567Z``, up to nine digits of fraction) as Unix seconds."""
+    import calendar
+    import time as _time
+    match = _SYSTEM_TIME.fullmatch(text.strip()) if isinstance(text, str) else None
+    if not match:
+        raise ValueError(f"not an event time: {str(text)[:40]!r}")
+    whole = calendar.timegm(_time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+    fraction = match.group(2) or ""
+    return whole + (int(fraction) / 10 ** len(fraction) if fraction else 0.0)
+
+
+def wfp_record(time_text: Any, data: Any) -> Dict[str, Any]:
+    """One 5157 event as ``wfp_blocked`` answers it, from its SystemTime and its EventData by name (ProcessID,
+    Application, Direction, SourceAddress, SourcePort, DestAddress, DestPort, Protocol, FilterRTID). What Windows
+    cannot write there is a ``ValueError``. The fake and the Windows class read an event through this one function."""
+    if not isinstance(data, dict):
+        raise ValueError("the event has no EventData")
+
+    def number(name: str, top: int) -> int:
+        text = data.get(name)
+        if not isinstance(text, str) or not text.strip().isdigit() or int(text) > top:
+            raise ValueError(f"not a {name}: {str(text)[:20]!r}")
+        return int(text)
+
+    def address(name: str) -> str:
+        try:
+            return str(ipaddress.ip_address(str(data.get(name, "")).strip()))
+        except ValueError:
+            raise ValueError(f"not a {name}: {str(data.get(name))[:40]!r}") from None
+
+    application = data.get("Application", "")
+    if not isinstance(application, str):
+        raise ValueError("not an Application")
+    raw = str(data.get("Direction", "")).strip()
+    direction = {WFP_OUTBOUND: "outbound", WFP_INBOUND: "inbound"}.get(raw, raw)
+    return {"ts": parse_system_time(time_text), "pid": number("ProcessID", 0xFFFFFFFF),
+            "application": application[:MAX_PATH_CHARS], "direction": direction,
+            "protocol": number("Protocol", 255), "source_ip": address("SourceAddress"),
+            "source_port": number("SourcePort", 65535), "dest_ip": address("DestAddress"),
+            "dest_port": number("DestPort", 65535),
+            "filter_rtid": number("FilterRTID", 2 ** 64 - 1) if str(data.get("FilterRTID", "")).strip() else None}
+
+
+def _wfp_records(events: Any) -> List[Dict[str, Any]]:
+    out = []
+    for event in events:
+        try:
+            out.append(wfp_record(event.get("time") if isinstance(event, dict) else None,
+                                  event.get("data") if isinstance(event, dict) else None))
+        except ValueError:
+            continue
+    return out
+
+
+def audit_backup_value(text: str, guid: str) -> int:
+    """The setting of ``guid`` in what ``auditpol /backup`` wrote: its rows are Machine Name, Policy Target,
+    Subcategory, Subcategory GUID, Inclusion Setting, Exclusion Setting, Setting Value. Only the GUID and the number
+    are read (the names and the words are localised); a subcategory with no row is 0, nothing audited. A row of that
+    GUID whose value is not a setting is a ``ValueError``."""
+    import csv
+    import io
+    guid = _guid(guid)
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) >= 7 and row[3].strip().upper() == guid:
+            value = row[6].strip()
+            if not value.isdigit():
+                raise ValueError(f"the setting of {guid} is not a number: {value[:20]!r}")
+            return _audit_value(int(value))
+    return 0
+
 
 # --------------------------------------------------------------------------------------------------
 # In-memory fake
@@ -262,8 +406,12 @@ class FakeSystemOps(SystemOps):
                  images: Optional[Dict[int, str]] = None,
                  default_routes: Optional[List[Dict[str, Any]]] = None,
                  security: Optional[Dict[str, Dict[str, Any]]] = None,
-                 roots: Optional[Dict[str, str]] = None):
+                 roots: Optional[Dict[str, str]] = None,
+                 audit: Optional[Dict[str, int]] = None,
+                 wfp_events: Optional[List[Dict[str, Any]]] = None):
         self.calls: List[tuple] = []
+        self.audit = {_guid(k): _audit_value(v) for k, v in (audit or {}).items()}
+        self.wfp_events = list(wfp_events or [])
         self.security = {k: dict(v) for k, v in (security or {}).items()}
         self.roots = {_thumbprint(k): v for k, v in (roots or {}).items()}
         self.secured: List[List[str]] = []
@@ -440,6 +588,38 @@ class FakeSystemOps(SystemOps):
         # refused (ValueError), so a test cannot feed the caller what the real answer never holds.
         self._did("default_routes")
         return [_default_route(row) for row in self.default_routes_rows]
+
+    def audit_policy(self, guid):
+        # Not recorded: a read, like ca_subject. A subcategory it was given no setting for audits nothing, as on a
+        # Windows left at its defaults.
+        failure = self.fail.get("audit_policy")
+        if failure is not None:
+            raise failure
+        return self.audit.get(_guid(guid), 0)
+
+    def set_audit_policy(self, guid, success, failure):
+        self._did("set_audit_policy", guid, success, failure)
+        guid = _guid(guid)
+        self.audit[guid] = (AUDIT_SUCCESS if _flag(success, "success") else 0) | \
+            (AUDIT_FAILURE if _flag(failure, "failure") else 0)
+
+    def wfp_blocked(self, start_ts, end_ts, cap):
+        # Not recorded: a read. ``wfp_events`` are the log's events as the Windows class gets them ({"time": the
+        # SystemTime, "data": the EventData by name}), oldest first; read through the same ``wfp_record``.
+        failure = self.fail.get("wfp_blocked")
+        if failure is not None:
+            raise failure
+        start, end, cap = _span(start_ts, end_ts, cap)
+        inside = []
+        for event in self.wfp_events:
+            try:
+                ts = parse_system_time(event.get("time"))
+            except (AttributeError, ValueError):
+                continue
+            if start <= ts <= end:
+                inside.append(event)
+        inside = inside[:cap]
+        return {"records": _wfp_records(inside), "read": len(inside)}
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1224,6 +1404,28 @@ try {
             if (Test-Path -LiteralPath $path) { $present = $true; $subject = [string](Get-Item -LiteralPath $path).Subject }
             ConvertTo-Json -Compress -InputObject ([ordered]@{ present = $present; subject = $subject })
         }
+        'wfp_blocked' {
+            # Security 5157 (the Windows Filtering Platform blocked a connection) of a span, oldest first and at most
+            # the cap. The times are ours (Python wrote them) and checked again here before they are in the XPath.
+            # No event in the span is the one error let through, by its error id, which is not localised.
+            $start = [string]$p.start; $end = [string]$p.end
+            $time = '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$'
+            if (($start -notmatch $time) -or ($end -notmatch $time)) { throw "not a span of event times" }
+            $q = "*[System[(EventID=5157) and TimeCreated[@SystemTime>='" + $start + "' and @SystemTime<='" + $end + "']]]"
+            $found = @()
+            try {
+                $found = @(Get-WinEvent -LogName Security -FilterXPath $q -MaxEvents ([int]$p.cap) -Oldest -ErrorAction Stop)
+            } catch {
+                if (-not ([string]$_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')) { throw }
+            }
+            $events = @(foreach ($e in $found) {
+                $x = [xml]$e.ToXml()
+                $d = [ordered]@{}
+                foreach ($n in @($x.Event.EventData.Data)) { if ($n) { $d[[string]$n.Name] = [string]$n.InnerText } }
+                [ordered]@{ time = [string]$x.Event.System.TimeCreated.SystemTime; data = $d }
+            })
+            ConvertTo-Json -Compress -Depth 5 -InputObject ([ordered]@{ events = $events; read = $found.Count })
+        }
         default { throw "unknown operation: $($p.op)" }
     }
 } catch {
@@ -1599,6 +1801,54 @@ class WindowsSystemOps(SystemOps):
         if not isinstance(present, bool) or (present and not isinstance(subject, str)):
             raise SystemOpsError(f"cannot read the answer for {what}: no presence or subject")
         return subject if present else None
+
+    # -- the audit of the Windows Filtering Platform --
+
+    def audit_policy(self, guid):
+        # auditpol /get /r writes the setting in words of the machine's language; /backup writes it as a number, the
+        # one form read here. Into a folder of its own, removed after.
+        guid = _guid(guid)
+        folder = tempfile.mkdtemp(prefix="tdc-audit-")
+        path = os.path.join(folder, "audit.csv")
+        try:
+            self._checked([AUDITPOL, "/backup", "/file:" + path], "auditpol /backup")
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(4 * 1024 * 1024)
+            except OSError as e:
+                raise SystemOpsError(f"auditpol /backup wrote no file it could be read from: {e}") from e
+        finally:
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+                os.rmdir(folder)
+            except OSError:
+                pass
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = raw.decode("utf-16", errors="replace")
+        else:
+            text = raw.decode("utf-8-sig", errors="replace")
+        try:
+            return audit_backup_value(text, guid)
+        except ValueError as e:
+            raise SystemOpsError(f"cannot read the audit setting of {guid}: {e}") from e
+
+    def set_audit_policy(self, guid, success, failure):
+        guid = _guid(guid)
+        on = {True: "enable", False: "disable"}
+        self._checked([AUDITPOL, "/set", "/subcategory:" + guid, "/success:" + on[_flag(success, "success")],
+                       "/failure:" + on[_flag(failure, "failure")]], "auditpol /set " + guid)
+
+    def wfp_blocked(self, start_ts, end_ts, cap):
+        start, end, cap = _span(start_ts, end_ts, cap)
+        what = "reading the blocked connections of the Windows Filtering Platform (Security 5157)"
+        answer = self._powershell({"op": "wfp_blocked", "start": system_time(start), "end": system_time(end),
+                                   "cap": cap}, what)
+        raw, read = answer.get("events"), answer.get("read")
+        raw = [] if raw is None else ([raw] if isinstance(raw, dict) else raw)
+        if not isinstance(raw, list) or isinstance(read, bool) or not isinstance(read, int) or read < 0:
+            raise SystemOpsError(f"cannot read the answer for {what}: no events or count")
+        return {"records": _wfp_records(raw), "read": read}
 
     # -- the certificate --
 

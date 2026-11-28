@@ -180,7 +180,7 @@ def test_a_start_of_tdc_takes_back_what_a_killed_session_left(tmp_path, capsys):
     assert not (tmp_path / "session_ca.json").exists()
     assert recovery["ran"] is True and recovery["failed"] == [] and recovery["at"] is not None
     steps = {t["step"] for t in recovery["taken_back"]}
-    assert steps == {"addresses", "rule", "adapter", "ca"}
+    assert steps == {"addresses", "rule", "adapter", "audit", "ca"}
     assert r.status()["recovery"] == recovery and r.status()["phase"] == "idle"
     assert "[network] recovery" in capsys.readouterr().out
     _start(r)                                       # and a session starts on what was given back
@@ -527,7 +527,9 @@ def test_a_start_whose_cleanup_fails_keeps_the_note_for_the_next_start(tmp_path)
     with pytest.raises(net_system.SystemOpsError):
         _start(_runner(tmp_path, ops=ops))
     assert _note(tmp_path) == {"index": 7, "addressing": DHCP, "cleaned": False,
-                               "written": _note(tmp_path)["written"], "session": _note(tmp_path)["session"]}
+                               "written": _note(tmp_path)["written"], "session": _note(tmp_path)["session"],
+                               "audit": {"guid": net_system.WFP_CONNECTION_AUDIT, "value": 0},
+                               "audit_restored": False}
 
 
 def test_only_the_isolated_modes_are_the_runners(tmp_path):
@@ -709,10 +711,13 @@ def test_the_recorder_is_bounded_and_counts_what_it_dropped(tmp_path, monkeypatc
 # --- what the report says, and nothing more ----------------------------------------------------------------------------
 
 def test_an_empty_blocked_attempts_is_none_seen_with_its_source_and_its_unproven_visibility(tmp_path):
-    r = _runner(tmp_path)
+    # without the WFP audit (Ruling 188: it could not be switched on) the SYN-SENT rows are the one source
+    why = net_system.SystemOpsError("auditpol: access denied")
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(fail={"set_audit_policy": why}))
     _start(r)
     blocked = r.stop()["report"]["session"]["blocked"]
-    assert blocked["attempts"] == [] and blocked["note"] == net_runner.BLOCKED_NONE
+    assert blocked["attempts"] == [] and blocked["note"].startswith(net_runner.BLOCKED_NONE)
+    assert "auditpol: access denied" in blocked["note"]
     assert "none seen" in blocked["note"] and "SYN-SENT" in blocked["note"] and "not established" in blocked["note"]
     assert "no hard-coded" not in blocked["note"].lower()
     assert blocked["polls"] == 0
@@ -725,7 +730,9 @@ def test_a_blocked_attempt_is_listed_with_the_source_and_the_gaps_are_named(tmp_
     session = r.stop()["report"]["session"]
     [attempt] = session["blocked"]["attempts"]
     assert (attempt["dest"], attempt["port"], attempt["pid"]) == ("203.0.113.9", 443, 4242)
-    assert session["blocked"]["note"] == net_runner.BLOCKED_SOURCE
+    assert attempt["source"] == "syn-sent" and attempt["sources"] == ["syn-sent"]
+    assert session["blocked"]["note"] == net_runner.BLOCKED_SOURCE_AUDIT
+    assert session["blocked"]["note"].startswith(net_runner.BLOCKED_SOURCE[:-1])
     assert session["gaps"] == [net_runner.IPV6_GAP, net_runner.net_catchall.UDP_GAP]
     assert "IPv6" in net_runner.IPV6_GAP
 
@@ -1758,3 +1765,188 @@ def test_a_note_replaced_while_it_is_checked_is_refused(tmp_path):
     [failure] = recovery["failed"]
     assert failure["step"] == "adapter" and "changed while" in failure["error"]
     assert _calls(ops, "restore_addressing") == []
+
+
+# --- the WFP audit of blocked connections (Ruling 188, V2) ---------------------------------------------------------
+
+AUDIT = net_system.WFP_CONNECTION_AUDIT
+
+
+def _wfp(ts, dest="203.0.113.7", port=443, pid=SAMPLE_PID, app="\\device\\harddiskvolume3\\users\\public\\x.exe",
+         direction="%%14593", protocol="6"):
+    return {"time": net_system.system_time(ts),
+            "data": {"ProcessID": str(pid), "Application": app, "Direction": direction,
+                     "SourceAddress": GUEST, "SourcePort": "50123", "DestAddress": dest, "DestPort": str(port),
+                     "Protocol": protocol, "FilterRTID": "70412"}}
+
+
+def test_a_session_switches_on_the_failure_audit_of_wfp_connections_and_the_stop_puts_the_original_back(tmp_path):
+    seen = []
+
+    class Ops(net_system.FakeSystemOps):
+        def set_audit_policy(self, guid, success, failure):
+            seen.append(_note(tmp_path))            # the original is on disk before the setting is changed
+            super().set_audit_policy(guid, success, failure)
+
+    ops = Ops(addressing=DHCP, audit={AUDIT: net_system.AUDIT_SUCCESS})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert ops.audit[AUDIT] == 3 and _calls(ops, "set_audit_policy") == [("set_audit_policy", AUDIT, True, True)]
+    assert seen[0]["audit"] == {"guid": AUDIT, "value": 1} and seen[0]["audit_restored"] is False
+    out = r.stop()
+    assert ops.audit[AUDIT] == 1 and _calls(ops, "set_audit_policy")[-1] == ("set_audit_policy", AUDIT, True, False)
+    assert out["cleanup"]["audit_restored"] is True and out["cleanup"]["failed"] == []
+    note = _note(tmp_path)
+    assert note["cleaned"] is True and note["audit_restored"] is True
+    audit = out["report"]["session"]["blocked"]["audit"]
+    assert audit["original"] == 1 and audit["changed"] is True and audit["read"] is True and audit["error"] is None
+
+
+def test_a_failure_audit_that_was_on_already_is_left_as_it_was(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, audit={AUDIT: 3})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    out = r.stop()
+    assert _calls(ops, "set_audit_policy") == [] and ops.audit[AUDIT] == 3
+    assert out["report"]["session"]["blocked"]["audit"]["read"] is True
+
+
+def test_a_start_that_fails_after_the_audit_was_switched_on_puts_it_back(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+
+    def broken(runner):
+        raise RuntimeError("no sockets today")
+
+    r = _runner(tmp_path, ops=ops, network=broken)
+    with pytest.raises(RuntimeError):
+        _start(r)
+    assert ops.audit[AUDIT] == 0 and _calls(ops, "set_audit_policy")[-1] == ("set_audit_policy", AUDIT, False, False)
+    assert _note(tmp_path)["audit_restored"] is True
+
+
+def test_the_recovery_puts_back_the_audit_a_killed_session_left_on(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    assert ops.audit[AUDIT] == 2
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert ops.audit[AUDIT] == 0 and recovery["failed"] == []
+    assert "audit" in {t["step"] for t in recovery["taken_back"]}
+    assert _note(tmp_path)["audit_restored"] is True
+    before = len(_calls(ops, "set_audit_policy"))
+    again = _runner(tmp_path, ops=ops).recover()            # nothing is left to put back: nothing is set
+    assert "audit" not in {t["step"] for t in again["taken_back"]}
+    assert len(_calls(ops, "set_audit_policy")) == before
+
+
+def test_an_audit_that_could_not_be_put_back_at_the_stop_is_put_back_by_the_recovery(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    ops.fail["set_audit_policy"] = net_system.SystemOpsError("auditpol: access denied")
+    out = r.stop()
+    assert [f["step"] for f in out["cleanup"]["failed"]] == ["audit"]
+    assert out["cleanup"]["audit_restored"] is False and "audit" in r.status()["last"]["failed"][0]["step"]
+    assert _note(tmp_path)["cleaned"] is True and _note(tmp_path)["audit_restored"] is False
+    del ops.fail["set_audit_policy"]
+    recovery = _runner(tmp_path, ops=ops).recover()
+    assert ops.audit[AUDIT] == 0 and [t["step"] for t in recovery["taken_back"]] == ["audit"]
+
+
+def test_after_a_crash_the_next_session_takes_the_audit_original_from_the_note(tmp_path):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": True, "audit": {"guid": AUDIT, "value": 0},
+                   "audit_restored": False}, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP, audit={AUDIT: 2})     # what the dead session left on
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    assert _note(tmp_path)["audit"] == {"guid": AUDIT, "value": 0}
+    r.stop()
+    assert ops.audit[AUDIT] == 0
+
+
+@pytest.mark.parametrize("audit", [{"guid": "{0CCE9215-69AE-11D9-BED3-505054503030}", "value": 0},
+                                   {"guid": AUDIT, "value": 9}, {"guid": AUDIT, "value": "0"}, "on"])
+def test_a_note_whose_audit_is_not_one_refuses_the_start(tmp_path, audit):
+    with open(str(tmp_path / "session_adapter.json"), "w") as f:
+        json.dump({"index": 7, "addressing": DHCP, "cleaned": False, "audit": audit}, f)
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    with pytest.raises(net_system.SystemOpsError):
+        _start(_runner(tmp_path, ops=ops))
+    assert ops.calls == []
+
+
+def test_an_audit_setting_that_cannot_be_read_leaves_it_alone_and_the_note_says_visibility_is_unproven(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP,
+                                   fail={"audit_policy": net_system.SystemOpsError("auditpol: not found")})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    out = r.stop()
+    blocked = out["report"]["session"]["blocked"]
+    assert _calls(ops, "set_audit_policy") == [] and out["cleanup"]["failed"] == []
+    assert blocked["audit"]["read"] is False and "auditpol: not found" in blocked["audit"]["error"]
+    assert "not established" in blocked["note"] and "auditpol: not found" in blocked["note"]
+
+
+def test_blocked_connections_of_the_wfp_audit_are_merged_with_the_syn_sent_ones_and_are_indicators(tmp_path):
+    ops = _SampleOwns(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    guest = r.diverter.state()["address"]
+    ops.syn_sent_rows = [(guest, 50020, "203.0.113.9", 4444, SAMPLE_PID)]
+    r.poll_syn_sent()
+    now = time.time() - 0.5                 # inside the session's span, which ends at the stop
+    ops.wfp_events = [
+        _wfp(now, "203.0.113.7", 443), _wfp(now + 0.2, "203.0.113.7", 443),        # one attempt, retried
+        _wfp(now, "203.0.113.9", 4444),                                          # the SYN-SENT one again
+        _wfp(now, "8.8.8.8", 53, protocol="17"),
+        _wfp(now, "203.0.113.8", 80, direction="%%14592"),                       # inbound: not an attempt
+        _wfp(now, "198.18.0.9", 80), _wfp(now, "127.0.0.1", 9000),               # the fake internet, the loopback
+        _wfp(now, "203.0.113.10", 443, pid=os.getpid()),                         # this program's own
+        _wfp(now - 3600, "203.0.113.11", 443)]                                   # before the session
+    out = r.stop()
+    blocked = out["report"]["session"]["blocked"]
+    got = {(a["dest"], a["port"]): a for a in blocked["attempts"]}
+    assert set(got) == {("203.0.113.9", 4444), ("203.0.113.7", 443), ("8.8.8.8", 53)}
+    assert got[("203.0.113.9", 4444)]["sources"] == ["syn-sent", "wfp-audit"]
+    seven = got[("203.0.113.7", 443)]
+    assert seven["source"] == "wfp-audit" and seven["sources"] == ["wfp-audit"] and seven["count"] == 2
+    assert (seven["pid"], seven["process"], seven["protocol"]) == (SAMPLE_PID, "x.exe", "tcp")
+    assert got[("8.8.8.8", 53)]["protocol"] == "udp"
+    assert seven["origin"] == "sample"
+    iocs = {(i["value"], i["port"]) for i in out["report"]["iocs"] if i.get("source") == "blocked"}
+    assert iocs == {("203.0.113.9", 4444), ("203.0.113.7", 443), ("8.8.8.8", 53)}
+    audit = blocked["audit"]
+    assert audit["events"] == 8 and audit["kept"] == 4 and audit["cut_at"] is None
+    assert blocked["note"] == net_runner.BLOCKED_SOURCE_AUDIT and "not established" not in blocked["note"]
+
+
+def test_with_the_audit_read_and_nothing_blocked_the_note_says_none_seen_without_the_doubt(tmp_path):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP))
+    _start(r)
+    blocked = r.stop()["report"]["session"]["blocked"]
+    assert blocked["attempts"] == [] and blocked["note"] == net_runner.BLOCKED_NONE_AUDIT
+    assert "none seen" in blocked["note"] and "5157" in blocked["note"] and "not established" not in blocked["note"]
+
+
+def test_a_wfp_read_that_reaches_its_cap_names_the_cap_and_the_report_is_incomplete(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    r = _runner(tmp_path, ops=ops, wfp_cap=2)
+    _start(r)
+    now = time.time() - 0.5
+    ops.wfp_events = [_wfp(now + i * 0.1, "203.0.113.%d" % (20 + i), 443) for i in range(4)]
+    out = r.stop()
+    audit = out["report"]["session"]["blocked"]["audit"]
+    assert audit["cut_at"] == 2 and "2" in audit["note"]
+    assert len(out["report"]["session"]["blocked"]["attempts"]) == 2
+    assert any("5157" in reason and "cap" in reason for reason in out["report"]["session"]["incomplete"])
+
+
+def test_a_wfp_read_that_fails_is_said_and_the_session_still_ends_cleanly(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP, fail={"wfp_blocked": net_system.SystemOpsError("log full")})
+    r = _runner(tmp_path, ops=ops)
+    _start(r)
+    out = r.stop()
+    blocked = out["report"]["session"]["blocked"]
+    assert out["cleanup"]["failed"] == [] and ops.audit[AUDIT] == 0
+    assert blocked["audit"]["read"] is False and "log full" in blocked["audit"]["error"]
+    assert "not established" in blocked["note"]
