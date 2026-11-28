@@ -9,8 +9,9 @@ constructing ``WindowsSystemOps`` does.
 
 How it shells out. No value is ever part of a command line as text. ``netsh`` and ``certutil`` get their values as
 list items (no shell: ``run_powershell`` of ``firewall_rules`` is the runner, it runs any program). What needs
-PowerShell (reading the adapter, the firewall rules) is **one fixed script**, ``_SCRIPT``, run with
-``-EncodedCommand``; the only thing that varies between calls is a base64 JSON payload that the script decodes into
+PowerShell (reading the adapter, the firewall rules) is **one fixed script**, ``_SCRIPT``, of which a run gets the
+prelude and the branch of its operation (the whole would pass the 32767 characters of a command line), run with
+``-EncodedCommand``; the only thing that varies between calls of an operation is a base64 JSON payload that the script decodes into
 data and hands to one cmdlet as parameters. Base64 cannot close the quotes around it, so nothing the caller gave can
 become code, and unlike ``firewall_rules.ps1`` there is no second file to deploy. ``-Command`` is never used with the
 values in it, for the reason ``firewall_rules`` gives: it joins its arguments into one line and parses it.
@@ -1435,6 +1436,38 @@ try {
 """
 
 
+def _split_script(script: str) -> Tuple[str, Dict[str, str], str]:
+    """``script`` cut into the lines up to ``switch``, each operation's branch and the rest (the default branch and
+    the catch). Every line is in exactly one part, so a run's script is the full script's own text."""
+    lines = script.split("\n")
+    start = lines.index("    switch ($p.op) {")
+    end = next(i for i, line in enumerate(lines) if line.startswith("        default {"))
+    branches: Dict[str, str] = {}
+    i = start + 1
+    while i < end:
+        match = re.match(r"^        '([a-z_]+)' \{$", lines[i])
+        if not match or match.group(1) in branches:
+            raise RuntimeError(f"not a branch of the switch: {lines[i]!r}")
+        close = lines.index("        }", i)
+        if close >= end:
+            raise RuntimeError(f"the branch {match.group(1)} does not end before the default")
+        branches[match.group(1)] = "\n".join(lines[i:close + 1])
+        i = close + 1
+    return "\n".join(lines[:start + 1]), branches, "\n".join(lines[end:])
+
+
+# A run gets the prelude and the one branch it needs (Ruling 191): the whole script as -EncodedCommand passed the
+# 32767 characters CreateProcess takes for a command line (WinError 206). Not a file: one a sample could write
+# would be code run as SYSTEM.
+_PRELUDE, _BRANCHES, _REST = _split_script(_SCRIPT)
+
+
+def _script_for(op: Any) -> str:
+    if not isinstance(op, str) or op not in _BRANCHES:
+        raise ValueError(f"not an operation of the script: {op!r}")
+    return "\n".join((_PRELUDE, _BRANCHES[op], _REST))
+
+
 def _first_line(*texts: Any) -> str:
     for text in texts:
         for line in str(text or "").splitlines():
@@ -1537,8 +1570,9 @@ class WindowsSystemOps(SystemOps):
         return self._checked([NETSH] + list(args), "netsh " + " ".join(args[:4]))
 
     def _powershell(self, payload: Dict[str, Any], what: str) -> Dict[str, Any]:
+        script = _script_for(payload.get("op"))
         data = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
-        script = _SCRIPT.replace("@@PAYLOAD@@", data)
+        script = script.replace("@@PAYLOAD@@", data)
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         out = self._checked([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                              "-EncodedCommand", encoded], what)

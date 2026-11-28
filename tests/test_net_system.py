@@ -762,12 +762,101 @@ def test_nothing_the_caller_gave_is_part_of_the_script_but_the_one_base64_payloa
     assert _payload_of(run.calls[0])["spec"]["program"] == hostile
 
 
-def test_the_script_is_the_same_text_whatever_the_call_so_only_the_payload_differs(win):
-    ops, run = _ops({"powershell.exe": [(0, json.dumps({"profiles_off": []}), ""), (0, json.dumps({"removed": 0}), "")]})
+def _strip_payload(script):
+    return re.sub(r"FromBase64String\('[^']*'\)", "", script)
+
+
+def test_the_script_of_an_operation_is_the_same_text_whatever_the_call_so_only_the_payload_differs(win):
+    ops, run = _ops({"powershell.exe": [(0, json.dumps({"profiles_off": []}), ""), (0, json.dumps({"profiles_off": []}), ""),
+                                        (0, json.dumps({"removed": 0}), "")]})
     ops.add_firewall_rule("TDC-NET-A", RULE)
+    ops.add_firewall_rule("TDC-NET-B", dict(RULE, program=r"C:\other.exe"))
     ops.remove_firewall_rules("TDC-NET-")
-    strip = lambda c: re.sub(r"FromBase64String\('[^']*'\)", "", _script_of(c))
-    assert strip(run.calls[0]) == strip(run.calls[1])
+    first, second, other = (_strip_payload(_script_of(c)) for c in run.calls)
+    assert first == second
+    assert first != other               # each operation sends its own block (Ruling 191)
+
+
+# -- one operation per run (Ruling 191): the whole script on the command line passed CreateProcess's 32767 --
+
+# The command line Windows refuses with WinError 206 is 32767 characters; this is the margin kept below it.
+COMMAND_LINE_BUDGET = 30000
+_BRANCH = re.compile(r"^        '([a-z_]+)' \{$")
+
+
+def _switch_parts():
+    """The full script cut by this test's own reading: the lines up to the switch, each operation's branch, the
+    rest (the default branch and the catch)."""
+    lines = net_system._SCRIPT.split("\n")
+    start = lines.index("    switch ($p.op) {")
+    end = next(i for i, line in enumerate(lines) if line.startswith("        default {"))
+    branches, i = {}, start + 1
+    while i < end:
+        match = _BRANCH.match(lines[i])
+        assert match, "a line between the branches of the switch: %r" % lines[i]
+        close = lines.index("        }", i)
+        branches[match.group(1)] = lines[i:close + 1]
+        i = close + 1
+    return lines[:start + 1], branches, lines[end:]
+
+
+OPERATIONS = sorted(_switch_parts()[1])
+
+# The largest payload each operation is given; an operation without one here gets a payload of 2000 characters.
+_LARGE_PAYLOADS = {
+    "add_rule": {"name": "TDC-NET-" + "X" * 100,
+                 "spec": {"direction": "Outbound", "action": "Block", "protocol": "TCP",
+                          "program": "C:\\" + "p" * 250 + ".exe",
+                          "remote_address": ["0.0.0.0-198.17.255.255", "198.20.0.0-255.255.255.255"] * 8,
+                          "local_address": ["10.0.0.%d" % n for n in range(16)],
+                          "remote_port": ["80", "8000-8100"] * 8, "local_port": ["1-65535"] * 8}},
+    "path_security": {"paths": ["C:\\ProgramData\\TDC\\" + "d" * 200 + str(n) for n in range(8)]},
+    "secure_dirs": {"paths": ["C:\\ProgramData\\TDC\\" + "d" * 200 + str(n) for n in range(8)]},
+    "wfp_blocked": {"start": "2026-11-27T10:00:00.000Z", "end": "2026-11-27T11:00:00.000Z", "cap": 100000},
+    "rule_state": {"name": "TDC-NET-" + "X" * 100, "index": 2 ** 31 - 1},
+}
+
+
+def test_the_operations_of_the_switch_are_found_so_a_new_one_is_covered_by_the_tests_below():
+    assert {"read", "add_rule", "profile", "rule_state", "remove_rules", "default_routes", "path_security",
+            "secure_dirs", "ca_subject", "wfp_blocked"} <= set(OPERATIONS)
+    prelude, branches, rest = _switch_parts()
+    assert "\n".join(prelude + [line for op in branches for line in branches[op]] + rest) == net_system._SCRIPT
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
+def test_the_command_line_of_every_operation_stays_well_below_the_limit_of_createprocess(win, op):
+    import subprocess
+    ops, run = _ops({"powershell.exe": [(0, "{}", "")]})
+    payload = dict(_LARGE_PAYLOADS.get(op, {"pad": "x" * 2000}), op=op)
+    ops._powershell(payload, "measuring " + op)
+    [call] = run.calls
+    assert call[0] == net_system.POWERSHELL
+    length = len(subprocess.list2cmdline(call))
+    assert length < COMMAND_LINE_BUDGET, "%s: %d characters" % (op, length)
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
+def test_the_script_of_an_operation_is_the_prelude_and_exactly_its_branch_of_the_switch(win, op):
+    ops, run = _ops({"powershell.exe": [(0, "{}", "")]})
+    ops._powershell({"op": op}, "running " + op)
+    script = _script_of(run.calls[0])
+    assert _payload_of(run.calls[0]) == {"op": op}
+    prelude, branches, rest = _switch_parts()
+    expected = "\n".join(prelude + branches[op] + rest)
+    assert _strip_payload(script) == _strip_payload(expected)
+    for other in branches:
+        assert ("        '%s' {" % other in script) == (other == op)
+    assert "default { throw \"unknown operation: $($p.op)\" }" in script
+
+
+def test_an_operation_the_switch_does_not_know_runs_nothing(win):
+    ops, run = _ops()
+    with pytest.raises(ValueError):
+        ops._powershell({"op": "nope"}, "running nope")
+    with pytest.raises(ValueError):
+        ops._powershell({"index": 7}, "running nothing")
+    assert run.calls == []
 
 
 def test_the_profiles_that_are_off_are_handed_back_because_a_rule_there_would_bite_nothing(win):
