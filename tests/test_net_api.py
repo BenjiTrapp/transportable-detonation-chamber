@@ -2122,3 +2122,18 @@ def test_a_stop_while_the_session_is_still_starting_is_409_and_a_stop_that_fails
     got = client.get(SESSION).get_json()
     assert got["phase"] == "idle" and "KeyError" in got["last_stop_error"]
     assert machine.ops_.rules == {} and machine.ops_.cas == {}
+
+
+def test_a_baseline_from_a_session_learns_its_names_and_not_its_addresses(client, tdc, tmp_path, monkeypatch):
+    # Ruling 199: every session hands out 198.18.1.1 to its first name again; learned, it hid the sample's
+    report = _stored_session(tdc, monkeypatch, tmp_path)
+    events = na._session_events()
+    monkeypatch.setattr(tdc.net_analyze, "analyze_pcap",
+                        lambda *a, **k: {"format": "pcap", "events": [dict(e) for e in events], "errors": []})
+    r = client.post("/api/network/baseline/capture", json={"report": report["id"]})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["added"] == 3 and body["skipped_fake_internet"] == 5
+    assert {item["dest"] for item in body["learned"]} == {"www.msftconnecttest.com"}
+    assert body["baseline"]["resolvers"] == []
+    assert not tdc._net_baseline.knows_event({"type": "conn", "dest": "198.18.1.1", "port": 443})

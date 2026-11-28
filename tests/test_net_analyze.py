@@ -1601,3 +1601,85 @@ def test_a_classifier_that_raises_is_an_error_and_scores_everything_as_before(tm
     r = net_analyze.analyze_pcap(path, mode="isolated", classify=broken)
     assert any("classification" in e and "no tree" in e for e in r["errors"])
     assert r["rule_hits"]
+
+
+# --- the fake internet's own addresses are not the clean machine's (Ruling 199) ---------------------
+
+def _session_events():
+    """What an empty isolated session hands the baseline: names, the addresses the session gave
+    them (198.18.0.0/15, handed out anew and in the same order by every session) and its own
+    resolver on loopback."""
+    return [
+        {"type": "dns", "dest": "www.msftconnecttest.com", "query_type": "A", "server": "127.0.0.1",
+         "answers": ["198.18.1.1"]},
+        {"type": "conn", "dest": "198.18.1.1", "port": 443},
+        {"type": "conn", "dest": "198.18.1.4", "port": 80},
+        {"type": "conn_failed", "dest": "198.19.255.1", "port": 8080},
+        {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"},
+        {"type": "tls", "dest": "198.18.1.2", "port": 443, "ja4": "t13d"},
+        {"type": "http", "dest": "www.msftconnecttest.com", "port": 80, "method": "GET",
+         "path": "/connecttest.txt", "ua": "Microsoft NCSI", "addresses": ["198.18.1.4"]},
+    ]
+
+
+def test_a_session_capture_teaches_the_baseline_names_not_its_addresses(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    skipped = {}
+    added = bl.add(_session_events(), skipped=skipped)
+    assert added == 3 and bl.count == 3
+    assert skipped == {"events": 4, "resolvers": ["127.0.0.1"]}
+    with open(bl.path) as fh:
+        data = json.load(fh)
+    assert sorted(e["dest"] for e in data["keys"].values()) == ["www.msftconnecttest.com"] * 3
+    assert data["dests"] == {"www.msftconnecttest.com": 3} and data["resolvers"] == {}
+    assert data["key_version"] == 3
+    assert not bl.knows_event({"type": "conn", "dest": "198.18.1.1", "port": 443})
+    assert bl.knows_event({"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"})
+    assert bl.learned_resolvers() == frozenset()
+
+
+def test_a_loopback_resolver_is_not_learned_but_a_real_one_is(tmp_path):
+    bl = net_baseline.NetBaseline(str(tmp_path / "bl.json"))
+    for server in ("::1", "127.0.0.53"):
+        bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": server,
+                 "answers": ["192.0.2.1"]}])
+    assert bl.learned_resolvers() == frozenset()
+    bl.add([{"type": "dns", "dest": "a.example", "query_type": "A", "server": RESOLVER,
+             "answers": ["192.0.2.1"]}])
+    assert bl.learned_resolvers() == frozenset((RESOLVER,))
+
+
+def test_a_baseline_holding_a_session_address_does_not_suppress_the_next_sessions_connection(tmp_path):
+    # the baseline the VM learned before the fix: 198.18.1.1:443 and the resolver 127.0.0.1
+    path = str(tmp_path / "bl.json")
+    conn = {"type": "conn", "dest": "198.18.1.1", "port": 443}
+    name = {"type": "tls", "dest": "www.msftconnecttest.com", "port": 443, "ja4": "t13d"}
+    keys = {net_baseline.event_key(e): {"type": e["type"], "dest": e["dest"], "port": e["port"],
+                                        "first_seen": "x", "count": 1} for e in (conn, name)}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3, "keys": keys,
+                   "dests": {"198.18.1.1": 1, "www.msftconnecttest.com": 1},
+                   "resolvers": {"127.0.0.1": 3, RESOLVER: 1}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert not bl.knows_event(conn) and not bl.knows(net_baseline.event_key(conn))
+    assert not bl.knows_dest("198.18.1.1") and bl.knows_dest("www.msftconnecttest.com")
+    assert bl.knows_event(name) and bl.count == 1
+    assert bl.learned_resolvers() == frozenset((RESOLVER,))
+    assert bl.stats()["resolvers"] == [RESOLVER] and bl.stats()["total"] == 1
+    bl.add([{"type": "dns", "dest": "a.example", "query_type": "A"}])
+    with open(path) as fh:
+        data = json.load(fh)
+    assert sorted(e["dest"] for e in data["keys"].values()) == ["a.example", "www.msftconnecttest.com"]
+    assert "198.18.1.1" not in data["dests"] and data["resolvers"] == {RESOLVER: 1}
+
+
+def test_an_analysis_with_such_a_baseline_keeps_the_connection_as_evidence(tmp_path):
+    path = str(tmp_path / "bl.json")
+    conn = {"type": "conn", "dest": "198.18.1.1", "port": 443}
+    with open(path, "w") as fh:
+        json.dump({"created": "x", "updated": "x", "key_version": 3,
+                   "keys": {net_baseline.event_key(conn): {"type": "conn", "dest": "198.18.1.1", "port": 443,
+                                                           "first_seen": "x", "count": 1}},
+                   "dests": {"198.18.1.1": 1}, "resolvers": {}}, fh)
+    bl = net_baseline.NetBaseline(path)
+    assert bl.knows_event(dict(conn, ts=5.0, sport=49200)) is False

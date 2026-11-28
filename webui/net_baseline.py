@@ -57,6 +57,16 @@ Two further points:
     key; a path is masked segment by segment (``net_decode.mask_credentials``
     with ``path``), so the file name stays in the key and in the report.
 
+  * An address of the fake internet is no destination. A session gives its
+    names addresses in ``FAKE_INTERNET`` (198.18.0.0/15), anew and in the same
+    order every time, and answers lookups itself on loopback: a baseline that
+    learned ``198.18.1.1:443`` from an empty session hid the connection of the
+    next session's first name, whatever it was (Ruling 199). Such events and a
+    loopback resolver are never learned (the names are, from the lookups,
+    handshakes and requests), and a file that holds them already has them
+    dropped when it is read, so they match nothing and are gone from the next
+    save.
+
 A file of another ``KEY_VERSION`` is ignored (its keys were built by other
 rules and would match the wrong things or nothing) and replaced on the next
 ``add``; an unreadable one is moved aside to ``<path>.corrupt``.
@@ -78,6 +88,37 @@ import net_dns
 KEY_VERSION = 3
 INTERVAL_STEP = 1.25    # ratio between neighbouring beacon interval buckets
 SIZE_STEP = 2.0         # ratio between neighbouring upload size buckets
+# The addresses the fake internet hands its names, anew and in the same order in every session: the
+# first name of the next session's sample gets 198.18.1.1 again (Ruling 199).
+FAKE_INTERNET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _ip(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except (ValueError, TypeError):
+        return None
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def fake_internet_address(value):
+    """Is this an address the fake internet gives out (198.18.0.0/15)?"""
+    address = _ip(value)
+    return address is not None and address.version == 4 and address in FAKE_INTERNET
+
+
+def _loopback(value):
+    address = _ip(value)
+    return address is not None and address.is_loopback
+
+
+def fake_internet_event(event):
+    """Does this event go to an address of the fake internet? Not the clean machine's: a session
+    gives the same address to another name the next time."""
+    if not isinstance(event, dict):
+        return False
+    dests = event.get("dests") if isinstance(event.get("dests"), (list, tuple)) else ()
+    return fake_internet_address(event.get("dest")) or any(fake_internet_address(d) for d in dests)
 
 
 def _name(value):
@@ -239,6 +280,11 @@ class NetBaseline:
                 print("[net_baseline] %s has dests or resolvers that are not objects: ignored "
                       "until the baseline is captured again" % self.path)
                 data = dict(data, dests={}, resolvers={}, key_version=None)
+            # entries learned before Ruling 199 stop matching now and are gone from the next save
+            dropped = self._purge(data)
+            if dropped:
+                print("[net_baseline] %s holds %d entries of the fake internet's addresses or of a "
+                      "loopback resolver: ignored, and dropped on the next save" % (self.path, dropped))
             self._data = data
             if self._stale():
                 print("[net_baseline] %s uses key scheme v%s, current is v%d: ignored until "
@@ -251,6 +297,23 @@ class NetBaseline:
             except OSError:
                 pass
 
+    @staticmethod
+    def _purge(data):
+        """Drop from ``data`` what no clean machine did: keys and destinations at an address of
+        the fake internet and loopback resolvers. Returns how many entries went."""
+        dropped = 0
+        for field, unwanted in (("keys", lambda k, v: isinstance(v, dict)
+                                 and fake_internet_address(v.get("dest"))),
+                                ("dests", lambda k, v: fake_internet_address(k)),
+                                ("resolvers", lambda k, v: _loopback(k))):
+            entries = data.get(field)
+            if not isinstance(entries, dict):
+                continue
+            for k in [k for k, v in entries.items() if unwanted(k, v)]:
+                del entries[k]
+                dropped += 1
+        return dropped
+
     def save(self):
         tmp = self.path + ".tmp"
         try:
@@ -262,9 +325,15 @@ class NetBaseline:
         except OSError as e:
             print("[net_baseline] could not save %s: %s" % (self.path, e))
 
-    def add(self, events):
-        """Record events as what this VM does on its own. Returns the number of new keys."""
+    def add(self, events, skipped=None):
+        """Record events as what this VM does on its own. Returns the number of new keys.
+
+        Never learned (Ruling 199): an event to an address of the fake internet (its name is
+        learned from its other events) and a loopback resolver, the session's own. ``skipped``,
+        a dict when given, gets ``events`` (how many were not learned) and ``resolvers``."""
         added = 0
+        skipped_events = 0
+        skipped_resolvers = set()
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self._lock:
             if self._stale():
@@ -272,15 +341,21 @@ class NetBaseline:
             keys = self._data.setdefault("keys", {})
             dests = self._data.setdefault("dests", {})
             resolvers = self._data.setdefault("resolvers", {})
+            self._purge(self._data)
             events = list(events or ())
             # without a learned set of its own (the clean capture's share rule)
             for lookup in net_dns.trusted_lookups(events):
                 server = net_dns._address(lookup.get("server"))
-                if server:
+                if server and _loopback(server):
+                    skipped_resolvers.add(server)
+                elif server:
                     resolvers[server] = resolvers.get(server, 0) + 1
             for event in events:
                 key = event_key(event)
                 if key is None:
+                    continue
+                if fake_internet_event(event):
+                    skipped_events += 1
                     continue
                 dest = _name(event.get("dest"))
                 entry = keys.get(key)
@@ -296,6 +371,8 @@ class NetBaseline:
             self._data["created"] = self._data.get("created") or now
             self._data["updated"] = now
             self.save()
+        if isinstance(skipped, dict):
+            skipped.update(events=skipped_events, resolvers=sorted(skipped_resolvers))
         return added
 
     def knows(self, key):
@@ -305,6 +382,8 @@ class NetBaseline:
 
     def knows_event(self, event):
         """Is this event what the clean VM did (its key, or a neighbouring rhythm)?"""
+        if fake_internet_event(event):
+            return False
         return any(self.knows(key) for key in _candidates(event))
 
     def learned_resolvers(self):
@@ -320,7 +399,7 @@ class NetBaseline:
 
     def knows_dest(self, dest):
         """Did the clean VM talk to this destination at all, whatever it did there?"""
-        if self._stale():
+        if self._stale() or fake_internet_address(dest):
             return False
         return _name(dest) in (self._data.get("dests") or {})
 

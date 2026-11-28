@@ -9160,11 +9160,12 @@ def api_network_baseline_capture():
         return error
     events = report.get("events") or []
     before = _net_baseline.count
-    added = _net_baseline.add(events)
+    skipped = {}
+    added = _net_baseline.add(events, skipped=skipped)
     learned = []
     seen = set()
     for e in events:
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or net_baseline.fake_internet_event(e):
             continue
         item = (e.get("type"), e.get("dest"), e.get("port"))
         if item not in seen and len(learned) < 200:
@@ -9173,6 +9174,7 @@ def api_network_baseline_capture():
     return jsonify(net_analyze.mask_report({
         "added": added, "count": _net_baseline.count, "previous_count": before,
         "events_seen": len(events), "learned": learned, "baseline": _net_baseline.stats(),
+        "skipped_fake_internet": skipped.get("events", 0) + len(skipped.get("resolvers") or ()),
         "truncated": bool(report.get("truncated")), "errors": report.get("errors") or [],
         "note": report.get("note") or "", "report": report_id or None}))
 
