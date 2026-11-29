@@ -265,7 +265,10 @@ the VM: under ISOLATED a sample does not reach the fake servers on the guest's
 own `198.18` addresses (only loopback works), and the session's stop gives the
 adapter back to DHCP while DHCP is blocked, which left the VM on `169.254`
 without network. So switch ISOLATED or the cut off first, then start the
-session. Should outbound be blocked all the same when the adapter goes back to
+session. A `DefaultOutboundAction Block` set outside TDC refuses the start as
+well, and so does a firewall that cannot be read: when the tab's rule list is
+not cached (after a restart), the cut rule is read once before the start, and
+"cannot be read" is a refusal, never taken for open. Should outbound be blocked all the same when the adapter goes back to
 DHCP, the take-back still restores the addressing and its report (or the
 recovery) says "DHCP may fail while outbound is blocked"; outbound found blocked
 during a session or at its stop makes its report incomplete ("the sample may

@@ -284,6 +284,7 @@ def _error_text(exc):
 OUTBOUND_BLOCKED = ("outbound was blocked during the session; the sample may not have reached the fake servers (%s, "
                     "found %s): measured on the VM, under a blocked outbound the fake internet's servers on this "
                     "machine's own 198.18 addresses are not reached (only loopback)")
+_UNREAD = object()
 DHCP_BLOCKED = ("adapter %s was given back to DHCP while outbound is blocked (%s): DHCP may fail while outbound is "
                 "blocked, and the VM may end on 169.254 without network. Switch the block off (the FIREWALL tab's LEAVE "
                 "ISOLATED, or scripts/tdc-unisolate.ps1) and run 'ipconfig /renew'")
@@ -418,6 +419,7 @@ class SessionRunner:
         self._sample_procs = []         # what the agent said it started: [{"pid", "process", "why"}]
         self._sample_ended = None       # what ``_end_sample`` did, for the report
         self._outbound_seen = None      # outbound found blocked during or at the stop of the session (Ruling 206)
+        self._outbound_at_stop = _UNREAD    # the one read of outbound_blocked() at the stop, shared by the take-back
 
     # --- the phases ---------------------------------------------------------------------------------------------------
 
@@ -1452,27 +1454,33 @@ class SessionRunner:
         finding."""
         if self.outbound_blocked is None:
             return
+        self._outbound_at_stop = None
         try:
             what = self.outbound_blocked()
         except Exception as exc:        # noqa: BLE001 - a read of the firewall must never stop the stop
             self._log("whether outbound is blocked could not be read at the stop: %s" % _error_text(exc)[:300])
             return
+        self._outbound_at_stop = what
         if what and self.note_outbound_blocked(what):
             with self._lock:
                 self._outbound_seen["found"] = "at the stop"
 
-    def _dhcp_warning(self, addressing, index):
+    def _dhcp_warning(self, addressing, index, known=_UNREAD):
         """The warning when the adapter is about to be given back to DHCP while outbound is blocked (Ruling 205 (3),
         measured 29.11.: the lease is not renewed and the VM ends on 169.254 without network), else None. The
-        addressing is given back all the same; this only names it, loudly. A check that fails is no warning."""
+        addressing is given back all the same; this only names it, loudly. A check that fails is no warning.
+        ``known``: what the stop's one read said (``_check_outbound_at_stop``), so that it is not read twice."""
         if not isinstance(addressing, dict) or addressing.get("dhcp") is not True or self.outbound_blocked is None:
             return None
-        try:
-            what = self.outbound_blocked()
-        except Exception as exc:        # noqa: BLE001 - a read of the firewall must never stop the take-back
-            _say("[network] whether outbound is blocked could not be read before the adapter went back to DHCP: %s"
-                 % _error_text(exc)[:300])
-            return None
+        if known is not _UNREAD:
+            what = known
+        else:
+            try:
+                what = self.outbound_blocked()
+            except Exception as exc:    # noqa: BLE001 - a read of the firewall must never stop the take-back
+                _say("[network] whether outbound is blocked could not be read before the adapter went back to DHCP: "
+                     "%s" % _error_text(exc)[:300])
+                return None
         if not what:
             return None
         warning = DHCP_BLOCKED % (index, str(what)[:300])
@@ -1520,7 +1528,7 @@ class SessionRunner:
 
         def diverter():
             if self.diverter is not None:
-                warning = self._dhcp_warning(self._saved_addressing, self.index)
+                warning = self._dhcp_warning(self._saved_addressing, self.index, self._outbound_at_stop)
                 if warning:
                     cleanup["warnings"].append(warning)
                     self._log("WARNING: %s" % warning)

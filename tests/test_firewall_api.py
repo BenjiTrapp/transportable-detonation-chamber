@@ -2663,6 +2663,132 @@ def test_an_online_submission_is_not_refused_for_isolated(client, fw, tdc, monke
     assert tdc._submit_online_busy() is None
 
 
+# Ruling 207 (fix round 1): a cold rule cache is read once before a start (no failing open), and a default outbound
+# action Block set outside TDC refuses the start too. On Windows only (``_net_fw_reads_machine``): off it there is no
+# Windows Firewall to read; the tests switch the reads on against the fake firewall.
+
+def _reads_on(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_fw_reads_machine", lambda: True)
+
+
+def test_a_cold_rule_cache_is_read_once_and_a_standing_cut_rule_refuses_the_start(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    client.post("/api/firewall/isolate", json={"on": True})            # the cut rule stands ...
+    fw.settings.set(isolated=False, stage="open")                       # ... and its marker is gone (a crash)
+    monkeypatch.setattr(tdc, "_fw_rules_cache", None)                   # restarted: nothing cached
+    monkeypatch.setattr(tdc, "_fw_cut_seen", None)
+    assert tdc._net_firewall_state() is None                            # what memory says: nothing
+    fw.run.calls.clear()
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    _, status, failure = _claim(tdc)
+    assert status is None and "CUT" in _refused_start(*failure) and runner.claims == 0
+    assert fw.run.ops().count("Get") == 1
+
+
+def test_a_cut_rule_that_cannot_be_read_refuses_the_start(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    monkeypatch.setattr(tdc, "_fw_rules_cache", None)
+    fw.run.fail["Get"] = (1, "Get-NetFirewallRule: access denied")
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    _, status, failure = _claim(tdc)
+    error = _refused_start(*failure)
+    assert status is None and "could not be read" in error and runner.claims == 0
+
+
+def test_a_cold_cache_without_a_cut_rule_and_outbound_open_starts(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    monkeypatch.setattr(tdc, "_fw_rules_cache", None)
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    _, status, failure = _claim(tdc)
+    assert failure is None and runner.claims == 1
+    assert fw.run.ops().count("Get") == 1 and fw.run.writes() == []
+
+
+def test_a_warm_rule_cache_is_not_read_again(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    monkeypatch.setattr(tdc, "_fw_rules_cache", (time.monotonic(), [], None))
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    _, status, failure = _claim(tdc)
+    assert failure is None and "Get" not in fw.run.ops()
+
+
+def test_a_default_outbound_block_set_outside_tdc_refuses_the_start(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    fw.run.outbound["Public"] = "Block"
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    r = client.post("/api/network/session", json={"mode": "isolated"})
+    error = r.get_json()["error"]
+    assert r.status_code == 409 and "DefaultOutboundAction Block" in error and "Public" in error
+    assert "DHCP" in error and runner.claims == 0 and fw.run.writes() == []
+
+
+def test_profiles_that_cannot_be_read_refuse_the_start(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    fw.run.fail["Profiles"] = (1, "Get-NetFirewallProfile: access denied")
+    runner = _Runner(under_way=False)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    _, status, failure = _claim(tdc)
+    assert status is None and "could not be read" in _refused_start(*failure) and runner.claims == 0
+
+
+def test_the_outbound_check_of_the_take_back_reads_a_cold_cache_too(client, fw, tdc, monkeypatch):
+    _reads_on(tdc, monkeypatch)
+    client.post("/api/firewall/isolate", json={"on": True})
+    fw.settings.set(isolated=False, stage="open")
+    monkeypatch.setattr(tdc, "_fw_rules_cache", None)
+    assert "CUT" in tdc._net_outbound_blocked()
+    fw.run.rules.clear()
+    monkeypatch.setattr(tdc, "_fw_rules_cache", None)
+    assert tdc._net_outbound_blocked() is None
+    fw.run.fail["Get"] = (1, "access denied")
+    assert "could not be read" in tdc._net_outbound_blocked()             # unknown is not taken for open
+
+
+def test_the_isolate_press_is_refused_before_the_recovery_has_claimed_its_phase(client, fw, tdc, monkeypatch):
+    """Minor 3: the web UI's start marks the recovery as pending before its thread runs; a press meanwhile is
+    refused, and once the recovery has claimed its phase the runner's own busy check takes over."""
+    seen = {}
+    gate = threading.Event()
+
+    class Recovering(_Runner):
+        def claim_recovery(self):
+            seen["pending_at_claim"] = tdc._net_recovery_pending
+            self.busy, self.phase = True, "recovering"
+
+        def recover_claimed(self):
+            seen["pending_after_claim"] = tdc._net_recovery_pending
+            gate.wait(10)
+            self.busy, self.phase = False, "idle"
+
+    monkeypatch.setattr(tdc, "_net_runner", None)
+    monkeypatch.setattr(tdc, "_net_new_runner", lambda: Recovering(under_way=False))
+    monkeypatch.setattr(tdc, "_net_recovery_pending", True)                 # as _start_net_recovery leaves it
+    r = client.post("/api/firewall/isolate", json={"on": True})
+    assert r.status_code == 409 and "recover" in r.get_json()["error"] and fw.run.ops() == []
+    thread = tdc._start_net_recovery(windows=True)
+    assert _wait_until(lambda: "pending_after_claim" in seen)
+    assert seen == {"pending_at_claim": True, "pending_after_claim": False}
+    assert client.post("/api/firewall/isolate", json={"on": True}).status_code == 409   # recovering
+    gate.set()
+    thread.join(10)
+    assert client.post("/api/firewall/isolate", json={"on": True}).status_code == 200
+
+
+def test_starting_the_recovery_marks_it_pending_before_its_thread_runs(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_recovery_pending", False)
+    started = []
+    monkeypatch.setattr(tdc.threading, "Thread", lambda **kw: type("T", (), {
+        "start": lambda self: started.append(tdc._net_recovery_pending)})())
+    tdc._start_net_recovery(windows=True)
+    assert started == [True]
+    assert tdc._start_net_recovery(windows=False) is None
+
+
 def test_a_session_started_with_the_firewall_tab_open_has_no_note_of_it(client, fw, tdc, monkeypatch):
     monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
     _, status, failure = _claim(tdc)

@@ -394,6 +394,17 @@ def test_a_check_of_outbound_that_fails_at_the_stop_is_no_reason_and_no_failure(
     assert not any(OUTBOUND_REASON in i for i in out["report"]["incomplete"]) and out["cleanup"]["failed"] == []
 
 
+def test_the_stop_reads_outbound_once_before_the_take_back(tmp_path):
+    """Fix round 1 (Minor 4): the check for the report and the DHCP warning share one read."""
+    asked = []
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP),
+                outbound_blocked=lambda: asked.append(1) or BLOCKED)
+    _start(r)
+    out = r.stop()
+    assert len(asked) == 1
+    assert out["cleanup"]["warnings"] and any(OUTBOUND_REASON in i for i in out["report"]["incomplete"])
+
+
 def test_outbound_noted_without_a_session_is_ignored(tmp_path):
     r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: None)
     assert r.note_outbound_blocked("ISOLATED") is False

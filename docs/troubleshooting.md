@@ -317,7 +317,10 @@ real network"); one that could not be ended is also the failed step `sample`. En
 **The FIREWALL tab beside a session.** A session is refused (409, nothing
 changed) while the FIREWALL tab's ISOLATED (`DefaultOutboundAction Block`) or
 CUT (the catch-all rule `TDC-FW-ISO-cut`) is on, in any stage but open; the
-answer says to switch ISOLATED/CUT off first. The other way round, the tab's
+answer says to switch ISOLATED/CUT off first. A `DefaultOutboundAction Block`
+set outside TDC refuses it too, and so does a cut rule or a profile that
+cannot be read (after a restart the cut rule is read once, as a rule left
+without its marker must still count). The other way round, the tab's
 ISOLATED or CUT press is refused (409) while a session is starting, running,
 stopping or recovering; leaving ISOLATED always works. Measured on the VM: under
 ISOLATED the sample does not reach the fake servers on this machine's own

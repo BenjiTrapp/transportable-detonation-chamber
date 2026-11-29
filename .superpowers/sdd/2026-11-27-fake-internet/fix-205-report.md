@@ -115,3 +115,72 @@ Ruling 206 answers the third concern above, which is now closed.
     passed.
   - Full suite: **8262 passed, 2 skipped** (17:28).
   - Nothing was run on the VM.
+
+## Fix round 1
+
+This round fixes review IMPORTANT 1 and Minors 1, 3 and 4 under Ruling 207.
+
+**IMPORTANT 1: a cut rule without its marker was missed when the rule cache was cold. Fixed by Ruling 207 (a).**
+- New in `webui/firewall_rules.py`: `cut_rule_present(run)`. It runs one `Get` and returns True when `TDC-FW-ISO-cut`
+  is there and enabled, whatever its shape. It returns None when the rule cannot be read.
+- New in `webui/app.py`: `_net_cut_rule_read()` answers from the cached rule list when that knows. When the cache is
+  cold, it reads the rule once.
+- Before a start, `_net_claim_start` runs `_net_firewall_refusal() or _net_machine_refusal()` outside the gate, then
+  repeats the in-memory check inside the gate.
+  - A rule that stands is refused with 409 `firewall: "cut"`.
+  - A rule that cannot be read is refused with 409 `firewall: "unknown"` ("could not be read"), so the check no longer
+    fails open.
+- `_net_outbound_blocked`, which feeds the take-back's DHCP warning and the stop's incomplete reason, has the same
+  fallback. A standing rule is named as CUT. A rule that cannot be read is named as "could not be read, so outbound may
+  be blocked".
+
+**Minor 1: a DefaultOutboundAction Block set outside TDC did not refuse a start. Fixed by Ruling 207 (b).**
+`_net_machine_refusal` reads the profiles through `_fw_outbound_blocking()` (cached).
+- Any profile on Block: 409 `firewall: "outbound"`, which names the profiles.
+- Profiles that cannot be read: 409 `firewall: "unknown"`.
+
+**Where the reads run.** They run only where `_net_fw_reads_machine()` is true, which is Windows (`os.name == "nt"`).
+Off Windows there is no Windows Firewall to read. The tests switch the reads on against the fake firewall.
+
+**Minor 3: a press at web UI start could pass before the recovery claimed its phase.**
+- `_start_net_recovery` sets `_net_recovery_pending = True` before it starts the thread. If the thread cannot be
+  started, it clears the flag again.
+- The thread clears the flag inside the gate, right after `claim_recovery`, or when the claim fails. From then on the
+  runner's busy check holds.
+- `_net_isolate_refusal` refuses while the flag is set, with "about to recover ...".
+
+**Minor 4: two `outbound_blocked()` reads before the take-back.**
+- `_check_outbound_at_stop` keeps its single read in `_outbound_at_stop`, which is reset per session.
+- The take-back's `_dhcp_warning(..., known=...)` reuses it. The recovery still reads once for itself.
+
+**Tests, written first and seen failing (10 new):**
+- `tests/test_firewall_api.py`:
+  - cold cache with a standing cut rule refused (one `Get`)
+  - cut rule that cannot be read refused
+  - cold cache, no rule, outbound open: starts (one `Get`, no writes)
+  - warm cache: no `Get`
+  - outside DefaultOutboundAction Block refused through the route
+  - profiles that cannot be read refused
+  - `_net_outbound_blocked` with a cold cache: standing, gone, unreadable
+  - press refused while the recovery is pending, then recovering, then allowed
+  - pending is set before the thread starts
+- `tests/test_net_runner.py`: one read of `outbound_blocked()` per stop.
+
+**Verification**
+- Covering files (test_net_api, test_net_ui, test_firewall*, test_docs, test_net_runner, test_net_session): 1987
+  passed.
+- Full suite: **8272 passed, 2 skipped** (17:20).
+- Nothing was run on the VM.
+
+**Docs:** `docs/firewall.md`, `docs/troubleshooting.md` and `docs/api.md` now cover the outside Block, a firewall that
+cannot be read, and the cold-cache read.
+
+**Concerns**
+- The start's machine reads run outside the gate, so they could change after the read. A cut written in that window
+  comes from a press, which raises `_fw_pressing`, and the in-gate check sees that. An outside change in the same
+  window is still possible, and only Ruling 206's report flag covers it.
+- On Windows each start now costs up to two PowerShell calls (`Get` when the cache is cold, `Profiles` when that cache
+  is stale). As Ruling 207 accepts, a firewall whose profiles cannot be read blocks sessions.
+- At the stop, a cut rule that cannot be read is treated as "outbound may be blocked". That marks the report incomplete
+  and warns about DHCP when the original addressing was DHCP. This is fail-closed by design, but a PowerShell hiccup at
+  the stop now flags the report.
