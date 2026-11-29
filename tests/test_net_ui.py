@@ -2557,7 +2557,8 @@ def test_the_blocked_attempts_say_which_source_saw_each():
     assert "protocol udp" in text and text.count("protocol") == 1
 
 
-SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml"]
+SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml",
+              "submitErrorText"]
 
 
 def _submit_page(script, answers):
@@ -2766,3 +2767,46 @@ def test_the_merge_with_main_raised_the_versions_of_the_assets_both_sides_change
         html = fh.read()
     for old in ('style.css?v=100"', 'style.css?v=101"', 'app.js?v=170"', 'app.js?v=176"'):
         assert old not in html, "%s is the version of one side of the merge" % old
+
+
+# --- a session refused under the FIREWALL tab's ISOLATED or CUT (Ruling 205) -------------------------------------
+
+@needs_node
+def test_the_submit_tab_shows_the_reason_of_a_refusal_as_text():
+    got = _run_node(["submitErrorText"], r"""
+        console.log(JSON.stringify([
+            submitErrorText({error: 'the FIREWALL tab holds ISOLATED <img src=x onerror=alert(1)>: switch it off first'}),
+            submitErrorText({detail: 1}), submitErrorText(null), submitErrorText({error: 5})]));""")
+    assert got[0] == "Error: the FIREWALL tab holds ISOLATED <img src=x onerror=alert(1)>: switch it off first"
+    assert got[1] == 'Error: {"detail":1}' and got[2] == "Error: null" and got[3] == 'Error: {"error":5}'
+
+
+def test_the_submit_tab_puts_the_reason_in_as_text_never_as_html():
+    src = _function_source("submitSample")
+    assert "result.textContent = submitErrorText(data)" in src
+    assert "innerHTML = submitErrorText" not in src and "JSON.stringify(data)" not in src
+
+
+def test_the_firewall_tab_shows_the_reason_of_a_refused_press():
+    src = _function_source("fwToggleIsolated")
+    # showToast escapes its detail (escapeHtml), and the 409's error is what fwPost hands on as r.error
+    assert re.search(r"if \(!r\.ok\) \{\s*showToast\('error', [^;]*, r\.error\);", src)
+    assert "${escapeHtml(detail)}" in _function_source("showToast")
+
+
+def test_the_refusal_under_isolated_raised_the_asset_version():
+    """Ruling 205 changed app.js (the Submit tab shows the reason of a refused submission)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=177"' not in html, "app.js changed, its version did not"
+
+
+@needs_node
+def test_an_isolated_submission_refused_under_isolated_shows_the_reason():
+    reason = "the FIREWALL tab holds ISOLATED (<b>x</b>): a network session does not start under it. Switch it off first"
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, html: els['submit-result'].innerHTML,
+                                     cls: els['submit-result'].className }));
+    """, [{"status": 409, "body": {"error": reason, "firewall": "isolated"}}])
+    assert out["text"] == "Error: " + reason and "error" in out["cls"] and out["seen"]["rendered"] is None
