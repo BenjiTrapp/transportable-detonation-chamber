@@ -77,6 +77,14 @@ the next start of the Web UI. It leaves a report and a `capture.pcap` that the
 network analysis reads like an imported capture
 ([Fake internet](docs/web-ui.md#fake-internet-the-isolated-session)).
 
+<p align="center">
+  <img src="static/fake_internet.png" alt="The NETWORK tab with a fake-internet session: the SESSION panel on an isolated session that is starting, with its id, no event yet and no extension, and under it the report of the session before it, of tdc-smoke-probe.exe, 494 packets in 39 flows and 152 events. OVERVIEW separates the 26 events that are the sample's and were scored from the 126 that were not (28 housekeeping of Windows, 98 of a process outside the sample's tree), says the session was incomplete for one reason - four ports of the fake internet are held on that machine by TDC's own services, so addresses of it got no listener of their own there and connections to them are not recorded - names the two processes outside the tree with their event counts, and begins BLOCKED, NOT ANSWERED with three addresses" width="88%">
+</p>
+
+<p align="center">
+  <a href="static/fake_internet.gif"><strong>&#9654; Watch the tour</strong></a> &mdash; 25 s through the Submit tab's Network field and every pane of that report (<a href="static/fake_internet.mp4">mp4</a>, 1440&times;900)
+</p>
+
 **Detonation with a verdict** — one submission runs the sample, arms the
 exit-time dump and scores every finding into a verdict, here the live-memory
 evidence of a sample that exited before the live scan
