@@ -267,7 +267,9 @@ adapter back to DHCP while DHCP is blocked, which left the VM on `169.254`
 without network. So switch ISOLATED or the cut off first, then start the
 session. Should outbound be blocked all the same when the adapter goes back to
 DHCP, the take-back still restores the addressing and its report (or the
-recovery) says "DHCP may fail while outbound is blocked". While a session runs,
+recovery) says "DHCP may fail while outbound is blocked"; outbound found blocked
+during a session or at its stop makes its report incomplete ("the sample may
+not have reached the fake servers"). While a session runs,
 a download from `198.18.0.0/15` is the session's own server answering: the tab
 does not ask about it and does not block its loader, and lists it in the report
 instead. More in

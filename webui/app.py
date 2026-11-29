@@ -9288,6 +9288,7 @@ _NET_FW_REFUSED = ("the FIREWALL tab holds %s (%s): a network session does not s
                    "off first (the FIREWALL tab's LEAVE ISOLATED), then start the session again; nothing was changed")
 _NET_FW_PRESS_REFUSED = ("%s: ISOLATED and CUT are refused until it has ended. %s. Stop the session in the NETWORK tab "
                          "(or wait for its end) and press again; leaving ISOLATED is always allowed. Nothing was changed")
+_NET_OUTBOUND_REASON = "outbound was blocked during the session; the sample may not have reached the fake servers"
 _net_fw_gate = threading.Lock()     # a session's firewall check and its claim, against the press's check and its mark
 _NET_FW_PASSTHROUGH = "; the passthrough names could not get out while it was on"
 _NET_FW_SKIP_NOTE = ("%d ASK decision(s) of the FIREWALL tab for the fake internet's addresses (198.18.0.0/15) were "
@@ -9375,6 +9376,35 @@ def _net_outbound_blocked():
     return None
 
 
+def _net_outbound_blocked_now():
+    """What blocks outbound by what the FIREWALL tab holds in memory or last read (no PowerShell): the tab's ISOLATED
+    or CUT, or a default outbound action Block in the cached profile read; None when nothing or not known."""
+    state = _net_firewall_state()
+    if state is not None:
+        word, what = _NET_FW_WHAT[state]
+        return "the FIREWALL tab's %s, %s" % (word, what % firewall_rules.CUT_RULE if "%s" in what else what)
+    try:
+        cached = _fw_fresh_profiles()
+    except Exception:               # noqa: BLE001 - a read for a report reason
+        return None
+    blocking = cached[3] if cached else None
+    if blocking:
+        return "DefaultOutboundAction Block on %s" % ", ".join(sorted(str(p) for p in blocking))
+    return None
+
+
+def _net_fw_watch(now):
+    """Every sweep, while a network session is under way: outbound found blocked is told to the runner, whose report
+    is then incomplete (Ruling 206). Reads memory only; the press is refused during a session, so this is a change
+    made outside TDC."""
+    runner = _net_runner
+    if runner is None or not _net_session_under_way():
+        return
+    what = _net_outbound_blocked_now()
+    if what:
+        runner.note_outbound_blocked(what, at=now)
+
+
 def _net_fw_record_start(status):
     """At a claimed start: what the FIREWALL tab holds closed, kept for the session's report."""
     mode = status.get("mode")
@@ -9444,6 +9474,18 @@ def _net_with_firewall(report):
         notes.append(_NET_FW_SKIP_NOTE % (len(skipped) + more, named))
     session["firewall"] = {"at_start": at_start, "at_stop": at_stop, "ask_skipped": skipped,
                            "ask_skipped_more": more}
+    # Ruling 206: the tab holding ISOLATED or CUT at the start or the stop makes the report incomplete (once: the
+    # runner may have found it already)
+    held = [(s["state"], when) for s, when in ((at_start or {}, "at the start"), (at_stop, "at the stop"))
+            if s.get("state")]
+    incomplete = session.get("incomplete") if isinstance(session.get("incomplete"), list) else None
+    if held and incomplete is not None and not any(_NET_OUTBOUND_REASON in str(i) for i in incomplete):
+        state, when = held[0]
+        word, what = _NET_FW_WHAT[state]
+        reason = "%s (the FIREWALL tab's %s, %s, found %s)" % (
+            _NET_OUTBOUND_REASON, word, what % firewall_rules.CUT_RULE if "%s" in what else what, when)
+        incomplete.append(reason)
+        report["incomplete"] = memory_evidence.network_incomplete(report)
     if notes:
         report["note"] = "; ".join(([report["note"]] if report.get("note") else []) + notes)
     return report
@@ -15941,6 +15983,10 @@ def _firewall_sweep(now=None):
     TDC's unattended default). Nothing here waits for the network: a fetch is handed to the executor. With
     ``ask_mode`` off nothing is blocked and nothing is fetched."""
     now = time.time() if now is None else now
+    try:
+        _net_fw_watch(now)
+    except Exception:
+        _log_logger.exception("firewall: telling the network session about a blocked outbound failed")
     try:
         _fw_scan_downloads(now)
     except Exception:

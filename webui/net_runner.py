@@ -281,6 +281,9 @@ def _error_text(exc):
         return exc.__class__.__name__
 
 
+OUTBOUND_BLOCKED = ("outbound was blocked during the session; the sample may not have reached the fake servers (%s, "
+                    "found %s): measured on the VM, under a blocked outbound the fake internet's servers on this "
+                    "machine's own 198.18 addresses are not reached (only loopback)")
 DHCP_BLOCKED = ("adapter %s was given back to DHCP while outbound is blocked (%s): DHCP may fail while outbound is "
                 "blocked, and the VM may end on 169.254 without network. Switch the block off (the FIREWALL tab's LEAVE "
                 "ISOLATED, or scripts/tdc-unisolate.ps1) and run 'ipconfig /renew'")
@@ -414,6 +417,7 @@ class SessionRunner:
         self._controls = []             # the stops and extensions the routes asked for, with their source
         self._sample_procs = []         # what the agent said it started: [{"pid", "process", "why"}]
         self._sample_ended = None       # what ``_end_sample`` did, for the report
+        self._outbound_seen = None      # outbound found blocked during or at the stop of the session (Ruling 206)
 
     # --- the phases ---------------------------------------------------------------------------------------------------
 
@@ -1430,6 +1434,33 @@ class SessionRunner:
 
     # --- taking back, for the stop and for a start that failed ------------------------------------------------------
 
+    def note_outbound_blocked(self, what, at=None):
+        """Outbound was found blocked (``what`` says by what) while the session is under way: its report is incomplete
+        (Ruling 206). The first one found is kept; True when this one was. Nothing without a session."""
+        with self._lock:
+            if self._phase not in (STARTING, RUNNING, STOPPING) or self._outbound_seen is not None or not what:
+                return False
+            when = float(self.clock()) if at is None else float(at)
+            self._outbound_seen = {"what": str(what)[:300], "at": when,
+                                   "found": "%d s into the session" % max(0, int(when - float((self._info or {})
+                                                                                         .get("started", when))))}
+        self._log("WARNING: outbound blocked during the session: %s" % str(what)[:300])
+        return True
+
+    def _check_outbound_at_stop(self):
+        """At the stop, before anything is taken back: is outbound blocked now (Ruling 206)? A check that fails is no
+        finding."""
+        if self.outbound_blocked is None:
+            return
+        try:
+            what = self.outbound_blocked()
+        except Exception as exc:        # noqa: BLE001 - a read of the firewall must never stop the stop
+            self._log("whether outbound is blocked could not be read at the stop: %s" % _error_text(exc)[:300])
+            return
+        if what and self.note_outbound_blocked(what):
+            with self._lock:
+                self._outbound_seen["found"] = "at the stop"
+
     def _dhcp_warning(self, addressing, index):
         """The warning when the adapter is about to be given back to DHCP while outbound is blocked (Ruling 205 (3),
         measured 29.11.: the lease is not renewed and the VM ends on 169.254 without network), else None. The
@@ -1628,8 +1659,11 @@ class SessionRunner:
                     early.append({"step": "sample", "error": _error_text(exc)[:500]})
                     self._log("ending the sample's processes failed: %s" % _error_text(exc)[:500])
         finally:
-            # whatever the steps before did, the machine is given back (final review M4)
-            cleanup = self._take_back()
+            try:
+                self._check_outbound_at_stop()      # before the take-back, which gives outbound back (Ruling 206)
+            finally:
+                # whatever the steps before did, the machine is given back (final review M4)
+                cleanup = self._take_back()
         interrupt = cleanup.pop("interrupt", None)
         failed = cleanup["failed"]
         if self._sample_ended is not None and self._sample_ended["failed"]:
@@ -1758,6 +1792,10 @@ class SessionRunner:
         with self._lock:
             controls = [dict(c) for c in self._controls]
         incomplete.extend(guest_controls(controls))
+        with self._lock:
+            outbound = dict(self._outbound_seen) if self._outbound_seen else None
+        if outbound is not None:
+            incomplete.append(OUTBOUND_BLOCKED % (outbound["what"], outbound["found"]))
         lifetime = self.session.state()
         return {
             "id": info["id"], "mode": info["mode"], "process": info["process"], "sha256": info["sha256"],
@@ -1783,6 +1821,7 @@ class SessionRunner:
             "network": network,
             "sample_processes": sample,
             "controls": controls,
+            "outbound_blocked": outbound,
             "cleanup": cleanup,
         }
 

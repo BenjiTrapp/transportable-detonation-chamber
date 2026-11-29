@@ -332,7 +332,11 @@ Sample mit Adminrechten entfernbar.
 > nennen Stop und Recovery „DHCP may fail while outbound is blocked" und
 > warnen laut, wenn der Adapter dennoch bei blockiertem Ausgang an DHCP
 > zurückgeht; die Adressierung wird trotzdem zurückgegeben, und der
-> Netzwerkcode fasst den Zustand des FIREWALL-Tabs nie an.
+> Netzwerkcode fasst den Zustand des FIREWALL-Tabs nie an. Ruling 206: wird ein
+> blockierter Ausgang während der Session oder beim Stop gefunden (auch von
+> außerhalb TDCs gesetzt), ist der Report unvollständig („outbound was
+> blocked during the session; the sample may not have reached the fake
+> servers"), `session.outbound_blocked` nennt Ursache und Zeitpunkt.
 
 ### Die Fake-Server
 

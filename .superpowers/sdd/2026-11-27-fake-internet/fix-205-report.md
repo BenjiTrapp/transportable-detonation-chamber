@@ -83,3 +83,35 @@ harness only.
   `incomplete`, even though the measurement says the sample could not reach the servers. That may be worth a ruling.
 - On non-Windows hosts (the tests), the outside-TDC DefaultOutboundAction read is skipped (`os.name != "nt"`). Only the
   tab's own state is used there.
+
+## Addendum: Ruling 206 (outbound blocked during or at the stop of a session makes the report incomplete)
+
+Ruling 206 answers the third concern above, which is now closed.
+
+- **`webui/net_runner.py`**
+  - `SessionRunner.note_outbound_blocked(what, at=None)` records the first finding while a session is starting,
+    running or stopping. With no session under way it is ignored.
+  - At the stop, `_check_outbound_at_stop()` asks `outbound_blocked()` before anything is taken back. It runs inside a
+    nested `try/finally`, so the take-back always runs. A check that fails is no finding.
+  - `_section` then adds this reason to `session.incomplete`: "outbound was blocked during the session; the sample may
+    not have reached the fake servers (<what>, found <N s into the session | at the stop>)". The same reason therefore
+    appears in the report's `incomplete` and in `last.incomplete`.
+  - The new field `session.outbound_blocked` holds `{what, at, found}`, or null.
+- **`webui/app.py`**
+  - Every FIREWALL sweep calls `_net_fw_watch`. While a session is under way it tells the runner when outbound is
+    found blocked: the tab's ISOLATED or CUT, or a cached DefaultOutboundAction Block. It reads memory only, with no
+    PowerShell call.
+  - `_net_with_firewall` adds the same reason once when `at_start` or `at_stop` holds ISOLATED or CUT and the runner
+    has not already named it. It then recomputes `report["incomplete"]`.
+- **Tests (written first, failed first)**
+  - 5 in `tests/test_net_runner.py`: blocked at the stop, seen during the session (first kept), open throughout, a
+    check that raises, a note without a session.
+  - 3 new in `tests/test_firewall_api.py`: the sweep tells a running session, the sweep tells nothing without one, no
+    second reason.
+  - The report-store test there now also asserts the reason.
+- **Docs:** `docs/troubleshooting.md`, `docs/firewall.md` and the spec addendum (Ruling 206 sentence) now say this.
+- **Verification**
+  - Covering files (test_net_api, test_net_ui, test_firewall*, test_docs, test_net_runner, test_net_session): 1977
+    passed.
+  - Full suite: **8262 passed, 2 skipped** (17:28).
+  - Nothing was run on the VM.

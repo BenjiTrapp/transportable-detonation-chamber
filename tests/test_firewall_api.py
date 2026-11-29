@@ -2545,6 +2545,7 @@ def test_a_cached_rule_list_never_renews_the_read_back_of_the_cut(client, fw, td
 # press is refused while a session is under way; leaving isolation is always allowed.
 
 FAKE_URL = "http://198.18.0.7/stage2.dll"
+OUTBOUND_REASON = "outbound was blocked during the session; the sample may not have reached the fake servers"
 
 
 class _Runner:
@@ -2782,6 +2783,52 @@ def test_the_session_runner_stores_its_report_with_the_firewall_tabs_section(cli
     assert stored["session"]["firewall"]["at_start"]["state"] is None
     assert stored["session"]["firewall"]["at_stop"]["state"] == "isolated"
     assert "ISOLATED" in stored["note"] and "DHCP" in stored["note"]
+    # Ruling 206: outbound blocked at the stop makes the report incomplete
+    reasons = [i for i in stored["session"]["incomplete"] if OUTBOUND_REASON in i]
+    assert len(reasons) == 1 and "ISOLATED" in reasons[0] and reasons[0] in stored["incomplete"]
+
+
+def test_a_report_already_incomplete_for_outbound_gets_no_second_reason(client, fw, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_net_runner", _Runner(under_way=False))
+    _claim(tdc)
+    fw.settings.set(isolated=True, outbound_before="Allow", stage="isolated")
+    report = _session_report()
+    report["session"]["incomplete"] = ["%s (the FIREWALL tab's ISOLATED)" % OUTBOUND_REASON]
+    report["incomplete"] = list(report["session"]["incomplete"])
+    report = tdc._net_with_firewall(report)
+    assert [i for i in report["session"]["incomplete"] if OUTBOUND_REASON in i] == report["session"]["incomplete"]
+    assert len(report["session"]["incomplete"]) == 1 and report["incomplete"] == report["session"]["incomplete"]
+
+
+class _Watched(_Runner):
+    def __init__(self):
+        super().__init__(under_way=True, phase="running")
+        self.noted = []
+
+    def note_outbound_blocked(self, what, at=None):
+        self.noted.append(what)
+        return True
+
+
+def test_the_sweep_tells_a_running_session_that_outbound_is_blocked(client, fw, tdc, monkeypatch):
+    """Ruling 206: found during the session (switched on outside TDC: the press is refused while one runs)."""
+    runner = _Watched()
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    sweep(tdc)
+    assert runner.noted == []                                                # open: nothing to tell
+    fw.settings.set(isolated=True, outbound_before="Allow", stage="isolated")
+    sweep(tdc)
+    assert len(runner.noted) == 1 and "ISOLATED" in runner.noted[0]
+    assert "Profiles" not in fw.run.ops()                    # an in-memory read: the watch reads no profiles
+
+
+def test_the_sweep_tells_no_runner_without_a_session(client, fw, tdc, monkeypatch):
+    runner = _Watched()
+    runner.busy, runner.phase = False, "idle"
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    fw.settings.set(isolated=True, outbound_before="Allow", stage="isolated")
+    sweep(tdc)
+    assert runner.noted == []
 
 
 def test_the_findings_a_session_skipped_are_remembered_up_to_a_cap(client, fw, tdc, monkeypatch):
