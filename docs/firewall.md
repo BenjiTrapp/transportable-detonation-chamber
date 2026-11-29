@@ -256,14 +256,26 @@ download detection reads. The offline geo table travels with `make deploy`;
 `make geoip` on the host only refreshes it.
 
 **Beside a fake-internet session.** A
-[network session](web-ui.md#fake-internet-the-isolated-session) started while
-ISOLATED or the cut is on is not refused: it runs, everything outbound but the
-machine's own addresses stays closed by this tab as well, and its report says
-so (`session.firewall`). While a session runs, a download from `198.18.0.0/15`
-is the session's own server answering: the tab does not ask about it and does
-not block its loader, and lists it in the report instead. Whether the fake
-servers are still reached under ISOLATED or the cut was not measured, so switch
-it off before a session. More in
+[network session](web-ui.md#fake-internet-the-isolated-session) is refused
+(409) while this tab holds ISOLATED or the cut in any stage but open (also while
+it converges, in `cut_policy`, or while a press is under way), and a press of
+ISOLATED or CUT is refused (409) while a session is starting, running, stopping
+or recovering; leaving ISOLATED is always allowed. The reason was measured on
+the VM: under ISOLATED a sample does not reach the fake servers on the guest's
+own `198.18` addresses (only loopback works), and the session's stop gives the
+adapter back to DHCP while DHCP is blocked, which left the VM on `169.254`
+without network. So switch ISOLATED or the cut off first, then start the
+session. A `DefaultOutboundAction Block` set outside TDC refuses the start as
+well, and so does a firewall that cannot be read: when the tab's rule list is
+not cached (after a restart), the cut rule is read once before the start, and
+"cannot be read" is a refusal, never taken for open. Should outbound be blocked all the same when the adapter goes back to
+DHCP, the take-back still restores the addressing and its report (or the
+recovery) says "DHCP may fail while outbound is blocked"; outbound found blocked
+during a session or at its stop makes its report incomplete ("the sample may
+not have reached the fake servers"). While a session runs,
+a download from `198.18.0.0/15` is the session's own server answering: the tab
+does not ask about it and does not block its loader, and lists it in the report
+instead. More in
 [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
 
 The routes behind all of this are in the [API reference](api.md#firewall).

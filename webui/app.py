@@ -9251,6 +9251,7 @@ _net_submission = None              # the isolated submission under way, or the 
 _net_submission_lock = threading.Lock()
 _net_runner = None
 _net_runner_lock = threading.Lock()
+_net_recovery_pending = False       # the web UI's recovery is started and has not claimed its phase yet
 
 
 def _net_new_runner():
@@ -9258,23 +9259,44 @@ def _net_new_runner():
                                     rules=_net_rules_file(), baseline=_net_baseline,
                                     sysmon_reader=_net_sysmon_connections,
                                     tree_provider=_net_sample_tree,
+                                    outbound_blocked=_net_outbound_blocked,
                                     own_hosts=net_runner.net_session.hosts_of(
                                         tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
                                         tool_updates.SYSMON_CONFIG_URL))
 
 
-# The FIREWALL tab beside a session (G17, Ruling 182). A session that starts while the tab's ISOLATED or CUT is on runs
-# (isolation is then the stronger of the two, not the weaker) and its report says so. While one is under way, a
-# download from the fake internet's addresses is the session's own server answering: the tab neither asks about it nor
-# blocks its loader, and the report names every one it skipped.
+# The FIREWALL tab beside a session (G17; Ruling 205 replaces Ruling 182's "noted, not refused"). Measured on the VM
+# (29.11.): under ISOLATED a sample does not reach the fake servers on the guest's own 198.18 addresses (only loopback
+# works), and the stop gives the adapter back to DHCP while DHCP is blocked, so the VM fell to 169.254 and off the
+# network. So a session does not start while the tab holds ISOLATED or CUT (any stage but open), and the tab's isolate
+# press is refused while a session is starting, running, stopping or recovering; leaving isolation always works. Both
+# checks run under ``_net_fw_gate`` with what they guard (the claim, the press's mark), so the two never both pass.
+# While a session is under way, a download from the fake internet's addresses is the session's own server answering:
+# the tab neither asks about it nor blocks its loader, and the report names every one it skipped.
 _NET_FAKE_INTERNET = _ipaddress.ip_network("198.18.0.0/15")
 _NET_FW_SKIPPED_MAX = 200           # skipped ASK decisions a report lists; the rest are counted
 _NET_FW_SEEN_MAX = 2000             # finding ids remembered as skipped, oldest forgotten first (a finding recurs for a
                                     # few sweeps only)
 _NET_FW_WHAT = {"isolated": ("ISOLATED", "the default outbound action Block on every profile"),
                 "cut": ("CUT", "the catch-all outbound Block rule %s")}
-_NET_FW_NOTE = ("the FIREWALL tab's %s was on %s (%s): the session ran, and everything outbound but this machine's own "
-                "addresses stayed closed by it as well")
+_NET_FW_NOTE = ("the FIREWALL tab's %s was on %s (%s): measured on the VM, the sample cannot reach the fake internet's "
+                "servers on this machine's own 198.18 addresses under it (only loopback), and giving the adapter back "
+                "to DHCP may fail while outbound is blocked")
+_NET_FW_MEASURED = ("Measured on the VM: under it the sample cannot reach the fake internet's servers on this machine's own "
+                    "198.18 addresses (only loopback), and the session's stop gives the adapter back to DHCP while DHCP "
+                    "is blocked, which left the VM on 169.254 without network")
+_NET_FW_REFUSED = ("the FIREWALL tab holds %s (%s): a network session does not start under it. %s. Switch ISOLATED/CUT "
+                   "off first (the FIREWALL tab's LEAVE ISOLATED), then start the session again; nothing was changed")
+_NET_FW_UNREADABLE = ("%s could not be read: a network session does not start while it is not known whether outbound "
+                      "is blocked. %s. Look at the FIREWALL tab (or Get-NetFirewallProfile and Get-NetFirewallRule "
+                      "-Name TDC-FW-ISO-cut) and start again; nothing was changed")
+_NET_FW_OUTSIDE = ("outbound is blocked by DefaultOutboundAction Block on %s, set outside TDC: a network session does not "
+                   "start under it. %s. Switch it off first (Set-NetFirewallProfile -DefaultOutboundAction "
+                   "NotConfigured, or the way it was set), then start again; nothing was changed")
+_NET_FW_PRESS_REFUSED = ("%s: ISOLATED and CUT are refused until it has ended. %s. Stop the session in the NETWORK tab "
+                         "(or wait for its end) and press again; leaving ISOLATED is always allowed. Nothing was changed")
+_NET_OUTBOUND_REASON = "outbound was blocked during the session; the sample may not have reached the fake servers"
+_net_fw_gate = threading.Lock()     # a session's firewall check and its claim, against the press's check and its mark
 _NET_FW_PASSTHROUGH = "; the passthrough names could not get out while it was on"
 _NET_FW_SKIP_NOTE = ("%d ASK decision(s) of the FIREWALL tab for the fake internet's addresses (198.18.0.0/15) were "
                      "skipped while the session ran and no loader was blocked for them, as the session's own server "
@@ -9303,6 +9325,141 @@ def _net_firewall_note(state, when, mode):
     if "%s" in what:
         what = what % firewall_rules.CUT_RULE
     return (_NET_FW_NOTE % (word, when, what)) + (_NET_FW_PASSTHROUGH if mode == "isolated+passthrough" else "")
+
+
+def _net_firewall_refusal():
+    """(state, text) of the 409 that refuses a session's start while the FIREWALL tab holds ISOLATED or CUT (Ruling
+    205), else None. Call it under ``_net_fw_gate``."""
+    state = _net_firewall_state()
+    if state is None:
+        return None
+    word, what = _NET_FW_WHAT[state]
+    if "%s" in what:
+        what = what % firewall_rules.CUT_RULE
+    if state == "cut" and _fw_settings.isolated:
+        what += ", the stage %s%s" % (_fw_settings.stage, " while it converges" if _fw_converge_running else "")
+    return state, _NET_FW_REFUSED % (word, what, _NET_FW_MEASURED)
+
+
+def _net_isolate_refusal():
+    """The text of the 409 that refuses the FIREWALL tab's isolate press while a network session is starting, running,
+    stopping or recovering (Ruling 205), else None. Asks the runner only when one was made. Call it under
+    ``_net_fw_gate``."""
+    if _net_recovery_pending:
+        return _NET_FW_PRESS_REFUSED % ("the web UI is about to recover what a network session of a killed web UI "
+                                        "left (the recovery has not claimed its phase yet)", _NET_FW_MEASURED)
+    runner = _net_runner
+    if runner is None:
+        return None
+    status = runner.status()
+    if not status.get("busy"):
+        return None
+    phase = status.get("phase")
+    if phase == "recovering":
+        who = ("the web UI is recovering what a network session of a killed web UI left (phase recovering), and gives "
+               "the adapter back")
+    else:
+        who = "a network session is %s (%s, mode %s)" % (phase, status.get("id"), status.get("mode"))
+    return _NET_FW_PRESS_REFUSED % (who, _NET_FW_MEASURED)
+
+
+def _net_fw_reads_machine():
+    """Whether the network code may read the Windows Firewall itself (Ruling 207): on Windows only, where it is."""
+    return os.name == "nt"
+
+
+def _net_read_outbound_blocking():
+    """The profiles whose default outbound action in force is Block, read as the FIREWALL tab reads them (cached), on
+    Windows only; None elsewhere or when unknown."""
+    return _fw_outbound_blocking() if _net_fw_reads_machine() else None
+
+
+def _net_cut_rule_read():
+    """Whether the cut rule stands, for a check that must not fail open (Ruling 207): the cached rule list when it
+    knows, else one ``Get`` now (a crash and a restart leave a rule without its marker, and an empty cache); None when
+    it cannot be read. False off Windows."""
+    listed = _fw_cut_rule_listed()
+    if listed is not None:
+        return listed
+    if not _net_fw_reads_machine():
+        return False
+    try:
+        return firewall_rules.cut_rule_present(_fw_runner)
+    except Exception:               # noqa: BLE001 - unknown, never taken for "no cut"
+        return None
+
+
+def _net_machine_refusal():
+    """(kind, text) of the 409 that refuses a start for what only a read of the firewall can tell (Ruling 207): a cut
+    rule the cache does not know, read once; a default outbound action Block set outside TDC; either unreadable.
+    None when open. Runs outside ``_net_fw_gate`` (PowerShell calls); the gate's in-memory check runs after it."""
+    if not _net_fw_reads_machine():
+        return None
+    present = _net_cut_rule_read()
+    if present is None:
+        return "unknown", _NET_FW_UNREADABLE % ("the FIREWALL tab's cut rule %s" % firewall_rules.CUT_RULE,
+                                                _NET_FW_MEASURED)
+    if present:
+        return "cut", _NET_FW_REFUSED % ("CUT", _NET_FW_WHAT["cut"][1] % firewall_rules.CUT_RULE, _NET_FW_MEASURED)
+    blocking = _fw_outbound_blocking()
+    if blocking is None:
+        return "unknown", _NET_FW_UNREADABLE % ("the firewall profiles' default outbound action", _NET_FW_MEASURED)
+    if blocking:
+        return "outbound", _NET_FW_OUTSIDE % (", ".join(sorted(str(p) for p in blocking)), _NET_FW_MEASURED)
+    return None
+
+
+def _net_outbound_blocked():
+    """What blocks outbound now, for the runner before it gives the adapter back to DHCP (Ruling 205 (3)): the
+    FIREWALL tab's ISOLATED or CUT, or a default outbound action Block set otherwise; None when nothing does or it
+    cannot be told. Only reads: the network code never changes the FIREWALL tab's state."""
+    state = _net_firewall_state()
+    if state is not None:
+        word, what = _NET_FW_WHAT[state]
+        return "the FIREWALL tab's %s, %s" % (word, what % firewall_rules.CUT_RULE if "%s" in what else what)
+    if _net_fw_reads_machine():
+        present = _net_cut_rule_read()
+        if present is None:
+            return ("the FIREWALL tab's cut rule %s could not be read, so outbound may be blocked"
+                    % firewall_rules.CUT_RULE)
+        if present:
+            return "the FIREWALL tab's CUT, %s" % (_NET_FW_WHAT["cut"][1] % firewall_rules.CUT_RULE)
+    try:
+        blocking = _net_read_outbound_blocking()
+    except Exception:               # noqa: BLE001 - a read for a warning must never stop the take-back
+        return None
+    if blocking:
+        return "DefaultOutboundAction Block on %s" % ", ".join(sorted(str(p) for p in blocking))
+    return None
+
+
+def _net_outbound_blocked_now():
+    """What blocks outbound by what the FIREWALL tab holds in memory or last read (no PowerShell): the tab's ISOLATED
+    or CUT, or a default outbound action Block in the cached profile read; None when nothing or not known."""
+    state = _net_firewall_state()
+    if state is not None:
+        word, what = _NET_FW_WHAT[state]
+        return "the FIREWALL tab's %s, %s" % (word, what % firewall_rules.CUT_RULE if "%s" in what else what)
+    try:
+        cached = _fw_fresh_profiles()
+    except Exception:               # noqa: BLE001 - a read for a report reason
+        return None
+    blocking = cached[3] if cached else None
+    if blocking:
+        return "DefaultOutboundAction Block on %s" % ", ".join(sorted(str(p) for p in blocking))
+    return None
+
+
+def _net_fw_watch(now):
+    """Every sweep, while a network session is under way: outbound found blocked is told to the runner, whose report
+    is then incomplete (Ruling 206). Reads memory only; the press is refused during a session, so this is a change
+    made outside TDC."""
+    runner = _net_runner
+    if runner is None or not _net_session_under_way():
+        return
+    what = _net_outbound_blocked_now()
+    if what:
+        runner.note_outbound_blocked(what, at=now)
 
 
 def _net_fw_record_start(status):
@@ -9374,6 +9531,18 @@ def _net_with_firewall(report):
         notes.append(_NET_FW_SKIP_NOTE % (len(skipped) + more, named))
     session["firewall"] = {"at_start": at_start, "at_stop": at_stop, "ask_skipped": skipped,
                            "ask_skipped_more": more}
+    # Ruling 206: the tab holding ISOLATED or CUT at the start or the stop makes the report incomplete (once: the
+    # runner may have found it already)
+    held = [(s["state"], when) for s, when in ((at_start or {}, "at the start"), (at_stop, "at the stop"))
+            if s.get("state")]
+    incomplete = session.get("incomplete") if isinstance(session.get("incomplete"), list) else None
+    if held and incomplete is not None and not any(_NET_OUTBOUND_REASON in str(i) for i in incomplete):
+        state, when = held[0]
+        word, what = _NET_FW_WHAT[state]
+        reason = "%s (the FIREWALL tab's %s, %s, found %s)" % (
+            _NET_OUTBOUND_REASON, word, what % firewall_rules.CUT_RULE if "%s" in what else what, when)
+        incomplete.append(reason)
+        report["incomplete"] = memory_evidence.network_incomplete(report)
     if notes:
         report["note"] = "; ".join(([report["note"]] if report.get("note") else []) + notes)
     return report
@@ -9400,21 +9569,31 @@ def _start_net_recovery(windows=None):
         windows = os.name == "nt"
     if net_runner is None or not windows:
         return None
+    global _net_recovery_pending
 
     def run():
-        global _net_runner
+        global _net_runner, _net_recovery_pending
         try:
-            with _net_runner_lock:
-                if _net_runner is None:
-                    _net_runner = _net_new_runner()
-                runner = _net_runner
-                runner.claim_recovery()
+            with _net_fw_gate, _net_runner_lock:
+                try:
+                    if _net_runner is None:
+                        _net_runner = _net_new_runner()
+                    runner = _net_runner
+                    runner.claim_recovery()
+                finally:
+                    _net_recovery_pending = False      # claimed (the runner's busy check holds now), or failed
             runner.recover_claimed()
         except Exception as e:
             net_runner._say(f"[network] the recovery of what a session left could not run: {type(e).__name__}: {e}")
 
-    thread = threading.Thread(target=run, name="net-recovery", daemon=True)
-    thread.start()
+    # pending before the thread runs: an isolate press between this and the claim is refused (fix round 1, Minor 3)
+    _net_recovery_pending = True
+    try:
+        thread = threading.Thread(target=run, name="net-recovery", daemon=True)
+        thread.start()
+    except BaseException:
+        _net_recovery_pending = False
+        raise
     return thread
 
 
@@ -9504,13 +9683,23 @@ def _net_claim_start(mode, process, sha256, passthrough):
     what the runner refused. The route and /api/submit both start here; `_net_run_start` does the rest."""
     # masked before it is kept: the process reaches the status, the report, its files and the session's log
     params = (mode, net_analyze.mask_report(process), sha256, passthrough)
-    runner = _net_session_runner()
-    try:
-        status = runner.claim_start(*params)
-    except net_runner.SessionBusy as e:
-        return runner, None, _net_session_busy(e, runner)
-    except ValueError as e:
-        return runner, None, (jsonify({"error": str(e)}), 400)
+    # what only a read of the firewall can tell, outside the gate (PowerShell); the gate checks memory once more
+    early = _net_firewall_refusal() or _net_machine_refusal()
+    if early is not None:
+        net_runner._say("[network] session start refused: %s" % early[1])
+        return _net_runner, None, (jsonify({"error": early[1], "firewall": early[0]}), 409)
+    with _net_fw_gate:
+        runner = _net_session_runner()
+        refused = _net_firewall_refusal()
+        if refused is not None:
+            net_runner._say("[network] session start refused: %s" % refused[1])
+            return runner, None, (jsonify({"error": refused[1], "firewall": refused[0]}), 409)
+        try:
+            status = runner.claim_start(*params)
+        except net_runner.SessionBusy as e:
+            return runner, None, _net_session_busy(e, runner)
+        except ValueError as e:
+            return runner, None, (jsonify({"error": str(e)}), 400)
     _net_fw_record_start(status)
     return runner, status, None
 
@@ -15867,6 +16056,10 @@ def _firewall_sweep(now=None):
     ``ask_mode`` off nothing is blocked and nothing is fetched."""
     now = time.time() if now is None else now
     try:
+        _net_fw_watch(now)
+    except Exception:
+        _log_logger.exception("firewall: telling the network session about a blocked outbound failed")
+    try:
         _fw_scan_downloads(now)
     except Exception:
         _log_logger.exception("firewall: scan for downloads failed")
@@ -16419,8 +16612,17 @@ def api_firewall_isolate():
         return _fw_error(problem or "on must be true or false", 400)
     on = data["on"]
     # The flag goes up before the call: converge holds firewall_rules' lock, and only sees the flag between its steps
-    # (and between the chunks of switching Windows' Allow rules off)
-    stopped = _fw_converge_cancel(leaving=not on)
+    # (and between the chunks of switching Windows' Allow rules off). A press while a network session is under way is
+    # refused before anything (Ruling 205); its check and the press's mark (_fw_pressing) are one step against a
+    # session's start. Leaving is never refused.
+    if on:
+        with _net_fw_gate:
+            refused = _net_isolate_refusal()
+            if refused:
+                return _fw_error(refused, 409)
+            stopped = _fw_converge_cancel(leaving=False)
+    else:
+        stopped = _fw_converge_cancel(leaving=True)
     # No separate profile check first: isolate reads the profiles itself, in its first call, and refuses with
     # ProfileOffError (nothing changed) while one is off. Every PowerShell call costs seconds.
     done = None

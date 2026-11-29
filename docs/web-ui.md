@@ -240,6 +240,16 @@ and the loopback.
 included) is refused with 409 while one runs, starts or stops. A submission in an
 isolated mode starts its session before the agent is called.
 
+**Not under the FIREWALL tab's ISOLATED or CUT.** A session (a submission in an
+isolated mode included) is refused with 409 while the FIREWALL tab holds
+ISOLATED or CUT in any stage but open, and the Submit tab shows the reason:
+switch ISOLATED/CUT off first. The tab's ISOLATED or CUT press is refused with
+409 while a session is starting, running, stopping or recovering (the FIREWALL
+tab shows why); leaving ISOLATED always works. Measured on the VM: under
+ISOLATED the sample does not reach the fake servers on the guest's own `198.18`
+addresses (only loopback), and the stop gives the adapter back to DHCP while
+DHCP is blocked, which left the VM on `169.254` without network.
+
 **The start and the stop run in the background.** A request that is open while
 the session writes its isolation rule or switches the adapter never gets its
 answer (measured on the VM: the start, the stop and the submission all timed

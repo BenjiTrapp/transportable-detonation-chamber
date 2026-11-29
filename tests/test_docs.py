@@ -2034,3 +2034,18 @@ def test_the_deploy_script_parses_and_shows_any_note_under_strict_mode_without_t
     for c in "\x1b\x85\x9b\u202a\u202e\u2066\u2069":
         assert c not in out, repr(c)
     assert '"index": 7' in out and "of 200" in out and len(out) < 20000
+
+
+def test_the_docs_say_a_session_is_refused_under_isolated_or_cut_and_why():
+    """Ruling 205: the interplay of the FIREWALL tab and a network session is a refusal both ways, for the measured
+    reason (the fake servers on 198.18 are not reached, the stop's DHCP is blocked); the old "not refused" is gone."""
+    spec = os.path.join("superpowers", "specs", "2026-11-25-fake-internet-design.md")
+    for name in ("firewall.md", "troubleshooting.md", "web-ui.md", "api.md", spec):
+        text = re.sub(r"\s+", " ", _doc(name))
+        assert "is not refused" not in text and "ist nicht verweigert" not in text, name
+        paragraphs = [p for p in re.split(r"\n\s*\n|\|\n", _doc(name)) if "ISOLATED" in p and "409" in p]
+        assert paragraphs, "%s names no 409 of a session under ISOLATED" % name
+        joined = re.sub(r"\s+", " ", " ".join(paragraphs))
+        assert "DHCP" in joined and "198.18" in joined, name
+        if name != spec:
+            assert "refused" in joined, name

@@ -316,6 +316,28 @@ Sample mit Adminrechten entfernbar.
 > `guest`, und der Report ist unvollständig („die Session wurde aus dem Gast
 > beendet/verlängert — womöglich vom Sample").
 
+> **Nachtrag (29.11., Zwischenfall auf der VM, Ruling 205):** Ersetzt die
+> Regel von G17 (Ruling 182, „vermerken statt verweigern", `session.firewall`
+> als Notiz). Gemessen: unter ISOLATED des FIREWALL-Tabs
+> (`DefaultOutboundAction Block`) erreicht ein Sample die Fake-Server auf den
+> eigenen `198.18`-Adressen des Gasts **nicht** (nur Loopback geht), und der
+> Stop gibt den Adapter an DHCP zurück, während DHCP blockiert ist — die VM
+> fiel auf `169.254` und war ohne Netz. Darum: eine Session startet nicht,
+> solange der FIREWALL-Tab ISOLATED oder CUT hält (jede Stufe außer open,
+> auch beim Konvergieren und in `cut_policy`) — `POST /api/network/session`
+> und eine isolierte Submission antworten sofort 409, nichts ändert sich, mit
+> dem Grund „erst ISOLATED/CUT ausschalten". Umgekehrt wird der
+> ISOLATED-/CUT-Druck (409) verweigert, solange eine Session startet, läuft,
+> stoppt oder die Recovery läuft; Ausschalten geht immer. Zur Sicherheit
+> nennen Stop und Recovery „DHCP may fail while outbound is blocked" und
+> warnen laut, wenn der Adapter dennoch bei blockiertem Ausgang an DHCP
+> zurückgeht; die Adressierung wird trotzdem zurückgegeben, und der
+> Netzwerkcode fasst den Zustand des FIREWALL-Tabs nie an. Ruling 206: wird ein
+> blockierter Ausgang während der Session oder beim Stop gefunden (auch von
+> außerhalb TDCs gesetzt), ist der Report unvollständig („outbound was
+> blocked during the session; the sample may not have reached the fake
+> servers"), `session.outbound_blocked` nennt Ursache und Zeitpunkt.
+
 ### Die Fake-Server
 
 Ein Thread-Pool im UI-Prozess, Fake-Server für HTTP, HTTPS, SMTP, FTP, IMAP,

@@ -284,6 +284,136 @@ def test_a_static_adapter_without_a_note_is_not_touched_by_the_recovery(tmp_path
     assert [c for c in ops.calls if c[0] not in _READING] == [] and recovery["failed"] == []
 
 
+# --- the adapter given back to DHCP while outbound is blocked (Ruling 205 (3), measured 29.11.) --------------------
+#
+# Defense in depth: the web UI refuses a session under the FIREWALL tab's ISOLATED or CUT, but should outbound be
+# blocked all the same when the adapter goes back to DHCP, the lease cannot be renewed and the VM ends on 169.254.
+# The take-back still restores the addressing (a static one would be worse), names it, and says it loudly.
+
+BLOCKED = "the default outbound action Block on Domain, Private, Public"
+
+
+def test_a_stop_while_outbound_is_blocked_still_gives_dhcp_back_and_says_dhcp_may_fail(tmp_path, capsys):
+    asked = []
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP),
+                outbound_blocked=lambda: asked.append(1) or BLOCKED)
+    _start(r)
+    out = r.stop()
+    assert _calls(r.ops, "restore_addressing")[-1][1:] == (7, DHCP)          # the addressing is restored all the same
+    [warning] = out["cleanup"]["warnings"]
+    assert "DHCP may fail while outbound is blocked" in warning and BLOCKED in warning
+    assert warning in out["report"]["note"] and out["report"]["session"]["cleanup"]["warnings"] == [warning]
+    assert r.status()["last"]["warnings"] == [warning]
+    assert "WARNING" in capsys.readouterr().out and "DHCP may fail" in _log(out)
+    assert asked and out["cleanup"]["failed"] == []
+
+
+def test_a_stop_with_outbound_open_or_a_static_original_has_no_dhcp_warning(tmp_path):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: None)
+    _start(r)
+    out = r.stop()
+    assert out["cleanup"]["warnings"] == [] and "DHCP may fail" not in (out["report"].get("note") or "")
+    static = dict(LEFT_STATIC, dns=["192.168.64.1"], dns_static=["192.168.64.1"])
+    (tmp_path / "static").mkdir()
+    r = _runner(tmp_path / "static", ops=net_system.FakeSystemOps(addressing=static), outbound_blocked=lambda: BLOCKED)
+    _start(r)
+    assert r.stop()["cleanup"]["warnings"] == []                              # no DHCP to give back
+
+
+def test_a_check_of_outbound_that_fails_does_not_stop_the_take_back(tmp_path):
+    def broken():
+        raise RuntimeError("the profiles cannot be read")
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=broken)
+    _start(r)
+    out = r.stop()
+    assert _calls(r.ops, "restore_addressing")[-1][1:] == (7, DHCP)
+    assert out["cleanup"]["failed"] == [] and out["cleanup"]["warnings"] == []
+
+
+def test_the_recovery_while_outbound_is_blocked_still_gives_dhcp_back_and_says_dhcp_may_fail(tmp_path, capsys):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    before = len(ops.calls)
+    recovery = _runner(tmp_path, ops=ops, outbound_blocked=lambda: BLOCKED).recover()
+    assert [c[1:] for c in ops.calls[before:] if c[0] == "restore_addressing"] == [(7, DHCP)]
+    [warning] = recovery["warnings"]
+    assert "DHCP may fail while outbound is blocked" in warning and BLOCKED in warning
+    [adapter] = [t for t in recovery["taken_back"] if t["step"] == "adapter"]
+    assert "DHCP may fail while outbound is blocked" in adapter["what"]
+    assert recovery["failed"] == [] and "WARNING" in capsys.readouterr().out
+
+
+def test_the_recovery_with_outbound_open_has_no_warning(tmp_path):
+    ops = net_system.FakeSystemOps(addressing=DHCP)
+    _killed_session(tmp_path, ops)
+    recovery = _runner(tmp_path, ops=ops, outbound_blocked=lambda: None).recover()
+    assert recovery["warnings"] == [] and recovery["failed"] == []
+
+
+# --- outbound blocked during or at the stop of a session makes its report incomplete (Ruling 206) -----------------
+
+OUTBOUND_REASON = "outbound was blocked during the session; the sample may not have reached the fake servers"
+
+
+def test_outbound_blocked_at_the_stop_makes_the_report_incomplete(tmp_path):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: BLOCKED)
+    _start(r)
+    out = r.stop()
+    [reason] = [i for i in out["report"]["session"]["incomplete"] if OUTBOUND_REASON in i]
+    assert BLOCKED in reason
+    assert reason in out["report"]["incomplete"] and reason in r.status()["last"]["incomplete"]
+    assert out["report"]["session"]["outbound_blocked"]["what"] == BLOCKED
+    assert _calls(r.ops, "restore_addressing")[-1][1:] == (7, DHCP)          # the take-back is not held up
+
+
+def test_outbound_blocked_seen_during_the_session_makes_the_report_incomplete(tmp_path):
+    state = {"what": None}
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: state["what"])
+    _start(r)
+    assert r.note_outbound_blocked("the FIREWALL tab's ISOLATED, switched on outside TDC") is True
+    assert r.note_outbound_blocked("again") is False                         # the first one is kept
+    out = r.stop()                                                           # open again at the stop
+    [reason] = [i for i in out["report"]["incomplete"] if OUTBOUND_REASON in i]
+    assert "switched on outside TDC" in reason and "again" not in reason
+
+
+def test_outbound_open_throughout_leaves_the_report_as_it_was(tmp_path):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: None)
+    _start(r)
+    out = r.stop()
+    assert not any(OUTBOUND_REASON in i for i in out["report"]["incomplete"])
+    assert out["report"]["session"]["outbound_blocked"] is None
+
+
+def test_a_check_of_outbound_that_fails_at_the_stop_is_no_reason_and_no_failure(tmp_path):
+    def broken():
+        raise RuntimeError("the profiles cannot be read")
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=broken)
+    _start(r)
+    out = r.stop()
+    assert not any(OUTBOUND_REASON in i for i in out["report"]["incomplete"]) and out["cleanup"]["failed"] == []
+
+
+def test_the_stop_reads_outbound_once_before_the_take_back(tmp_path):
+    """Fix round 1 (Minor 4): the check for the report and the DHCP warning share one read."""
+    asked = []
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP),
+                outbound_blocked=lambda: asked.append(1) or BLOCKED)
+    _start(r)
+    out = r.stop()
+    assert len(asked) == 1
+    assert out["cleanup"]["warnings"] and any(OUTBOUND_REASON in i for i in out["report"]["incomplete"])
+
+
+def test_outbound_noted_without_a_session_is_ignored(tmp_path):
+    r = _runner(tmp_path, ops=net_system.FakeSystemOps(addressing=DHCP), outbound_blocked=lambda: None)
+    assert r.note_outbound_blocked("ISOLATED") is False
+    _start(r)
+    out = r.stop()
+    assert not any(OUTBOUND_REASON in i for i in out["report"]["incomplete"])
+
+
+
 # --- the adapter of the default route, and the recovery without an index (Task 19 fix, Ruling 176) -----------------
 
 ROUTE_7 = {"index": 7, "alias": "Ethernet", "next_hop": "192.168.64.1", "route_metric": 0, "interface_metric": 25}

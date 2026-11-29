@@ -314,16 +314,30 @@ only injected into; the report lists them in `session.sample_processes`. Every
 one left running makes the report `incomplete` ("may still run, now with the
 real network"); one that could not be ended is also the failed step `sample`. End it by hand (`Stop-Process -Id <pid> -Force`) or revert the VM.
 
-**The FIREWALL tab beside a session.** A session started while the FIREWALL
-tab's ISOLATED (`DefaultOutboundAction Block`) or CUT (the catch-all rule
-`TDC-FW-ISO-cut`) is on is not refused: isolation is then the stronger of the
-two. The report says so in `session.firewall.at_start` (and `at_stop`, when one
-was switched on during the run) and in its `note`; in `isolated+passthrough`
-the passthrough names cannot get out while it is on. The fake servers answer on
-this machine's own `198.18.0.0/15` addresses; should such a report hold no
-contact of the sample at all, switch ISOLATED off and run it again. While a
-session is under way the tab does not ask about, and does not block the loader
-of, a download from `198.18.0.0/15`: that is the session's own server answering.
+**The FIREWALL tab beside a session.** A session is refused (409, nothing
+changed) while the FIREWALL tab's ISOLATED (`DefaultOutboundAction Block`) or
+CUT (the catch-all rule `TDC-FW-ISO-cut`) is on, in any stage but open; the
+answer says to switch ISOLATED/CUT off first. A `DefaultOutboundAction Block`
+set outside TDC refuses it too, and so does a cut rule or a profile that
+cannot be read (after a restart the cut rule is read once, as a rule left
+without its marker must still count). The other way round, the tab's
+ISOLATED or CUT press is refused (409) while a session is starting, running,
+stopping or recovering; leaving ISOLATED always works. Measured on the VM: under
+ISOLATED the sample does not reach the fake servers on this machine's own
+`198.18` addresses (only loopback), and the stop gives the adapter back to DHCP
+while DHCP is blocked, so the VM fell to `169.254` and lost its network. Should
+outbound be blocked all the same when the adapter goes back to DHCP, the
+take-back still restores the addressing, the report's `note` and
+`session.cleanup.warnings` (or the recovery's `warnings` and its `adapter`
+step) say "DHCP may fail while outbound is blocked", and the web UI's log has a
+`WARNING`. Then switch the block off (LEAVE ISOLATED, or
+`scripts/tdc-unisolate.ps1`) and run `ipconfig /renew`. Outbound found blocked
+during a session or at its stop (ISOLATED or CUT switched on outside TDC, or a
+`DefaultOutboundAction Block` set otherwise) makes the report `incomplete`:
+"outbound was blocked during the session; the sample may not have reached the
+fake servers", with `session.outbound_blocked` saying by what and when. While a session is
+under way the tab does not ask about, and does not block the loader of, a
+download from `198.18.0.0/15`: that is the session's own server answering.
 Each one skipped is listed in `session.firewall.ask_skipped`, named in the
 report's `note` and written to LOGS as `/internal/firewall/skip`. A download
 from any other address is asked about as before.

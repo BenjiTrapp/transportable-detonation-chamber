@@ -9505,6 +9505,13 @@ async function submitFollow(accepted, container) {
     }
 }
 
+// What a refused or failed submission says, as text (the caller puts it in with textContent): the server's reason when
+// it gave one (a 409 under the FIREWALL tab's ISOLATED or CUT names what to switch off, Ruling 205), else the answer.
+function submitErrorText(data) {
+    if (data && typeof data.error === 'string' && data.error) return `Error: ${data.error}`;
+    return `Error: ${JSON.stringify(data)}`;
+}
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
@@ -9548,7 +9555,7 @@ async function submitSample() {
             renderDetonationResults(data, result);
         } else {
             result.className = 'submit-result visible error';
-            result.textContent = `Error: ${JSON.stringify(data)}`;
+            result.textContent = submitErrorText(data);
         }
     } catch (e) {
         LoadingSpinner.stop();
