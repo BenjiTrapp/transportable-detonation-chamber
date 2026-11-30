@@ -115,7 +115,7 @@ ihren Test in der Aufgabe, die den Code besitzt:
 
 ---
 
-### Aufgabe 1: Policy aus XML
+### Task 1: Policy aus XML
 
 **Files:**
 - Create: `webui/driver_policy.py`
@@ -208,7 +208,7 @@ git commit -m "feat(drivers): read deny rules from a CI policy XML"
 
 ---
 
-### Aufgabe 2: Katalog und Abgleich
+### Task 2: Katalog und Abgleich
 
 **Files:**
 - Create: `webui/driver_catalog.py`
@@ -318,7 +318,7 @@ git commit -m "feat(drivers): match a file against the LOLDrivers catalog and th
 
 ---
 
-### Aufgabe 3: Inventar und die vier Quellen
+### Task 3: Inventar und die vier Quellen
 
 **Files:**
 - Create: `webui/driver_inventory.py`
@@ -414,7 +414,7 @@ git commit -m "feat(drivers): collect drivers from loaded modules, services, dis
 
 ---
 
-### Aufgabe 4: Der Record
+### Task 4: Der Record
 
 **Files:**
 - Create: `webui/driver_record.py`
@@ -494,7 +494,7 @@ git commit -m "feat(drivers): assemble driver records keyed by sha256"
 
 ---
 
-### Aufgabe 5: Routen, Persistenz und Posture
+### Task 5: Routen, Persistenz und Posture
 
 **Files:**
 - Modify: `webui/app.py` (neuer Abschnitt `# --- Drivers (DRIVERS tab) ---`,
@@ -572,7 +572,7 @@ git commit -m "feat(drivers): routes, record store and posture read"
 
 ---
 
-### Aufgabe 6: Suche — LOGS-Quelle und Sysmon EID 6
+### Task 6: Suche — LOGS-Quelle und Sysmon EID 6
 
 **Files:**
 - Modify: `webui/log_store.py:60-63` (`SOURCES`, `SOURCE_CAPS`), `:699` (Collector)
@@ -633,7 +633,7 @@ git commit -m "feat(drivers): driver findings and Sysmon driver loads are search
 
 ---
 
-### Aufgabe 7: Der Tab
+### Task 7: Der Tab
 
 **Files:**
 - Modify: `webui/templates/index.html` (Tab-Button nach `syscalls`,
@@ -699,7 +699,7 @@ git commit -m "feat(drivers): the DRIVERS tab"
 
 ---
 
-### Aufgabe 8: Bereitstellung — Host und Gast
+### Task 8: Bereitstellung — Host und Gast
 
 **Files:**
 - Create: `scripts/fetch-loldrivers.py`, `scripts/install-loldrivers.ps1`
@@ -747,7 +747,7 @@ git commit -m "feat(drivers): fetch and install the LOLDrivers catalog and the b
 
 ---
 
-### Aufgabe 9: MCP und Doku
+### Task 9: MCP und Doku
 
 **Files:**
 - Modify: `mcp/server.py`, `README.md`
