@@ -503,7 +503,10 @@ def test_an_unknown_blocklist_state_is_never_written_as_allowed():
 
 Hashes werden einmal pro Pfad gelesen und über `sha256` zusammengeführt;
 `merge` vereinigt `paths`, `sources` und behält den „stärksten" Zustand
-(`loaded` > `disk` > `dropped` > `uploaded`).
+(`dropped` > `uploaded` > `loaded` > `disk`, Ruling 11: `sources` hält alle,
+die Präzedenz entscheidet nur die primär angezeigte — und dass ein Sample den
+Treiber mitgebracht hat, steht nirgends sonst, während `loaded` ein eigenes
+Feld hat).
 
 - [ ] **Step 4: Tests laufen lassen, Erfolg prüfen**
 
