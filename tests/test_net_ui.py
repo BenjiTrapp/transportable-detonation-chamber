@@ -2783,8 +2783,8 @@ def test_the_submit_tab_shows_the_reason_of_a_refusal_as_text():
 
 def test_the_submit_tab_puts_the_reason_in_as_text_never_as_html():
     src = _function_source("submitSample")
-    assert "result.textContent = submitErrorText(data)" in src
-    assert "innerHTML = submitErrorText" not in src and "JSON.stringify(data)" not in src
+    assert ": submitErrorText(data);" in src and "result.textContent = netmode === 'online'" in src
+    assert "innerHTML = submitErrorText" not in src and "innerHTML = `Error" not in src
 
 
 def test_the_firewall_tab_shows_the_reason_of_a_refused_press():
@@ -2810,3 +2810,43 @@ def test_an_isolated_submission_refused_under_isolated_shows_the_reason():
                                      cls: els['submit-result'].className }));
     """, [{"status": 409, "body": {"error": reason, "firewall": "isolated"}}])
     assert out["text"] == "Error: " + reason and "error" in out["cls"] and out["seen"]["rendered"] is None
+
+
+# --- final review addendum, Minor 1: an online submission that fails shows the raw answer, as before Phase 2 ------
+
+@needs_node
+def test_an_online_submission_that_fails_shows_the_raw_answer_as_before():
+    body = {"error": "agent <b>down</b>", "detail": 1}
+    out = _submit_page(r"""
+        els['submit-netmode'].value = 'online';
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, html: els['submit-result'].innerHTML,
+                                     cls: els['submit-result'].className }));
+    """, [{"status": 500, "body": body}])
+    assert out["text"] == "Error: " + json.dumps(body, separators=(",", ":"))
+    assert "error" in out["cls"] and out["seen"]["rendered"] is None and "<b>" not in out["html"]
+
+
+@needs_node
+def test_an_isolated_submission_that_fails_shows_the_message_as_text():
+    out = _submit_page(r"""
+        await submitSample();
+        console.log(JSON.stringify({ seen, text: els['submit-result'].textContent, html: els['submit-result'].innerHTML,
+                                     cls: els['submit-result'].className }));
+    """, [{"status": 500, "body": {"error": "agent <b>down</b>", "detail": 1}}])
+    assert out["text"] == "Error: agent <b>down</b>" and "<b>" not in out["html"]
+    assert "error" in out["cls"] and out["seen"]["rendered"] is None
+
+
+def test_the_submit_tab_keeps_the_online_error_as_it_was_and_the_message_for_isolated():
+    src = _function_source("submitSample")
+    assert re.search(r"result\.textContent = netmode === 'online'\s*\?\s*`Error: \$\{JSON\.stringify\(data\)\}`"
+                     r"\s*:\s*submitErrorText\(data\);", src)
+    assert "innerHTML = submitErrorText" not in src and "innerHTML = `Error" not in src
+
+
+def test_the_online_error_fix_raised_the_asset_version():
+    """Minor 1 of the final review addendum changed app.js (an online error shows the raw answer again)."""
+    with open(INDEX_HTML, encoding="utf-8") as fh:
+        html = fh.read()
+    assert 'app.js?v=178"' not in html, "app.js changed, its version did not"
