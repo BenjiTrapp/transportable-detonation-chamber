@@ -490,6 +490,7 @@ transportable-detonation-chamber/
 │   ├── net_baseline.py            # NETWORK tab: what a clean machine does on the wire
 │   ├── net_ca.py                  # Fake internet: a CA for one session and a certificate per faked name
 │   ├── net_system.py              # Fake internet: addresses, firewall rule, CA and TCP table behind one seam
+│   ├── driver_policy.py           # DRIVERS tab: Microsoft's Code Integrity policy XML read into deny rules (the vulnerable-driver blocklist)
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload
