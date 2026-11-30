@@ -32,12 +32,14 @@ What the reading has to get right:
 
 Three limits of this model, which whoever matches against it inherits:
 
-  * `Hash` in a policy is the Authenticode hash of the image, or the hash of its
-    first page, not the hash of the file's bytes, and the rule says only how long
-    the value is: 20 bytes read as `sha1`, 32 as `sha256`, and only a
-    `FriendlyName` that says "Authenticode" is taken at its word for more. A rule
-    compared with a file's own SHA-256 can therefore miss a driver the policy
-    does block; it cannot invent a block that is not there.
+  * `Hash` in a policy is a digest of the image, and the rule says only how long
+    the value is: 20 bytes read as `sha1`, 32 as `sha256`. Which digest it is
+    (the hash of the file's bytes, the Authenticode hash of the image, or the
+    hash of its first page) a policy does not state, and this module does not
+    guess: a `FriendlyName` is a label somebody typed, not a fact about the
+    value. Whoever matches computes each of those digests for a driver and tries
+    them against these length-keyed sets; that is where the distinction lives
+    (Ruling 7).
   * A denied signer is denied by the TBS hash of its certificate root, which a
     `<CertPublisher>` may narrow to one publisher. A rule carries the TBS hash
     alone, so matching by it is wider than the policy.
@@ -71,7 +73,7 @@ class DenyRule:
     kind: str            # "hash" | "filename" | "signer"
     value: str           # hex digest, file name, or TBS hash, all lower case
     rule_id: str
-    algorithm: str | None = None   # "sha1" | "sha256" | "authenticode_sha1" | "authenticode_sha256"
+    algorithm: str | None = None   # "sha1" | "sha256", from the value's length alone
     friendly_name: str | None = None
 
 
@@ -105,9 +107,11 @@ def parse_policy_xml(text: str) -> Policy:
 
 
 def digests(policy: Policy) -> dict[str, frozenset[str]]:
-    """The hash rules by algorithm. A value of no digest's length has no algorithm
-    and is in none of the sets: nothing can look it up, and guessing a length
-    would be a comparison the policy does not support."""
+    """The hash rules under `sha1` and `sha256`, the names their lengths give.
+
+    A value of no digest's length has no algorithm and is in neither set: nothing
+    could look it up, and guessing a length would be a comparison the policy does
+    not support."""
     out: dict[str, set[str]] = {}
     for rule in policy.rules:
         if rule.kind == "hash" and rule.algorithm:
@@ -168,20 +172,13 @@ def _file_rules(root) -> list[DenyRule]:
         digest = _hex(element.get("Hash"))
         if digest:
             out.append(DenyRule(kind="hash", value=digest, rule_id=rule_id,
-                                algorithm=_algorithm(digest, friendly_name),
+                                algorithm=_ALGORITHMS.get(len(digest) // 2),
                                 friendly_name=friendly_name))
         name = _attribute(element, "FileName").lower()
         if name:
             out.append(DenyRule(kind="filename", value=name, rule_id=rule_id,
                                 friendly_name=friendly_name))
     return out
-
-
-def _algorithm(digest: str, friendly_name: str | None) -> str | None:
-    base = _ALGORITHMS.get(len(digest) // 2)
-    if base and "authenticode" in (friendly_name or "").lower():
-        return "authenticode_" + base
-    return base
 
 
 def _signer_rules(root) -> list[DenyRule]:

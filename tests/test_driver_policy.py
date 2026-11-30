@@ -47,6 +47,19 @@ def test_malformed_xml_raises_policy_error_not_a_bare_exception():
         parse_policy_xml("<SiPolicy>")
 
 
+def test_a_friendly_name_does_not_decide_which_digest_a_hash_rule_is():
+    # Ruling 7: the value's length is all a policy says, so a rule named
+    # "... Authenticode Sha256" is filed under the same key as any other - telling
+    # a file hash from an Authenticode one is the matcher's job, not the parser's
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        f'<Deny ID="ID_DENY_S1" FriendlyName="vulndrv.sys Authenticode Hash Sha1" Hash="{"cc" * 20}"/>'
+        f'<Deny ID="ID_DENY_S256" FriendlyName="vulndrv.sys Authenticode Hash Sha256" Hash="{"dd" * 32}"/>'
+        "</FileRules></SiPolicy>")
+    assert [rule.algorithm for rule in policy.rules] == ["sha1", "sha256"]
+    assert digests(policy) == {"sha1": frozenset({"cc" * 20}), "sha256": frozenset({"dd" * 32})}
+
+
 def test_a_wellknown_certificate_root_is_no_signer_rule():
     # Type="Wellknown" is an index into the roots Windows ships, not a hash any
     # certificate can be compared with

@@ -89,6 +89,7 @@ FILES = {
     "webui/firewall_rules.ps1": r"C:\DetonationChamberUI\firewall_rules.ps1",
     "webui/firewall_store.py": r"C:\DetonationChamberUI\firewall_store.py",
     "webui/geoip.py": r"C:\DetonationChamberUI\geoip.py",
+    "webui/driver_policy.py": r"C:\DetonationChamberUI\driver_policy.py",
     "webui/static/js/app.js": r"C:\DetonationChamberUI\static\js\app.js",
     "webui/static/css/style.css": r"C:\DetonationChamberUI\static\css\style.css",
     "webui/static/css/theme-layout.css": r"C:\DetonationChamberUI\static\css\theme-layout.css",
