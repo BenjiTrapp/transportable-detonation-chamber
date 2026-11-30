@@ -29,10 +29,11 @@ What the reading has to get right:
   * `unknown` is not clean, and `allowed` is not "not blocked". The states are
     the design's: `blocked` - a deny rule applies, with its kind and id as the
     evidence; `allowed` - the catalog knows this driver and no rule applies,
-    which is the BYOVD case; `unknown` - there is no policy, it denies nothing,
-    or the catalog does not know the file. Finding no deny rule is no statement
-    (Review Focus 1); the inverse reading would declare every machine a BYOVD
-    paradise.
+    which is the BYOVD case; `unknown` - there is no policy, it denies nothing or
+    leaves nothing that could be compared, or the catalog does not know the file.
+    Finding no deny rule, and finding none that can be compared, are both no
+    statement (Review Focus 1); the inverse reading would declare every machine a
+    BYOVD paradise.
   * What was compared belongs to the answer. A hash rule in a policy is 20 or 32
     bytes and says nothing else (`driver_policy`): the value may be the digest of
     the file's bytes or the Authenticode digest of the image, and the policy does
@@ -160,7 +161,9 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete"}`.
     Hash rules first (both digests of every length the policy carries rules for),
     then the signer by `tbs`, then the file name. `entry` decides between
-    `allowed` and `unknown` where nothing matched, never whether it is `blocked`.
+    `allowed` and `unknown` where comparisons were made and none matched, never
+    whether it is `blocked`; a policy that leaves nothing to compare is `unknown`
+    like no policy at all.
     """
     if policy is None or not policy.rules:
         # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
@@ -177,6 +180,12 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
             ("filename", "filename", _filename(name), driver_policy.filenames(policy))):
         if denied:
             comparisons.append((kind, what, given, denied))
+    if not comparisons:
+        # A policy can carry deny rules and still leave nothing to compare: a hash rule
+        # of neither 20 nor 32 bytes has no algorithm and is in none of the sets above.
+        # Same answer as a policy that denies nothing, for the same reason - but this one
+        # was read and does carry rules, so it keeps its source.
+        return _state("unknown", None, None, policy_source=policy.source, basis=[], complete=False)
 
     basis: list[str] = []
     hit, complete = None, True

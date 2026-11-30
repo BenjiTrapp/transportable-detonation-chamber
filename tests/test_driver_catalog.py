@@ -144,6 +144,20 @@ def test_an_empty_policy_means_unknown_never_allowed(entry):  # Review Focus 1
     assert s["state"] == "unknown" and s["policy_source"] is None and s["complete"] is False
 
 
+def test_a_policy_with_no_comparable_rule_means_unknown_never_allowed(entry):  # Review Focus 1
+    # a hash rule of neither 20 nor 32 bytes has no algorithm, so it is in none of the
+    # sets driver_policy hands out: this policy carries a deny rule and still leaves
+    # nothing to compare, and a verdict out of no comparison is the inverse reading again
+    policy = parse_policy_xml('<SiPolicy><FileRules><Deny ID="ID_DENY_ODD" Hash="AABB"/>'
+                              "</FileRules></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "aa" * 32}, name="vulndrv.sys",
+                        tbs="bb" * 20)
+    assert s["state"] == "unknown" and s["basis"] == [] and s["complete"] is False
+    # the policy was read and has rules, so it keeps its source; only a policy
+    # without any deny rule reports none
+    assert s["policy_source"] == "xml"
+
+
 def test_a_file_not_in_the_catalog_is_unknown_even_with_a_policy(policy):
     s = blocklist_state(None, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs=None)
     assert s["state"] == "unknown"
