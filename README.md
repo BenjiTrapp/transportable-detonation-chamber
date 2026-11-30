@@ -83,6 +83,7 @@ network analysis reads like an imported capture
 
 <p align="center">
   <a href="static/fake_internet.gif"><strong>&#9654; Watch a run</strong></a> &mdash; 29 s: the Submit tab's Network field, a real isolated detonation of a harmless probe, the session from starting through running to its own end, and the report it leaves with every pane of it (<a href="static/fake_internet.mp4">mp4</a>)
+  <br><a href="static/fake_internet_howto.gif"><strong>&#9654; How it works</strong></a> &mdash; 45 s with a caption on each step and what to keep in mind
 </p>
 
 **Detonation with a verdict** — one submission runs the sample, arms the
