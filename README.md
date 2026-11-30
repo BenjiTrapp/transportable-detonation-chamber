@@ -78,11 +78,11 @@ network analysis reads like an imported capture
 ([Fake internet](docs/web-ui.md#fake-internet-the-isolated-session)).
 
 <p align="center">
-  <img src="static/fake_internet.png" alt="The NETWORK tab with a fake-internet session: the SESSION panel on an isolated session that is starting, with its id, no event yet and no extension, and under it the report of the session before it, of tdc-smoke-probe.exe, 494 packets in 39 flows and 152 events. OVERVIEW separates the 26 events that are the sample's and were scored from the 126 that were not (28 housekeeping of Windows, 98 of a process outside the sample's tree), says the session was incomplete for one reason - four ports of the fake internet are held on that machine by TDC's own services, so addresses of it got no listener of their own there and connections to them are not recorded - names the two processes outside the tree with their event counts, and begins BLOCKED, NOT ANSWERED with three addresses" width="88%">
+  <img src="static/fake_internet.png" alt="The NETWORK tab while a fake-internet session runs: the SESSION panel says isolated RUNNING with REMAINING 5:28, four events so far, the sample tdc-smoke-probe.exe with its SHA256 and the session's id, one extension of 64.1 s taken four seconds in for first contact, and an EXTEND BY field with EXTEND and STOP. Under it the report the session before it left, of the same probe: 289 packets in 36 flows and 67 events, of which 26 are the sample's and were scored and 41 were not (37 housekeeping of Windows, 4 of a process outside the sample's tree), 11 indicators, no rule hit and no finding, 14 events the capture baseline knows, the session ended quiet after 2:37, one reason it is incomplete - four ports of the fake internet are held on that machine by TDC's own services, so addresses of it got no listener of their own there and connections to them are not recorded - and the beginning of BLOCKED, NOT ANSWERED with two addresses" width="88%">
 </p>
 
 <p align="center">
-  <a href="static/fake_internet.gif"><strong>&#9654; Watch the tour</strong></a> &mdash; 25 s through the Submit tab's Network field and every pane of that report (<a href="static/fake_internet.mp4">mp4</a>, 1440&times;900)
+  <a href="static/fake_internet.gif"><strong>&#9654; Watch a run</strong></a> &mdash; 29 s: the Submit tab's Network field, a real isolated detonation of a harmless probe, the session from starting through running to its own end, and the report it leaves with every pane of it (<a href="static/fake_internet.mp4">mp4</a>)
 </p>
 
 **Detonation with a verdict** — one submission runs the sample, arms the
