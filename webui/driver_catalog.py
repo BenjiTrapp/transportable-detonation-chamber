@@ -1,0 +1,300 @@
+"""The LOLDrivers catalog, and what a policy's deny rules say about a driver.
+
+The DRIVERS tab asks two things about a `.sys`: is this a known-vulnerable
+driver, and is it blocked on this machine? `driver_policy` reads the deny rules;
+this module holds the other half - the published LOLDrivers catalog
+(`https://www.loldrivers.io/api/drivers.json`) read into entries that can be
+looked up by hash - and puts the two together into one tri-state verdict. It
+computes no digest and opens no file: a driver's digests are what the caller
+hands over, so this module runs anywhere (an Authenticode hash is not a thing
+macOS has) and the caller decides how much of it there is.
+
+What the reading has to get right:
+
+  * An entry is what can be looked up. An entry whose `KnownVulnerableSamples`
+    carry no hash of a usable length - the key absent, an empty string, a word
+    where a digest belongs - is a row that can never match anything, and one
+    without an `Id` can be neither addressed nor linked. Both are counted in
+    `skipped` and left out, never guessed at: the catalog is a published file
+    that gains fields and loses them, and a load that died on one entry would
+    take the whole tab with it.
+  * A broken catalog is a `CatalogError`. The input is a download, so a
+    truncated file or the error document a feed answered with raises
+    `CatalogError` with the reason - and never reads as a catalog of nothing,
+    which would leave every driver `unknown` and look like an answer.
+  * The strongest digest decides. A file is matched by SHA-256, then SHA-1, then
+    MD5, each against the entries that carry one; the weaker two are in the
+    catalog because some entries have nothing else, and the order makes sure a
+    collision in them cannot outvote a SHA-256.
+  * `unknown` is not clean, and `allowed` is not "not blocked". The states are
+    the design's: `blocked` - a deny rule applies, with its kind and id as the
+    evidence; `allowed` - the catalog knows this driver and no rule applies,
+    which is the BYOVD case; `unknown` - there is no policy, it denies nothing,
+    or the catalog does not know the file. Finding no deny rule is no statement
+    (Review Focus 1); the inverse reading would declare every machine a BYOVD
+    paradise.
+  * What was compared belongs to the answer. A hash rule in a policy is 20 or 32
+    bytes and says nothing else (`driver_policy`): the value may be the digest of
+    the file's bytes or the Authenticode digest of the image, and the policy does
+    not say which. So `digests` is a mapping of everything the caller could
+    compute, each kind is held against the rules, `basis` names what the answer
+    rests on - the comparison that matched, or every comparison that was made
+    where none did - and `complete` is False as soon as a rule kind the policy
+    carries had no value to be compared with (Ruling 5). An `allowed` with
+    `complete` False means "no rule matched among what could be compared", and
+    whoever shows it has to say so.
+
+Two limits of the matching:
+
+  * A page-hash rule can never hit. The third thing a policy hash may be is the
+    hash of the image's first page; nothing here computes one, and no rule says
+    it is one, so such a rule is compared against like any other and silently
+    matches nothing. `complete` cannot express that.
+  * A signer matches as widely as `driver_policy` reads it - by the TBS hash of
+    the certificate root, without the `CertPublisher` a rule may narrow to, so
+    another vendor's driver under the same root reads as blocked. The catalog's
+    own `Authentihash` per sample is not read: an entry is looked up by the
+    file's digests, and the Authenticode ones exist for the policy, whose rules
+    are the ambiguous side.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import driver_policy
+
+SOURCE = "loldrivers"
+_LINK = "https://www.loldrivers.io/drivers/{id}/"
+_HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
+# What a hash rule of each length is held against, the strongest first. Both keys per
+# algorithm, because a policy does not say which digest its value is; no md5, because a
+# policy's hash rules are 20 or 32 bytes long and never 16, so the MD5 an entry is
+# matched by has no rule here it could be compared with.
+_HASH_COMPARISONS = (("sha256", ("sha256", "authenticode_sha256")),
+                     ("sha1", ("sha1", "authenticode_sha1")))
+
+
+class CatalogError(Exception):
+    """The catalog as a whole is unusable (not JSON, or not a list of entries)."""
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    id: str
+    name: str                      # the file name of the known sample, lower case
+    tags: tuple[str, ...]
+    category: str | None
+    link: str
+    commands: str | None
+    sha256: frozenset[str]
+    sha1: frozenset[str]
+    md5: frozenset[str]
+    publishers: frozenset[str]
+    imports: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Catalog:
+    entries: tuple[CatalogEntry, ...]
+    by_sha256: dict[str, CatalogEntry]
+    by_sha1: dict[str, CatalogEntry]
+    by_md5: dict[str, CatalogEntry]
+    fetched_at: str | None
+    skipped: int                   # entries without a usable sample
+    source: str
+
+
+def load_catalog(text: str, fetched_at: str | None = None) -> Catalog:
+    """The LOLDrivers JSON read into entries, with a lookup per hash length.
+
+    `fetched_at` is when the file was downloaded, which the catalog cannot know
+    about itself; `skipped` counts the entries nothing could be looked up by.
+    """
+    try:
+        document = json.loads(text)
+    except ValueError as exc:
+        raise CatalogError(f"not a readable catalog JSON: {exc}") from exc
+    if not isinstance(document, list):
+        raise CatalogError(f"the catalog is a {type(document).__name__}, not a list of entries")
+    entries, skipped = [], 0
+    for item in document:
+        entry = _entry(item) if isinstance(item, dict) else None
+        if entry is None:
+            skipped += 1
+            continue
+        entries.append(entry)
+    by_sha256: dict[str, CatalogEntry] = {}
+    by_sha1: dict[str, CatalogEntry] = {}
+    by_md5: dict[str, CatalogEntry] = {}
+    for entry in entries:
+        for index, values in ((by_sha256, entry.sha256), (by_sha1, entry.sha1), (by_md5, entry.md5)):
+            for value in values:
+                index.setdefault(value, entry)     # one hash under two entries stays with the first
+    return Catalog(entries=tuple(entries), by_sha256=by_sha256, by_sha1=by_sha1, by_md5=by_md5,
+                   fetched_at=fetched_at, skipped=skipped, source=SOURCE)
+
+
+def match(catalog: Catalog, *, digests: Mapping[str, str]) -> CatalogEntry | None:
+    """The entry a file's digests name, SHA-256 first, then SHA-1, then MD5.
+
+    `digests` is the mapping of `blocklist_state`; only the three digests of the
+    file itself are looked up, as those are what the catalog publishes.
+    """
+    for name, index in (("sha256", catalog.by_sha256), ("sha1", catalog.by_sha1),
+                        ("md5", catalog.by_md5)):
+        value = _digest(digests.get(name))
+        if value and value in index:
+            return index[value]
+    return None
+
+
+def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | None, *,
+                    digests: Mapping[str, str],
+                    name: str, tbs: str | None) -> dict:
+    """Whether the policy blocks this driver, and what the answer rests on.
+
+    `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete"}`.
+    Hash rules first (both digests of every length the policy carries rules for),
+    then the signer by `tbs`, then the file name. `entry` decides between
+    `allowed` and `unknown` where nothing matched, never whether it is `blocked`.
+    """
+    if policy is None or not policy.rules:
+        # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
+        # Nothing was compared here, so there is no basis and the answer is not complete.
+        return _state("unknown", None, None, policy_source=None, basis=[], complete=False)
+    hash_rules = driver_policy.digests(policy)
+    comparisons = []               # (rule kind, what is compared, the value, what it is held against)
+    for algorithm, keys in _HASH_COMPARISONS:
+        denied = hash_rules.get(algorithm, frozenset())  # only the algorithms with rules are keys
+        if denied:
+            comparisons += [("hash", key, _digest(digests.get(key)), denied) for key in keys]
+    for kind, what, given, denied in (
+            ("signer", "signer_tbs", _digest(tbs), driver_policy.signers(policy)),
+            ("filename", "filename", _filename(name), driver_policy.filenames(policy))):
+        if denied:
+            comparisons.append((kind, what, given, denied))
+
+    basis: list[str] = []
+    hit, complete = None, True
+    for kind, what, given, denied in comparisons:
+        if given is None:
+            complete = False       # a rule kind the policy carries that nothing was given for
+            continue
+        basis.append(what)
+        if hit is None and given in denied:
+            hit = (kind, what, given)
+    if hit is None:
+        # `allowed` is "no rule matched", and that is a BYOVD finding only about a driver
+        # the catalog knows; about a file it does not know, no rule matching says nothing
+        return _state("allowed" if entry else "unknown", None, None,
+                      policy_source=policy.source, basis=basis, complete=complete)
+    kind, what, given = hit
+    return _state("blocked", kind, _rule_id(policy, kind, given),
+                  policy_source=policy.source, basis=[what], complete=complete)
+
+
+def _state(state: str, rule_kind: str | None, rule_id: str | None, *,
+           policy_source: str | None, basis: list[str], complete: bool) -> dict:
+    return {"state": state, "rule_kind": rule_kind, "rule_id": rule_id,
+            "policy_source": policy_source, "basis": basis, "complete": complete}
+
+
+def _rule_id(policy: driver_policy.Policy, kind: str, value: str) -> str | None:
+    """The id of the rule a value matched: the sets of `digests`, `signers` and
+    `filenames` carry values and no ids, and the evidence of a block is the rule."""
+    for rule in policy.rules:
+        if rule.kind == kind and rule.value == value:
+            return rule.rule_id
+    return None
+
+
+def _entry(item: dict) -> CatalogEntry | None:
+    """One catalog entry, or None where nothing could look it up: an entry needs an
+    `Id` to be addressed by and one sample hash to be found by."""
+    samples = [sample for sample in _items(item.get("KnownVulnerableSamples"))
+               if isinstance(sample, dict)]
+    identifier = _text(item.get("Id"))
+    sha256 = _sample_hashes(samples, "SHA256", 32)
+    sha1 = _sample_hashes(samples, "SHA1", 20)
+    md5 = _sample_hashes(samples, "MD5", 16)
+    if not identifier or not (sha256 or sha1 or md5):
+        return None
+    tags = tuple(tag for tag in (_text(value) for value in _items(item.get("Tags"))) if tag)
+    publishers = (_text(sample.get("Publisher")) for sample in samples)
+    return CatalogEntry(id=identifier, name=_entry_name(samples, tags), tags=tags,
+                        category=_text(item.get("Category")) or None,
+                        link=_LINK.format(id=identifier),
+                        commands=_commands(item.get("Commands")),
+                        sha256=sha256, sha1=sha1, md5=md5,
+                        publishers=frozenset(p for p in publishers if p),
+                        imports=_imports(samples))
+
+
+def _items(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _digest(value) -> str | None:
+    """`value` as lower-case hex of whole bytes, or None where it is not that.
+
+    None is "nothing to compare", which is what makes an answer incomplete, so a
+    value that is no digest must not pass as one."""
+    text = _text(value).lower()
+    return text if _HEX_RE.fullmatch(text) else None
+
+
+def _filename(value) -> str | None:
+    """A file name to compare, lower case as the rules are; None where there is none."""
+    return _text(value).lower() or None
+
+
+def _sample_hashes(samples: list, key: str, size: int) -> frozenset[str]:
+    """The hashes of `key` over an entry's samples, only those of the right length.
+
+    The published catalog spells a hash it does not have as an empty string, and an
+    older one as a word; a value of the wrong length is no digest of this kind and
+    would file an entry where nothing can find it."""
+    out = set()
+    for sample in samples:
+        digest = _digest(sample.get(key))
+        if digest and len(digest) == size * 2:
+            out.add(digest)
+    return frozenset(out)
+
+
+def _entry_name(samples: list, tags: tuple[str, ...]) -> str:
+    """What to call an entry: the first sample that names a file, else the first tag,
+    which in this catalog is the file name of the sample."""
+    for value in [sample.get("Filename") for sample in samples] + list(tags):
+        name = _filename(value)
+        if name:
+            return name
+    return ""
+
+
+def _commands(value) -> str | None:
+    """The command line of an entry: `Commands` is an object in the published catalog
+    (the command plus what it is for), a bare string in an older copy."""
+    if isinstance(value, dict):
+        value = value.get("Command")
+    return _text(value) or None
+
+
+def _imports(samples: list) -> tuple[str, ...]:
+    """The imports of an entry's samples, lower case as every file name here is, each
+    once and in the order the catalog lists them."""
+    out = []
+    for sample in samples:
+        for value in _items(sample.get("Imports")):
+            name = _filename(value)
+            if name and name not in out:
+                out.append(name)
+    return tuple(out)

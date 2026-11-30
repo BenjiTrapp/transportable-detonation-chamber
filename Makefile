@@ -373,6 +373,7 @@ deploy:
 		vagrant upload webui/firewall_store.py C:\\DetonationChamberUI\\firewall_store.py; \
 		vagrant upload webui/geoip.py C:\\DetonationChamberUI\\geoip.py; \
 		vagrant upload webui/driver_policy.py C:\\DetonationChamberUI\\driver_policy.py; \
+		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -449,6 +450,7 @@ deploy-app:
 		vagrant upload webui/firewall_store.py C:\\DetonationChamberUI\\firewall_store.py; \
 		vagrant upload webui/geoip.py C:\\DetonationChamberUI\\geoip.py; \
 		vagrant upload webui/driver_policy.py C:\\DetonationChamberUI\\driver_policy.py; \
+		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
