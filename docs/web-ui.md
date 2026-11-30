@@ -223,6 +223,32 @@ the report it leaves with every pane of it —
 [fake_internet.mp4](../static/fake_internet.mp4). What both of them show is
 under [What the recording shows](#what-the-recording-shows).
 
+How it works and what to keep in mind, 45 s with a caption on each step:
+[fake_internet_howto.gif](../static/fake_internet_howto.gif). It is recorded
+live as well, a second isolated run of the same probe: the Network field, the
+FIREWALL tab's ISOLATED left open (looked at, not pressed), the submission,
+the SESSION panel counting down with EXTEND and STOP, the quiet end after 2:09
+with everything given back, and the report with its one reason for INCOMPLETE,
+the probe's blocked `203.0.113.7` and the IOCs.
+
+**What to keep in mind:**
+
+- `online` is the default and changes nothing. `isolated+passthrough` records
+  its names in the report and, in this phase, forwards nothing.
+- Switch the FIREWALL tab's ISOLATED or CUT off first: under it a session (an
+  isolated submission included) is refused with 409.
+- One session at a time: a second start, and an online submission, is refused
+  with 409 while one is under way.
+- At its end (quiet, STOP or the cap) the session gives everything back: the
+  adapter's addressing, the isolation rule, the fake internet's addresses, the
+  session CA, the system proxy and the audit setting. What could not be taken
+  back is named in the SESSION panel.
+- A sample with administrator rights can remove the isolation: it is the
+  guest's own firewall, not the hypervisor's. The report is then incomplete.
+- A stop from inside the guest is carried out (the routes have no login), and
+  the report is marked incomplete.
+- What crossed the wire is kept as `files\*.bin` and never opened or run.
+
 The Submit tab's **Network** field says who answers the sample's network:
 
 | Mode | What happens |
