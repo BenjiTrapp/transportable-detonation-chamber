@@ -3376,7 +3376,7 @@ def test_a_rebuild_that_leaves_a_cache_that_still_does_not_load_is_a_failure_not
     assert len(builds) == 1
 
 
-def test_a_failure_record_vanishes_once_a_usable_cache_exists_whoever_wrote_it(client, tdc, graph_host):
+def test_a_failure_record_vanishes_once_a_usable_cache_exists_whoever_wrote_it(client, tdc, monkeypatch, graph_host):
     path, builds, _ = graph_host
     os.remove(path)
     key = ("26220.5770", "arm64")
@@ -3388,11 +3388,30 @@ def test_a_failure_record_vanishes_once_a_usable_cache_exists_whoever_wrote_it(c
     r = client.get("/api/binary-graph/query?q=imports&module=b.exe")
     assert r.status_code == 200
     assert key not in tdc._binary_graph_build_state["failed"]
-    # and the record holds nothing back any more: the cache gone again, a build starts at once
+    # And the record holds nothing back any more: the cache gone again, a build starts at once.
+    #
+    # The build is held while the answer is read, the way the test above this one holds it. The fixture's build
+    # writes no cache, so _binary_graph_build_job records "ended well but left no cache" the moment it ends, and
+    # _binary_graph_refusal reads that record while it renders: whoever won that race decided what the answer
+    # said. In CI it won twice in a row, with "failed" carrying the new record instead of none. Held, the answer
+    # is the one this test is about - a build under way and nothing held back.
     os.remove(path)
-    body = client.get("/api/binary-graph/query?q=imports&module=b.exe").get_json()
+    started, release = threading.Event(), threading.Event()
+
+    def held(build, arch):
+        builds.append((build, arch))
+        started.set()
+        release.wait(10)
+
+    monkeypatch.setattr(tdc, "_build_binary_graph", held)
+    try:
+        body = client.get("/api/binary-graph/query?q=imports&module=b.exe").get_json()
+        assert started.wait(5), "the answer started a build"
+        assert builds == [key] and body["failed"] is None
+        assert body["building"] is True
+    finally:
+        release.set()
     _join(tdc)
-    assert builds == [key] and body["failed"] is None
 
 
 def _past_the_throttle(tdc, key):
