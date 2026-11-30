@@ -440,6 +440,7 @@ switch ($Target) {
             Copy-Item 'webui\driver_policy.py' -Destination 'C:\DetonationChamberUI\driver_policy.py' -ToSession $s -Force
             Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
             Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             Copy-Item 'webui\templates\index.html' -Destination 'C:\DetonationChamberUI\templates\index.html' -ToSession $s -Force
             Copy-Item 'webui\static\css\style.css' -Destination 'C:\DetonationChamberUI\static\css\style.css' -ToSession $s -Force
             Copy-Item 'webui\static\css\theme-layout.css' -Destination 'C:\DetonationChamberUI\static\css\theme-layout.css' -ToSession $s -Force
@@ -533,6 +534,7 @@ switch ($Target) {
             Copy-Item 'webui\driver_policy.py' -Destination 'C:\DetonationChamberUI\driver_policy.py' -ToSession $s -Force
             Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
             Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             # What the modules need at run time: the FIREWALL data and the way out of ISOLATED
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\data', 'C:\DetonationChamberUI\static\data', 'C:\tdc\scripts' -Force | Out-Null }
             foreach ($dataDir in @('data', 'static\data')) {

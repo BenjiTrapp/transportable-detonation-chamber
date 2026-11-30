@@ -66,7 +66,7 @@ _ARCHITECTURES = {0xAA64: "arm64", 0x8664: "x64", 0x14C: "x86"}
 _KERNEL_IMPORTS = {"fltmgr.sys": "minifilter", "wdfldr.sys": "kmdf",
                    "ntoskrnl.exe": "wdm", "hal.dll": "wdm"}
 _KINDS = ("minifilter", "kmdf", "wdm")          # a KMDF minifilter is both; the narrower kind first
-_SOURCES = ("dropped", "uploaded", "loaded", "disk")      # the strongest claim about a file first
+SOURCES = ("dropped", "uploaded", "loaded", "disk")       # the strongest claim about a file first
 _OBJECT_PREFIX = "\\??\\"
 
 
@@ -215,7 +215,7 @@ def _path(value) -> str:
 def _merged(held: dict, claim: dict) -> dict:
     """Two claims about one file as one row: the stronger source names the row and
     spells its path, the weaker only fills in what the stronger does not know."""
-    first, second = sorted((held, claim), key=lambda one: _SOURCES.index(one["source"]))
+    first, second = sorted((held, claim), key=lambda one: SOURCES.index(one["source"]))
     merged = dict(first)
     for field in ("service", "base", "size"):
         if merged[field] is None:
