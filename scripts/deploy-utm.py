@@ -91,6 +91,7 @@ FILES = {
     "webui/geoip.py": r"C:\DetonationChamberUI\geoip.py",
     "webui/driver_policy.py": r"C:\DetonationChamberUI\driver_policy.py",
     "webui/driver_catalog.py": r"C:\DetonationChamberUI\driver_catalog.py",
+    "webui/driver_inventory.py": r"C:\DetonationChamberUI\driver_inventory.py",
     "webui/static/js/app.js": r"C:\DetonationChamberUI\static\js\app.js",
     "webui/static/css/style.css": r"C:\DetonationChamberUI\static\css\style.css",
     "webui/static/css/theme-layout.css": r"C:\DetonationChamberUI\static\css\theme-layout.css",
