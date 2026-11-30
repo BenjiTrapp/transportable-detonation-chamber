@@ -346,7 +346,7 @@ git commit -m "feat(drivers): match a file against the LOLDrivers catalog and th
       state: str           # "ok" | "missing" | "unreadable"
       detail: str | None
 
-  def collect(reader: SystemReader, *, dropped: list[str] = (), uploaded: list[str] = ()) -> list[Found]
+  def collect(reader: SystemReader, *, dropped: Sequence[str] = (), uploaded: Sequence[str] = ()) -> list[Found]
   def identify(data: bytes) -> dict
   ```
   `identify` liefert `{"kind": "wdm"|"kmdf"|"minifilter"|"unknown", "arch": "x64"|"arm64"|"x86"|None, "subsystem": int|None, "detail": str|None}` —
@@ -509,6 +509,12 @@ git commit -m "feat(drivers): assemble driver records keyed by sha256"
   `_win32_system_reader()` als `SystemReader`-Implementierung über ctypes
   (`NtQuerySystemInformation(SystemModuleInformation)`, Registry, Dateisystem).
 
+  **Diese Aufgabe besitzt die Pfadkonstanten** und Aufgabe 8 schreibt genau
+  dorthin: `LOLDRIVERS_DIR = r"C:\tools\loldrivers"`,
+  `CATALOG_FILE = LOLDRIVERS_DIR + r"\loldrivers.json"`,
+  `POLICY_FILE = LOLDRIVERS_DIR + r"\policy.xml"`,
+  `DRIVER_RESULTS_DIR` neben den anderen Ergebnisverzeichnissen.
+
 - [ ] **Step 1: Failing tests schreiben**
 
 ```python
@@ -575,9 +581,12 @@ git commit -m "feat(drivers): routes, record store and posture read"
 
 **Interfaces:**
 - Consumes: `driver_record.log_events`
-- Produces: Quelle `"drivers"` im Store; Sysmon EID 6 als Ereignisse der Quelle
-  `"drivers"` mit `fields` aus `ImageLoaded`, `Hashes`, `Signed`, `Signature`,
-  `SignatureStatus`.
+- Produces: Quelle `"drivers"` im Store;
+  `drivers_from_sysmon(events: list[dict]) -> list[dict]` für Sysmon EID 6 mit
+  `fields` aus `ImageLoaded`, `Hashes`, `Signed`, `Signature`,
+  `SignatureStatus`; dazu die Farbklasse `logs-source-drivers` in
+  `style.css` **und** `theme-cyberpunk.css` — die LOGS-Chips werden aus
+  `/api/logs/sources` gerendert, eine Quelle ohne Klasse bleibt farblos.
 
 - [ ] **Step 1: Failing tests schreiben**
 
@@ -774,6 +783,9 @@ grün werden.
 - [ ] **Step 2: Tests laufen lassen, Fehlschlag prüfen**
 
 - [ ] **Step 3: Die zwei MCP-Werkzeuge, den README-Abschnitt `## Drivers`, die fünf API-Zeilen, die Tab-Zeile, die `<h4>`-Hilfe, die vier ARM64-Zeilen, den Screenshot und die zwei `docs/`-Seiten schreiben**
+
+Die Zahl im README-Text `"(N tools"` muss um **2** steigen, sonst bricht
+`tests/test_docs.py:36-43`.
 
 Kein MCP-Werkzeug für Laden, Entladen oder kd — das steht so im Design und gilt
 auch für die späteren Pläne.
