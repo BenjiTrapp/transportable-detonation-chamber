@@ -9555,7 +9555,7 @@ async function submitSample() {
             renderDetonationResults(data, result);
         } else {
             result.className = 'submit-result visible error';
-            result.textContent = submitErrorText(data);
+            result.textContent = netmode === 'online' ? `Error: ${JSON.stringify(data)}` : submitErrorText(data);
         }
     } catch (e) {
         LoadingSpinner.stop();
