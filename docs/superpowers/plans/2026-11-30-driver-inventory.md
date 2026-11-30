@@ -244,13 +244,24 @@ git commit -m "feat(drivers): read deny rules from a CI policy XML"
       source: str
 
   def load_catalog(text: str, fetched_at: str | None = None) -> Catalog
-  def match(catalog: Catalog, *, sha256: str, sha1: str | None, md5: str | None) -> CatalogEntry | None
+  def match(catalog: Catalog, *, digests: Mapping[str, str]) -> CatalogEntry | None
   def blocklist_state(entry: CatalogEntry | None, policy: Policy | None, *,
-                      sha256: str, sha1: str | None, md5: str | None,
+                      digests: Mapping[str, str],
                       name: str, tbs: str | None) -> dict
   ```
   `blocklist_state` liefert
-  `{"state": "blocked"|"allowed"|"unknown", "rule_kind": str|None, "rule_id": str|None, "policy_source": str|None}`.
+  `{"state": "blocked"|"allowed"|"unknown", "rule_kind": str|None, "rule_id": str|None,
+  "policy_source": str|None, "basis": list[str], "complete": bool}`.
+
+  **`digests` statt einzelner Hash-Argumente, und warum** (Ruling 5): eine
+  Hash-Regel in einer CI-Policy ist ein **Authenticode- oder Page-Hash**, nicht
+  der SHA-256 der Datei. Wer nur Datei-Hashes vergleicht, übersieht echte
+  Blocks und behauptet `allowed`, wo die Datei blockiert ist. Schlüssel von
+  `digests`: `sha256`, `sha1`, `md5`, `authenticode_sha256`,
+  `authenticode_sha1` — vorhanden ist, was der Aufrufer berechnen konnte.
+  `basis` listet, was wirklich verglichen wurde; `complete` ist `False`, sobald
+  ein Authenticode-Digest fehlte. `allowed` heißt damit „keine Regel getroffen",
+  nicht „nicht blockiert".
 
 - [ ] **Step 1: Fixture anlegen**
 
@@ -267,19 +278,29 @@ def test_entries_without_samples_are_counted_and_skipped():
 
 def test_match_prefers_sha256_then_sha1_then_md5():
     c = load_catalog(read("loldrivers_small.json"))
-    assert match(c, sha256="aa" * 32, sha1=None, md5=None).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1="bb" * 20, md5=None).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1="00" * 20, md5="cc" * 16).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1=None, md5=None) is None
+    assert match(c, digests={"sha256": "aa" * 32}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32, "sha1": "bb" * 20}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32, "sha1": "00" * 20, "md5": "cc" * 16}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32}) is None
 
 def test_a_hash_deny_rule_makes_it_blocked_and_names_the_rule():
-    s = blocklist_state(entry, policy, sha256="aa" * 32, ..., name="vulndrv.sys", tbs=None)
+    s = blocklist_state(entry, policy, digests={"sha256": "aa" * 32}, name="vulndrv.sys", tbs=None)
     assert s["state"] == "blocked" and s["rule_kind"] == "hash" and s["rule_id"] == "ID_DENY_A"
+    assert s["basis"] == ["sha256"]
+
+def test_an_authenticode_digest_is_compared_too():          # Ruling 5
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32,
+                                                "authenticode_sha256": "aa" * 32},
+                        name="other.sys", tbs=None)
+    assert s["state"] == "blocked" and "authenticode_sha256" in s["basis"]
+
+def test_a_missing_authenticode_digest_makes_the_answer_incomplete():   # Ruling 5
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs=None)
+    assert s["state"] == "allowed" and s["complete"] is False
 
 def test_a_signer_deny_rule_blocks_by_tbs():
-    s = blocklist_state(entry, policy, sha256="99" * 32, sha1=None, md5=None,
-                        name="other.sys", tbs="bb" * 20)
-    assert s["state"] == "blocked" and s["rule_kind"] == "signer"
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
+    assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["basis"] == ["signer_tbs"]
 
 def test_a_catalog_entry_without_a_matching_rule_is_allowed():
     assert blocklist_state(entry, policy, ..., name="other.sys", tbs=None)["state"] == "allowed"
