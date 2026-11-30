@@ -214,13 +214,14 @@ knows no processes, so its events are shown capture-wide.
 
 ### Fake internet: the isolated session
 
-![The NETWORK tab with a fake-internet session: the SESSION panel on an isolated session that is starting, and under it the report of the session before it, of tdc-smoke-probe.exe, with 152 events of which 26 are the sample's, the one reason the session was incomplete, and the three addresses it blocked and never answered](../static/fake_internet.png)
+![The NETWORK tab while a fake-internet session runs: the SESSION panel says isolated RUNNING with the time left, the events so far, the sample and its SHA256, the extension it took for first contact, and EXTEND and STOP; under it the report the session before it left, with its counts, the one reason it is incomplete and the addresses it blocked and never answered](../static/fake_internet.png)
 
-The moving version, 25 s through the Submit tab's Network field and every pane of
-that report: [fake_internet.gif](../static/fake_internet.gif), or
-[fake_internet.mp4](../static/fake_internet.mp4) at 1440×900. What both of
-them show of a real session is under
-[What the recording shows](#what-the-recording-shows).
+A run of it, 29 s: the Submit tab's Network field, a real isolated detonation of
+a harmless probe, the session from starting through running to its own end, and
+the report it leaves with every pane of it —
+[fake_internet.gif](../static/fake_internet.gif), or
+[fake_internet.mp4](../static/fake_internet.mp4). What both of them show is
+under [What the recording shows](#what-the-recording-shows).
 
 The Submit tab's **Network** field says who answers the sample's network:
 
@@ -265,23 +266,26 @@ the session is idle. An online submission answers at its end, as before.
 
 #### What the recording shows
 
-The tour above is a session of `tdc-smoke-probe.exe` as it really ran on the
-chamber: 494 packets in 39 flows, 152 events. Each number in it is read from
-that report, not arranged for the picture:
+The recording is a real run, not an arrangement: the probe is
+`scripts/smoke/phase2-probe` of the Phase 2 smoke test, which only talks to the
+network and exits, submitted through `/api/submit` with `netmode=isolated`. The
+session went `starting` → `running` → `stopping` → `idle` by itself and left the
+report the second half walks through. Every number below is read back from that
+report, not from the picture:
 
-| In the recording | What it is |
-|------------------|------------|
-| 26 scored, 126 set aside | of the 152 events, 26 are the sample's; 28 are Windows housekeeping and 98 belong to a process outside the sample's tree, and neither is scored |
-| INCOMPLETE, one reason | four ports of the fake internet (1337, 8000, 8080, 8888) are held on that machine by TDC's own services, so addresses of the fake internet got no listener of their own there and connections to them are **not** recorded |
-| BLOCKED, NOT ANSWERED (3) | three addresses the isolation refused, seen through the SYN-SENT rows of the TCP table and the Windows Filtering Platform's audit (event 5157); the sample's attempt is an indicator, the other two are only listed |
-| WHAT THIS SESSION CANNOT SEE | UDP is seen only where something listens, and for ports other than DNS Windows does not say which address a datagram was sent to |
-| EXTENSIONS (1) | the one extension the session took, with its reason |
-| CLEAN-UP | firewall rule removed, adapter restored, CA removed, no address left, no connection open |
-| HTTP | TDC's own answers to `updates.smoke-probe.example` and `beacon.smoke-probe.example`, each row tagged SAMPLE, HOUSEKEEPING or NOT ATTRIBUTED, with BASELINE and KNOWN GOOD where the baseline knows it |
+| In the recording | Read back from the report |
+|------------------|---------------------------|
+| 284 packets, 44 flows, 75 events | `packet_count`, `flow_count`, and 26 conn, 21 dns, 15 http, 13 tls |
+| 27 the sample's, 48 set aside | `in_tree`: 27 true, 48 false; by `origin` 27 the sample's, 40 housekeeping of Windows, 8 unattributed |
+| INCOMPLETE, one reason | four ports of the fake internet (1337, 8000, 8080, 8888) are held on that machine by TDC's own services, so addresses of it got no listener of their own there and connections to them are **not** recorded |
+| BLOCKED, NOT ANSWERED (2) | `203.0.113.7`, the probe's hard-coded TEST-NET-3 address with no lookup before it, one attempt; and `172.211.123.250` of a process outside the tree, five attempts. Both `answered: false` |
+| EXTENSIONS (1) | reason `first contact`, +60.9 s |
+| 11 indicators, 0 findings, 0 files | `iocs` 11, no rule hit and no active finding, which the OVERVIEW says is not the same as nothing found |
+| CLEAN-UP | `firewall_removed`, `adapter_restored` and `ca_removed` true, `addresses_left` 0, `connections_closed` 0, nothing `failed` |
 
-The recording is of a stored report, not of a session in flight: the SESSION
-panel in it reads "No network session is running". What a running one looks like
-is in the panel described below.
+The still above is of a different run of the same probe, caught while its
+session was still running: 289 packets in 36 flows, 67 events, ended quiet after
+2:37.
 
 **How long a session lasts** (the NETWORK tab's **SESSION** panel shows the time
 left, the events and every extension with its reason):
