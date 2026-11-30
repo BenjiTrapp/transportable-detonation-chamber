@@ -29,11 +29,13 @@ What the reading has to get right:
   * `unknown` is not clean, and `allowed` is not "not blocked". The states are
     the design's: `blocked` - a deny rule applies, with its kind and id as the
     evidence; `allowed` - the catalog knows this driver and no rule applies,
-    which is the BYOVD case; `unknown` - there is no policy, it denies nothing or
-    leaves nothing that could be compared, or the catalog does not know the file.
-    Finding no deny rule, and finding none that can be compared, are both no
-    statement (Review Focus 1); the inverse reading would declare every machine a
-    BYOVD paradise.
+    which is the BYOVD case; `unknown` - there is no policy, no comparison could
+    be made against the one there is, or the catalog does not know the file. A
+    verdict rests on a comparison and not on a rule: a policy that denies
+    nothing, one whose rules can be compared with nothing, and a caller that
+    brought nothing any rule could be held against all say the same thing, which
+    is nothing (Review Focus 1, Ruling 10). The inverse reading would declare
+    every machine a BYOVD paradise.
   * What was compared belongs to the answer. A hash rule in a policy is 20 or 32
     bytes and says nothing else (`driver_policy`): the value may be the digest of
     the file's bytes or the Authenticode digest of the image, and the policy does
@@ -162,8 +164,8 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     Hash rules first (both digests of every length the policy carries rules for),
     then the signer by `tbs`, then the file name. `entry` decides between
     `allowed` and `unknown` where comparisons were made and none matched, never
-    whether it is `blocked`; a policy that leaves nothing to compare is `unknown`
-    like no policy at all.
+    whether it is `blocked`; where none could be made at all the answer is
+    `unknown`, as with no policy, so `basis` is never empty on an `allowed`.
     """
     if policy is None or not policy.rules:
         # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
@@ -180,12 +182,6 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
             ("filename", "filename", _filename(name), driver_policy.filenames(policy))):
         if denied:
             comparisons.append((kind, what, given, denied))
-    if not comparisons:
-        # A policy can carry deny rules and still leave nothing to compare: a hash rule
-        # of neither 20 nor 32 bytes has no algorithm and is in none of the sets above.
-        # Same answer as a policy that denies nothing, for the same reason - but this one
-        # was read and does carry rules, so it keeps its source.
-        return _state("unknown", None, None, policy_source=policy.source, basis=[], complete=False)
 
     basis: list[str] = []
     hit, complete = None, True
@@ -196,6 +192,13 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
         basis.append(what)
         if hit is None and given in denied:
             hit = (kind, what, given)
+    if not basis:
+        # Ruling 10: a verdict rests on a comparison, not on a rule, so one condition
+        # covers both ways of having none - a policy whose rules can be compared with
+        # nothing (a hash of neither 20 nor 32 bytes is in none of the sets above) and a
+        # caller that brought nothing any of its rules could be held against. The policy
+        # was read and does carry rules, so it keeps its source; only no policy has none.
+        return _state("unknown", None, None, policy_source=policy.source, basis=[], complete=False)
     if hit is None:
         # `allowed` is "no rule matched", and that is a BYOVD finding only about a driver
         # the catalog knows; about a file it does not know, no rule matching says nothing

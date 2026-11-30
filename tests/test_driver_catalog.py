@@ -158,6 +158,18 @@ def test_a_policy_with_no_comparable_rule_means_unknown_never_allowed(entry):  #
     assert s["policy_source"] == "xml"
 
 
+def test_a_rule_nothing_was_given_for_means_unknown_never_allowed(entry):      # Ruling 10
+    # the same error class from the other side: this rule is comparable, but the caller
+    # brought only an md5, which no policy carries a rule for, and the name and the TBS
+    # it does bring meet no rule of their kinds. Nothing was compared, so nothing is said
+    policy = parse_policy_xml('<SiPolicy><FileRules><Deny ID="ID_DENY_S1" Hash="%s"/>'
+                              "</FileRules></SiPolicy>" % ("cc" * 20))
+    s = blocklist_state(entry, policy, digests={"md5": "cc" * 16}, name="vulndrv.sys",
+                        tbs="bb" * 20)
+    assert s["state"] == "unknown" and s["basis"] == [] and s["complete"] is False
+    assert s["policy_source"] == "xml"
+
+
 def test_a_file_not_in_the_catalog_is_unknown_even_with_a_policy(policy):
     s = blocklist_state(None, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs=None)
     assert s["state"] == "unknown"
