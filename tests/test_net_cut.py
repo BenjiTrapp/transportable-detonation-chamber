@@ -13,7 +13,9 @@ hold the knife to:
     and a cut that fails after it opened its file removes it again, so that
     header never survives a failure either
   * a note never says the window was empty when the cut merely failed: the two
-    statements this module exists to keep apart stay apart
+    statements this module exists to keep apart stay apart, and ``failed``
+    carries the difference as a boolean, so a caller reporting on its windows
+    never has to recognise a sentence by its wording
   * a record timed outside the range a pcap can name - a corrupt record header,
     a pcapng interface whose resolution does not match its ticks - is dropped
     and counted, because neither record reader vets the numbers it reads
@@ -110,6 +112,7 @@ def test_a_cut_holds_exactly_the_packets_of_its_window(tmp_path):
     # writes holds no packet at 102.0, and 103.0 is the window's exclusive end,
     # so what these three really leave in the window is the one at 101.5.
     assert result.written == 1 and result.read == 3 and result.note == ""
+    assert result.failed is False
     kept = list(net_flows.read_packets(str(out))[1])
     assert [ts for ts, _frame, _link in kept] == [101.5]
     assert kept == [(101.5, b"b", 1)]       # the frame itself, and the link type written
@@ -121,6 +124,8 @@ def test_an_empty_window_writes_no_file(tmp_path):
     result = net_cut.cut(str(source), str(out), 200.0, 300.0)
     assert result.written == 0 and not out.exists()
     assert "no packet" in result.note
+    # written == 0 with failed False: the window held nothing, the cut did not fail
+    assert result.failed is False
 
 
 def test_a_source_with_two_link_types_keeps_the_first_and_says_so(tmp_path):
@@ -148,6 +153,8 @@ def test_a_source_that_is_not_a_capture_is_a_result_not_an_exception(tmp_path):
     result = net_cut.cut(str(bad), str(out), 0.0, 1e12)
     assert result.written == 0 and result.format == "" and not out.exists()
     assert "not a pcap" in result.note
+    # the source is the one at fault, which `format` says; the cut itself did not fail
+    assert result.failed is False
 
 
 def test_a_source_that_is_not_there_is_a_result_not_an_exception(tmp_path):
@@ -171,7 +178,7 @@ def test_a_cut_that_cannot_be_written_is_a_result_not_an_exception(tmp_path):
     out = tmp_path / "gone" / "window.pcap"              # no such directory
     result = net_cut.cut(str(source), str(out), 0.0, 1e12)
     assert result.written == 0 and not out.exists()
-    assert "could not write" in result.note
+    assert "could not write" in result.note and result.failed is True
     # the window held that packet, so it did not hold none
     assert "no packet" not in result.note
 
@@ -182,6 +189,7 @@ def test_an_output_path_the_system_refuses_is_a_result_not_an_exception(tmp_path
     result = net_cut.cut(str(source), out, 0.0, 1e12)    # open() raises ValueError
     assert result.written == 0 and not (tmp_path / "window.pcap").exists()
     assert "could not write" in result.note and "no packet" not in result.note
+    assert result.failed is True
 
 
 def test_a_timestamp_no_pcap_can_hold_is_dropped_and_leaves_no_file(tmp_path):
@@ -227,6 +235,7 @@ def test_a_cut_that_fails_after_it_opened_its_file_removes_it(tmp_path, monkeypa
     result = net_cut.cut(str(source), str(out), 0.0, 1e12)
     assert result.written == 0 and not out.exists()
     assert "could not write" in result.note and "no packet" not in result.note
+    assert result.failed is True
 
 
 def test_a_cut_asked_to_write_over_its_source_refuses_and_keeps_it(tmp_path):
@@ -239,6 +248,7 @@ def test_a_cut_asked_to_write_over_its_source_refuses_and_keeps_it(tmp_path):
         result = net_cut.cut(str(source), str(out), 0.0, 1e12)
         assert result.written == 0 and result.read == 0, out
         assert "over its own source" in result.note, out
+        assert result.failed is True, out
     assert source.read_bytes() == before                 # the recording, byte for byte
 
 

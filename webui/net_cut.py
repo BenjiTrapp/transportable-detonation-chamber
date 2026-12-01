@@ -16,6 +16,8 @@ and this is the knife: ``cut`` reads the source once through
     outlives the failure, and ``note`` then says the cut failed rather than
     that the window was empty - "nothing was on the wire" and "the cut could
     not be written" are the two statements this module exists to keep apart.
+    ``CutResult.failed`` carries that difference as a boolean, because a caller
+    that has to report on its windows cannot be made to read prose.
   * **Claim a boundary twice.** The window is half-open, so two submissions
     whose windows meet at one instant divide that instant's packets between
     them and neither finds a packet of the other in its file.
@@ -82,6 +84,15 @@ class CutResult:
     types the window held; only the first one seen was written. ``format`` is
     the source's ("pcap", "pcapng", or "" when the file is neither) and
     ``truncated`` is True when the source ended mid-record.
+
+    ``failed`` is True when the cut itself could not be done: the output was
+    refused before anything was read, the write failed, or a file it had
+    opened could not be removed again. It is False for the ordinary case of a
+    window that simply held no packet, which is ``written == 0`` as well. A
+    caller that has to say whether its windows came out reads this and not the
+    wording of ``note``: "nothing was on the wire" and "the cut could not be
+    written" are the two statements this module keeps apart, and a boolean is
+    the only form of that distinction another module can rely on.
     """
 
     def __init__(self):
@@ -90,6 +101,7 @@ class CutResult:
         self.linktypes = ()
         self.format = ""
         self.truncated = False
+        self.failed = False
         self.note = ""
 
 
@@ -128,6 +140,7 @@ def cut(source, out, start, end):
     refusal = _refusal(source, out)
     if refusal:
         result.note = refusal + ", so nothing was read and nothing was written"
+        result.failed = True
         return result
     source_result, packets = net_flows.read_packets(source)
     problems = []
@@ -170,15 +183,18 @@ def cut(source, out, start, end):
             result.written += 1
     except OSError as exc:
         problems.append("could not write the cut: %s" % exc.strerror)
+        result.failed = True
     except (struct.error, ValueError, OverflowError) as exc:
         # a number or a path the writer cannot use: a result, not an exception
         problems.append("could not write the cut: %s" % exc)
+        result.failed = True
     finally:
         if fh is not None:
             try:
                 fh.close()
             except OSError as exc:      # the flush of the last packets failed
                 problems.append("could not write the cut: %s" % exc.strerror)
+                result.failed = True
             if not result.written:
                 # a failure between opening the file and writing the first
                 # packet into it would leave a bare 24-byte header, which
@@ -189,6 +205,7 @@ def cut(source, out, start, end):
                 except OSError as exc:
                     problems.append("could not remove the empty cut: %s"
                                     % exc.strerror)
+                    result.failed = True
         packets.close()
     result.read = source_result.packet_count
     result.format = source_result.format

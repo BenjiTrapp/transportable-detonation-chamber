@@ -16,17 +16,24 @@ by the same patterns:
     both hold the lead's seconds, which is a packet in two files and a false statement about one of them. The report
     names the lead (``lead_s``) so a window is never read as more precise than it is, and what a submission's file
     holds is *the traffic from that submission to the next one*, which is true without any further bookkeeping -
-    not "the detonation", which the server has no way to know the end of.
+    not "the detonation", which the server has no way to know the end of. The price of that boundary is paid out
+    loud: two submissions closer together than the lead leave the earlier window ending before its own submission
+    was sent, and that window says so in its own ``note`` and in ``incomplete``, naming the submission that took
+    the seconds and where the traffic went instead (``_windows``).
   * **It never reads as complete when it is not** (the spec's first anti-goal, the rule under which a session keeps
-    its own ``incomplete``). A capture that is no longer running at the stop, a capture file that reached its size
-    limit, a capture file that is not there and a conversion that failed are each a reason in ``incomplete``, and the
-    two that cut the recording short name the last moment the recording holds rather than the moment it was
-    stopped - the difference between "nothing was on the wire" and "the recording does not reach that far".
+    its own ``incomplete``). Each of these is its own reason in ``incomplete``: a capture that is no longer running
+    at the stop, a capture file that reached its size limit, a capture file that is not there, a capture file that
+    could not even be looked at (which says nothing about what the recording holds, unlike one that is absent), a
+    conversion that failed, a converted capture that cannot be read as a capture, a cut that could not be written
+    (``CutResult.failed``, read as the field it is and never as the wording of a note), a window that ends before
+    its own submission, and every step of the stop that failed. The readings that cut the recording short name the
+    last moment the recording holds rather than the moment it was stopped - the difference between "nothing was on
+    the wire" and "the recording does not reach that far".
   * **Nothing is invented.** Without a converted capture no window is cut and no file is claimed; a window with
     nothing in it gets no file either, because ``net_cut`` writes none and an empty capture reads to every tool as
     "nothing happened on the wire". ``submissions[i]["file"]`` is None in both cases and the reason is beside it.
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
-    ``incomplete`` and in the web UI's log; nothing raises into a route.
+    ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock.
   * **What a web UI that died left is taken back when the next one starts** (``recover``): a stop has a ``finally``,
     a killed process has none. A capture still running is stopped - nothing owns it any more, and until it is
     stopped no recording can start at all - and the folders of recordings that never stopped are named, never
@@ -114,6 +121,25 @@ ETL_AT_LIMIT = ("the capture file reached its size limit of %d MB (%d bytes of %
                 "the recording reads as quiet when its traffic is simply not in the file")
 TRUNCATED = ("the converted capture ends in the middle of a record: the recording was cut off, and what was on the "
              "wire after that point is in no file of this recording")
+WINDOW_TOO_EARLY = ("the window of submission %s (%s to %s) ends before the moment that submission was sent (%s), so "
+                    "none of its own traffic can be in it: %s. What that submission did on the wire is inside the "
+                    "window that follows, where it cannot be told from the traffic of the submission that one is "
+                    "named for")
+WINDOW_NEXT_CAME = ("submission %s came %g s after it, and a window begins %g s before its submission, so the later "
+                    "window takes those seconds back")
+WINDOW_STOPPED_AFTER = ("the recording was stopped %g s after it, inside the %g s a window begins before its "
+                        "submission")
+CUT_FAILED = ("the window of submission %s could not be cut out of the recording: %s. What that window held is in "
+              "%s and in no file of its own")
+NOT_A_CAPTURE = ("the converted capture %s could not be read as a capture at all (%s), so no window was cut out of "
+                 "it: what the submissions of this recording say about their traffic is the absence of a capture, "
+                 "not a quiet wire")
+ETL_UNMEASURED = ("whether the capture file %s is there, and how large it is, could not be read (the failed step "
+                  "above says why), so nothing was converted and no window was cut out of this recording - and "
+                  "nothing here says the recording is empty, only that it could not be looked at")
+STOP_NOT_TIMED = ("the clock of this recording could not be read when it was stopped (the failed step above says "
+                  "why), so the stop has no time of its own: the last moment this recording knows of (%s) stands in "
+                  "for it, and the window of the last submission ends there rather than at the stop")
 LAST_MOMENT = "Nothing in the recording is later than %s"
 LAST_MOMENT_UNKNOWN = "How far the recording got cannot be told: it holds no packet that could be read and dated"
 STEP_FAILED = "the step %s of the stop failed: %s"
@@ -193,15 +219,20 @@ def _unique(name, taken):
 
 
 def _folder_bytes(directory):
-    """How many bytes a recording's folder holds; what cannot be read counts as nothing."""
+    """How many bytes a recording's folder holds; what cannot be read counts as nothing.
+
+    The scan is closed whatever it raises (``with``): an iterator left open is a ``ResourceWarning`` in the test
+    output of a project that keeps that output clean.
+    """
     total = 0
     try:
-        for entry in os.scandir(directory):
-            try:
-                if entry.is_file(follow_symlinks=False):
-                    total += entry.stat(follow_symlinks=False).st_size
-            except OSError:
-                continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
     except OSError:
         return total
     return total
@@ -468,8 +499,8 @@ class Recorder:
             pass
 
     def _new_cleanup(self):
-        return {"capture_was_running": None, "capture_stopped": False, "converted": False, "etl_bytes": None,
-                "etl_limit_bytes": self.size_mb * MB, "cuts": 0, "failed": []}
+        return {"capture_was_running": None, "capture_stopped": False, "converted": False, "etl_measured": False,
+                "etl_bytes": None, "etl_limit_bytes": self.size_mb * MB, "cuts": 0, "failed": []}
 
     # --- the stop -----------------------------------------------------------------------------------------------
 
@@ -478,9 +509,7 @@ class Recorder:
         happened - in ``cleanup["failed"]`` and in ``incomplete`` at once, so that ``recording.json``, written as
         the last step but one, carries every failure before it rather than a list that was true too early."""
         cleanup = state["cleanup"]
-        state["stopped"] = float(self.clock())
         state["reason"] = reason
-        self._windows(state)
         interrupt = []
 
         def attempt(step, action):
@@ -494,9 +523,12 @@ class Recorder:
                 if not isinstance(exc, Exception):
                     interrupt.append(exc)
 
+        # the clock is the caller's, so reading it is a step like any other, and so is the arithmetic on it
+        attempt("stopped", lambda: self._stop_time(state))
+        attempt("windows", lambda: self._windows(state))
         net_runner._say("[network] recording %s: stopping (%s), %d submission(s)"
                         % (state["id"], reason, len(state["submissions"])))
-        # the status first: our own stop would hide that something else had stopped the capture already
+        # the status before our own stop: it would hide that something else had stopped the capture already
         attempt("capture_status", lambda: self._notice_capture(state))
         attempt("capture_stop", lambda: self._stop_capture(state))
         attempt("capture_file", lambda: self._measure_etl(state))
@@ -510,14 +542,45 @@ class Recorder:
         if interrupt:
             raise interrupt[0]
 
+    def _stop_time(self, state):
+        """The moment the recording stopped. A clock that raises is the caller's, so the recording's last known
+        moment stands in for the stop: every step after this one needs a number, and reaching for the same clock
+        again would only raise again. That the stop has no time of its own is said in ``incomplete``."""
+        try:
+            state["stopped"] = float(self.clock())
+        finally:
+            if state["stopped"] is None:
+                state["stopped"] = max([state["started"]] + [s["submitted_at"] for s in state["submissions"]])
+                state["incomplete"].append(STOP_NOT_TIMED % _stamp(state["stopped"]))
+
     def _windows(self, state):
         """Each submission's window closed: at the next window's start, or at the stop for the last one. The
         windows are adjacent and half-open (``net_cut`` keeps ``[start, end)``), so they are disjoint and no packet
-        is in two files; a window that would end before it starts holds nothing instead."""
+        is in two files; a window that would end before it starts holds nothing instead.
+
+        A window that ends before its own submission was sent is said so, for the file (``note``) and for the
+        recording (``incomplete``): two submissions closer together than ``LEAD_S`` collapse the earlier window
+        back past the moment it is named for, so its file can hold only traffic from before that submission, and
+        the submission's own traffic is in the next window. Without the reason an operator reads 0 packets, or a
+        handful of earlier ones, as "this submission was quiet" - the one thing the recording must never say by
+        accident.
+        """
         submissions = state["submissions"]
         for n, submission in enumerate(submissions):
-            end = submissions[n + 1]["at"] if n + 1 < len(submissions) else state["stopped"]
+            following = submissions[n + 1] if n + 1 < len(submissions) else None
+            end = following["at"] if following is not None else state["stopped"]
             submission["until"] = max(submission["at"], end)
+            if submission["until"] > submission["submitted_at"]:
+                continue
+            if following is not None:
+                why = WINDOW_NEXT_CAME % (_part(following["id"], "unknown"),
+                                          following["submitted_at"] - submission["submitted_at"], LEAD_S)
+            else:
+                why = WINDOW_STOPPED_AFTER % (state["stopped"] - submission["submitted_at"], LEAD_S)
+            reason = WINDOW_TOO_EARLY % (_part(submission["id"], "unknown"), _stamp(submission["at"]),
+                                         _stamp(submission["until"]), _stamp(submission["submitted_at"]), why)
+            submission["note"] = reason
+            state["incomplete"].append(reason)
 
     def _notice_capture(self, state):
         """Whether pktmon still has the capture this recording started (Review Focus 1). Asked before the stop: a
@@ -531,9 +594,16 @@ class Recorder:
     def _measure_etl(self, state):
         """How large the capture file is, now that it is closed, and how large it was allowed to be. Both are in
         the report: whether pktmon stops exactly at its ``--file-size``, just under or just over it is not measured
-        (Measurement 1), so the reading is there to be checked rather than believed."""
+        (Measurement 1), so the reading is there to be checked rather than believed.
+
+        ``etl_measured`` is whether the reading was made at all. A reading that failed must not be read as "there
+        is no capture file": "measured and absent" and "could not be measured" are two different statements, and
+        only one of them says the recording is empty.
+        """
+        cleanup = state["cleanup"]
         path = os.path.join(state["dir"], ETL_NAME)
-        state["cleanup"]["etl_bytes"] = os.path.getsize(path) if os.path.isfile(path) else None
+        size = os.path.getsize(path) if os.path.isfile(path) else None
+        cleanup["etl_bytes"], cleanup["etl_measured"] = size, True
 
     def _convert(self, state):
         """``pktmon etl2pcap``, unless there is no capture file to convert. ``converted`` is whether the converted
@@ -565,7 +635,9 @@ class Recorder:
             if at_limit:
                 reasons.append(ETL_AT_LIMIT % (self.size_mb, cleanup["etl_bytes"], cleanup["etl_limit_bytes"],
                                                how_far))
-        if cleanup["etl_bytes"] is None:
+        if not cleanup["etl_measured"]:
+            reasons.append(ETL_UNMEASURED % os.path.join(state["dir"], ETL_NAME))
+        elif cleanup["etl_bytes"] is None:
             reasons.append(NO_CAPTURE_FILE % os.path.join(state["dir"], ETL_NAME))
         elif not cleanup["converted"]:
             reasons.append(NOT_CONVERTED % os.path.join(state["dir"], PCAPNG_NAME))
@@ -595,24 +667,37 @@ class Recorder:
         no packet keeps no file (``net_cut`` writes none, and an empty capture would read as a quiet wire); so does
         one whose cut failed, and the cut's own words are beside it either way. With nothing to cut from, no
         submission is cut at all and ``packets`` stays None, which is not the statement 0 makes.
+
+        A cut that **failed** (``CutResult.failed``: the write, or the output refused - a full disk is the case the
+        byte budget exists for) and a source that could not be read as a capture at all (``format`` empty) are
+        reasons in ``incomplete``, not only notes on a row: the recording's own answer to "is this complete?" must
+        not be "nothing to say" while a window could not be written. Both are read as the fields they are, never as
+        the wording of ``note``.
         """
         source = os.path.join(state["dir"], PCAPNG_NAME)
         if not os.path.isfile(source):
             return                      # there is nothing to cut from; the findings say so
-        taken, truncated = set(), False
+        taken, truncated, unreadable = set(), False, None
         for submission in state["submissions"]:
             out = os.path.join(state["dir"], _unique(_submission_name(submission["id"], submission["sha256"]), taken))
             result = net_cut.cut(source, out, submission["at"], submission["until"])
             submission["packets"] = result.written
             submission["file"] = out if result.written else None
-            submission["note"] = result.note
+            # the window's own reason, where there is one, keeps its place in front of the cut's
+            submission["note"] = "; ".join([text for text in (submission["note"], result.note) if text])
             truncated = truncated or result.truncated
+            if result.failed:
+                state["incomplete"].append(CUT_FAILED % (_part(submission["id"], "unknown"), result.note, source))
+            if result.format == "" and unreadable is None:
+                unreadable = result.note
             if result.written:
                 state["cleanup"]["cuts"] += 1
             net_runner._say("[network] recording %s: submission %s, %s to %s: %d packet(s)%s"
                             % (state["id"], _part(submission["id"], "unknown"), _stamp(submission["at"]),
                                _stamp(submission["until"]), result.written,
                                ", %s" % result.note if result.note else ""))
+        if unreadable is not None:
+            state["incomplete"].append(NOT_A_CAPTURE % (source, unreadable))
         if truncated:
             state["incomplete"].append(TRUNCATED)
 

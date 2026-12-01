@@ -9,8 +9,10 @@ windows it cuts out of the converted capture when it stops. What these tests hol
   * **one recording at a time**, because pktmon has one capture: a second claim is ``RecorderBusy``, and a claim
     nobody runs can be given back
   * **it never reads as complete when it is not**: a capture the sample stopped, a capture file at its size limit, a
-    capture file that is not there and a conversion that failed each put their own reason in ``incomplete``, and the
-    two readings that need a time name the last moment the recording holds rather than the stop
+    capture file that is not there, a capture file that could not even be read, a conversion that failed, a
+    converted capture that is no capture, a cut that could not be written and a window that ends before its own
+    submission each put their own reason in ``incomplete``, and the readings that need a time name the last moment
+    the recording holds rather than the stop
   * **a step that fails does not stop the ones after it** and never raises into a route: the recording stops, the
     failure is in ``cleanup["failed"]`` and in ``incomplete``, and the phase is idle again
   * **nothing is invented**: without a converted capture no window is cut and no file is claimed, and a window with
@@ -51,6 +53,22 @@ class _Clock:
     def at(self, now):
         self.now = float(now)
         return self.now
+
+
+class _BreakingClock(_Clock):
+    """A clock of the caller's that stops being readable: ``break_it()`` and every read after it raises."""
+
+    def __init__(self, now=0.0):
+        super().__init__(now)
+        self.broken = False
+
+    def __call__(self):
+        if self.broken:
+            raise OSError("the clock cannot be read")
+        return self.now
+
+    def break_it(self):
+        self.broken = True
 
 
 def _plant_pcapng(directory, packets):
@@ -169,7 +187,7 @@ def test_a_capture_that_hit_its_size_limit_says_from_when_it_is_cut(tmp_path):
     the recording is missing. ``incomplete`` must name the limit and the last moment the recording holds - without
     it a submission late in the recording reads as having been quiet."""
     clock = _Clock(1000.0)
-    rec, _ops = _running(tmp_path, clock=clock, size_mb=1)
+    rec, ops = _running(tmp_path, clock=clock, size_mb=1)
     clock.at(1010.0)
     rec.note_submission("aaa", "11" * 32, "a.exe")
     clock.at(1030.0)
@@ -177,6 +195,8 @@ def test_a_capture_that_hit_its_size_limit_says_from_when_it_is_cut(tmp_path):
     _plant_etl(directory, 1024 * 1024)                          # the file pktmon stopped at its --file-size of 1 MB
     _plant_pcapng(directory, [(1009.0, b"x"), (1012.0, b"y")])   # and nothing in it after 1012
     status = rec.stop()
+    # the limit this recorder was made with is the limit pktmon was given, not the module's default
+    assert ops.calls[0] == ("capture_start", os.path.join(directory, net_record.ETL_NAME), 1)
     cut = [r for r in status["incomplete"] if "limit" in r]
     assert len(cut) == 1, status["incomplete"]
     assert "1 MB" in cut[0] and "1048576" in cut[0]
@@ -232,6 +252,121 @@ def test_the_finished_recording_is_on_disk_as_recording_json(tmp_path):
 
 
 # --- what the recorder refuses to claim -----------------------------------------------------------------------------
+
+def test_a_window_that_ends_before_its_own_submission_says_where_the_traffic_went(tmp_path):
+    """Two submissions closer together than the lead collapse the earlier window back past the moment it is named
+    for: its file can hold only traffic from *before* that submission, and the submission's own traffic is in the
+    next window. The windows stay disjoint (that is a constraint), so what is owed is the disclosure - without it
+    an operator reads the first file as "this submission was quiet"."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1011.0)                                # one second later, inside the 2 s of lead
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1008.5, b"before"), (1010.5, b"of aaa")])
+    status = rec.stop()
+    first, second = status["submissions"]
+    assert (first["at"], first["until"]) == (1008.0, 1009.0)     # it ends a second before aaa was sent
+    assert (second["at"], second["until"]) == (1009.0, 1030.0)
+    # the recording says it, and so does the row of the submission whose file it is
+    reason = [r for r in status["incomplete"] if "submission aaa" in r]
+    assert len(reason) == 1, status["incomplete"]
+    assert "none of its own traffic can be in it" in reason[0]
+    assert "bbb" in reason[0] and "1 s after it" in reason[0]    # what shortened it, and by how much
+    assert reason[0] in first["note"]
+    # and the files bear it out: aaa's holds only the packet from before it was sent, and its own is in bbb's
+    assert _packets(first["file"]) == [(1008.5, b"before")]
+    assert _packets(second["file"]) == [(1010.5, b"of aaa")]
+
+
+def test_two_submissions_in_the_same_instant_do_not_read_as_one_quiet_one(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    rec.note_submission("bbb", "22" * 32, "b.exe")              # the same instant: aaa's window is empty
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1005.0, b"y")])
+    status = rec.stop()
+    first, second = status["submissions"]
+    assert first["at"] == first["until"] == second["at"] == 1000.0   # clamped to the recording's own start
+    assert first["packets"] == 0 and first["file"] is None
+    # 0 packets and "no packet to write" alone would read as a quiet wire; the window's own reason is in front of it
+    assert first["note"].startswith("the window of submission aaa")
+    assert "no packet" in first["note"]
+    assert any("submission aaa" in r for r in status["incomplete"])
+
+
+def test_a_cut_that_could_not_be_written_is_a_reason_not_only_a_note(tmp_path):
+    """A full disk during the cuts - the case BUDGET_BYTES exists for - comes back from net_cut as written == 0
+    with failed True. The recording's own answer to "is this complete?" must carry it, or a window that could not
+    be written reads exactly like a window that held nothing."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    # the name the cut will want, taken by a directory: the write cannot be done
+    os.makedirs(os.path.join(directory, "submission-aaa-1111111111111111.pcap"))
+    status = rec.stop()
+    assert status["submissions"][0]["packets"] == 0 and status["submissions"][0]["file"] is None
+    reason = [r for r in status["incomplete"] if "could not be cut" in r]
+    assert len(reason) == 1, status["incomplete"]
+    assert "could not write the cut" in reason[0] and net_record.PCAPNG_NAME in reason[0]
+    assert "no packet" not in reason[0]             # the window held one; it is the cut that failed
+    assert status["cleanup"]["cuts"] == 0
+
+
+def test_a_converted_capture_that_is_no_capture_is_said_once(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1011.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    with open(os.path.join(directory, net_record.PCAPNG_NAME), "wb") as fh:
+        fh.write(b"etl2pcap wrote this and it is not a capture")
+    status = rec.stop()
+    said = [r for r in status["incomplete"] if "could not be read as a capture" in r]
+    assert len(said) == 1, status["incomplete"]     # once for the recording, not once per submission
+    assert "not a quiet wire" in said[0]
+    assert [s["packets"] for s in status["submissions"]] == [0, 0]
+    assert [s["file"] for s in status["submissions"]] == [None, None]
+
+
+def test_a_capture_file_that_could_not_be_measured_is_not_called_empty(tmp_path, monkeypatch):
+    """A reading that failed is not the reading "there is no capture file": the first says nothing about the
+    recording's contents, the second says it holds no packet at all."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    _plant_etl(rec.status()["dir"], 4096)           # it is there; it is the reading that fails
+
+    def refuse(_path):
+        raise OSError(13, "Permission denied")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(net_record.os.path, "getsize", refuse)
+        status = rec.stop()
+    assert status["cleanup"]["etl_measured"] is False and status["cleanup"]["etl_bytes"] is None
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["capture_file"]
+    assert any("could not be read" in r and "only that it could not be looked at" in r
+               for r in status["incomplete"])
+    assert not any("holds no packet at all" in r for r in status["incomplete"])
+
 
 def test_a_capture_file_that_is_not_there_is_said_and_no_window_is_invented(tmp_path):
     clock = _Clock(1000.0)
@@ -376,6 +511,23 @@ def test_a_stop_without_a_recording_is_refused(tmp_path):
     rec.claim_start()
     with pytest.raises(net_record.RecorderBusy):             # it is starting: there is no capture to stop yet
         rec.stop()
+
+
+def test_a_clock_that_cannot_be_read_at_the_stop_does_not_escape_into_a_route(tmp_path):
+    """The clock is the caller's. A stop that raised out of this module would reach a route, and the recording
+    would be left running with its capture open."""
+    clock = _BreakingClock(1000.0)
+    rec, ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.break_it()
+    status = rec.stop()                                      # no exception out of it
+    assert status["phase"] == "idle"
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["stopped"]
+    assert status["stopped"] == 1010.0                       # the last moment the recording knows of
+    assert status["submissions"][0]["until"] == 1010.0
+    assert any("no time of its own" in r for r in status["incomplete"])
+    assert ("capture_stop",) in ops.calls                    # and the capture is still given back
 
 
 def test_a_recording_can_hold_a_whole_session_and_says_when_it_is_over_its_time(tmp_path):
