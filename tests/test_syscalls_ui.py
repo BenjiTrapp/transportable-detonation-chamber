@@ -451,7 +451,7 @@ FLOW_FUNCTIONS = [
     "syscallHookKey", "syscallHookPairs", "syscallHookDifference", "syscallHookDrift", "syscallWin32uMissing", "syscallSyncModuleFilter",
     "syscallToggleLower", "syscallApplyLower", "syscallLowerNote",
     # a past measurement on the map
-    "syscallWhen", "syscallPastOptionsHtml", "syscallPastBannerHtml", "syscallPastRefusal", "syscallLoadPastList", "renderSyscallPastList",
+    "syscallWhen", "syscallPastOptionsHtml", "syscallPastBannerHtml", "syscallPastRefusal", "syscallPastVerdict", "syscallRecheckPast", "syscallLoadPastList", "renderSyscallPastList",
     "renderSyscallPast", "syscallOnPast", "syscallOpenMeasurement", "syscallBackToLive",
     # the GRAPH surface (tests/test_binary_graph_ui.py): the map's choice and filter reach it
     "binaryGraphLayout", "binaryGraphEdgeLook", "binaryGraphNodeLook", "binaryGraphTones", "binaryGraphMatches", "binaryGraphCut",
@@ -461,10 +461,10 @@ FLOW_FUNCTIONS = [
     # EXPLORE (tests/test_binary_graph_ui.py): the graph opened one node at a time on a canvas of its own
     "binaryGraphNodeRadius", "binaryGraphGuessKind", "binaryGraphDetailKind", "binaryGraphExploreRequests", "binaryGraphCombineOrigin",
     "binaryGraphExploreParts", "binaryGraphExploreModules", "binaryGraphExploreFill", "binaryGraphOpenFunctions", "binaryGraphExploreWalk",
-    "binaryGraphExploreFresh", "binaryGraphExploreAddEdge", "binaryGraphExploreMerge", "binaryGraphExploreRelease", "binaryGraphExploreCut", "binaryGraphExploreDegree", "binaryGraphExploreStatus", "binaryGraphExploreInfo",
+    "binaryGraphExploreFresh", "binaryGraphExploreAddEdge", "binaryGraphExploreMerge", "binaryGraphExploreRelease", "binaryGraphExploreCut", "binaryGraphExploreDegree", "binaryGraphCutShort", "binaryGraphExploreStatus", "binaryGraphExploreInfo",
     "binaryGraphExploreLayout", "binaryGraphExploreAsk", "binaryGraphExploreStart", "binaryGraphExploreSubmit",
     "binaryGraphExpand", "binaryGraphRelayout", "binaryGraphSetDepth", "binaryGraphSetMode", "binaryGraphExploreRender", "binaryGraphDraw",
-    "binaryGraphToggleMax", "binaryGraphApplyMax", "binaryGraphExploreNextStep", "binaryGraphCanvasResized",
+    "binaryGraphToggleMax", "binaryGraphApplyMax", "binaryGraphToggleCaveat", "binaryGraphCaveatNeedsStrip", "binaryGraphExploreNextStep", "binaryGraphCanvasResized",
     "binaryGraphToWorld", "binaryGraphNodeAt", "binaryGraphFit", "binaryGraphZoom", "binaryGraphOnCanvasDown", "binaryGraphOnCanvasMove",
     "binaryGraphOnCanvasUp", "binaryGraphOnCanvasLeave", "binaryGraphOnCanvasWheel", "binaryGraphOnCanvasClick",
     "binaryGraphOnCanvasDblClick", "initBinaryGraphExplore",
@@ -2812,14 +2812,15 @@ def test_the_past_measurements_have_a_control_of_their_own_after_stubs():
 
 
 @needs_node
-def test_each_past_measurement_is_named_by_process_pid_time_and_view_and_escaped():
+def test_each_past_measurement_is_named_by_process_pid_time_view_and_build_and_escaped():
     r = _past(r"""
       (async () => { await shown(); out({ html: els['syscall-past'].innerHTML, urls: requests.map(q => q.url) }); })();""")
     assert "/api/syscalls/measurements" in r["urls"], "the list is read with the tab"
     options = re.findall(r'<option value="([^"]*)"[^>]*>([^<]*)</option>', r["html"])
     assert options[0] == ("", "— a past measurement —")
-    assert options[1] == ("a1b2c3d4e5f6", "sample.exe · PID 4242 · 2026-11-20 09:15:42 · arm64")
-    assert "<img" not in r["html"] and "&lt;img src=x&gt;.exe · PID 77 · 2026-11-19 18:01:02 · x64" in r["html"]
+    assert options[1] == ("a1b2c3d4e5f6", "sample.exe · PID 4242 · 2026-11-20 09:15:42 · arm64 · build 26220.5770")
+    assert "<img" not in r["html"] \
+        and "&lt;img src=x&gt;.exe · PID 77 · 2026-11-19 18:01:02 · x64 · build 26220.5770" in r["html"]
 
 
 @needs_node
@@ -3233,3 +3234,248 @@ def test_a_past_measurement_is_not_chosen_while_hooks_are_recorded_and_record_sa
     record = re.search(r'<button[^>]*syscallCaptureHooks\(\)[^>]*>', r["hooks"]).group(0)
     assert "disabled" in record and "Scan a process first" not in record
     assert "past measurement" in record.lower() and "back to live" in record.lower(), record
+
+
+@needs_node
+def test_a_measurement_of_another_build_says_so_where_it_is_chosen():
+    """The last point a reviewer judged as lost information rather than false: /api/syscalls/measurements carries a
+    `build` for every measurement and the banner over the map names it, but the control named only process, PID,
+    time and view. So a measurement of another build read like any other until it was opened - and a reader looking
+    for one of this system picked blind.
+
+    Nothing was false and nothing is now rebuilt: the map already reconstructs a past measurement against the
+    baseline of its own build and view, and a foreign view is put away by syscallDropForeignScan. The build goes
+    into the label, and the one that is not this system's is marked there, where the choice is made.
+
+    It only marks what it knows. Before the baseline is loaded there is no build to compare against, and then no
+    option is marked: a choice called foreign on a guess is worse than one left unnamed.
+
+    The measurement on the map gets its entry from its own data when the list does not hold it yet, and that
+    carries the build too - see
+    test_the_entry_the_control_invents_for_the_measurement_on_the_map_carries_its_build."""
+    r = _panels(PAST + r"""
+      (async () => {
+        await shown();
+        const loaded = els['syscall-past'].innerHTML;
+        // the baseline of this system, as syscallLoadBaseline writes it
+        syscallState.baseline = { view: 'arm64', build: '26220.5770', symbols: true, items: [] };
+        renderSyscallPastList();
+        const own = els['syscall-past'].innerHTML;
+        syscallState.baseline = { view: 'arm64', build: '26200.9974', symbols: true, items: [] };
+        renderSyscallPastList();
+        const other = els['syscall-past'].innerHTML;
+        syscallState.baseline = null;
+        renderSyscallPastList();
+        const noBaseline = els['syscall-past'].innerHTML;
+        // a measurement the history kept without a build: the route answers "" for it
+        syscallState.baseline = { view: 'arm64', build: '26200.9974', symbols: true, items: [] };
+        syscallState.pastList = [{ ...PAST_LIST.measurements[0], build: '' }];
+        renderSyscallPastList();
+        out({ loaded, own, other, unknown: noBaseline, noBuild: els['syscall-past'].innerHTML });
+      })();""")
+    label = lambda html, id: next((t for i, t in re.findall(r'<option value="([^"]*)"[^>]*>([^<]*)</option>', html)
+                                   if i == id), None)
+    assert "build 26220.5770" in label(r["own"], "a1b2c3d4e5f6"), label(r["own"], "a1b2c3d4e5f6")
+    assert "PID 4242" in label(r["own"], "a1b2c3d4e5f6") and "arm64" in label(r["own"], "a1b2c3d4e5f6"), \
+        "what it already said stays"
+    assert "another build" not in label(r["own"], "a1b2c3d4e5f6"), "this measurement is of the build the map shows"
+    assert "another build" in label(r["other"], "a1b2c3d4e5f6"), \
+        f"a measurement of 26220.5770 while the map shows 26200.9974: {label(r['other'], 'a1b2c3d4e5f6')}"
+    assert "build 26220.5770" in label(r["other"], "a1b2c3d4e5f6"), "and it still names which build"
+    # `loaded` is captured after the baseline is read, so it is the own-build case again under another name - an
+    # adversarial review found that. The state before the baseline is read is `unknown`, which is the real one
+    assert "another build" not in r["unknown"], "nothing is called foreign without a build to compare against"
+    for html, what in ((r["unknown"], "no baseline"), (r["loaded"], "the baseline of this very build")):
+        assert "build 26220.5770" in label(html, "a1b2c3d4e5f6"), f"the build is named either way ({what})"
+    # and the other way round: a measurement the history kept without a build is not called foreign either
+    assert "build not recorded" in label(r["noBuild"], "a1b2c3d4e5f6"), label(r["noBuild"], "a1b2c3d4e5f6")
+    assert "another build" not in r["noBuild"], "a build nobody recorded is unknown, not foreign"
+
+
+@needs_node
+def test_a_refusal_that_named_an_unloaded_baseline_goes_when_that_baseline_is_loaded():
+    """The third point a reviewer judged as lost information: a past measurement's refusal was computed once, when
+    it was opened, and then kept. "the x64 baseline of this system could not be loaded" stayed on the banner after
+    that baseline had been loaded - and a refusal that outlives its cause reads as a refusal of now, which is the
+    same fault as a hedge that outlives its measurement.
+
+    A refusal has two kinds of ground. `problem` is the server's own and cannot go stale: it is about the
+    measurement, not about the map. The rest is a verdict about the baseline the map holds - whether it is there,
+    whether it is the measurement's view, whether it is the measurement's build - and the map's baseline changes.
+    So that part is asked again whenever a baseline is loaded, where syscallDropForeignScan is already asked for
+    the same kind of reason, and the cells follow: a measurement that may be drawn is drawn.
+
+    The order matters, and ruling 3 is why: a measurement that was placed and loses its view is put away, while
+    one that was already refused stays, because it draws no cell on any baseline. So syscallDropForeignScan
+    decides on the refusal as it stood, and only then is the refusal asked again against the baseline that just
+    arrived. Once the refusal is gone the measurement is placed, and a baseline of another view then puts it away
+    with the sentence that says so - not back into a refusal."""
+    r = _panels(PAST + r"""
+      (async () => {
+        await shown();
+        // the measurement is of the x64 view, and reading that baseline fails
+        routes['/api/syscalls/measurement'] = { body: pastBody({ view: 'x64', build: '26220.5770' }) };
+        const failing = { status: 503, body: { error: 'the baseline file is locked', view: 'x64' } };
+        const kept = routes['/api/syscalls/baseline'];
+        routes['/api/syscalls/baseline'] = failing;
+        await choosePast('a1b2c3d4e5f6');
+        const cells = () => { const c = ntdll(); return c ? colours(c.calls) : null; };
+        const refused = { refusal: syscallPastRefusal(), banner: banner().html, states: syscallState.states === null,
+                          cells: cells() };
+        // now the x64 baseline reads: the same measurement may be drawn, and the refusal has no ground left
+        const ALL_X64 = ALL.map(a => ({ ...a }));
+        routes['/api/syscalls/baseline'] = url => { const q = new URL(url, 'http://x').searchParams,
+              offset = +q.get('offset') || 0, limit = +q.get('limit') || 200;
+            return { body: { items: ALL_X64.slice(offset, offset + limit), total: ALL_X64.length, offset, limit,
+                             build: '26220.5770', view: 'x64', symbols: true } }; };
+        await syscallLoadBaseline('x64'); await settle();
+        syscallRenderAll();
+        const loaded = { refusal: syscallPastRefusal(), banner: banner().html, states: syscallState.states === null,
+                         cells: cells() };
+        // placed now, so a baseline of another view puts it away, as it does any placed measurement
+        routes['/api/syscalls/baseline'] = kept;
+        await syscallLoadBaseline('arm64'); await settle();
+        syscallRenderAll();
+        const away = { past: !!syscallState.past, states: syscallState.states === null,
+                       note: els['syscall-scan-result'].textContent };
+        out({ refused, loaded, away });
+      })();""")
+    assert "x64 baseline of this system could not be loaded" in r["refused"]["refusal"], r["refused"]["refusal"]
+    assert "the baseline file is locked" in r["refused"]["refusal"], "and why it could not be"
+    assert "No map:" in r["refused"]["banner"] and r["refused"]["states"], "nothing is drawn while it is refused"
+    assert r["refused"]["cells"] is None, "a refused measurement gets no canvas at all, only the empty text"
+    assert r["loaded"]["refusal"] == "", f"the ground is gone, so the refusal is: {r['loaded']['refusal']}"
+    assert "No map:" not in r["loaded"]["banner"], r["loaded"]["banner"]
+    assert not r["loaded"]["states"], "and the measurement it refused is drawn"
+    assert r["loaded"]["cells"].get("--syscall-patched") == 1, r["loaded"]["cells"]
+    assert not r["away"]["past"] and r["away"]["states"], \
+        "placed, it is put away by a baseline of another view - ruling 3, not a refusal again"
+    assert "measured the x64 view" in r["away"]["note"] and "put away" in r["away"]["note"], r["away"]["note"]
+
+
+@needs_node
+def test_the_entry_the_control_invents_for_the_measurement_on_the_map_carries_its_build():
+    """Found in an adversarial review of the build label. When the list read before a measurement was made does not
+    hold it, the control invents an entry from the measurement's own data - and that entry had no `build`, so the
+    label read "build not recorded" while the banner two centimetres above named the build. An absence asserted
+    from a field the client chose not to copy, which is rule 1 and rule 2 at once.
+
+    Reachable without any editing: open a measurement from a detonation's Syscalls card, where the list read races
+    the open, and permanently whenever the history read fails."""
+    r = _past(r"""
+      (async () => {
+        await shown();
+        routes['/api/syscalls/measurements'] = { status: 500, body: { error: 'the scan history could not be read' } };
+        routes['/api/syscalls/measurement'] = { body: pastBody({ id: 'newnewnew123' }) };
+        await syscallLoadPastList();
+        await syscallOpenMeasurement('newnewnew123');
+        await settle();
+        out({ options: els['syscall-past'].innerHTML, banner: banner().html,
+              build: (syscallState.past.data || {}).build });
+      })();""")
+    label = next((t for i, t in re.findall(r'<option value="([^"]*)"[^>]*>([^<]*)</option>', r["options"])
+                  if i == "newnewnew123"), None)
+    assert label, r["options"]
+    assert r["build"], "the measurement itself names a build"
+    assert f"build {r['build']}" in label, f"so the entry invented for it must carry it: {label}"
+    assert "build not recorded" not in label, "nothing may claim an absence it did not measure"
+
+
+@needs_node
+def test_a_measurement_the_map_cannot_place_says_which_view_the_map_holds_not_that_a_read_failed():
+    """Found in an adversarial review, and it is rule 1: `syscallPastVerdict` said "the x64 baseline of this system
+    could not be loaded" for two different facts - a read that failed, and a map that simply holds another view's
+    baseline right now. Two actions produced the second with nothing having failed: choose an x64 measurement of
+    another build (refused for the build, after the x64 baseline loaded fine), then press REFRESH, which loads the
+    host's own view. The verdict then claimed a failed read of a baseline the page had read seconds earlier.
+
+    So the two facts get two sentences. The one for a read that failed keeps its reason; the one for a map holding
+    another view says that, the way syscallDropForeignScan says it for a measurement it puts away."""
+    r = _panels(PAST + r"""
+      (async () => {
+        await shown();
+        routes['/api/syscalls/measurement'] = { body: pastBody({ view: 'x64', build: '26100.1742' }) };
+        const ALL_X64 = ALL.map(a => ({ ...a }));
+        const x64 = url => { const q = new URL(url, 'http://x').searchParams, offset = +q.get('offset') || 0,
+              limit = +q.get('limit') || 200;
+            return { body: { items: ALL_X64.slice(offset, offset + limit), total: ALL_X64.length, offset, limit,
+                             build: '26220.5770', view: 'x64', symbols: true } }; };
+        const kept = routes['/api/syscalls/baseline'];
+        routes['/api/syscalls/baseline'] = url =>
+            (new URL(url, 'http://x').searchParams.get('view') === 'x64' ? x64(url) : kept);
+        await choosePast('a1b2c3d4e5f6');
+        const onBuild = syscallPastRefusal();
+        routes['/api/syscalls/baseline'] = kept;
+        await syscallRefresh(true); await settle();
+        const afterRefresh = { refusal: syscallPastRefusal(), banner: banner().html,
+                               baseline: syscallState.baseline ? syscallState.baseline.view : null };
+        out({ onBuild, afterRefresh });
+      })();""")
+    assert "measured on build 26100.1742" in r["onBuild"], r["onBuild"]
+    after = r["afterRefresh"]["refusal"]
+    assert after, "it still cannot be placed on an arm64 baseline"
+    assert "could not be loaded" not in after, f"nothing failed to load: {after}"
+    assert "arm64" in after and "x64" in after, f"it says which view it measured and which the map holds: {after}"
+
+
+@needs_node
+def test_a_refusal_that_named_the_maps_baseline_is_asked_again_when_the_map_loses_it():
+    """Found in an adversarial review: `syscallState.baseline` is written in two places, the load and the drop, and
+    the recheck was added to the load only. So a refusal naming "this system's baseline, build X (arm64)" stayed on
+    the banner after a failed read had left the map with no baseline at all - a statement about a baseline that is
+    not there."""
+    r = _panels(PAST + r"""
+      (async () => {
+        await shown();
+        routes['/api/syscalls/measurement'] = { body: pastBody({ build: '26100.1742' }) };
+        await choosePast('a1b2c3d4e5f6');
+        const placed = { refusal: syscallPastRefusal(), baseline: !!syscallState.baseline };
+        routes['/api/syscalls/baseline'] = { status: 503, body: { error: 'the baseline file is locked' } };
+        await syscallRefresh(true); await settle();
+        out({ placed, after: { refusal: syscallPastRefusal(), baseline: syscallState.baseline,
+                               banner: banner().html } });
+      })();""")
+    assert "26100.1742" in r["placed"]["refusal"] and r["placed"]["baseline"], r["placed"]
+    after = r["after"]
+    assert after["baseline"] is None, "the read failed, so the map holds no baseline"
+    assert "build 26220.5770" not in after["refusal"], \
+        f"it may not say the map holds a baseline it does not hold: {after['refusal']}"
+    assert after["refusal"], "it still cannot be drawn, and says so"
+
+
+@needs_node
+def test_a_past_measurement_overtaken_while_its_baseline_loads_leaves_no_half_drawn_map():
+    """Found in an adversarial review. `syscallOpenMeasurement` returns without rendering when another action has
+    overtaken it - and by then it has already replaced the baseline, the bands and bandsKey. The canvases on the
+    screen were painted from the old baseline and their cells are read against the new one, so the same pixel named
+    one syscall before and another after: a cell drawn against one reference, read against another.
+
+    Reachable by pressing BACK TO LIVE or picking another measurement while the paging read runs, both of which the
+    page allows. The render now happens on that path too, before it gives up."""
+    r = _panels(PAST + r"""
+      (async () => {
+        await shown();
+        routes['/api/syscalls/measurement'] = { body: pastBody({ view: 'x64' }) };
+        const ALL_X64 = ALL.slice(0, 300).map(a => ({ ...a, name: 'X' + a.number }));
+        let served = 0;
+        routes['/api/syscalls/baseline'] = url => { const q = new URL(url, 'http://x').searchParams;
+            if (q.get('view') !== 'x64') return { body: { items: ALL, total: ALL.length, offset: 0, limit: 1000,
+                                                          build: '26220.5770', view: 'arm64', symbols: true } };
+            served++;
+            if (served === 1) syscallBackToLive();          // overtaken mid-read, as the enabled control allows
+            return { body: { items: ALL_X64, total: ALL_X64.length, offset: 0, limit: 1000,
+                             build: '26220.5770', view: 'x64', symbols: true } }; };
+        await syscallOpenMeasurement('a1b2c3d4e5f6');
+        await settle();
+        const drawn = canvases().map(c => [c.dataset.module, c.calls.length]);
+        out({ baseline: syscallState.baseline ? [syscallState.baseline.view, syscallState.baseline.items.length] : null,
+              bands: syscallState.bands.map(b => [b.module, b.items.length]), drawn,
+              subtitle: els['syscalls-subtitle'].textContent });
+    })();""")
+    assert r["baseline"] and r["baseline"][0] == "x64", r["baseline"]
+    assert r["bands"] and r["bands"][0][1] == r["baseline"][1], "the bands are the baseline's"
+    total = sum(n for _m, n in r["drawn"])
+    assert total == r["baseline"][1], \
+        f"the canvases hold {total} cells for a baseline of {r['baseline'][1]}: painted from one, read against another"
+    assert str(r["baseline"][1]) in r["subtitle"].replace(",", ""), \
+        f"and the subtitle is the baseline's too: {r['subtitle']}"

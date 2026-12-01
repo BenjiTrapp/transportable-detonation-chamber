@@ -2,7 +2,11 @@
 
 Regressions covered: the README documented a /api/fibratus proxy that did not
 exist, missed 17 routes and had no MCP section; the in-app help described
-layouts and tabs that were gone; screenshots showed an old UI.
+layouts and tabs that were gone; screenshots showed an old UI; the README did
+not say that NetLens gave the idea of the network analysis (the spec's
+"Herkunft"), nor that nothing of it is used; the network rules pointed their
+authors at an events.json nothing writes; the Vagrant deploy uploaded the
+directory rules/network, which WinRM nests inside an existing one.
 """
 
 import ast
@@ -54,6 +58,199 @@ def test_api_page_documents_every_route_and_nothing_else():
     # one row per method and route - a route with two methods has two rows
     twice = sorted(r for r in set(rows) if rows.count(r) > 1)
     assert twice == [], "the API reference has more than one row for %s" % twice
+
+
+def test_api_page_documents_each_network_route_exactly_once():
+    # The API reference moved from the README into the pages of API_PAGES (main's
+    # restructure); the network routes are held there, one row each, like the rest.
+    lines = "\n".join(_doc(name) for name in API_PAGES).splitlines()
+    for route in sorted(r for r in ROUTES if r.startswith("/api/network/")):
+        rows = [line for line in lines if re.match(r"\|\s*[A-Z /]+\s*\|\s*`" + re.escape(route) + "`", line)]
+        assert len(rows) == 1, (route, rows)
+    assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 7
+
+
+def _h2_section(text, title):
+    """A section of a page up to the next `## ` heading: its own `###` headings and the `#` comments of its code
+    blocks are part of it."""
+    start = text.index(title)
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else len(text)]
+
+
+def _session_routes():
+    """(method, path) of every session route of webui/app.py, read from its decorators."""
+    found = []
+    for path, methods in re.findall(r'@app\.route\("(/api/network/session[^"]*)", methods=\[([^\]]*)\]', APP):
+        found += [(m, path) for m in re.findall(r'"(\w+)"', methods)]
+    return found
+
+
+def test_the_api_page_documents_each_session_route_exactly_once():
+    """Task 17: the four session routes (start, status, stop, extend) are each on one row of docs/api.md, and the row
+    says what a client needs: the body it sends, what it gets back and which status codes mean what."""
+    routes = _session_routes()
+    assert sorted(routes) == [("DELETE", "/api/network/session"), ("GET", "/api/network/session"),
+                              ("POST", "/api/network/session"), ("POST", "/api/network/session/extend")], routes
+    rows = [line for line in _doc("api.md").splitlines()
+            if re.match(r"\|\s*[A-Z /]+\s*\|\s*`/api/network/session(/extend)?`", line)]
+    by_method = {}
+    for line in rows:
+        cells = [c.strip() for c in line.split("|")]
+        for method in re.findall(r"[A-Z]+", cells[1]):
+            by_method.setdefault((method, cells[2].strip("`")), []).append(line)
+    for route in routes:
+        assert len(by_method.get(route, [])) == 1, (route, by_method.get(route))
+    assert len(rows) == 2, rows
+    session = next(r for r in rows if "`/api/network/session`" in r)
+    extend = next(r for r in rows if "`/api/network/session/extend`" in r)
+    # start: the body, and every status
+    # start: the body, and every status; the 202 of Ruling 187 and where a refused start is said
+    for part in ("`mode`", "`process`", "`sha256`", "`passthrough`", "isolated+passthrough", "202", "400", "409", "503",
+                 "Connection: close", "`last_start_dir`"):
+        assert part in session, part
+    # status: the fields of the phases, of the session that ended and of an isolated submission
+    for part in ("`phase`", "`remaining`", "`deadline`", "`hard_cap_at`", "`log`", "`last`", "`last_start_error`",
+                 "`last_stop_error`", "`submission`"):
+        assert part in session, part
+    # stop: what it answers, where its end is, and the 404 of a stop without a session
+    for part in ("`report_id`", "`session_id`", "`dir`", "`stored`", "`cleanup`", "`failed`", "404"):
+        assert part in session, part
+    submit = next(line for line in _doc("api.md").splitlines() if "`/api/submit`" in line and line.startswith("|"))
+    for part in ("202", "`submission`", "`pending`", "`done`", "`failed`", "409", "400", "500", "502"):
+        assert part in submit, part
+    # extend: the body and the answers, the cap included
+    for part in ("`seconds`", "`granted`", "`requested`", "`capped`", "`cap_remaining`", "`hard_cap_at`", "409", "404",
+                 "400", "stopped"):
+        assert part in extend, part
+
+
+def net_system_guid():
+    import net_system
+    return net_system.WFP_CONNECTION_AUDIT
+
+
+def test_the_web_ui_page_names_the_three_modes_and_the_udp_gap():
+    """Task 17: the modes, the session control and what a session does not do are in docs/web-ui.md, with the numbers
+    of the code, so that a page that says 300 s cannot outlive a change of START_BUDGET_S."""
+    import net_session
+    import net_servers
+    page = _doc("web-ui.md")
+    section = " ".join(_h2_section(page, "## Network analysis").split())     # a line break is not a gap in a phrase
+    for part in ("`online`", "`isolated`", "`isolated+passthrough`", "One session at a time", "NETWORK tab",
+                 "STOP", "EXTEND", "udp", "198.18.0.0/15", r"C:\dumps\network", "capture.pcap", "events.json",
+                 "report.json", "session.log", "SYN_SENT", "not verified", "hard-coded", "incomplete", "Session CA",
+                 "5157", "Filtering Platform Connection", net_system_guid()):
+        assert part in section, part
+    # the numbers are the code's
+    assert (net_session.START_BUDGET_S, net_session.QUIET_S, net_session.QUIET_EARLIEST_S,
+            net_session.HARD_CAP_S) == (300, 60, 90, 1800)
+    for part in ("300 s", "60 s", "90 s", "30 min"):
+        assert part in section, part
+    # the UDP gap: the ports bound in advance are the code's list, and the gap is named as one
+    assert "53" in section and all(str(p) in section for p in net_servers.PREBOUND_UDP), net_servers.PREBOUND_UDP
+    assert "not answered" in section and "gap" in section
+
+
+def test_troubleshooting_says_how_to_delete_a_planted_folder_that_denies_administrators():
+    """Fix round 5: a sample can put a junction to C:\\Windows in the folder it planted; a recursive takeown or
+    icacls /t could follow it and change system files. robocopy /MIR of an empty folder with /B (backup rights, past
+    the access list) and /XJ (junctions skipped) empties it without changing any access list, then rmdir /s /q."""
+    page = _doc("troubleshooting.md")
+    step = page[page.index("denies even Administrators"):]
+    step = step[:step.index("redeploy")]
+    assert "robocopy" in step and "/MIR" in step and "/B" in step and "/XJ" in step and "rmdir /s /q" in step
+    assert step.index("robocopy") < step.index("rmdir /s /q C:\\ProgramData\\TDC")
+    assert not re.search(r"takeown[^`]*/r\b", page, re.I) and not re.search(r"icacls[^`]*/t\b", page, re.I)
+    assert "exit 1" not in page
+
+
+def test_troubleshooting_says_what_a_session_changes_on_the_adapter():
+    """Task 17: the two things that bite. The adapter is static for the length of a session (DHCP off, the real
+    address set by hand) and put back at its end; and a sample with admin rights can remove the isolation rule."""
+    import net_divert
+    page = _doc("troubleshooting.md")
+    section = " ".join(_h2_section(page, "## A network session left the machine changed").split())
+    for part in ("DHCP", "statically", "put back", "next start", "TDC-NET-ISOLATE", "198.18.0.0/15", "certutil",
+                 "-delstore", "netsh", "session_adapter.json", "session_ca.json", "admin", "incomplete",
+                 "Remove-NetFirewallRule", "set address", "source=dhcp", "C:\\ProgramData\\TDC\\network",
+                 "recovery"):
+        assert part in section, part
+    assert "C:\\DetonationChamberUI\\session_" not in section     # a redeploy deletes that folder (Ruling 176)
+    assert net_divert.ISOLATION_RULE == "TDC-NET-ISOLATE"
+    # off Windows (a run on the host) the notes are written beside the web UI: only that .gitignore ignores them is
+    # checked here, not where they are written
+    gitignore = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read()
+    for name in ("session_adapter.json", "session_ca.json"):
+        assert "webui/" + name in gitignore, name
+
+
+def test_troubleshooting_names_the_fallbacks_of_the_final_review():
+    """Final review: rmdir without /s for an emptied folder (Task 19), deleting the adapter note after a repair by
+    hand and the empty CA note (Task 17), a stop from inside the guest (I2) and the sample's processes (I3)."""
+    page = " ".join(_h2_section(_doc("troubleshooting.md"), "## A network session left the machine changed").split())
+    fallback = page[page.index("still answer \"Access is denied\""):]
+    assert fallback.index("rmdir C:\\ProgramData\\TDC\\network") < fallback.index("then `rmdir C:\\ProgramData\\TDC`")
+    assert "without `/s`" in fallback[:400]
+    assert "delete `C:\\ProgramData\\TDC\\network\\session_adapter.json`" in page
+    assert "A `session_ca.json` that is empty" in page and "then delete the note" in page
+    for part in ("ends the session as `guest`", "session.controls", "possibly by the sample", "session.sample_processes",
+                 "failed step `sample`", "Stop-Process -Id <pid> -Force"):
+        assert part in page, part
+    web = " ".join(_doc("web-ui.md").split())
+    for part in ("ends the session as `guest` instead of `operator`", "session.sample_processes", "spared",
+                 "never be left without its network"):
+        assert part in web, part
+
+
+def test_the_api_page_names_every_step_the_recovery_reports():
+    """Final review M6: `proxy` was missing from the recovery's steps in docs/api.md."""
+    import inspect
+    import net_runner
+    steps = re.findall(r'attempt\("(\w+)"', inspect.getsource(net_runner.SessionRunner._recover))
+    assert set(steps) >= {"addresses", "rule", "adapter", "proxy", "audit", "ca"}, steps
+    listed = _doc("api.md").split("`taken_back` (`step` ", 1)[1].split(", and `what`)", 1)[0]
+    assert set(re.findall(r"`(\w+)`", listed)) == set(steps), listed
+
+
+def test_every_deploy_path_uploads_the_new_network_modules():
+    """Task 17: every webui/net_*.py on disk, not a list that was true on the day it was written, is in the UTM
+    deploy, in `deploy` and `deploy-app` of the Makefile and in `deploy` and `deploy-app` of make.ps1."""
+    on_disk = sorted(n for n in os.listdir(os.path.join(ROOT, "webui")) if re.match(r"net_\w+\.py$", n))
+    assert len(on_disk) >= 25, on_disk
+    utm = open(os.path.join(ROOT, "scripts", "deploy-utm.py"), encoding="utf-8").read()
+    make = open(os.path.join(ROOT, "Makefile"), encoding="utf-8").read()
+    ps1 = open(os.path.join(ROOT, "make.ps1"), encoding="utf-8").read()
+    places = {
+        "Makefile deploy": make[make.index("\ndeploy:"):make.index("\n.PHONY: deploy-app")],
+        "Makefile deploy-app": make[make.index("\ndeploy-app:"):make.index("\n.PHONY: restart")],
+        "make.ps1 deploy": ps1[ps1.index("'deploy' {"):ps1.index("'deploy-app' {")],
+        "make.ps1 deploy-app": ps1[ps1.index("'deploy-app' {"):ps1.index("'restart' {")],
+    }
+    missing = []
+    for name in on_disk:
+        win = name
+        if '"webui/%s": r"C:\\DetonationChamberUI\\%s"' % (name, win) not in utm:
+            missing.append(("scripts/deploy-utm.py", name))
+        for where, text in places.items():
+            wanted = ("vagrant upload webui/%s C:\\\\DetonationChamberUI\\\\%s" % (name, win) if where.startswith("Makefile")
+                      else "'webui\\%s' -Destination 'C:\\DetonationChamberUI\\%s'" % (name, win))
+            if wanted not in text:
+                missing.append((where, name))
+    assert missing == [], missing
+
+
+def test_the_submit_row_names_the_network_mode_in_the_reference_and_in_the_help():
+    """Task 13: /api/submit takes `netmode` and `passthrough`; both places that list its parameters say so, with
+    the default (online) and the three values, so that a client written from either does not guess."""
+    row = next(line for line in _doc("api.md").splitlines() if re.match(r"\|\s*POST\s*\|\s*`/api/submit`", line))
+    help_row = next(line for line in HELP.splitlines() if "<code>/api/submit</code>" in line)
+    for text in (row, help_row):
+        for part in ("netmode", "passthrough", "online", "isolated+passthrough"):
+            assert part in text, (part, text)
+    for part in ("409", "400"):
+        assert part in row, part
+    assert "network_session" in row
 
 
 def test_help_modal_only_mentions_existing_routes():
@@ -128,6 +325,9 @@ def test_every_deploy_path_uploads_the_web_ui_modules():
     utm = open(os.path.join(ROOT, "scripts", "deploy-utm.py"), encoding="utf-8").read()
     modules = set(re.findall(r'"webui/([\w.]+\.(?:py|json|ps1))"', utm))
     assert {"app.py", "pipe_proxy.py", "pipe_backends.py", "pipe_signatures.json"} <= modules
+    # the network analysis: every net_*.py on disk (app.py imports them) and its rules
+    on_disk = {n for n in os.listdir(os.path.join(ROOT, "webui")) if re.match(r"net_\w+\.py$", n)}
+    assert len(on_disk) >= 13 and on_disk <= modules, on_disk - modules
     # Every module app.py imports from webui/ (the FIREWALL tab brought five), and the script firewall_rules.py runs
     local = {f[:-3] for f in os.listdir(os.path.join(ROOT, "webui")) if f.endswith(".py")}
     imported = set(re.findall(r"^import (\w+)", APP, re.M)) & local
@@ -147,6 +347,14 @@ def test_every_deploy_path_uploads_the_web_ui_modules():
         assert f'"webui/{name}": r"C:\\DetonationChamberUI\\{win}"' in utm, name
         assert f"webui/{name} C:\\\\DetonationChamberUI\\\\" + win.replace("\\", "\\\\") in vagrant, name
         assert f"'webui\\{win}' -Destination 'C:\\DetonationChamberUI\\{win}'" in hyperv, name
+    for rule in sorted(n for n in os.listdir(os.path.join(ROOT, "rules", "network"))):
+        win = "rules\\network\\" + rule
+        assert f'"rules/network/{rule}": r"C:\\DetonationChamberUI\\{win}"' in utm, rule
+        assert f"'{win}' -Destination 'C:\\DetonationChamberUI\\{win}'" in hyperv, rule
+        # the file itself: WinRM nests an uploaded directory in an existing one (...\\network\\network)
+        assert ("vagrant upload rules/network/%s C:\\\\DetonationChamberUI\\\\rules\\\\network\\\\%s"
+                % (rule, rule)) in vagrant, rule
+    assert "vagrant upload rules/network " not in make
 
 
 def test_every_deploy_path_ships_the_data_directories_and_the_way_out_of_isolated():
@@ -477,6 +685,43 @@ def test_help_lists_every_pipe_interception_route():
         r'<td class="api-\w+">(\w+)</td><td><code>(/api/pipes/intercept[^<]*)</code>', HELP)}
     assert routes <= rows, routes - rows
     assert '<td class="api-delete">DELETE</td>' in HELP
+
+
+def test_readme_credits_netlens_with_the_idea_and_nothing_else():
+    lines = [line for line in README.splitlines() if "NetLens" in line]
+    assert len(lines) == 1, lines
+    assert "github.com/FzRsLLaSheR/NetLens" in lines[0] and "idea" in lines[0]
+    assert "no code, rule, fixture" in lines[0]
+
+
+def test_the_network_rules_point_their_authors_at_what_exists():
+    with open(os.path.join(ROOT, "rules", "network", "default.yaml"), encoding="utf-8") as fh:
+        rules = fh.read()
+    assert "events.json" not in rules
+    assert "/api/network/report" in rules
+
+
+def test_restart_paths_only_stop_the_web_ui_python_processes():
+    """Regressions covered: the web-UI restart (deploy-utm.py RESTART_PS, `make restart` on Vagrant,
+    make.ps1 restart) ran `Get-Process -Name python* | Stop-Process -Force`, which also killed LitterBox
+    (venv python.exe launcher and its base-interpreter child, both running litterbox.py); a detonation
+    right after a restart then failed with LitterBox upload 502. Every restart path must select the
+    processes by an `app.py` command line and never stop python by name alone."""
+    utm = open(os.path.join(ROOT, "scripts", "deploy-utm.py"), encoding="utf-8").read()
+    make = open(os.path.join(ROOT, "Makefile"), encoding="utf-8").read()
+    ps1 = open(os.path.join(ROOT, "make.ps1"), encoding="utf-8").read()
+    paths = {
+        "deploy-utm.py": utm[utm.index("RESTART_PS = ("):utm.index("LOGS_PS = (")],
+        "Makefile": make[make.index("\nrestart:"):make.index("\n.PHONY: deploy-restart")],
+        "make.ps1": ps1[ps1.index("'restart' {"):ps1.index("Start-ScheduledTask", ps1.index("'restart' {"))],
+    }
+    for name, text in paths.items():
+        flat = re.sub(r'"\s*\n\s*"', "", text)
+        assert not re.search(r"Get-Process\s+-Name\s+['\"]?python", flat, re.I), name
+        assert not re.search(r"Stop-Process\s+-Name", flat, re.I), name
+        assert "Win32_Process" in flat and "Terminate" in flat, name
+        assert "CommandLine LIKE ''% app.py%''" in flat, name
+        assert "litterbox" not in flat.lower(), name
 
 
 def test_help_lists_every_firewall_route():
@@ -1676,3 +1921,131 @@ def test_the_api_page_names_only_methods_the_code_has():
     assert names, "the page names no method of the session any more: this test has nothing to hold"
     for name in names:
         assert hasattr(rizin_sessions.RizinSession, name), "the API reference names RizinSession.%s, which is not there" % name
+
+
+def test_a_redeploy_stops_the_network_session_before_it_kills_the_web_ui():
+    """Task 19 fix (Ruling 176): install-webui.ps1 kills the web UI and deletes its folder. A session it kills has no
+    `finally`, so the script asks for the stop first, best effort and with a short timeout."""
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    stop = script.index("/api/network/session")
+    line = script[script.rfind("\n", 0, stop):script.index("\n", stop)]
+    assert "DELETE" in line and "-TimeoutSec" in line and "127.0.0.1" in line
+    assert "try {" in script[stop - 200:stop] and "catch" in script[stop:stop + 300]     # best effort
+    assert stop < script.index("Stop-ScheduledTask") and stop < script.index("Stop-Process")
+
+
+def test_a_redeploy_waits_for_the_stop_that_runs_in_the_background():
+    """Ruling 187: DELETE answers 202 and the stop runs on the web UI. Killing it right after the answer would kill
+    the stop half-way (the adapter static, the rule, the CA, the audit setting left): the script waits, bounded,
+    until the status says nothing is starting, running or stopping, and stops a session that started meanwhile."""
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    stop = script.index("/api/network/session")
+    wait = script[stop:script.index("Stop-ScheduledTask")]
+    assert "-Method GET" in wait and "AddMinutes(3)" in wait and "Start-Sleep" in wait
+    assert "'starting'" in wait and "'stopping'" in wait and "'running'" in wait and "-Method DELETE" in wait
+    assert "catch { break }" in wait                                # a web UI that is down ends the wait
+
+
+def test_a_deploy_makes_the_folder_of_the_notes_with_an_acl_only_system_and_administrators_may_write():
+    """Task 19 fix 2 (Ruling 176): the notes in %ProgramData%\\TDC\\network are trusted only when no one else may
+    write them; a folder a sample made first is not TDC's and is removed before it is made again."""
+    script, part = _notes_block()
+    at = script.index("TDC\\network")
+    assert "/inheritance:r" in part and "*S-1-5-18:(OI)(CI)F" in part and "*S-1-5-32-544:(OI)(CI)F" in part
+    # a folder someone else made is removed (fix 3: with rmdir, which does not follow the links in it)
+    assert "GetOwner" in part and "rmdir /s /q" in part and "New-Item -ItemType Directory" in part
+    assert at < script.index("$tdcDir = ") < script.index("Copy-Item $sourceDir")
+
+
+def _notes_block():
+    script = open(os.path.join(ROOT, "scripts", "install-webui.ps1"), encoding="utf-8").read()
+    start = script.index("$tdcDir = ")
+    return script, script[start:script.index("# Copy web UI files", start)]
+
+
+def test_the_deploy_refuses_a_link_for_the_folders_of_the_notes_and_never_deletes_recursively_through_one():
+    """Task 19 fix 3: a user can make TDC or TDC\\network a junction. icacls would follow it and lock a service's
+    folder; Remove-Item -Recurse in PowerShell 5.1 descends into a junction and deletes the target's contents."""
+    script, block = _notes_block()
+    assert "[IO.FileAttributes]::ReparsePoint" in block
+    assert "[IO.Directory]::Delete($dir, $false)" in block       # a link: only the link goes
+    assert "rmdir /s /q" in block                                # a planted real folder: rmdir does not follow links
+    assert "Remove-Item" not in block and "-Recurse" not in block
+    assert "/L" in block[block.index("icacls"):]
+    assert block.index("ReparsePoint") < block.index("GetOwner") < block.index("icacls")
+
+
+def test_the_deploy_shows_a_removed_note_as_it_is_and_never_fails_because_of_the_folders():
+    """Task 19 fix 4 (Ruling 177): the deploy does not parse a planted note (under Set-StrictMode a note of {} or []
+    threw before the folder was removed, so every redeploy failed), it shows its raw text, bounded, and removes the
+    folder. It never exits non-zero because of the folders: an exit 1 stops Vagrant's provisioners before
+    configure-services.ps1, the one script that starts the web UI again, and the web UI already refuses network
+    sessions while the folders are not secure."""
+    script, block = _notes_block()
+    show = _show_removed_note(script)
+    assert "ConvertFrom-Json" not in script and "$data." not in script
+    assert "session_adapter.json" in block and "Show-RemovedNote" in block and "static" in show
+    assert "ReparsePoint" in show and ".Read(" in show                   # a link is not read, a file only so far
+    assert "$notesFailed = $true" in block and "$LASTEXITCODE" in block
+    exits = re.compile(r"(^|[;{])\s*exit\b", re.M)                       # an exit statement, not a word in a text
+    assert not exits.search(block) and not exits.search(show)
+    tail = script[script.index("# Copy web UI files"):]
+    warn = tail[tail.index("if ($notesFailed)"):]
+    assert "Write-Warning" in warn and not exits.search(warn[:warn.index("\n}")])
+    assert tail.index("if ($notesFailed)") > tail.index("Copy-Item $sourceDir")    # after the rest, not mid-way
+
+
+def _show_removed_note(script):
+    at = script.index("function Show-RemovedNote")
+    return script[at:script.index("\n}\n", at) + 3]
+
+
+def _pwsh():
+    import shutil
+    return shutil.which("pwsh") or ("/opt/homebrew/bin/pwsh" if os.path.exists("/opt/homebrew/bin/pwsh") else None)
+
+
+def test_the_deploy_script_parses_and_shows_any_note_under_strict_mode_without_throwing(tmp_path):
+    import subprocess
+    pwsh = _pwsh()
+    if not pwsh:
+        import pytest
+        pytest.skip("pwsh not installed")
+    path = os.path.join(ROOT, "scripts", "install-webui.ps1")
+    parse = ("$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$e);"
+             " if ($e) { $e | ForEach-Object { $_.Message }; exit 3 }" % path.replace("'", "''"))
+    proc = subprocess.run([pwsh, "-NoProfile", "-Command", parse], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    notes = {"empty.json": b"{}", "array.json": b"[]", "garbage.json": b"\xff\xfe not json \x1b[31m{{{",
+             "controls.json": "{\u0085\u009b31m \u202aA\u202e \u2066B\u2069}".encode("utf-8"),
+             "big.json": b'{"cleaned": false, "index": 7, "pad": "' + b"A" * 200000 + b'"}', "none.json": b""}
+    for name, data in notes.items():
+        with open(str(tmp_path / name), "wb") as f:
+            f.write(data)
+    script = open(path, encoding="utf-8").read()
+    runner = tmp_path / "run.ps1"
+    runner.write_text("$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version Latest\n" + _show_removed_note(script)
+                      + "\n" + "\n".join("Show-RemovedNote '%s'" % str(tmp_path / n) for n in sorted(notes))
+                      + "\nShow-RemovedNote '%s'\nWrite-Output 'DONE'\n" % str(tmp_path / "missing.json"),
+                      encoding="utf-8")
+    proc = subprocess.run([pwsh, "-NoProfile", "-File", str(runner)], capture_output=True, text=True, timeout=120)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0 and out.rstrip().endswith("DONE"), out
+    for c in "\x1b\x85\x9b\u202a\u202e\u2066\u2069":
+        assert c not in out, repr(c)
+    assert '"index": 7' in out and "of 200" in out and len(out) < 20000
+
+
+def test_the_docs_say_a_session_is_refused_under_isolated_or_cut_and_why():
+    """Ruling 205: the interplay of the FIREWALL tab and a network session is a refusal both ways, for the measured
+    reason (the fake servers on 198.18 are not reached, the stop's DHCP is blocked); the old "not refused" is gone."""
+    spec = os.path.join("superpowers", "specs", "2026-11-25-fake-internet-design.md")
+    for name in ("firewall.md", "troubleshooting.md", "web-ui.md", "api.md", spec):
+        text = re.sub(r"\s+", " ", _doc(name))
+        assert "is not refused" not in text and "ist nicht verweigert" not in text, name
+        paragraphs = [p for p in re.split(r"\n\s*\n|\|\n", _doc(name)) if "ISOLATED" in p and "409" in p]
+        assert paragraphs, "%s names no 409 of a session under ISOLATED" % name
+        joined = re.sub(r"\s+", " ", " ".join(paragraphs))
+        assert "DHCP" in joined and "198.18" in joined, name
+        if name != spec:
+            assert "refused" in joined, name

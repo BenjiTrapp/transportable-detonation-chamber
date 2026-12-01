@@ -11,6 +11,7 @@ import datetime
 import atexit
 import base64
 import bisect
+import copy
 import json
 import logging
 import logging.handlers
@@ -22,15 +23,18 @@ import stat
 import tempfile
 import time
 import hashlib
+import itertools
 import math
 import struct
 import threading
 import subprocess
 import sys
+import uuid
 import weakref
 from pathlib import Path
 from flask import Flask, render_template, jsonify, request, send_from_directory, g, has_request_context, Response
 from werkzeug.utils import secure_filename
+from werkzeug.exceptions import RequestEntityTooLarge
 import requests
 
 # Tool-agnostic scoring layer for live-memory findings. Scanners are plugged in
@@ -58,6 +62,32 @@ import tool_updates
 # LOGS tab: event store, source parsers and the search language.
 import log_search
 import log_store
+# NETWORK analysis: a pcap to a report, and the baseline of the clean VM.
+# net_analyze needs dpkt, PyYAML and cryptography, and a deploy to an existing
+# VM does not run pip: without them the rest of the UI must still start, and
+# the routes that analyze a capture say what is missing (503).
+import net_baseline
+try:
+    import net_analyze
+    NET_ANALYZE_ERROR = None
+except ImportError as _net_import_error:
+    net_analyze = None
+    NET_ANALYZE_ERROR = ("network analysis is not available (%s); install its packages with "
+                         "pip install -r webui/requirements.txt and restart the web UI"
+                         % _net_import_error)
+    print("[network] " + NET_ANALYZE_ERROR)
+# The fake-internet session needs the same packages (and net_analyze itself); the routes of a session answer 503
+# naming the fix when any is missing, as the capture routes do.
+try:
+    import net_runner
+    import net_system
+    NET_SESSION_ERROR = None
+except ImportError as _net_session_import_error:
+    net_runner = net_system = None
+    NET_SESSION_ERROR = ("the network session is not available (%s); install its packages with "
+                         "pip install -r webui/requirements.txt and restart the web UI"
+                         % _net_session_import_error)
+    print("[network] " + NET_SESSION_ERROR)
 # FIREWALL tab: offline geo, assessment, event store, enforcement.
 import firewall
 import firewall_fetch
@@ -307,6 +337,8 @@ SCAN_HISTORY_MAX = 200
 # is considered clean, then subtracted from later scans - the memory-side
 # counterpart to Process Dump's clean-hash database.
 MEMORY_BASELINE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_baseline.json")
+# The same for the network: what a clean VM does on the wire (net_baseline).
+NET_BASELINE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_baseline.json")
 
 # NTSleuth and the syscall baselines it extracted (ntsleuth-<build>-<view>.json), written when it is provisioned.
 NTSLEUTH_DIR = r"C:\tools\ntsleuth"
@@ -2609,7 +2641,6 @@ def _build_full_process_map():
     (all relevant EIDs) so the caller can attach scoped activity. If Sysmon is
     unavailable locally, falls back to the alert-only process tree.
     """
-    proc_map = {}
     sysmon_events = []
 
     if _is_sysmon_running():
@@ -2623,6 +2654,14 @@ def _build_full_process_map():
         # Events with an "error" key mean the query failed — ignore them.
         sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
 
+    return _process_map_from(sysmon_events), sysmon_events
+
+
+def _process_map_from(sysmon_events):
+    """The {key: proc} map with `children` links of `_build_full_process_map`, from the Sysmon events given
+    (their ProcessCreate and ProcessTerminate records) merged with the alert tree."""
+    proc_map = {}
+    if sysmon_events:
         # One node per ProcessCreate (EID 1): each is a distinct process,
         # even when Windows handed out the same PID again later.
         groups = {}
@@ -2783,7 +2822,7 @@ def _build_full_process_map():
             node["parent_key"] = stub_key
             proc_map[stub_key]["children"].append(key)
 
-    return proc_map, sysmon_events
+    return proc_map
 
 
 @app.route("/api/process-graph")
@@ -3798,6 +3837,7 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
             event["commandline"] = item.get("CommandLine", "")
             event["parent_image"] = item.get("ParentImage", "")
             event["parent_pid"] = item.get("ParentProcessId")
+            event["parent_commandline"] = item.get("ParentCommandLine", "")
             event["hashes"] = item.get("Hashes", "")
             event["integrity"] = item.get("IntegrityLevel", "")
         elif eid == 3:  # NetworkConnect
@@ -4002,6 +4042,198 @@ def proxy_litterbox(path):
         return jsonify({"error": f"LitterBox unavailable: {e}"}), 502
 
 
+_SUBMIT_NETMODES = ("online", "isolated", "isolated+passthrough")
+
+
+def _submit_network_mode(target, filename, sha256):
+    """The network mode of a submission: (netmode, params, None) when it can run - `params` are the arguments of
+    `_net_start_session`, None for online, which starts no session - else (None, None, (response, code)) with
+    nothing started. Form fields: `netmode` (absent = online) and `passthrough` (names, one field or several, each
+    split at commas, white space and new lines)."""
+    values = request.form.getlist("netmode")
+    if len(values) > 1:
+        return None, None, (jsonify({"error": "netmode may be given once only, not %d times" % len(values)}), 400)
+    netmode = (values[0] if values else "online").strip().lower()
+    if netmode not in _SUBMIT_NETMODES:
+        return None, None, (jsonify({"error": "netmode must be one of %s" % ", ".join(_SUBMIT_NETMODES)}), 400)
+    names = [name for text in request.form.getlist("passthrough") for name in re.split(r"[,\s]+", text) if name]
+    if netmode == "online":
+        if names:
+            return None, None, (jsonify({"error": "passthrough names are for the netmode isolated+passthrough only"}),
+                                400)
+        busy = _submit_online_busy()
+        if busy:
+            return None, None, busy
+        return netmode, None, None
+    if target not in ("agent", "both"):
+        return None, None, (jsonify({"error": "netmode %s is for a sample the DetonatorAgent runs: the target must be "
+                                              "agent or both" % netmode}), 400)
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return None, None, unavailable
+    process = re.split(r"[\\/]", filename or "")[-1][:_NET_PROCESS_MAX]
+    params, why = _net_session_params({"mode": netmode, "process": process, "sha256": sha256, "passthrough": names})
+    if params is None:
+        return None, None, (jsonify({"error": why}), 400)
+    return netmode, params, None
+
+
+def _submit_online_busy():
+    """The 409 of an online submission while a network session is starting, running, stopping or the recovery runs,
+    else None (Ruling 180): its sample would run inside the isolated network, a mode nobody chose for it. Asks the
+    runner only when one was made: with none, no session can be under way, and online reads nothing of the machine."""
+    runner = _net_runner
+    if runner is None:
+        return None
+    status = runner.status()
+    phase = status.get("phase")
+    if not status.get("busy"):
+        return None
+    session = {k: status.get(k) for k in ("id", "mode", "process", "sha256", "passthrough", "started")
+               if status.get(k) is not None}
+    session["phase"] = phase
+    if phase == "recovering":
+        why = ("the web UI is taking back what a network session of a killed web UI left (the recovery at its start), "
+               "and the machine may still be isolated")
+    else:
+        why = "a network session is %s: %s (mode %s)" % (phase, status.get("id"), status.get("mode"))
+    if phase == "recovering":
+        then = "Wait until the recovery has ended, and submit again"
+    else:
+        then = "Wait until it has ended, or stop it in the Network tab, and submit again"
+    error = ("%s; an online submission would run the sample inside the isolated network, a mode nobody chose for it. "
+             "%s" % (why, then))
+    return _net_session_json({"error": error, "busy": True, "session": session}), 409
+
+
+def _submit_session_summary(status):
+    """What /api/submit says of the session it started (its full state is GET /api/network/session)."""
+    keys = ("id", "mode", "passthrough", "started", "deadline", "remaining", "hard_cap_at", "dir")
+    return net_analyze.mask_report({k: status.get(k) for k in keys})
+
+
+def _submit_agent_failed(results, network_session, file_bytes, filename, sha256):
+    """The agent did not start the sample of an isolated submission: stop its session (everything is taken back)
+    and answer 502 with what the agent said and what became of the session. Nothing is recorded as a detonation."""
+    summary = dict(network_session, stopped=False)
+    try:
+        stopped = _net_session_runner().stop()
+        cleanup = stopped.get("cleanup") or {}
+        summary.update(stopped=True, report_id=stopped.get("report_id"), reason=stopped.get("reason"),
+                       failed=cleanup.get("failed") or [])
+    except Exception as e:
+        net_runner._say(f"[network] the session of a failed submission could not be stopped: {type(e).__name__}: {e}")
+        summary["stop_error"] = "%s: %s" % (type(e).__name__, e)
+    agent = results.get("agent") or {}
+    why = agent.get("error") or "the agent answered HTTP %s" % agent.get("status")
+    error = "the sample was not started (%s); " % why
+    error += ("the network session was stopped" if summary["stopped"] else
+              "the network session could NOT be stopped (%s): stop it from the Network tab" % summary["stop_error"])
+    results["network_session"] = summary
+    results["error"] = error
+    results["file_info"] = {"name": filename, "size": len(file_bytes), "sha256": sha256}
+    return net_analyze.mask_report(results), 502
+
+
+def _net_note_sample(pid, image):
+    """Tell the session the pid the agent started the sample as, so that its stop ends it before the isolation is
+    taken back (Ruling 196). A pid the agent did not give, or a session that has ended, is said in the log only."""
+    try:
+        pid = int(pid) if isinstance(pid, str) and pid.strip().isdigit() else pid
+        _net_session_runner().note_sample_process(pid, image)
+    except (ValueError, net_runner.NoSession) as e:
+        net_runner._say("[network] the sample's pid is not known to the session (%s): its stop ends only the "
+                        "processes of its tree" % e)
+
+
+def _submit_isolated(params, target, filename, file_bytes, sha256):
+    """An isolated submission (Ruling 187): the session's start is claimed now (409 and 400 as before, nothing run),
+    the answer is 202 with the submission's `id`, and the session's start, the agent and the rest of the submission
+    run in the background. Their result is GET /api/network/session's `submission` and, when the sample ran, the
+    submission history as before."""
+    global _net_submission
+    runner, status, failure = _net_claim_start(*params)
+    if failure:
+        return failure
+    file_info = {"name": filename, "size": len(file_bytes), "sha256": sha256}
+    submission = {"id": uuid.uuid4().hex, "phase": "pending", "session_id": status.get("id"), "started": time.time(),
+                  "target": target, "file_info": file_info, "results": None, "error": None, "status": None}
+    with _net_submission_lock:
+        _net_submission = submission
+    body = {"submission": dict(submission), "network_session": _submit_session_summary(status),
+            "file_info": dict(file_info)}
+
+    def forget():
+        global _net_submission
+        with _net_submission_lock:
+            if _net_submission is submission:
+                _net_submission = None
+
+    return _net_accepted_or_release(
+        runner, body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes, sha256),
+        release=forget)
+
+
+def _submit_finish(submission_id, phase, results, status, error=None):
+    """Put the end of the isolated submission `submission_id` into GET's `submission` (a newer one is left alone)."""
+    with _net_submission_lock:
+        current = _net_submission
+        if current is None or current.get("id") != submission_id:
+            return
+        current.update(phase=phase, results=net_analyze.mask_report(results) if results is not None else None,
+                       status=status, error=error, ended=time.time())
+
+
+def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sha256):
+    """The background half of an isolated submission (see `_submit_isolated_work`). Whatever ends it, the submission
+    does not stay pending: one the work did not finish is marked failed with what ended it."""
+    ended = None
+    try:
+        _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256)
+    except BaseException as e:      # noqa: BLE001 - said in the submission, then raised for the thread's log
+        ended = e
+        raise
+    finally:
+        with _net_submission_lock:
+            current = _net_submission
+            if current is not None and current.get("id") == submission_id and current.get("phase") == "pending":
+                why = "%s: %s" % (type(ended).__name__, ended) if ended is not None else "no reason"
+                current.update(phase="failed", status=500, ended=time.time(),
+                               error="the submission's background work ended without a result (%s); see the "
+                                     "Network tab and the submission history" % why)
+
+
+def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256):
+    """The session first: one that fails to start ends the submission and the sample is never run (Ruling 160); an
+    agent that fails stops the session (502, as before)."""
+    status, error = _net_run_start(runner)
+    if error is not None:
+        error = "the network session could not be started: %s; the sample was not run" % error
+        _submit_finish(submission_id, "failed", {"error": error, "dir": runner.status().get("last_start_dir")}, 500,
+                       error)
+        return
+    network_session = _submit_session_summary(status)
+    results = {"network_session": network_session}
+    try:
+        results, code = _submit_run(results, target, filename, file_bytes, sha256, network_session)
+    except Exception as e:
+        net_runner._say(f"[network] the isolated submission failed: {type(e).__name__}: {e}")
+        error = "the submission failed (%s: %s)" % (type(e).__name__, e)
+        if "agent" not in results:
+            # the sample never ran: nothing is left to observe, and the machine is given back
+            try:
+                runner.stop()
+                error += "; the sample was not run and the network session was stopped"
+            except Exception as stop_error:
+                error += "; the network session could NOT be stopped (%s): stop it from the Network tab" % stop_error
+        _submit_finish(submission_id, "failed", dict(results, error=error), 500, error)
+        return
+    if code == 200:
+        _submit_finish(submission_id, "done", results, code)
+    else:
+        _submit_finish(submission_id, "failed", results, code, results.get("error"))
+
+
 @app.route("/api/submit", methods=["POST"])
 def api_submit():
     """Unified submission endpoint - sends to DetonatorAgent and optionally LitterBox.
@@ -4015,9 +4247,24 @@ def api_submit():
 
     file_bytes = file.read()
     filename = file.filename
-
-    # Compute file hash and auto-feed to Rustinel IOC list
     file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+
+    # The network mode is settled before anything else runs: a refused submission leaves no trace, and the sample
+    # never runs in another mode than the one chosen. An isolated one runs in the background (its session's start
+    # would cut this request's answer off, Ruling 187).
+    netmode, params, refused = _submit_network_mode(target, filename, file_sha256)
+    if refused:
+        return refused
+    if params:
+        return _submit_isolated(params, target, filename, file_bytes, file_sha256)
+    results, _code = _submit_run(results, target, filename, file_bytes, file_sha256, None)
+    return jsonify(results)
+
+
+def _submit_run(results, target, filename, file_bytes, file_sha256, network_session):
+    """The submission after its network mode was settled (and its session runs, `network_session` its summary, or
+    None for online): (results, 200), or (results, 502) for an isolated one whose agent did not start the sample."""
+    # Compute file hash and auto-feed to Rustinel IOC list
     ioc_result = _add_hash_to_ioc(file_sha256, filename)
     results["ioc_feed"] = ioc_result
 
@@ -4025,6 +4272,7 @@ def api_submit():
     agent_pid = None
     agent_file_path = None
     exit_capture_armed_at = None
+    agent_failed = False
     if target in ("agent", "both"):
         # Arm dump-on-exit before the sample starts: a sample that exits within
         # a second is exactly the case the live scanners cannot reach.
@@ -4042,6 +4290,7 @@ def api_submit():
                 timeout=60,
             )
             results["agent"] = {"status": r.status_code, "data": r.json() if r.ok else r.text}
+            agent_failed = not r.ok
             if r.ok:
                 agent_data = r.json() if r.ok else {}
                 if isinstance(agent_data, dict):
@@ -4049,6 +4298,14 @@ def api_submit():
                     agent_file_path = agent_data.get("file_path") or agent_data.get("path")
         except Exception as e:
             results["agent"] = {"status": 502, "error": str(e)}
+            agent_failed = True
+        if network_session and agent_failed:
+            # The sample did not start, so nothing is left to observe: the session ends and gives the machine back
+            if exit_capture_armed_at is not None:
+                _exit_capture_disarm(filename)
+            return _submit_agent_failed(results, network_session, file_bytes, filename, file_sha256)
+        if network_session:
+            _net_note_sample(agent_pid, agent_file_path or filename)
 
     # Submit to LitterBox + trigger analysis
     lb_hash = None
@@ -4169,7 +4426,7 @@ def api_submit():
     # Record submission in history
     _record_submission(filename, file_sha256, len(file_bytes), target, results)
 
-    return jsonify(results)
+    return results, 200
 
 
 @app.route("/api/submissions")
@@ -4309,6 +4566,11 @@ def api_detonation_results():
         results["process_dump"] = processdump_result
     if exitcapture_result:
         results["exit_capture_result"] = exitcapture_result
+
+    # --- The network report imported for this sample (stored masked, sent without its events) ---
+    network_report = _net_report_for_sample(sha256)
+    if network_report is not None:
+        results["network"] = _net_poll_copy(network_report)
 
     # --- Network beaconing from Sysmon EID 3 (survives process exit) ---
     if pid:
@@ -4504,6 +4766,286 @@ def _sysmon_network_events(pid):
     return conns, image
 
 
+_NET_SYSMON_MAX = 5000          # NetworkConnect records one session's correlation reads at most
+
+
+def _net_sysmon_connections(start_ts, end_ts):
+    """Sysmon NetworkConnect events (EID 3) logged between two Unix times, for the network session's correlation
+    of connections whose owner the TCP table did not name (``net_session.Attribution``, which owns the contract).
+
+    One wevtutil query with the time range in the XPath, oldest first and at most ``_NET_SYSMON_MAX`` records, so
+    that a cut loses the end of the session and not its first contact. Each record: ``ts`` (Sysmon's UtcTime as
+    Unix seconds), ``pid``, ``image``, ``protocol``, ``initiated``, ``src_ip``, ``src_port``, ``dest_ip``,
+    ``dest_port``, ``dest_hostname``; a record without a readable time, pid or port is left out. Returns the list,
+    or, when the cap was reached, ``{"records", "cut_at", "complete_until"}`` (the time of the last record read).
+    Raises when Sysmon is not running or wevtutil fails, so the events can say why nothing was correlated.
+    """
+    import datetime as _dt
+    import xml.etree.ElementTree as ET
+    if not _is_sysmon_running():
+        raise RuntimeError("Sysmon is not running")
+
+    def iso(ts):
+        return _dt.datetime.fromtimestamp(float(ts), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    query = ("*[System[(EventID=3) and TimeCreated[@SystemTime>='%s' and @SystemTime<='%s']]]"
+             % (iso(start_ts), iso(end_ts)))
+    raw, proc = _wevtutil_query("Microsoft-Windows-Sysmon/Operational", query, count=_NET_SYSMON_MAX,
+                                newest_first=False, timeout=30)
+    if proc is not None and proc.returncode != 0:
+        err = proc.stderr or b""
+        err = err.decode("utf-16-le" if err[1:2] == b"\x00" else "utf-8", errors="replace").strip()
+        raise RuntimeError("wevtutil failed (%s): %s" % (proc.returncode, err[:300] or "no message"))
+    ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+    records = []
+    read = 0
+    for chunk in raw.split("</Event>"):
+        start = chunk.find("<Event")
+        if start < 0:
+            continue
+        read += 1
+        try:
+            ev = ET.fromstring(chunk[start:] + "</Event>")
+        except ET.ParseError:
+            continue
+        data = {d.get("Name"): (d.text or "") for d in ev.iter(f"{ns}Data")}
+        try:
+            ts = _dt.datetime.strptime(data.get("UtcTime", "")[:23], "%Y-%m-%d %H:%M:%S.%f").replace(
+                tzinfo=_dt.timezone.utc).timestamp()
+            pid, sport, dport = (int(data.get(k, "")) for k in ("ProcessId", "SourcePort", "DestinationPort"))
+        except ValueError:
+            continue
+        initiated = data.get("Initiated", "").strip().lower()
+        records.append({"ts": ts, "pid": pid, "image": data.get("Image", ""),
+                        "protocol": data.get("Protocol", "").strip().lower(),
+                        "initiated": True if initiated == "true" else False if initiated == "false" else None,
+                        "src_ip": data.get("SourceIp", ""), "src_port": sport,
+                        "dest_ip": data.get("DestinationIp", ""), "dest_port": dport,
+                        "dest_hostname": data.get("DestinationHostname", "")})
+    if read >= _NET_SYSMON_MAX:
+        return {"records": records, "cut_at": _NET_SYSMON_MAX,
+                "complete_until": max([r["ts"] for r in records] or [float(start_ts)])}
+    return records
+
+
+_NET_TREE_MAX = 5000            # ProcessCreate and CreateRemoteThread records one session's tree reads at most
+_NET_TREE_SLACK_S = 60          # the span read around the session's: a sample may start just before its first contact
+# A tree member's command line that has the Task Scheduler or WMI start a program (G8, Ruling 179).
+_NET_STARTS_A_TASK = re.compile(r"\bschtasks(?:\.exe)?\b.*?/(?:create|run|change)\b|register-scheduledtask|"
+                                r"start-scheduledtask|set-scheduledtask|new-scheduledtaskaction|registertaskdefinition|"
+                                r"schedule\.service", re.I | re.S)
+# Only a create counts: a query of Win32_Process (recon), its GetOwner or its Terminate starts nothing.
+_NET_STARTS_BY_WMI = re.compile(r"\bprocess\s+call\s+create\b|win32_process\b.*?\bcreate\b|"
+                                r"invoke-(?:cim|wmi)method\b(?=.*?\bcreate\b).*?\bwin32_process\b|"
+                                r"commandlineeventconsumer", re.I | re.S)
+_NET_ENCODED_ARG = re.compile(r"(?:^|\s)[-/]e[a-z]*\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})", re.I)
+_NET_ENCODED_MAX = 4            # -EncodedCommand arguments decoded per command line
+# Programs Windows' own tasks and WMI calls start all the time: their name in a member's command line is not enough,
+# the arguments they were started with must be there too.
+_NET_COMMON_HOSTS = frozenset(("cmd", "powershell", "pwsh", "rundll32", "regsvr32", "mshta", "wscript", "cscript",
+                               "conhost"))
+
+
+def _net_split_program(commandline):
+    """(argv[0], the rest) of a Windows command line: a quoted program up to its closing quote, else up to the first
+    blank."""
+    text = str(commandline or "").strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        return (text[1:end], text[end + 1:]) if end > 0 else (text[1:], "")
+    parts = text.split(None, 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
+
+
+def _net_command_text(commandline):
+    """A member's command line as the text that may name what it started: without its own program (argv[0]: a
+    ``cmd.exe /c schtasks ...`` names no cmd.exe), with the scripts of at most ``_NET_ENCODED_MAX`` PowerShell
+    ``-EncodedCommand`` arguments (base64 of UTF-16LE, quoted or not) added."""
+    text = _net_split_program(commandline)[1]
+    for m in itertools.islice(_NET_ENCODED_ARG.finditer(text), _NET_ENCODED_MAX):
+        try:
+            text += "\n" + base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-16-le", "ignore")
+        except (ValueError, TypeError):
+            continue
+    return text
+
+
+def _net_plain(text):
+    return " ".join(str(text or "").replace('"', " ").replace("'", " ").lower().split())
+
+
+def _net_launcher_kind(image, commandline):
+    """"wmi" when a process of this image and command line is WMI's provider host, "task" when it is the Task
+    Scheduler (its svchost ``-s Schedule``, taskhostw, taskeng), else None. An svchost whose command line is not
+    known is not taken for the scheduler."""
+    name = _basename(str(image or "")).lower()
+    if name == "wmiprvse.exe":
+        return "wmi"
+    if name in ("taskhostw.exe", "taskhost.exe", "taskeng.exe"):
+        return "task"
+    if name == "svchost.exe" and re.search(r"-s\s+schedule\b", str(commandline or ""), re.I):
+        return "task"
+    return None
+
+
+def _net_names_program(image, text, commandline=None):
+    """Whether a member's command text (``_net_command_text``) names the program of ``image`` (its file name, with or
+    without ``.exe``). For one of ``_NET_COMMON_HOSTS`` the arguments of the process's own ``commandline`` must be in
+    the text as well; one started with none is never named."""
+    name = _basename(str(image or "")).lower()
+    stem = name[:-4] if name.endswith(".exe") else name
+    if not stem:
+        return False
+    if re.search(r"(?<![\w.-])%s(?:\.exe)?(?![\w.-])" % re.escape(stem), text.lower()) is None:
+        return False
+    if stem not in _NET_COMMON_HOSTS:
+        return True
+    arguments = _net_plain(_net_split_program(commandline)[1])
+    return bool(arguments) and arguments in _net_plain(text)
+
+
+def _net_sample_tree(process, sha256, start_ts, end_ts, agent_pids=()):
+    """The process tree of a network session's sample, for its runner at the stop (``net_session.Traffic.set_tree``,
+    which owns the contract): ``{"members": [{"pid", "process", "why"}], "note", "error", "complete"}``.
+
+    Sysmon's ProcessCreate (EID 1) and CreateRemoteThread (EID 8) records of the session's span (60 s either side)
+    are read in one query, oldest first and at most ``_NET_TREE_MAX``, so that a busy log cannot push the sample's
+    own start out of the read; they are merged with the alert tree (``_process_map_from``). The roots are the
+    processes started in that span whose Sysmon hash is the sample's ``sha256`` (exactly, ``_extract_sha256``):
+    the sample and every copy of it, under any name (Ruling 168). Without one, the roots are the processes whose
+    parent is the agent (``agent_pids``) or that a submission marked as the agent's detonation. Only when neither
+    finds a process is the sample's name a root, a last resort the note says. Then their descendants (``why``
+    "child"), and every process Sysmon saw one of them inject into (``why`` "injected") with that process's own
+    descendants, until nothing more is added. A process whose parent is WMI's provider host (``why`` "wmi") or the
+    Task Scheduler (``why`` "task", ``_net_launcher_kind``) joins with its descendants only when a member started no
+    later than it had a command line that starts one that way (``schtasks /create``, ``Register-ScheduledTask``,
+    ``wmic process call create``, ``Win32_Process``..., also inside ``-EncodedCommand``) and names its program: the
+    scheduler's and WMI's other children are Windows' own (Ruling 179). A program the shell opened for a member (its
+    parent explorer.exe) is not linked: explorer's children are the user's, and no record names the member that
+    asked.
+
+    ``complete`` is False when the read was cut (the note names the cap), when Sysmon is not running (the tree is
+    then the alerts' only, and the note says so), when the roots are by name, or when there are none. A Sysmon
+    query that fails raises, with its reason.
+    """
+    since = float(start_ts) - _NET_TREE_SLACK_S
+    until = float(end_ts) + _NET_TREE_SLACK_S
+
+    def iso(ts):
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+    notes, complete, events = [], True, []
+    if not _is_sysmon_running():
+        notes.append("Sysmon is not running, so the tree is the alerts' only")
+        complete = False
+    else:
+        read = _read_sysmon_events(max_events=_NET_TREE_MAX, event_ids=[1, 8], since=iso(since), until=until,
+                                   newest_first=False)
+        read = read if isinstance(read, list) else []
+        failed = [e for e in read if isinstance(e, dict) and "error" in e]
+        if failed:
+            raise RuntimeError("Sysmon could not be read: %s" % failed[0]["error"])
+        events = [e for e in read if isinstance(e, dict)]
+        if len(read) >= _NET_TREE_MAX:
+            complete = False
+            notes.append("the Sysmon read was cut at %d records (ProcessCreate and CreateRemoteThread, oldest first, "
+                         "up to %s): processes started or injected into later are not in the tree"
+                         % (_NET_TREE_MAX, events[-1].get("timestamp") if events else iso(since)))
+    proc_map = _process_map_from(events)
+    instances = _PidInstances(proc_map)
+    name = _basename(str(process or "")).lower()
+    sha = str(sha256 or "").strip().lower()
+    agents = {str(p) for p in agent_pids or ()}
+    in_span = {}
+    for key, node in proc_map.items():
+        began = _to_epoch(node.get("started") or node.get("first_seen"))
+        if began is not None and since <= began <= until and not node.get("is_stub"):
+            in_span[key] = node
+    roots = [k for k, n in in_span.items() if sha and _extract_sha256(n.get("hashes")) == sha]
+    if not roots:
+        roots = [k for k, n in in_span.items()
+                 if str(n.get("parent_pid") or "") in agents or "agent" in (n.get("detonation_sources") or [])]
+    if not roots and name:
+        roots = [k for k, n in in_span.items()
+                 if (_basename(n.get("image") or "").lower() or (n.get("name") or "").lower()) == name]
+        if roots:
+            complete = False
+            notes.append("no process had the sample's hash or the agent as its parent, so the processes named %s are "
+                         "the sample's as a last resort" % name)
+    if not roots:
+        notes.insert(0, "no process of the sample (%s) started between %s and %s in Sysmon or the alerts"
+                     % (process or sha256 or "unnamed", iso(since), iso(until)))
+        return {"members": [], "error": None, "note": "; ".join(notes), "complete": False}
+    why = {key: "sample" for key in roots}
+    keys = _subtree_keys(proc_map, roots)
+    injections = [ev for ev in events if ev.get("event_id") == 8]
+    parent_lines = {(str(ev.get("pid")), ev.get("timestamp", "")): ev.get("parent_commandline") or ""
+                    for ev in events if ev.get("event_id") == 1}
+    launched = {}
+    for key, node in in_span.items():
+        parent = proc_map.get(node.get("parent_key") or "") or {}
+        kind = _net_launcher_kind(parent.get("image") or node.get("parent_name"),
+                                  parent.get("command_line") or parent_lines.get((str(node.get("pid")),
+                                                                                  node.get("started") or "")))
+        if kind:
+            launched[key] = kind
+    texts = {}
+    starts_found = {}           # (member, kind): whether its command line starts one that way, searched once (M5)
+
+    def started_it(key, kind):
+        began_at = _to_epoch(in_span[key].get("started") or in_span[key].get("first_seen")) or 0
+        starts = _NET_STARTS_BY_WMI if kind == "wmi" else _NET_STARTS_A_TASK
+        for member in keys:
+            node = proc_map.get(member) or {}
+            if (_to_epoch(node.get("started") or node.get("first_seen")) or 0) > began_at:
+                continue
+            if member not in texts:
+                named = _net_command_text(node.get("command_line"))
+                texts[member] = (str(node.get("command_line") or "") + "\n" + named, named)
+            # the way it starts is read in the whole command line (schtasks.exe is its own argv[0]), the name in
+            # what it was given
+            if (member, kind) not in starts_found:
+                starts_found[(member, kind)] = starts.search(texts[member][0]) is not None
+            if starts_found[(member, kind)] and _net_names_program(in_span[key].get("image"), texts[member][1],
+                                                                   in_span[key].get("command_line")):
+                return True
+        return False
+
+    grown = True
+    while grown:
+        grown = False
+        for key, kind in launched.items():
+            if key not in keys and started_it(key, kind):
+                why.setdefault(key, kind)
+                keys |= _subtree_keys(proc_map, [key])
+                grown = True
+        for ev in injections:
+            ts = ev.get("timestamp", "")
+            source = ev.get("source_pid") if ev.get("source_pid") is not None else ev.get("pid")
+            if instances.resolve(str(source), ts) not in keys:
+                continue
+            target = instances.resolve(str(ev.get("target_pid")), ts) if ev.get("target_pid") is not None else None
+            if target is None or target in keys:
+                continue
+            why.setdefault(target, "injected")
+            keys |= _subtree_keys(proc_map, [target])
+            grown = True
+    members = []
+
+    def began(key):
+        return _to_epoch(proc_map[key].get("started") or proc_map[key].get("first_seen")) or 0
+
+    for key in sorted(keys, key=began):
+        node = proc_map[key]
+        try:
+            pid = int(node.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        members.append({"pid": pid, "process": _basename(node.get("image") or "") or node.get("name") or "",
+                        "why": why.get(key, "child")})
+    return {"members": members, "error": None, "note": "; ".join(notes) or None, "complete": complete}
+
+
 def _network_beaconing_for_pid(pid):
     """Score a process's outbound connections for check-in periodicity.
 
@@ -4570,6 +5112,18 @@ def _pipe_submission_start(pid, sha256=None, at=None):
     return max(starts)
 
 
+def _subtree_keys(proc_map, roots):
+    """The instance keys of `roots` and of every descendant of them in `proc_map` (its `children` links)."""
+    keys, todo = set(), list(roots)
+    while todo:
+        key = todo.pop()
+        if key in keys:
+            continue
+        keys.add(key)
+        todo.extend((proc_map.get(key) or {}).get("children") or [])
+    return keys
+
+
 def _pipe_activity_for(pid, sha256=None, at=None):
     """Named pipes a detonated sample and its descendants created or connected to.
 
@@ -4633,13 +5187,7 @@ def _pipe_activity_for(pid, sha256=None, at=None):
                 return sentinel
             return key or str(p)
     else:
-        sample_keys, todo = set(), [sample_key]
-        while todo:
-            key = todo.pop()
-            if key in sample_keys:
-                continue
-            sample_keys.add(key)
-            todo.extend((proc_map.get(key) or {}).get("children") or [])
+        sample_keys = _subtree_keys(proc_map, [sample_key])
         nodes = [proc_map[k] for k in sample_keys if k in proc_map]
         # Once the whole subtree has exited, nothing later belongs to it.
         _, life_until = _instance_window(nodes)
@@ -4832,7 +5380,17 @@ def _compute_verdict(results, matching_alerts):
     if not process_name:
         process_name = (results.get("file_info") or {}).get("name") or ""
 
-    mem_findings = memory_evidence.collect(results, process=process_name)
+    # The capture's findings carry no process: they are the sample's, so they go
+    # to its process - the one named above, else the image Sysmon saw for this
+    # very PID (network_beaconing is the root PID's own connections; the named
+    # pipes cover the whole subtree, so a child's image could come from there)
+    network_process = process_name
+    block = results.get("network_beaconing")
+    for f in (block.get("evidence_findings") or []) if isinstance(block, dict) and not network_process else []:
+        if isinstance(f, dict) and f.get("process"):
+            network_process = f["process"]
+            break
+    mem_findings = memory_evidence.collect(results, process=process_name, network_process=network_process)
     mem_findings += _syscall_stage_findings(results.get("syscalls"))
     mem_sources = [k for k in ("aether", "process_dump", "hunt_sleeping_beacons",
                                "beaconeye", "exit_capture_result") if results.get(k)]
@@ -4842,6 +5400,10 @@ def _compute_verdict(results, matching_alerts):
         mem_sources.append("network_beaconing")
     if (results.get("named_pipes") or {}).get("evidence_findings"):
         mem_sources.append("named_pipes")
+    # The network report of the sample: a source as soon as there is one, so a
+    # capture that found nothing still says it was looked at
+    if isinstance(results.get("network"), dict):
+        mem_sources.append("network")
     if mem_sources:
         evidence = memory_evidence.score(mem_findings, baseline=_memory_baseline)
 
@@ -4898,7 +5460,19 @@ def _compute_verdict(results, matching_alerts):
         label = "SUSPICIOUS"
     else:
         label = "CLEAN"
-    return {"label": label, "score": score, "reasons": reasons}
+    verdict = {"label": label, "score": score, "reasons": reasons}
+    # A capture cut by a cap or a budget may hold the C2 in what was not
+    # analysed: the verdict says so, and a CLEAN is then no "nothing found".
+    incomplete = memory_evidence.network_incomplete(results.get("network"))
+    if incomplete:
+        verdict["incomplete"] = True
+        verdict["incomplete_reasons"] = incomplete
+        # not only a cut capture: a lost isolation or a stop from inside the guest is a reason too (final review M2)
+        reasons.append("Network analysis incomplete (" + "; ".join(incomplete)
+                       + ") - not everything the sample did is in this verdict")
+        if isinstance(results.get("memory_evidence"), dict):
+            results["memory_evidence"]["incomplete"] = incomplete
+    return verdict
 
 
 def _add_hash_to_ioc(sha256_hash, filename=""):
@@ -6651,26 +7225,45 @@ class _ResultStore:
             self._index.pop(key, None)
         return doc["meta"], doc["value"]
 
+    def keys(self, prefix=""):
+        """Keys of every stored entry that start with `prefix`."""
+        with self._lock:
+            names = list(self._mem) + list(self._index)
+        return sorted({k for k in names if k.startswith(prefix)})
+
+    def has(self, key):
+        with self._lock:
+            return key in self._mem or key in self._index
+
     def lookup(self, tool, pid=None, sha256=None, max_pid_age=6 * 3600):
         """Newest matching result, or None.
 
-        With a SHA256, a PID entry from a different sample is ignored. With
-        only a PID, entries older than max_pid_age are ignored (the PID has
-        probably been reused since).
+        With a SHA256, a PID entry from a different sample is ignored, and a SHA256 entry of another PID likewise:
+        the hash key is shared by every run of the same file, so between one submit and the moment that run stores
+        anything the only entry under it is the run before. Measured on the chamber: injectsim.exe submitted as PID
+        5540 got the syscall stage's "the architecture of process 5092 is unknown", 5092 being the earlier run. An
+        entry whose PID is unknown still speaks for any run of that file (a scan of the file alone has no PID), and
+        a lookup without a PID is untouched - that is how the submission history finds a result at all.
+
+        With only a PID, entries older than max_pid_age are ignored (the PID has
+        probably been reused since) - and that holds for the hash key too whenever a PID was asked. It did not:
+        with a PID and a hash neither branch applied the age, so a month-old result of the same file under the
+        same, since recycled, PID was handed to the new run. Adding the hash made the lookup more permissive than
+        leaving it out, which is the opposite of what this is for. Found in an adversarial review; Windows
+        recycles PIDs freely, and /api/detonation/results is the route that asks with both.
         """
         candidates = []
+        fresh = lambda meta: not pid or time.time() - meta.get("stored_at", 0) <= max_pid_age
         if sha256:
             hit = self._entry(f"{tool}_{sha256}")
-            if hit:
+            # no PID asked: take it. A PID asked: only when the entry is that run's, or belongs to no run at all
+            if hit and (not pid or hit[0].get("pid") in (None, str(pid))) and fresh(hit[0]):
                 candidates.append(hit)
         if pid:
             hit = self._entry(f"{tool}_{pid}")
-            if hit:
+            if hit and fresh(hit[0]):
                 meta = hit[0]
-                if sha256:
-                    if meta.get("sha256") in (None, sha256):
-                        candidates.append(hit)
-                elif time.time() - meta.get("stored_at", 0) <= max_pid_age:
+                if not sha256 or meta.get("sha256") in (None, sha256):
                     candidates.append(hit)
         if not candidates:
             return None
@@ -6683,6 +7276,18 @@ _beacon_cache_lock = threading.Lock()
 
 # Per-host baseline of benign memory findings, shared by every scanner.
 _memory_baseline = memory_evidence.MemoryBaseline(MEMORY_BASELINE_FILE)
+
+# Network reports, one entry per imported capture (a restart keeps them), and the
+# network baseline. Both are module objects so the tests can point them elsewhere.
+# Every report has two entries: "netreport_<id>" (the report) and "netsummary_<id>"
+# (what the list shows), and one imported for a detonated sample a third,
+# "netsample_<sha256>" (the id of the newest report of that sample); the limit
+# therefore holds three times the reports kept.
+NET_REPORTS_KEEP = 100
+_net_reports = _ResultStore(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_results"),
+    limit=3 * NET_REPORTS_KEEP)
+_net_baseline = net_baseline.NetBaseline(NET_BASELINE_FILE)
 
 
 # --- Exit capture (dump-on-exit via Windows Silent Process Exit) -----------
@@ -8239,6 +8844,1055 @@ def api_memory_baseline_clear():
     return jsonify({"ok": True, "baseline": _memory_baseline.stats()})
 
 
+# --- Network analysis: pcap import, stored reports, baseline ---------------
+#
+# A capture is only ever read by net_analyze (which parses bytes, never opens or
+# runs anything in them). The upload is stored under a name the server makes up,
+# so nothing of the client's file name reaches a path.
+
+NET_UPLOADS_KEEP = 20
+NET_UPLOAD_MAX = 256 * 1024 * 1024
+_NET_FORM_ALLOWANCE = 1024 * 1024    # the other form fields and the multipart framing
+_NET_REPORT_ID = re.compile(r"[0-9a-f]{32}")
+_NET_SAMPLE_SHA256 = re.compile(r"[0-9a-f]{64}")
+_NET_MODES = ("online", "isolated")
+_NET_PROCESS_MAX = 260
+_net_sample_lock = threading.Lock()
+_net_sequence = itertools.count()
+
+
+def _net_rules_candidates():
+    """Where the default network rules may be: the deployed copy next to the app first,
+    then the repository, then the Vagrant share. (The parent of the app directory is
+    C:\\ on the VM and must not shadow the deployed copy.)"""
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(base, "rules", "network", "default.yaml")
+            for base in (app_dir, os.path.dirname(app_dir), r"C:\vagrant")]
+
+
+def _net_rules_file():
+    """The default network rules file. When none exists the first candidate is returned,
+    and net_analyze lists the unreadable file in the report's `errors`."""
+    candidates = _net_rules_candidates()
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+def _net_upload_dir():
+    return os.path.join(tempfile.gettempdir(), "net_uploads")
+
+
+def _save_net_upload(file, report_id):
+    """Store an uploaded capture as <report id>.pcap, at most NET_UPLOAD_MAX bytes.
+
+    Returns the path, or None when the upload is larger than that (nothing stays).
+    Older uploads are pruned like those of _save_scan_upload.
+    """
+    base = _net_upload_dir()
+    os.makedirs(base, exist_ok=True)
+    try:
+        old = sorted((os.path.join(base, n) for n in os.listdir(base)),
+                     key=os.path.getmtime, reverse=True)
+        for path in [p for p in old if os.path.isfile(p)][NET_UPLOADS_KEEP:]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    path = os.path.join(base, report_id + ".pcap")
+    size = 0
+    try:
+        with open(path, "wb") as out:
+            while True:
+                chunk = file.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > NET_UPLOAD_MAX:
+                    raise OverflowError
+                out.write(chunk)
+    except OverflowError:
+        os.remove(path)
+        return None
+    return path
+
+
+def _net_mode(data):
+    mode = (data.get("mode") or "online").strip().lower()
+    return mode if mode in _NET_MODES else None
+
+
+def _net_too_large():
+    return jsonify({"error": "the capture is larger than %d MB"
+                    % (NET_UPLOAD_MAX // (1024 * 1024))}), 413
+
+
+def _net_analyze_upload(baseline, with_sample=False):
+    """Analyze the uploaded capture of this request against `baseline` (or None).
+
+    Returns (report, error response). The response is a ready (json, status)
+    when the request is wrong; the report comes from net_analyze unchanged (it is
+    already masked and JSON-safe) with `id` and `filename` added. With
+    `with_sample` the optional form field `sha256` (the detonated sample the
+    capture belongs to) is checked before anything is stored and kept as
+    `sample_sha256` (lower case, or None).
+
+    Without net_analyze (its packages missing, see NET_ANALYZE_ERROR) the
+    error is a 503 that names the fix.
+
+    The size is settled before the body is parsed: reading request.form parses
+    (and spools) the whole multipart body, so a Content-Length over the limit is
+    refused first, and a body without one (chunked) is bounded by the request's
+    max_content_length, which Werkzeug enforces while it reads.
+    """
+    if net_analyze is None:
+        return None, (jsonify({"error": NET_ANALYZE_ERROR}), 503)
+    limit = NET_UPLOAD_MAX + _NET_FORM_ALLOWANCE
+    if (request.content_length or 0) > limit:
+        return None, _net_too_large()
+    request.max_content_length = limit
+    try:
+        data = request.form
+        upload = request.files.get("file")
+    except RequestEntityTooLarge:
+        return None, _net_too_large()
+    if upload is None:
+        return None, (jsonify({"error": "no pcap file uploaded (field 'file')"}), 400)
+    mode = _net_mode(data)
+    if mode is None:
+        return None, (jsonify({"error": "mode must be one of %s"
+                               % ", ".join(_NET_MODES)}), 400)
+    sample = None
+    if with_sample:
+        sample = (data.get("sha256") or "").strip().lower() or None
+        if sample is not None and not _NET_SAMPLE_SHA256.fullmatch(sample):
+            return None, (jsonify({"error": "sha256 must be the 64 hex digits of the sample's SHA256"}), 400)
+    process = (data.get("process") or "")[:_NET_PROCESS_MAX]
+    report_id = uuid.uuid4().hex
+    path = _save_net_upload(upload, report_id)
+    if path is None:
+        return None, _net_too_large()
+    # masked before secure_filename drops the '=' that the mask looks for
+    filename = secure_filename(net_analyze.mask_report(upload.filename or "")) or "capture.pcap"
+    try:
+        report = net_analyze.analyze_pcap(path, rules=_net_rules_file(), baseline=baseline,
+                                          process=process, mode=mode)
+    except Exception as e:
+        return None, (jsonify({"error": "the capture could not be analyzed (%s)"
+                               % type(e).__name__}), 500)
+    if not report.get("format"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        # the note is "<what is wrong>; <the capture holds nothing>": the first part is the reason
+        reason = (report.get("note") or "").split(";")[0].strip()
+        if not reason.lower().startswith("not a pcap"):
+            reason = "not a pcap or pcapng file (%s)" % reason if reason else \
+                "not a pcap or pcapng file"
+        return None, (jsonify({"error": reason}), 400)
+    report["id"] = report_id
+    report["filename"] = filename
+    if with_sample:
+        report["sample_sha256"] = sample
+    return report, None
+
+
+def _net_summary(report):
+    """What the reports list shows of a report: counts and the verdict, not the events."""
+    findings = report.get("evidence_findings") or []
+    verdict, score = None, None
+    try:
+        scored = memory_evidence.score(findings)
+        verdict, score = scored.get("label"), scored.get("score")
+    except Exception:
+        pass
+    return {
+        "events": len(report.get("events") or []),
+        "event_summary": report.get("event_summary") or {},
+        "rule_hits": len(report.get("rule_hits") or []),
+        "findings": len(findings),
+        "iocs": len(report.get("iocs") or []),
+        "files": len(report.get("files") or []),
+        "suppressed_count": report.get("suppressed_count", 0),
+        "observed": bool(report.get("observed")),
+        "truncated": bool(report.get("truncated")),
+        "errors": len(report.get("errors") or []),
+        "verdict": verdict,
+        "score": score,
+        # what the analysis could not read: the verdict of a cut capture is a lower bound
+        "incomplete": memory_evidence.network_incomplete(report),
+    }
+
+
+@app.route("/api/network/import", methods=["POST"])
+def api_network_import():
+    """Analyze an uploaded pcap and keep the report.
+    Params: `file`, `mode` (online|isolated), `process`, `sha256` (optional: the detonated sample)"""
+    report, error = _net_analyze_upload(_net_baseline, with_sample=True)
+    if error:
+        return error
+    return jsonify(_net_store_report(report))
+
+
+def _net_store_report(report):
+    """Keep a network report as an import keeps it: the report, its summary for the list and, when it belongs to a
+    sample, the sample's index of reports. ``report`` carries ``id``, ``filename`` and ``sample_sha256`` (None for
+    none); it gets its ``timestamp`` here and is returned. A fake-internet session stores its report through this too,
+    so that a session's report is listed, fetched and polled exactly as an imported one."""
+    report["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    summary = {"id": report["id"], "filename": report["filename"],
+               "timestamp": report["timestamp"], "mode": report.get("mode"),
+               "sample_sha256": report["sample_sha256"],
+               "seq": next(_net_sequence), "summary": _net_summary(report)}
+    _net_reports.put("netreport", report, sha256=report["id"])
+    _net_reports.put("netsummary", summary, sha256=report["id"])
+    # after the report: a poll that finds the index finds the report too
+    if report["sample_sha256"]:
+        with _net_sample_lock:
+            ids = _net_sample_ids(_net_reports.lookup("netsample", sha256=report["sample_sha256"]))
+            ids = [report["id"]] + [i for i in ids if i != report["id"]]
+            _net_reports.put("netsample", {"ids": ids[:NET_REPORTS_KEEP]},
+                             sha256=report["sample_sha256"])
+    return report
+
+
+def _net_sample_ids(entry):
+    """The report ids of a "netsample_<sha256>" entry, newest first (an entry of the
+    first version held one `id`); anything that is no report id is dropped."""
+    if not isinstance(entry, dict):
+        return []
+    ids = entry.get("ids") if isinstance(entry.get("ids"), list) else [entry.get("id")]
+    return [i for i in ids if isinstance(i, str) and _NET_REPORT_ID.fullmatch(i)]
+
+
+def _net_report_for_sample(sha256):
+    """The newest network report still stored that was imported for this sample,
+    as stored, or None.
+
+    /api/detonation/results is polled every 5 s: "netsample_<sha256>" lists the
+    sample's report ids newest first, so this is a key lookup and a membership
+    test per id until one is still kept (an evicted newest report falls back to
+    the next), never a scan over the reports.
+    """
+    sample = (sha256 or "").strip().lower()
+    if not _NET_SAMPLE_SHA256.fullmatch(sample):
+        return None
+    for report_id in _net_sample_ids(_net_reports.lookup("netsample", sha256=sample)):
+        if _net_reports.has("netreport_" + report_id):
+            report = _net_reports.lookup("netreport", sha256=report_id)
+            if report is not None:
+                return report
+    return None
+
+
+def _net_poll_copy(report):
+    """What the detonation results carry of a report: everything but its events
+    (and the behaviour events among them), with their number. The results are
+    polled every 5 s; whoever needs the events fetches them once from
+    /api/network/report."""
+    copy = {k: v for k, v in report.items() if k not in ("events", "behavior")}
+    copy["event_count"] = len(report.get("events") or [])
+    return copy
+
+
+@app.route("/api/network/report", methods=["GET"])
+def api_network_report():
+    """A stored network report. Params: `id`"""
+    report_id = request.args.get("id", "")
+    if not _NET_REPORT_ID.fullmatch(report_id):
+        return jsonify({"error": "invalid report id"}), 400
+    report = _net_reports.lookup("netreport", sha256=report_id)
+    if report is None:
+        return jsonify({"error": "no such report"}), 404
+    return jsonify(report)
+
+
+@app.route("/api/network/reports", methods=["GET"])
+def api_network_reports():
+    """Stored network reports, newest first: id, filename, timestamp, mode and a summary"""
+    rows = []
+    for key in _net_reports.keys("netsummary_"):
+        report_id = key[len("netsummary_"):]
+        summary = _net_reports.lookup("netsummary", sha256=report_id)
+        if summary is not None and _net_reports.has("netreport_" + report_id):
+            rows.append(summary)
+    rows.sort(key=lambda r: (r.get("timestamp", ""), r.get("seq", 0)), reverse=True)
+    for r in rows:
+        r.pop("seq", None)
+    return jsonify({"reports": rows})
+
+
+@app.route("/api/network/baseline", methods=["GET"])
+def api_network_baseline():
+    """What the network baseline of this VM holds"""
+    stats = _net_baseline.stats()
+    stats["count"] = _net_baseline.count
+    return jsonify(stats)
+
+
+@app.route("/api/network/baseline/capture", methods=["POST"])
+def api_network_baseline_capture():
+    """Record what a capture of the clean VM holds as the network baseline. Params: `file`, or `report`: the id of a
+    stored session's report, whose artifacts folder's capture.pcap is learned (G12)"""
+    if request.is_json:
+        data = request.get_json(silent=True)
+        report_id = (data.get("report") if isinstance(data, dict) else None) or request.args.get("report")
+    else:
+        # the form is read under the upload's limit, as _net_analyze_upload reads it
+        limit = NET_UPLOAD_MAX + _NET_FORM_ALLOWANCE
+        if (request.content_length or 0) > limit:
+            return _net_too_large()
+        request.max_content_length = limit
+        try:
+            report_id = request.args.get("report") or request.form.get("report")
+        except RequestEntityTooLarge:
+            return _net_too_large()
+    # the capture is analyzed without the baseline: all of it is learned
+    if report_id:
+        report, error = _net_analyze_session_capture(report_id)
+    else:
+        report, error = _net_analyze_upload(None)
+    if error:
+        return error
+    events = report.get("events") or []
+    before = _net_baseline.count
+    skipped = {}
+    added = _net_baseline.add(events, skipped=skipped)
+    learned = []
+    seen = set()
+    for e in events:
+        if not isinstance(e, dict) or net_baseline.fake_internet_event(e):
+            continue
+        item = (e.get("type"), e.get("dest"), e.get("port"))
+        if item not in seen and len(learned) < 200:
+            seen.add(item)
+            learned.append({"type": item[0], "dest": item[1], "port": item[2]})
+    return jsonify(net_analyze.mask_report({
+        "added": added, "count": _net_baseline.count, "previous_count": before,
+        "events_seen": len(events), "learned": learned, "baseline": _net_baseline.stats(),
+        "skipped_fake_internet": skipped.get("events", 0) + len(skipped.get("resolvers") or ()),
+        "truncated": bool(report.get("truncated")), "errors": report.get("errors") or [],
+        "note": report.get("note") or "", "report": report_id or None}))
+
+
+def _net_analyze_session_capture(report_id):
+    """The analysis, without the baseline, of the capture.pcap a stored session's report has in its artifacts folder:
+    a clean isolated session (no sample) becomes the baseline of the VM (G12, Ruling 182). Returns (report, error
+    response): 400 for an id that is none, a file uploaded as well, a report that is no session's or a folder outside
+    the artifact root; 404 for a report or capture.pcap no longer kept; 409 for a session that ran a sample (its
+    traffic would be learned as the clean VM's): one with a sha256 or a process, in the report or its session, or
+    with members in its tree."""
+    if net_analyze is None or net_runner is None:
+        return None, (jsonify({"error": NET_ANALYZE_ERROR or NET_SESSION_ERROR}), 503)
+    if not isinstance(report_id, str) or not _NET_REPORT_ID.fullmatch(report_id):
+        return None, (jsonify({"error": "invalid report id"}), 400)
+    if request.files:
+        return None, (jsonify({"error": "give either a file or a report, not both"}), 400)
+    stored = _net_reports.lookup("netreport", sha256=report_id)
+    if stored is None:
+        return None, (jsonify({"error": "no such report"}), 404)
+    session = stored.get("session") if isinstance(stored.get("session"), dict) else None
+    folder = str((session or {}).get("dir") or "")
+    if not folder:
+        return None, (jsonify({"error": "the report is not a fake-internet session's: it has no artifacts folder"}),
+                      400)
+    traffic = session.get("traffic") if isinstance(session.get("traffic"), dict) else {}
+    tree = traffic.get("tree") if isinstance(traffic.get("tree"), dict) else {}
+    ran = (stored.get("sample_sha256") or stored.get("process") or session.get("sha256") or session.get("process")
+           or ("%d process(es) of its tree" % len(tree["members"]) if tree.get("members") else None))
+    if ran:
+        return None, (jsonify({"error": "the session ran a sample (%s): only a session without one can be the "
+                                        "baseline" % ran}), 409)
+    root = _net_runner.artifact_root if _net_runner is not None else net_runner.ARTIFACT_ROOT
+    name = os.path.basename(folder.rstrip("\\/"))
+    if not net_runner._FOLDER.fullmatch(name) or \
+            os.path.normcase(os.path.abspath(os.path.dirname(folder.rstrip("\\/")))) != \
+            os.path.normcase(os.path.abspath(root)):
+        return None, (jsonify({"error": "the report's folder is not a session folder in the artifact root (%s)"
+                                        % root}), 400)
+    path = os.path.join(root, name, "capture.pcap")
+    if not os.path.isfile(path):
+        return None, (jsonify({"error": "the session's capture.pcap is no longer kept (%s)" % path}), 404)
+    try:
+        report = net_analyze.analyze_pcap(path, rules=_net_rules_file(), baseline=None,
+                                          process=stored.get("process") or "", mode=net_runner.ANALYSIS_MODE)
+    except Exception as e:
+        return None, (jsonify({"error": "the capture could not be analyzed (%s)" % type(e).__name__}), 500)
+    if not report.get("format"):
+        return None, (jsonify({"error": "the session's capture.pcap is not a readable pcap (%s)"
+                                        % (report.get("note") or "")}), 400)
+    return report, None
+
+
+# --- Network analysis: the session of the fake internet ---------------------------------------------------
+#
+# One session runs at a time on this machine, so the routes keep ONE SessionRunner at module level, made at the
+# first request (importing this module needs no Windows: the runner reaches the machine only when a session starts).
+# A test replaces `_net_runner` with a runner of its own.
+#
+# The start and the stop run in the background (Ruling 187): a request that is open while the isolation rule is written
+# or the adapter is switched never gets its answer (measured on the VM: POST, DELETE and /api/submit all timed out,
+# though the guest had finished). So POST and DELETE claim the phase, answer 202 at once and with `Connection: close`,
+# and the work starts once the answer has gone out (`call_on_close`, at most `_NET_ANSWER_WAIT_S` later); the client
+# follows GET. An isolated /api/submit does the same, its result in GET's `submission`.
+
+_NET_SESSION_MODES = ("isolated", "isolated+passthrough")
+_NET_PASSTHROUGH_MAX = 100          # names on the allowlist
+_NET_PASSTHROUGH_NAME_MAX = 255     # a DNS name, or an address with a port
+_NET_NO_SESSION = "no network session is running"
+_NET_ANSWER_WAIT_S = 2.0            # the longest the background work waits for its 202 to have been sent
+_net_jobs = []                      # the background threads of the session routes and of isolated submissions
+_net_jobs_lock = threading.Lock()
+_net_submission = None              # the isolated submission under way, or the last one (GET's `submission`)
+_net_submission_lock = threading.Lock()
+_net_runner = None
+_net_runner_lock = threading.Lock()
+_net_recovery_pending = False       # the web UI's recovery is started and has not claimed its phase yet
+
+
+def _net_new_runner():
+    return net_runner.SessionRunner(store=lambda report: _net_store_report(_net_with_firewall(report)),
+                                    rules=_net_rules_file(), baseline=_net_baseline,
+                                    sysmon_reader=_net_sysmon_connections,
+                                    tree_provider=_net_sample_tree,
+                                    outbound_blocked=_net_outbound_blocked,
+                                    own_hosts=net_runner.net_session.hosts_of(
+                                        tool_updates.GITHUB_API, tool_updates.SYSMON_BINARY_URL,
+                                        tool_updates.SYSMON_CONFIG_URL))
+
+
+# The FIREWALL tab beside a session (G17; Ruling 205 replaces Ruling 182's "noted, not refused"). Measured on the VM
+# (29.11.): under ISOLATED a sample does not reach the fake servers on the guest's own 198.18 addresses (only loopback
+# works), and the stop gives the adapter back to DHCP while DHCP is blocked, so the VM fell to 169.254 and off the
+# network. So a session does not start while the tab holds ISOLATED or CUT (any stage but open), and the tab's isolate
+# press is refused while a session is starting, running, stopping or recovering; leaving isolation always works. Both
+# checks run under ``_net_fw_gate`` with what they guard (the claim, the press's mark), so the two never both pass.
+# While a session is under way, a download from the fake internet's addresses is the session's own server answering:
+# the tab neither asks about it nor blocks its loader, and the report names every one it skipped.
+_NET_FAKE_INTERNET = _ipaddress.ip_network("198.18.0.0/15")
+_NET_FW_SKIPPED_MAX = 200           # skipped ASK decisions a report lists; the rest are counted
+_NET_FW_SEEN_MAX = 2000             # finding ids remembered as skipped, oldest forgotten first (a finding recurs for a
+                                    # few sweeps only)
+_NET_FW_WHAT = {"isolated": ("ISOLATED", "the default outbound action Block on every profile"),
+                "cut": ("CUT", "the catch-all outbound Block rule %s")}
+_NET_FW_NOTE = ("the FIREWALL tab's %s was on %s (%s): measured on the VM, the sample cannot reach the fake internet's "
+                "servers on this machine's own 198.18 addresses under it (only loopback), and giving the adapter back "
+                "to DHCP may fail while outbound is blocked")
+_NET_FW_MEASURED = ("Measured on the VM: under it the sample cannot reach the fake internet's servers on this machine's own "
+                    "198.18 addresses (only loopback), and the session's stop gives the adapter back to DHCP while DHCP "
+                    "is blocked, which left the VM on 169.254 without network")
+_NET_FW_REFUSED = ("the FIREWALL tab holds %s (%s): a network session does not start under it. %s. Switch ISOLATED/CUT "
+                   "off first (the FIREWALL tab's LEAVE ISOLATED), then start the session again; nothing was changed")
+_NET_FW_UNREADABLE = ("%s could not be read: a network session does not start while it is not known whether outbound "
+                      "is blocked. %s. Look at the FIREWALL tab (or Get-NetFirewallProfile and Get-NetFirewallRule "
+                      "-Name TDC-FW-ISO-cut) and start again; nothing was changed")
+_NET_FW_OUTSIDE = ("outbound is blocked by DefaultOutboundAction Block on %s, set outside TDC: a network session does not "
+                   "start under it. %s. Switch it off first (Set-NetFirewallProfile -DefaultOutboundAction "
+                   "NotConfigured, or the way it was set), then start again; nothing was changed")
+_NET_FW_PRESS_REFUSED = ("%s: ISOLATED and CUT are refused until it has ended. %s. Stop the session in the NETWORK tab "
+                         "(or wait for its end) and press again; leaving ISOLATED is always allowed. Nothing was changed")
+_NET_OUTBOUND_REASON = "outbound was blocked during the session; the sample may not have reached the fake servers"
+_net_fw_gate = threading.Lock()     # a session's firewall check and its claim, against the press's check and its mark
+_NET_FW_PASSTHROUGH = "; the passthrough names could not get out while it was on"
+_NET_FW_SKIP_NOTE = ("%d ASK decision(s) of the FIREWALL tab for the fake internet's addresses (198.18.0.0/15) were "
+                     "skipped while the session ran and no loader was blocked for them, as the session's own server "
+                     "answered them: %s")
+_net_fw_lock = threading.Lock()
+_net_fw = {"session": None, "mode": None, "at_start": None, "ask_skipped": [], "ask_skipped_more": 0,
+           "seen": {}}
+
+
+def _net_firewall_state():
+    """What the FIREWALL tab holds closed now, from what it keeps in memory (no PowerShell): "cut" while its cut rule
+    may stand or the cached rule list names it (a crash can leave one without a marker), "isolated" in ISOLATED's
+    thorough stage (DefaultOutboundAction Block), None when neither or when it cannot be told."""
+    try:
+        if _fw_cut_may_stand() or _fw_cut_rule_listed():
+            return "cut"
+        return "isolated" if _fw_settings.isolated else None
+    except Exception:               # noqa: BLE001 - a note of the report must never stop a session
+        return None
+
+
+def _net_firewall_note(state, when, mode):
+    if state is None:
+        return None
+    word, what = _NET_FW_WHAT[state]
+    if "%s" in what:
+        what = what % firewall_rules.CUT_RULE
+    return (_NET_FW_NOTE % (word, when, what)) + (_NET_FW_PASSTHROUGH if mode == "isolated+passthrough" else "")
+
+
+def _net_firewall_refusal():
+    """(state, text) of the 409 that refuses a session's start while the FIREWALL tab holds ISOLATED or CUT (Ruling
+    205), else None. Call it under ``_net_fw_gate``."""
+    state = _net_firewall_state()
+    if state is None:
+        return None
+    word, what = _NET_FW_WHAT[state]
+    if "%s" in what:
+        what = what % firewall_rules.CUT_RULE
+    if state == "cut" and _fw_settings.isolated:
+        what += ", the stage %s%s" % (_fw_settings.stage, " while it converges" if _fw_converge_running else "")
+    return state, _NET_FW_REFUSED % (word, what, _NET_FW_MEASURED)
+
+
+def _net_isolate_refusal():
+    """The text of the 409 that refuses the FIREWALL tab's isolate press while a network session is starting, running,
+    stopping or recovering (Ruling 205), else None. Asks the runner only when one was made. Call it under
+    ``_net_fw_gate``."""
+    if _net_recovery_pending:
+        return _NET_FW_PRESS_REFUSED % ("the web UI is about to recover what a network session of a killed web UI "
+                                        "left (the recovery has not claimed its phase yet)", _NET_FW_MEASURED)
+    runner = _net_runner
+    if runner is None:
+        return None
+    status = runner.status()
+    if not status.get("busy"):
+        return None
+    phase = status.get("phase")
+    if phase == "recovering":
+        who = ("the web UI is recovering what a network session of a killed web UI left (phase recovering), and gives "
+               "the adapter back")
+    else:
+        who = "a network session is %s (%s, mode %s)" % (phase, status.get("id"), status.get("mode"))
+    return _NET_FW_PRESS_REFUSED % (who, _NET_FW_MEASURED)
+
+
+def _net_fw_reads_machine():
+    """Whether the network code may read the Windows Firewall itself (Ruling 207): on Windows only, where it is."""
+    return os.name == "nt"
+
+
+def _net_read_outbound_blocking():
+    """The profiles whose default outbound action in force is Block, read as the FIREWALL tab reads them (cached), on
+    Windows only; None elsewhere or when unknown."""
+    return _fw_outbound_blocking() if _net_fw_reads_machine() else None
+
+
+def _net_cut_rule_read():
+    """Whether the cut rule stands, for a check that must not fail open (Ruling 207): the cached rule list when it
+    knows, else one ``Get`` now (a crash and a restart leave a rule without its marker, and an empty cache); None when
+    it cannot be read. False off Windows."""
+    listed = _fw_cut_rule_listed()
+    if listed is not None:
+        return listed
+    if not _net_fw_reads_machine():
+        return False
+    try:
+        return firewall_rules.cut_rule_present(_fw_runner)
+    except Exception:               # noqa: BLE001 - unknown, never taken for "no cut"
+        return None
+
+
+def _net_machine_refusal():
+    """(kind, text) of the 409 that refuses a start for what only a read of the firewall can tell (Ruling 207): a cut
+    rule the cache does not know, read once; a default outbound action Block set outside TDC; either unreadable.
+    None when open. Runs outside ``_net_fw_gate`` (PowerShell calls); the gate's in-memory check runs after it."""
+    if not _net_fw_reads_machine():
+        return None
+    present = _net_cut_rule_read()
+    if present is None:
+        return "unknown", _NET_FW_UNREADABLE % ("the FIREWALL tab's cut rule %s" % firewall_rules.CUT_RULE,
+                                                _NET_FW_MEASURED)
+    if present:
+        return "cut", _NET_FW_REFUSED % ("CUT", _NET_FW_WHAT["cut"][1] % firewall_rules.CUT_RULE, _NET_FW_MEASURED)
+    blocking = _fw_outbound_blocking()
+    if blocking is None:
+        return "unknown", _NET_FW_UNREADABLE % ("the firewall profiles' default outbound action", _NET_FW_MEASURED)
+    if blocking:
+        return "outbound", _NET_FW_OUTSIDE % (", ".join(sorted(str(p) for p in blocking)), _NET_FW_MEASURED)
+    return None
+
+
+def _net_outbound_blocked():
+    """What blocks outbound now, for the runner before it gives the adapter back to DHCP (Ruling 205 (3)): the
+    FIREWALL tab's ISOLATED or CUT, or a default outbound action Block set otherwise; None when nothing does or it
+    cannot be told. Only reads: the network code never changes the FIREWALL tab's state."""
+    state = _net_firewall_state()
+    if state is not None:
+        word, what = _NET_FW_WHAT[state]
+        return "the FIREWALL tab's %s, %s" % (word, what % firewall_rules.CUT_RULE if "%s" in what else what)
+    if _net_fw_reads_machine():
+        present = _net_cut_rule_read()
+        if present is None:
+            return ("the FIREWALL tab's cut rule %s could not be read, so outbound may be blocked"
+                    % firewall_rules.CUT_RULE)
+        if present:
+            return "the FIREWALL tab's CUT, %s" % (_NET_FW_WHAT["cut"][1] % firewall_rules.CUT_RULE)
+    try:
+        blocking = _net_read_outbound_blocking()
+    except Exception:               # noqa: BLE001 - a read for a warning must never stop the take-back
+        return None
+    if blocking:
+        return "DefaultOutboundAction Block on %s" % ", ".join(sorted(str(p) for p in blocking))
+    return None
+
+
+def _net_outbound_blocked_now():
+    """What blocks outbound by what the FIREWALL tab holds in memory or last read (no PowerShell): the tab's ISOLATED
+    or CUT, or a default outbound action Block in the cached profile read; None when nothing or not known."""
+    state = _net_firewall_state()
+    if state is not None:
+        word, what = _NET_FW_WHAT[state]
+        return "the FIREWALL tab's %s, %s" % (word, what % firewall_rules.CUT_RULE if "%s" in what else what)
+    try:
+        cached = _fw_fresh_profiles()
+    except Exception:               # noqa: BLE001 - a read for a report reason
+        return None
+    blocking = cached[3] if cached else None
+    if blocking:
+        return "DefaultOutboundAction Block on %s" % ", ".join(sorted(str(p) for p in blocking))
+    return None
+
+
+def _net_fw_watch(now):
+    """Every sweep, while a network session is under way: outbound found blocked is told to the runner, whose report
+    is then incomplete (Ruling 206). Reads memory only; the press is refused during a session, so this is a change
+    made outside TDC."""
+    runner = _net_runner
+    if runner is None or not _net_session_under_way():
+        return
+    what = _net_outbound_blocked_now()
+    if what:
+        runner.note_outbound_blocked(what, at=now)
+
+
+def _net_fw_record_start(status):
+    """At a claimed start: what the FIREWALL tab holds closed, kept for the session's report."""
+    mode = status.get("mode")
+    state = _net_firewall_state()
+    with _net_fw_lock:
+        _net_fw.update(session=status.get("id"), mode=mode, ask_skipped=[], ask_skipped_more=0, seen={},
+                       at_start={"state": state, "note": _net_firewall_note(state, "when the session started", mode)})
+
+
+def _net_session_under_way():
+    runner = _net_runner
+    try:
+        return bool(runner is not None and runner.under_way())
+    except Exception:               # noqa: BLE001 - the sweep goes on as without a session
+        return False
+
+
+def _net_fake_address(address):
+    try:
+        return _ipaddress.ip_address(str(address)) in _NET_FAKE_INTERNET
+    except ValueError:
+        return False
+
+
+def _net_fw_skip(finding, now):
+    """An ASK decision the FIREWALL tab does not open (a download from the fake internet while a session runs): kept
+    for the session's report and written to the log once per finding. One skipped after the report was stored (the
+    session still ``stopping``) is in the log only."""
+    with _net_fw_lock:
+        seen = _net_fw["seen"]
+        if finding.get("id") in seen:
+            return
+        seen[finding.get("id")] = now
+        while len(seen) > _NET_FW_SEEN_MAX:
+            del seen[next(iter(seen))]
+        if len(_net_fw["ask_skipped"]) < _NET_FW_SKIPPED_MAX:
+            _net_fw["ask_skipped"].append({k: finding.get(k) for k in ("url", "dst_ip", "dst_port", "pid", "image",
+                                                                       "source", "observed_at")})
+        else:
+            _net_fw["ask_skipped_more"] += 1
+    _fw_log_action("SKIP", "detector", 200, finding, outcome="skipped",
+                   note="a download from the fake internet while a network session runs: not asked, not blocked")
+
+
+def _net_with_firewall(report):
+    """A session's report with ``session.firewall``: ``at_start`` and ``at_stop`` (``state`` "isolated", "cut" or
+    None, and a ``note``), ``ask_skipped`` (the downloads the tab did not ask about) and ``ask_skipped_more``; the
+    notes are added to the report's ``note``. Nothing of it is a reason the report is incomplete."""
+    session = report.get("session") if isinstance(report, dict) else None
+    if not isinstance(session, dict):
+        return report
+    with _net_fw_lock:
+        mine = _net_fw["session"] is not None and _net_fw["session"] == session.get("id")
+        at_start = dict(_net_fw["at_start"]) if mine and _net_fw["at_start"] else None
+        skipped = [dict(s) for s in _net_fw["ask_skipped"]] if mine else []
+        more = _net_fw["ask_skipped_more"] if mine else 0
+        mode = _net_fw["mode"] if mine else session.get("mode")
+    stop_state = _net_firewall_state()
+    at_stop = {"state": stop_state, "note": None}
+    if stop_state is not None and (at_start or {}).get("state") != stop_state:
+        at_stop["note"] = _net_firewall_note(stop_state, "when the session stopped", mode)
+    notes = [n for n in ((at_start or {}).get("note"), at_stop["note"]) if n]
+    if skipped or more:
+        named = ", ".join("%s (%s:%s, pid %s)" % (s["url"], s["dst_ip"], s["dst_port"], s["pid"]) for s in skipped[:10])
+        if len(skipped) + more > 10:
+            named += " and %d more" % (len(skipped) + more - 10)
+        notes.append(_NET_FW_SKIP_NOTE % (len(skipped) + more, named))
+    session["firewall"] = {"at_start": at_start, "at_stop": at_stop, "ask_skipped": skipped,
+                           "ask_skipped_more": more}
+    # Ruling 206: the tab holding ISOLATED or CUT at the start or the stop makes the report incomplete (once: the
+    # runner may have found it already)
+    held = [(s["state"], when) for s, when in ((at_start or {}, "at the start"), (at_stop, "at the stop"))
+            if s.get("state")]
+    incomplete = session.get("incomplete") if isinstance(session.get("incomplete"), list) else None
+    if held and incomplete is not None and not any(_NET_OUTBOUND_REASON in str(i) for i in incomplete):
+        state, when = held[0]
+        word, what = _NET_FW_WHAT[state]
+        reason = "%s (the FIREWALL tab's %s, %s, found %s)" % (
+            _NET_OUTBOUND_REASON, word, what % firewall_rules.CUT_RULE if "%s" in what else what, when)
+        incomplete.append(reason)
+        report["incomplete"] = memory_evidence.network_incomplete(report)
+    if notes:
+        report["note"] = "; ".join(([report["note"]] if report.get("note") else []) + notes)
+    return report
+
+
+def _net_session_runner():
+    """The module's SessionRunner, made when first asked for. Its reports are kept as an import's are. Making it
+    finds the adapter of the default route (a read of the machine, on Windows only)."""
+    global _net_runner
+    with _net_runner_lock:
+        if _net_runner is None:
+            _net_runner = _net_new_runner()
+        return _net_runner
+
+
+def _start_net_recovery(windows=None):
+    """At the start of the web UI: take back what a session of a killed web UI left on the guest (the adapter static
+    with our DNS, the isolation rule, the fake internet's addresses, the session CA), in a background thread so that
+    the UI is up at once. The thread makes the runner (which finds the adapter) and claims the recovery under the
+    runner's lock, so no request can get the runner before the recovery is claimed: a session start meanwhile is a
+    409 naming it. Only on Windows (``windows``: None asks ``os.name``), where the machine is; returns the thread, or
+    None when nothing was started."""
+    if windows is None:
+        windows = os.name == "nt"
+    if net_runner is None or not windows:
+        return None
+    global _net_recovery_pending
+
+    def run():
+        global _net_runner, _net_recovery_pending
+        try:
+            with _net_fw_gate, _net_runner_lock:
+                try:
+                    if _net_runner is None:
+                        _net_runner = _net_new_runner()
+                    runner = _net_runner
+                    runner.claim_recovery()
+                finally:
+                    _net_recovery_pending = False      # claimed (the runner's busy check holds now), or failed
+            runner.recover_claimed()
+        except Exception as e:
+            net_runner._say(f"[network] the recovery of what a session left could not run: {type(e).__name__}: {e}")
+
+    # pending before the thread runs: an isolate press between this and the claim is refused (fix round 1, Minor 3)
+    _net_recovery_pending = True
+    try:
+        thread = threading.Thread(target=run, name="net-recovery", daemon=True)
+        thread.start()
+    except BaseException:
+        _net_recovery_pending = False
+        raise
+    return thread
+
+
+def _net_session_unavailable():
+    """The 503 that names the fix when the session's packages are missing, else None."""
+    if net_runner is None:
+        return jsonify({"error": NET_SESSION_ERROR}), 503
+    return None
+
+
+def _net_session_json(body):
+    """What a session route answers: `body` with every credential masked (the sample's process is the client's text)."""
+    return jsonify(net_analyze.mask_report(body))
+
+
+def _net_session_object():
+    """The JSON object of the request, or ({}, None) for no body at all; (None, error response) when it is not an
+    object."""
+    if not request.get_data():
+        return {}, None
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "the body must be a JSON object"}), 400)
+    return data, None
+
+
+def _net_session_params(data):
+    """(mode, process, sha256, passthrough) of a start request, or (None, error text)."""
+    mode = data.get("mode")
+    if mode is None:
+        return None, "mode is required: one of %s" % ", ".join(_NET_SESSION_MODES)
+    if not isinstance(mode, str):
+        return None, "mode must be one of %s" % ", ".join(_NET_SESSION_MODES)
+    mode = mode.strip().lower()
+    if mode == "online":
+        return None, ("mode online never starts a session: it is the detonation with the real network. "
+                      "Use one of %s" % ", ".join(_NET_SESSION_MODES))
+    if mode not in _NET_SESSION_MODES:
+        return None, "mode must be one of %s" % ", ".join(_NET_SESSION_MODES)
+    process = data.get("process", "")
+    if process is None:
+        process = ""
+    if not isinstance(process, str):
+        return None, "process must be a string"
+    if len(process) > _NET_PROCESS_MAX:
+        return None, "process must be at most %d characters" % _NET_PROCESS_MAX
+    sha256 = data.get("sha256", "")
+    if sha256 is None:
+        sha256 = ""
+    if not isinstance(sha256, str):
+        return None, "sha256 must be the 64 hex digits of the sample's SHA256"
+    sha256 = sha256.strip().lower()
+    if sha256 and not _NET_SAMPLE_SHA256.fullmatch(sha256):
+        return None, "sha256 must be the 64 hex digits of the sample's SHA256"
+    names = data.get("passthrough", [])
+    if names is None:
+        names = []
+    if not isinstance(names, list):
+        return None, "passthrough must be a list of names"
+    if len(names) > _NET_PASSTHROUGH_MAX:
+        return None, "passthrough may list at most %d names" % _NET_PASSTHROUGH_MAX
+    clean = []
+    for name in names:
+        if not isinstance(name, str):
+            return None, "passthrough must be a list of strings"
+        name = name.strip()
+        if not name or len(name) > _NET_PASSTHROUGH_NAME_MAX or re.search(r"[\s\x00-\x1f\x7f]", name):
+            return None, ("every passthrough name must be 1 to %d characters without spaces or control characters"
+                          % _NET_PASSTHROUGH_NAME_MAX)
+        clean.append(name)
+    if clean and mode != "isolated+passthrough":
+        return None, "passthrough names are for the mode isolated+passthrough only"
+    return (mode, process, sha256, clean), None
+
+
+def _net_session_busy(exc, runner):
+    """The 409 of a session that cannot be started, stopped or extended now: it names the session under way."""
+    session = {k: v for k, v in exc.session.items() if k in ("id", "mode", "process", "sha256", "passthrough",
+                                                              "started")}
+    session["phase"] = runner.status().get("phase")
+    return _net_session_json({"error": str(exc), "busy": True, "session": session}), 409
+
+
+def _net_claim_start(mode, process, sha256, passthrough):
+    """Claim the start of validated parameters (see `_net_session_params`): (runner, status, None) with the phase
+    `starting` and nothing changed yet, else (runner, None, (response, code)) - the 409 of a busy session, the 400 of
+    what the runner refused. The route and /api/submit both start here; `_net_run_start` does the rest."""
+    # masked before it is kept: the process reaches the status, the report, its files and the session's log
+    params = (mode, net_analyze.mask_report(process), sha256, passthrough)
+    # what only a read of the firewall can tell, outside the gate (PowerShell); the gate checks memory once more
+    early = _net_firewall_refusal() or _net_machine_refusal()
+    if early is not None:
+        net_runner._say("[network] session start refused: %s" % early[1])
+        return _net_runner, None, (jsonify({"error": early[1], "firewall": early[0]}), 409)
+    with _net_fw_gate:
+        runner = _net_session_runner()
+        refused = _net_firewall_refusal()
+        if refused is not None:
+            net_runner._say("[network] session start refused: %s" % refused[1])
+            return runner, None, (jsonify({"error": refused[1], "firewall": refused[0]}), 409)
+        try:
+            status = runner.claim_start(*params)
+        except net_runner.SessionBusy as e:
+            return runner, None, _net_session_busy(e, runner)
+        except ValueError as e:
+            return runner, None, (jsonify({"error": str(e)}), 400)
+    _net_fw_record_start(status)
+    return runner, status, None
+
+
+def _net_run_start(runner):
+    """The claimed start, run: (status, None) when the session runs, else (None, error text). A failure is the
+    runner's `last_start_error` too, after it took back what it had done; the machine's own text is kept unchanged."""
+    try:
+        return runner.run_start(), None
+    except net_system.SystemOpsError as e:
+        return None, str(e)
+    except Exception as e:
+        net_runner._say(f"[network] session start failed: {type(e).__name__}: {e}")
+        return None, "the session could not be started (%s: %s)" % (type(e).__name__, e)
+
+
+def _net_accepted(body, then):
+    """The 202 of a route whose work runs in the background: `body` masked, the connection closed after it (the next
+    poll is a new connection), and `then()` started in a thread once the answer has been sent."""
+    sent = threading.Event()
+    response = _net_session_json(body)
+    response.status_code = 202
+    response.headers["Connection"] = "close"
+    response.call_on_close(sent.set)
+
+    def work():
+        sent.wait(_NET_ANSWER_WAIT_S)
+        then()
+
+    _net_background(work)
+    return response
+
+
+def _net_accepted_or_release(runner, body, then, release=None):
+    """`_net_accepted`, or, when the answer or its thread cannot be made, the claim given back (`release_claim`, and
+    `release()` for the caller's own) and a 500 that says so: a claim nobody runs would keep the runner busy for good."""
+    try:
+        return _net_accepted(body, then)
+    except Exception as e:
+        runner.release_claim()
+        if release is not None:
+            release()
+        net_runner._say(f"[network] the background work could not be started: {type(e).__name__}: {e}")
+        return jsonify({"error": "the background work could not be started (%s: %s); nothing was changed"
+                                 % (type(e).__name__, e)}), 500
+
+
+def _net_background(work):
+    """Run `work()` in a daemon thread in the app's context; what it raises is said in the web UI's log."""
+    def run():
+        try:
+            with app.app_context():
+                work()
+        except BaseException as e:      # noqa: BLE001 - nothing of this thread may die silently
+            net_runner._say(f"[network] background work failed: {type(e).__name__}: {e}")
+
+    thread = threading.Thread(target=run, name="net-session-work", daemon=True)
+    with _net_jobs_lock:
+        _net_jobs[:] = [j for j in _net_jobs if j.is_alive()]
+        _net_jobs.append(thread)
+    thread.start()
+    return thread
+
+
+def _net_jobs_wait(timeout=60.0):
+    """Wait until the background work of the session routes has ended (for the tests); True when it has."""
+    deadline = time.time() + timeout
+    while True:
+        with _net_jobs_lock:
+            alive = [j for j in _net_jobs if j.is_alive()]
+        if not alive:
+            return True
+        if time.time() >= deadline:
+            return False
+        for job in alive:
+            job.join(max(0.0, min(1.0, deadline - time.time())))
+
+
+@app.route("/api/network/session", methods=["POST"])
+def api_network_session_start():
+    """Start a fake-internet session. JSON body: `mode` (required: isolated|isolated+passthrough), `process`,
+    `sha256` (the detonated sample, 64 hex digits or empty), `passthrough` (names, only with isolated+passthrough).
+    Answers 202 with the status (phase starting) and starts it in the background: follow GET"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    data, error = _net_session_object()
+    if error:
+        return error
+    params, why = _net_session_params(data)
+    if params is None:
+        return jsonify({"error": why}), 400
+    runner, status, failure = _net_claim_start(*params)
+    if failure:
+        return failure
+    return _net_accepted_or_release(runner, status, lambda: _net_run_start(runner))
+
+
+@app.route("/api/network/session", methods=["GET"])
+def api_network_session_status():
+    """The session under way: `phase`, `running`, `mode`, `remaining`, `deadline`, `events`, `log` (every extension)
+    and the rest of its state. With none: 200, `phase` idle, `running` false, and `last` (the session that ended).
+    `submission`: the isolated submission under way or the last one"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    status = _net_session_runner().status()
+    if status.get("phase") == "idle":
+        status["message"] = _NET_NO_SESSION
+    with _net_submission_lock:
+        status["submission"] = copy.deepcopy(_net_submission) if _net_submission else None
+    return _net_session_json(status)
+
+
+@app.route("/api/network/session/extend", methods=["POST"])
+def api_network_session_extend():
+    """Give the running session more time. JSON body: `seconds` (positive). Answers `granted`, `requested`, `capped`
+    and the new `remaining`: less than asked when the hard cap came first (200); 409 with `cap_remaining` when
+    nothing is left to grant"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    data, error = _net_session_object()
+    if error:
+        return error
+    seconds = data.get("seconds")
+    try:
+        valid = (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+                 and math.isfinite(seconds) and seconds > 0)
+    except OverflowError:
+        valid = False
+    if not valid:
+        return jsonify({"error": "seconds must be a positive number"}), 400
+    seconds = float(seconds)
+    runner = _net_session_runner()
+    phase = runner.status().get("phase")
+    if phase == "idle":
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    try:
+        if phase != "running":
+            raise runner._busy("extended")
+        granted = runner.extend(seconds, source=request.remote_addr)
+    except net_runner.NoSession:
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    except net_runner.SessionBusy as e:
+        return _net_session_busy(e, runner)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    state = runner.status()
+    cap_remaining = max(0.0, state.get("hard_cap_at", 0.0) - float(runner.clock()))
+    out = {"granted": granted, "requested": seconds, "capped": granted < seconds,
+           "remaining": state.get("remaining"), "deadline": state.get("deadline"),
+           "hard_cap_at": state.get("hard_cap_at"), "cap_remaining": cap_remaining}
+    if granted <= 0:
+        if state.get("stop_reason") is not None:
+            out["error"] = "the session is being stopped (%s); it cannot be extended" % state["stop_reason"]
+        else:
+            out["error"] = ("the session already runs to its hard cap, %d s from now; nothing more can be granted"
+                            % int(cap_remaining))
+        return _net_session_json(out), 409
+    return _net_session_json(out)
+
+
+@app.route("/api/network/session", methods=["DELETE"])
+def api_network_session_stop():
+    """Stop the session, take everything back and keep the report. Answers 202 with the status (phase stopping) and
+    stops it in the background; once GET says idle, its `last` holds `report_id` (fetch it from /api/network/report),
+    `reason`, `stored`, `incomplete` and `failed` (what the take-back could not do)"""
+    unavailable = _net_session_unavailable()
+    if unavailable:
+        return unavailable
+    runner = _net_session_runner()
+    try:
+        status = runner.claim_stop()
+    except net_runner.NoSession:
+        return jsonify({"error": _NET_NO_SESSION}), 404
+    except net_runner.SessionBusy as e:
+        return _net_session_busy(e, runner)
+    source = request.remote_addr
+    return _net_accepted_or_release(runner, dict(status, session_id=status.get("id")),
+                                    lambda: _net_run_stop(runner, source))
+
+
+def _net_run_stop(runner, source=None):
+    """The claimed stop, run; a stop that fails outright is the runner's `last_stop_error`. `source` is the address
+    the stop was asked from: one inside the guest ends the session as `guest` (Ruling 195)."""
+    try:
+        return runner.run_stop(source=source)
+    except Exception as e:
+        net_runner._say(f"[network] session stop failed: {type(e).__name__}: {e}")
+        return None
+
+
 @app.route("/api/memory/evidence", methods=["POST"])
 def api_memory_evidence():
     """Re-score the cached memory findings for a PID across all scanners.
@@ -9617,11 +11271,31 @@ def _binary_graph_build_job(build, arch):
 def _start_binary_graph_build(build, arch):
     """Build the graph of `build` and `arch` in a thread of its own. False when one is running already, one failed
     too recently to try again, BINARY_GRAPH_BUILD_ATTEMPTS failed in a row, or tools are being updated: an update
-    that swaps files in System32 or the web UI's Python under a build is the opposite of help."""
+    that swaps files in System32 or the web UI's Python under a build is the opposite of help.
+
+    The update flag is read under the same lock that marks `running`. Outside it, a build could read the flag
+    before an update set it and register afterwards, and both would run - which is what both checks exist to
+    prevent. The other direction is still open: the update's preconditions ask `_binary_graph_building()` before
+    the manager marks maintenance, so a build that registers in between slips past. Closing that needs one lock
+    over both subsystems.
+
+    What the graph reads is measured and narrow: only the .dll and .exe directly in System32, no subdirectory
+    (binary_graph.extract_tree), so a driver under System32's drivers folder is out of scope either way. What an update
+    writes is NOT established: TDC's own scripts write no PE into System32, but the catalog is built from
+    `choco outdated` at run time, and a chocolatey package that carries a VC++ or UCRT payload does write
+    .dll files there. So an update can change a file the graph reads, and how often was not measured - an
+    adversarial review found this claim resting on a grep of TDC's own scripts, which cannot see that. A swapped
+    web UI Python kills the build subprocess, which is recorded as a failure.
+
+    Lock order, for whoever touches this next: this now runs inside `_binary_graph_build_lock` and reaches
+    UpdateManager's own RLock through the `maintenance` property. The reverse order does not exist today -
+    `_update_preconditions`, the only path from the update side into the build lock, is called outside that RLock
+    on purpose (tool_updates.py: "The callback may probe other services; do not hold the lock for it"). No test
+    pins that, so moving the call inside the lock would make an AB-BA deadlock with a green suite."""
     key = (build, arch)
-    if _updating_tools():
-        return False
     with _binary_graph_build_lock:
+        if _updating_tools():
+            return False
         state = _binary_graph_build_state
         failed = state["failed"].get(key)
         if (state["running"] or state["attempts"].get(key, 0) >= BINARY_GRAPH_BUILD_ATTEMPTS
@@ -9737,6 +11411,33 @@ def _binary_graph_for(start_build=True):
             f"The binary graph {os.path.basename(path)} cannot be used ({loaded.reason}: {loaded}).", build, arch)
     _forget_binary_graph_failure(build, arch)
     return loaded, None
+
+
+def _binary_graph_preload():
+    """Read the binary graph into `_binary_graph_held` in the background, and return the thread.
+
+    Measured on the chamber: the first call of the stubs route after a restart took 14.66 s, the next 0.4 to 0.6 s.
+    `_binary_graph_for` parses the 28.2 MB cache inside `_binary_graph_held_lock`, on the calling thread, so that
+    first request pays for all of it and every other request wanting the graph waits at the same lock. Doing it at
+    start moves that off whoever asks first.
+
+    It never builds: a start must not set minutes of reading System32 going, which is why the syscall scan passes
+    `start_build=False` too. And it swallows whatever it meets - a graph that cannot be read is the next request's
+    business to report, not a reason for the web UI not to come up.
+
+    The cost it moves, named because the latency win was measured and this was not: the held graph is 40 to 90 MB
+    resident (see `_binary_graph_held`), and it is now held on every start rather than on the first request that
+    wants it - including on a chamber where nobody opens the syscall tab.
+    """
+    def job():
+        try:
+            _binary_graph_for(start_build=False)
+        except Exception:
+            pass                                 # the request that needs it says why; a start must not fail here
+
+    thread = threading.Thread(target=job, name="binary-graph-preload", daemon=True)
+    thread.start()
+    return thread
 
 
 def _binary_graph_param(name):
@@ -14279,7 +15980,9 @@ def _fw_scan_downloads(now):
 
     The tag is never suppressed: every finding is remembered for ``Context.downloads``. Policy (``ask_mode``):
     ``detonation`` takes findings in a detonation window, ``all`` any finding of a process that is not TDC's own,
-    ``off`` none. A URL on an update host or from a process the web UI started is marked and never asked about."""
+    ``off`` none. A URL on an update host or from a process the web UI started is marked and never asked about, and
+    while a network session is under way neither is one to the fake internet's addresses (198.18.0.0/15): no
+    decision, no block of its loader, and the session's report names it (``_net_fw_skip``, G17)."""
     since = None if not _fw_scan_state["done"] else now - FIREWALL_FINDING_WINDOW_S
     events = _fw_store.events(since)
     if not events:
@@ -14311,6 +16014,9 @@ def _fw_scan_downloads(now):
             continue
         observed = firewall.epoch_of(finding.get("observed_at"))
         if observed is not None and now - observed > FIREWALL_FINDING_FRESH_S:
+            continue
+        if _net_fake_address(finding.get("dst_ip")) and _net_session_under_way():
+            _net_fw_skip(finding, now)          # the session's own server answered it (G17)
             continue
         _fw_open_decision(finding, now)
     if len(_fw_downloads) > FIREWALL_MARK_LIMIT:
@@ -14349,6 +16055,10 @@ def _firewall_sweep(now=None):
     TDC's unattended default). Nothing here waits for the network: a fetch is handed to the executor. With
     ``ask_mode`` off nothing is blocked and nothing is fetched."""
     now = time.time() if now is None else now
+    try:
+        _net_fw_watch(now)
+    except Exception:
+        _log_logger.exception("firewall: telling the network session about a blocked outbound failed")
     try:
         _fw_scan_downloads(now)
     except Exception:
@@ -14902,8 +16612,17 @@ def api_firewall_isolate():
         return _fw_error(problem or "on must be true or false", 400)
     on = data["on"]
     # The flag goes up before the call: converge holds firewall_rules' lock, and only sees the flag between its steps
-    # (and between the chunks of switching Windows' Allow rules off)
-    stopped = _fw_converge_cancel(leaving=not on)
+    # (and between the chunks of switching Windows' Allow rules off). A press while a network session is under way is
+    # refused before anything (Ruling 205); its check and the press's mark (_fw_pressing) are one step against a
+    # session's start. Leaving is never refused.
+    if on:
+        with _net_fw_gate:
+            refused = _net_isolate_refusal()
+            if refused:
+                return _fw_error(refused, 409)
+            stopped = _fw_converge_cancel(leaving=False)
+    else:
+        stopped = _fw_converge_cancel(leaving=True)
     # No separate profile check first: isolate reads the profiles itself, in its first call, and refuses with
     # ProfileOffError (nothing changed) while one is off. Every PowerShell call costs seconds.
     done = None
@@ -15224,6 +16943,8 @@ if not _background_disabled and (_is_reloader_child or not _reloader_active):
     _start_update_check_thread()
     _start_log_collector_thread()
     _start_firewall()
+    _start_net_recovery()
+    _binary_graph_preload()
 
 if __name__ == "__main__":
     print(f"[*] Detonation Chamber UI starting on http://0.0.0.0:{WEBUI_PORT}")

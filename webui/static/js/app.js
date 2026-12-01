@@ -70,6 +70,8 @@ let state = {
     rtraceSelectedPid: null,
     rtraceActiveDetailTab: 'live',
     rtraceEvents: [], // All events for the selected process
+    // The network report the results of the detonation shown last carry (results.network), or null
+    detonationNetwork: null,
     // Hex Editor state
     hexData: null,
     hexFileSize: 0,
@@ -437,6 +439,7 @@ function switchTab(tabName) {
     // it abandons the searches that are running, so their answers draw
     // nothing. Coming back starts them again (dashboardTabShown).
     if (state.activeTab === 'dashboard' && tabName !== 'dashboard') dashboardStopPanels();
+    if (state.activeTab === 'network' && tabName !== 'network') networkSessionPause();
     state.activeTab = tabName;
     document.querySelectorAll('.sidebar-tabs .tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
@@ -469,6 +472,10 @@ function switchTab(tabName) {
     }
     if (tabName === 'pipes') {
         openPipesTab();
+    }
+    if (tabName === 'network') {
+        networkTabShown();
+        networkSessionShown();
     }
     if (tabName === 'submit') {
         refreshSubmissions();
@@ -4756,15 +4763,17 @@ function worldMapSvg(points, arcs, opts) {
 // =============================================
 
 function initRtraceTabs() {
-    document.querySelectorAll('.rtrace-detail-tabs .rtrace-tab').forEach(tab => {
-        tab.addEventListener('click', () => {
-            const target = tab.dataset.rtab;
-            state.rtraceActiveDetailTab = target;
-            document.querySelectorAll('.rtrace-tab').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
-            renderRtraceEventTable();
+    // The buttons are drawn again with their counts (showRtraceDetailTabs): one listener on the bar
+    const bar = document.getElementById('rtrace-detail-tabs');
+    if (bar) {
+        bar.addEventListener('click', e => {
+            const tab = e.target && e.target.closest ? e.target.closest('.rtrace-tab') : null;
+            if (!tab || !bar.contains(tab)) return;
+            state.rtraceActiveDetailTab = tab.dataset.rtab;
+            bar.querySelectorAll('.rtrace-tab').forEach(t => t.classList.toggle('active', t === tab));
+            showRtraceEventTable();
         });
-    });
+    }
 
     // Process dropdown change
     const dropdown = document.getElementById('rtrace-process-select');
@@ -4785,8 +4794,8 @@ function renderRtraceConsole() {
     renderRtraceProcessTree();
     if (state.rtraceSelectedPid) {
         updateRtraceInfoBar();
-        renderRtraceDetailTabs();
-        renderRtraceEventTable();
+        showRtraceDetailTabs();
+        showRtraceEventTable();
     }
 }
 
@@ -4848,8 +4857,8 @@ function selectRtraceProcess(pid) {
     if (treeItem) treeItem.classList.add('active');
 
     // Render tabs and events
-    renderRtraceDetailTabs();
-    renderRtraceEventTable();
+    showRtraceDetailTabs();
+    showRtraceEventTable();
     renderProcessList();
 }
 
@@ -5181,58 +5190,265 @@ function renderRtraceProcessTree() {
     container.innerHTML = html;
 }
 
-function renderRtraceDetailTabs() {
-    const proc = state.processes[state.rtraceSelectedPid] || state.processes[String(state.rtraceSelectedPid)];
-    if (!proc) return;
+// The sub-tabs of a process in Tracing: data-rtab, label, and whether it shows a count
+const RTRACE_DETAIL_TABS = [['verdict', 'VERDICT', false], ['live', 'LIVE', false], ['http', 'HTTP REQUESTS', true], ['connections', 'CONNECTIONS', true], ['dns', 'DNS REQUESTS', true], ['tls', 'TLS', true], ['files', 'FILES', true], ['registry', 'REGISTRY', true], ['artifacts', 'ARTIFACTS', true], ['modules', 'MODULES', true]];
+// The event types of a network report each network sub-tab shows
+const RTRACE_NETWORK_TYPES = { http: ['http'], connections: ['conn', 'conn_failed', 'udp'], dns: ['dns'], tls: ['tls'] };
 
-    const act = proc.activity || {};
-    // Update tab counts
-    const tabCountMap = {
-        'http': act.http || 0,
-        'connections': act.network || 0,
-        'dns': act.dns || 0,
-        'files': act.file || 0,
-        'registry': act.registry || 0,
-        'artifacts': act.artifacts || 0,
-        'modules': act.modules || 0,
-    };
+// The events of the network reports the detonation results send without them:
+// fetched once per report id from /api/network/report and kept for the last
+// few; a failed fetch is tried again on a render after RTRACE_NETWORK_RETRY_MS
+const rtraceNetworkFetched = new Map();
+const RTRACE_NETWORK_FETCHED_MAX = 5;
+const RTRACE_NETWORK_RETRY_MS = 10000;
 
-    document.querySelectorAll('.rtrace-tab').forEach(tab => {
-        const rtab = tab.dataset.rtab;
-        const countEl = tab.querySelector('.rtrace-tab-count');
-        if (countEl && tabCountMap[rtab] !== undefined) {
-            countEl.textContent = tabCountMap[rtab];
-        }
-    });
+function rtraceFetchReportEvents(id, entry) {
+    entry.events = null;
+    entry.failed = false;
+    entry.loading = true;
+    fetch(`/api/network/report?id=${encodeURIComponent(id)}`)
+        .then(networkJson)
+        .then(data => { entry.events = Array.isArray(data.events) ? data.events : []; })
+        .catch(() => { entry.failed = true; entry.retryAt = Date.now() + RTRACE_NETWORK_RETRY_MS; })
+        .then(() => {
+            entry.loading = false;
+            if (state.activeTab === 'tracing' && state.rtraceSelectedPid) {
+                showRtraceDetailTabs();
+                showRtraceEventTable();
+            }
+        });
 }
 
-function renderRtraceEventTable() {
+// { events } of a report: its own, the fetched ones, or events null while the
+// fetch is on the way (failed: true after a failure, until the retry is due)
+function rtraceReportEvents(report) {
+    if (Array.isArray(report.events)) return { events: report.events, failed: false };
+    const id = report.id ? String(report.id) : '';
+    if (!id) return { events: [], failed: false };
+    const known = rtraceNetworkFetched.get(id);
+    if (known) {
+        if (known.failed && !known.loading && Date.now() >= known.retryAt) rtraceFetchReportEvents(id, known);
+        return known;
+    }
+    const entry = { events: null, failed: false, loading: false, retryAt: 0 };
+    rtraceNetworkFetched.set(id, entry);
+    while (rtraceNetworkFetched.size > RTRACE_NETWORK_FETCHED_MAX) rtraceNetworkFetched.delete(rtraceNetworkFetched.keys().next().value);
+    rtraceFetchReportEvents(id, entry);
+    return entry;
+}
+
+// The pids of the selected process and of every process it started (its
+// children, theirs, ...), as strings, from the process map
+function rtraceProcessPids(pid) {
+    const out = new Set();
+    const todo = pid === null || pid === undefined || pid === '' ? [] : [pid];
+    while (todo.length) {
+        const next = todo.pop();
+        const key = String(next);
+        if (out.has(key)) continue;
+        out.add(key);
+        const proc = state.processes[next] || state.processes[key];
+        (proc && Array.isArray(proc.children) ? proc.children : []).forEach(child => todo.push(child));
+    }
+    return out;
+}
+
+// What the sub-tabs of the selected process show: its alerts and its
+// children's, its activity counts, the active sub-tab, and the events of a
+// network report - the one the detonation's results carry, else the one open
+// in the NETWORK tab. A capture knows no processes: those events are the
+// whole capture's, not this process's. A session's report knows them, so its
+// events are those of this process and the processes it started (networkPids).
+function rtraceState() {
+    const proc = state.processes[state.rtraceSelectedPid] || state.processes[String(state.rtraceSelectedPid)] || null;
+    let events = [];
+    if (proc) {
+        events = (proc.alerts || []).slice();
+        (proc.children || []).forEach(childPid => {
+            const child = state.processes[childPid] || state.processes[String(childPid)];
+            if (child && child.alerts) events = events.concat(child.alerts);
+        });
+    }
+    const view = { proc, events, activity: (proc && proc.activity) || {}, tab: state.rtraceActiveDetailTab };
+    const detonation = networkReportOf({ network: state.detonationNetwork });
+    const report = detonation || networkReportOf({ network: networkState.report });
+    if (report) {
+        const got = rtraceReportEvents(report);
+        view.network = got.events || [];
+        if (!got.events) view.networkPending = got.failed ? 'failed' : 'loading';
+        view.networkReport = report;
+        view.networkSource = detonation ? 'detonation' : 'network-tab';
+        if (networkSessionOf(report) && proc) view.networkPids = [...rtraceProcessPids(state.rtraceSelectedPid)];
+    }
+    return view;
+}
+
+// The pids a session's report is filtered by, as a Set, or null for a capture
+// (whose events are all shown, capture-wide)
+function rtraceNetworkPidSet(view) {
+    return view && Array.isArray(view.networkPids) && networkSessionOf(view.networkReport)
+        ? new Set(view.networkPids.map(String)) : null;
+}
+
+// True when a session's event is the selected process's or its descendants'.
+// The sample's events without a process (its lookups through the DNS Client
+// service) are shown with a process of the sample's tree.
+function rtraceNetworkMine(e, pids, view) {
+    if (e.pid !== null && e.pid !== undefined && e.pid !== '') return pids.has(String(e.pid));
+    if (e.origin !== 'sample') return false;
+    const traffic = (networkSessionOf(view.networkReport) || {}).traffic || {};
+    const members = traffic.tree && Array.isArray(traffic.tree.members) ? traffic.tree.members : [];
+    return members.some(m => m && m.pid !== null && m.pid !== undefined && pids.has(String(m.pid)));
+}
+
+// The network events of a sub-tab, or null when the sub-tab is no network one or there is no report
+function rtraceNetworkEvents(kind, view) {
+    const types = RTRACE_NETWORK_TYPES[kind];
+    if (!types || !view || !Array.isArray(view.network)) return null;
+    const pids = rtraceNetworkPidSet(view);
+    return view.network.filter(e => e && typeof e === 'object' && types.includes(e.type) && (!pids || rtraceNetworkMine(e, pids, view)));
+}
+
+// The bar of sub-tabs with their counts. The network ones count the events of
+// the report when there is one (capture-wide), else what the agent counted for
+// the process.
+function renderRtraceDetailTabs(view) {
+    const act = (view && view.activity) || {};
+    const counts = {
+        http: act.http || 0, connections: act.network || 0, dns: act.dns || 0, tls: 0,
+        files: act.file || 0, registry: act.registry || 0, artifacts: act.artifacts || 0, modules: act.modules || 0,
+    };
+    const active = (view && view.tab) || 'live';
+    return RTRACE_DETAIL_TABS.map(([key, label, counted]) => {
+        const net = rtraceNetworkEvents(key, view);
+        let title = '';
+        if (net) {
+            const failed = key === 'connections' ? net.filter(e => e.type === 'conn_failed').length : 0;
+            title = (failed ? `${net.length - failed} connection(s), ${failed} failed. ` : '')
+                + (rtraceNetworkPidSet(view) ? 'Events of the session report of this process and the processes it started.'
+                    : 'Events of the network report, capture-wide: not attributed to a process.');
+        } else if (key === 'tls') {
+            title = 'TLS handshakes come from a network report: import a capture in the NETWORK tab.';
+        }
+        let count = net ? net.length : counts[key];
+        if (net && view.networkPending) {
+            const summary = (view.networkReport && view.networkReport.event_summary) || {};
+            count = RTRACE_NETWORK_TYPES[key].reduce((sum, t) => sum + (Number(summary[t]) || 0), 0);
+        }
+        return `<button type="button" class="rtrace-tab${key === active ? ' active' : ''}" data-rtab="${escapeHtml(key)}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(label)}${counted ? ` <span class="rtrace-tab-count">${escapeHtml(String(count))}</span>` : ''}</button>`;
+    }).join('');
+}
+
+function showRtraceDetailTabs() {
+    const bar = document.getElementById('rtrace-detail-tabs');
+    if (bar) bar.innerHTML = renderRtraceDetailTabs(rtraceState());
+}
+
+function showRtraceEventTable() {
     const container = document.getElementById('rtrace-event-table-body');
     if (!container) return;
-
-    const proc = state.processes[state.rtraceSelectedPid] || state.processes[String(state.rtraceSelectedPid)];
-    if (!proc) {
+    const view = rtraceState();
+    if (!view.proc) {
         container.innerHTML = '<div style="padding:20px;color:var(--text-muted);">Select a process to view events.</div>';
         return;
     }
-
-    // Get alerts for this process (and children)
-    let events = (proc.alerts || []).slice();
-    // Include children's events too
-    (proc.children || []).forEach(childPid => {
-        const child = state.processes[childPid] || state.processes[String(childPid)];
-        if (child && child.alerts) {
-            events = events.concat(child.alerts);
-        }
-    });
-
-    // Filter by active detail tab
-    const activeTab = state.rtraceActiveDetailTab;
-    if (activeTab === 'verdict') {
-        // Verdict tab: render summary view instead of event table
-        renderRtraceVerdictView(container, proc, events);
+    if (view.tab === 'verdict') {
+        // Verdict tab: a summary view instead of the event table
+        renderRtraceVerdictView(container, view.proc, view.events);
         return;
-    } else if (activeTab === 'dns') {
+    }
+    container.innerHTML = renderRtraceEventTable(view.tab, view);
+}
+
+// The one line of detail of a network event in the event grid
+function rtraceNetworkDetail(e) {
+    const where = networkText(e.dest) + (e.port !== null && e.port !== undefined && e.port !== '' ? ':' + networkText(e.port) : '');
+    switch (e.type) {
+        case 'http': {
+            const host = networkHeader(e.headers, 'host');
+            return `${networkText(e.method)} ${networkText(e.url) || where + networkText(e.path)}`
+                + (e.status ? ` \u2192 ${networkText(e.status)}` : '')
+                + (host && host !== networkText(e.dest) ? ` (Host: ${host})` : '');
+        }
+        case 'dns':
+            return `${networkText(e.dest)} ${networkText(e.query_type)} \u2192 `
+                + (e.nxdomain ? 'NXDOMAIN' : (networkText(e.answers) || networkText(e.rcode) || 'no answer seen'));
+        case 'tls':
+            return [networkText(e.sni) || where, networkText(e.version), e.alpn ? 'ALPN ' + networkText(e.alpn) : '',
+                    e.ja3_hash ? 'JA3 ' + networkText(e.ja3_hash) : '', e.self_signed ? 'self-signed' : ''].filter(Boolean).join(' \u00b7 ');
+        default:
+            return `${where} \u00b7 ${networkDetail(e)}`;
+    }
+}
+
+// What a network event sorts by in column col (the heads of the event grid)
+function rtraceNetworkSortValue(e, col) {
+    switch (col) {
+        case 1: return sortNumberValue(e.ts);
+        case 2: return networkText(e.type);
+        case 4: return networkText(e.pid);
+        case 5: return networkText(e.process);
+        case 6: return rtraceNetworkDetail(e);
+        default: return '';
+    }
+}
+
+// The rows of a network sub-tab from the events of the report, with what they are: the whole capture's
+function rtraceNetworkRows(kind, events, view) {
+    const report = (view && view.networkReport) || {};
+    const from = view && view.networkSource === 'detonation' ? 'the network report of this detonation' : 'the report open in the NETWORK tab';
+    const pids = rtraceNetworkPidSet(view);
+    let html = pids
+        ? `<div class="net-note">From the session report of ${escapeHtml(from)}: the events of PID ${escapeHtml([...pids].join(', PID '))} (this process and the processes it started), each with the process the session found for it.</div>`
+        : `<div class="net-note">Capture-wide, from ${escapeHtml(from)}${report.filename ? ' (' + escapeHtml(networkText(report.filename)) + ')' : ''}: a capture knows no processes, so these events are not attributed to a process.</div>`;
+    if (view && view.networkPending) {
+        return html + (view.networkPending === 'failed'
+            ? '<div class="net-empty">The events of the network report could not be loaded; they are fetched again shortly.</div>'
+            : '<div class="net-empty">Loading the events of the network report&hellip;</div>');
+    }
+    if (!events.length) {
+        const what = { http: 'HTTP requests', connections: 'connections', dns: 'DNS lookups', tls: 'TLS handshakes' }[kind] || 'events';
+        if (pids && report.observed !== false) return html + `<div class="net-empty">No ${escapeHtml(what)} of this process or the processes it started in the session report.</div>`;
+        return html + networkEmpty(report, what);
+    }
+    let rows = events.map((e, index) => ({ e, index }))
+        .sort((a, b) => compareSortValues(sortNumberValue(a.e.ts), sortNumberValue(b.e.ts)) || a.index - b.index)
+        .map(entry => entry.e);
+    const sort = tableSortState[RTRACE_EVENT_SORT_ID];
+    if (sort) rows = sortItemsBy(rows, e => rtraceNetworkSortValue(e, sort.col), sort.dir);
+    const shown = rows.slice(0, NETWORK_ROWS_MAX);
+    shown.forEach(e => {
+        const failed = e.type === 'conn_failed';
+        const badge = failed ? 'miss' : (e.type === 'dns' ? 'query' : 'connect');
+        const attributed = e.pid !== null && e.pid !== undefined && e.pid !== '';
+        html += `<div class="rtrace-event-row${failed ? ' rtrace-net-failed' : ''}">
+            <span class="ev-sev"><span class="ev-sev-dot unknown"></span></span>
+            <span class="ev-time">${escapeHtml(networkTime(e.ts))}</span>
+            <span class="ev-action"><span class="rtrace-action-badge ${cssToken(badge)}">${escapeHtml(failed ? 'conn failed' : networkText(e.type))}</span></span>
+            <span class="ev-rule"><span class="ev-rule-name"></span><span class="ev-engine-tag">${pids ? 'SESSION' : 'PCAP'}</span></span>
+            <span class="ev-pid">${attributed ? escapeHtml(networkText(e.pid)) : '\u2014'}</span>
+            <span class="ev-process">${attributed || e.process ? escapeHtml(networkText(e.process)) : (pids ? 'the sample, no process known' : 'not attributed')}</span>
+            <span class="ev-details">${escapeHtml(rtraceNetworkDetail(e))}${networkFlags(e)}</span>
+            <span class="ev-graph-btn-empty"></span>
+        </div>`;
+    });
+    return html + networkCut(shown.length, rows.length);
+}
+
+// The rows of sub-tab `kind`: the network report's events on a network
+// sub-tab when there is a report, else the process's alerts filtered for the
+// sub-tab (HTTP by its ports when nothing better is known)
+function renderRtraceEventTable(kind, view) {
+    const net = rtraceNetworkEvents(kind, view);
+    if (net) return rtraceNetworkRows(kind, net, view);
+    if (kind === 'tls') {
+        return '<div style="padding:20px;color:var(--text-muted);font-size:11px;">TLS handshakes come from a network report: import a capture in the NETWORK tab.</div>';
+    }
+    let events = ((view && view.events) || []).slice();
+
+    // Filter by the sub-tab
+    const activeTab = kind;
+    if (activeTab === 'dns') {
         events = events.filter(e => {
             const cat = (Array.isArray(e.category) ? e.category[0] : e.category || '').toLowerCase();
             const raw = e.raw || {};
@@ -5243,10 +5459,10 @@ function renderRtraceEventTable() {
         events = events.filter(e => {
             const raw = e.raw || {};
             const cat = (Array.isArray(e.category) ? e.category[0] : e.category || '').toLowerCase();
-            const destPort = raw.destination?.port || raw.network?.destination?.port || '';
+            const destPort = raw.destination?.port || raw.network?.destination?.port || raw['destination.port'] || raw.dest_port || '';
             const action = (raw.event?.action || '').toLowerCase();
-            // HTTP = network connections on ports 80/443, or explicit http data
-            return (cat === 'network' && (destPort == 80 || destPort == 443 || destPort == 8080 || destPort == 8443))
+            // Without a network report: HTTP = network connections on the web ports, or explicit http data
+            return ((cat === 'network' || cat === '') && (destPort == 80 || destPort == 443 || destPort == 8080 || destPort == 8443))
                 || !!raw.http || !!raw.url || action.includes('http');
         });
     } else if (activeTab === 'files') {
@@ -5300,8 +5516,7 @@ function renderRtraceEventTable() {
     if (sort) events = sortItemsBy(events, ev => rtraceEventSortValue(ev, sort.col), sort.dir);
 
     if (!events.length) {
-        container.innerHTML = '<div style="padding:20px;color:var(--text-muted);font-size:11px;">No events for this filter.</div>';
-        return;
+        return '<div style="padding:20px;color:var(--text-muted);font-size:11px;">No events for this filter.</div>';
     }
 
     let html = '';
@@ -5330,7 +5545,7 @@ function renderRtraceEventTable() {
             ${ev.pid ? `<span class="ev-graph-btn" title="Investigate PID ${escapeHtml(String(ev.pid))} in process graph" onclick="event.stopPropagation(); focusProcessGraph(${jsArg(ev.pid)}, {reset:true, at:${jsArg(ev.timestamp || '')}})">&#9673; Graph</span>` : '<span class="ev-graph-btn-empty"></span>'}
         </div>`;
     });
-    container.innerHTML = html;
+    return html;
 }
 
 // --- Sorting the event grid ---
@@ -5375,7 +5590,7 @@ function sortRtraceEvents(col) {
     const current = tableSortState[RTRACE_EVENT_SORT_ID];
     tableSortState[RTRACE_EVENT_SORT_ID] = { col, dir: current && current.col === col && current.dir === 'asc' ? 'desc' : 'asc' };
     updateRtraceEventSortHeads();
-    renderRtraceEventTable();
+    showRtraceEventTable();
 }
 
 // aria-sort on the sorted head, which style.css shows as ▲ / ▼ (↕ on the others)
@@ -5531,6 +5746,11 @@ function getEventDetails(ev) {
     if (raw.network?.destination?.ip) {
         const port = raw.network.destination?.port || '';
         return `${raw.network.destination.ip}${port ? ':' + port : ''}`;
+    }
+    const flatIp = raw['destination.ip'] || raw.dest_ip;
+    if (flatIp) {
+        const port = raw['destination.port'] || raw.dest_port || '';
+        return `${flatIp}${port ? ':' + port : ''}`;
     }
 
     // ECS-style fields (flat dotted keys from Rustinel)
@@ -7954,6 +8174,7 @@ async function viewDetonationResult(lbHash, sha256, pid, filename) {
         if (resp.ok) {
             const data = await resp.json();
             detData = data;
+            state.detonationNetwork = data && data.network ? networkReportOf(data) : null;
             fibratusAlerts = data.fibratus_alerts || [];
             fibratusCount = data.fibratus_alert_count || fibratusAlerts.length;
             verdict = data.verdict || null;
@@ -8001,8 +8222,8 @@ async function viewDetonationResult(lbHash, sha256, pid, filename) {
     if (verdict && verdict.label) {
         const cls = verdict.label === 'MALICIOUS' ? 'malicious' : (verdict.label === 'SUSPICIOUS' ? 'suspicious' : 'clean');
         html += `<div class="det-verdict det-verdict-${cls}" style="margin:8px 0;">
-            <span class="det-verdict-badge">${escapeHtml(verdict.label)}</span>
-            <span class="det-verdict-reasons">${verdict.reasons && verdict.reasons.length ? escapeHtml(verdict.reasons.join(' · ')) : 'No malicious indicators detected'}</span>
+            <span class="det-verdict-badge">${escapeHtml(verdict.label)}</span>${verdictIncompleteHtml(verdict)}
+            <span class="det-verdict-reasons">${verdictReasonsText(verdict)}</span>
         </div>`;
     }
     if (iocFeed && iocFeed.status) {
@@ -9209,6 +9430,9 @@ function initUpload() {
         if (input.files.length) handleFileSelect(input.files[0]);
     });
     btn.addEventListener('click', submitSample);
+    // a browser may restore the select (reload, back) with a mode other than the one the markup selected
+    submitNetmodeChanged();
+    window.addEventListener('pageshow', submitNetmodeChanged);
 }
 
 function handleFileSelect(file) {
@@ -9218,9 +9442,80 @@ function handleFileSelect(file) {
     document.getElementById('submit-btn').disabled = false;
 }
 
+// The names of the "Allow through" field: one entry per comma, white space or new line
+function submitPassthroughNames(text) {
+    return String(text || '').split(/[,\s]+/).filter(Boolean);
+}
+
+// The "Allow through" field belongs to isolated+passthrough only
+function submitNetmodeChanged() {
+    const passthrough = document.getElementById('submit-netmode').value === 'isolated+passthrough';
+    document.getElementById('submit-passthrough-group').hidden = !passthrough;
+}
+
+// An isolated submission answered 202 (Ruling 187): the session is starting on the web UI and the sample runs once
+// it stands. Follow GET /api/network/session until its `submission` is no longer pending, saying what the session
+// is doing meanwhile; a read that fails (the guest's adapter is being switched) is tried again. Returns the
+// submission ({phase: 'done', results} or {phase: 'failed', error, results}).
+const SUBMIT_FOLLOW_MS = 2000;
+const SUBMIT_FOLLOW_MAX_MS = 20 * 60 * 1000;     // the session's start budget, the agent and LitterBox's analyses
+// a status read that hangs across the adapter switch is given up after this long
+const SUBMIT_READ_MS = 10000;
+
+function submitFollowHtml(accepted, status, note) {
+    const ns = accepted.network_session || {};
+    const phase = status && typeof status === 'object' ? networkText(status.phase) : '';
+    const doing = phase === 'starting' ? 'The network session is starting (the adapter, the isolation rule, the session CA); the sample runs once it stands.'
+        : phase === 'running' ? 'The network session runs; the sample is being submitted.'
+        : phase ? `The network session is ${phase}.` : 'The network session is starting.';
+    return `<div class="submit-follow" role="status">`
+        + `<div>Submitted: ${escapeHtml(networkText(accepted.file_info && accepted.file_info.name) || 'the sample')} (${escapeHtml(networkText(ns.mode) || 'isolated')}).</div>`
+        + `<div>${escapeHtml(doing)}</div>`
+        + (note ? `<div class="net-note">${escapeHtml(note)}</div>` : '')
+        + '</div>';
+}
+
+async function submitFollow(accepted, container) {
+    const id = networkText(accepted.submission && accepted.submission.id);
+    const started = Date.now();
+    let status = null, note = '';
+    container.innerHTML = submitFollowHtml(accepted, status, note);
+    for (;;) {
+        await new Promise(resolve => setTimeout(resolve, SUBMIT_FOLLOW_MS));
+        try {
+            const resp = await networkFetchTimed('/api/network/session', { method: 'GET' }, SUBMIT_READ_MS);
+            status = await resp.json();
+            note = '';
+            const submission = status && status.submission;
+            if (resp.ok && status && typeof status === 'object' && status.phase && !submission) {
+                // the web UI keeps the submission in memory: one that started again knows none
+                return { phase: 'failed', error: 'the web UI restarted while the submission ran: see the submission history and the Network tab' };
+            }
+            if (submission && networkText(submission.id) === id && submission.phase !== 'pending') return submission;
+            if (submission && networkText(submission.id) !== id) {
+                return { phase: 'failed', error: 'another submission took the place of this one in the status' };
+            }
+        } catch (e) {
+            note = `The status could not be read (${e.message}); asking again.`;
+        }
+        if (Date.now() - started > SUBMIT_FOLLOW_MAX_MS) {
+            return { phase: 'failed', error: 'the submission did not end within 20 minutes: see the Network tab and the submission history' };
+        }
+        container.innerHTML = submitFollowHtml(accepted, status, note);
+    }
+}
+
+// What a refused or failed submission says, as text (the caller puts it in with textContent): the server's reason when
+// it gave one (a 409 under the FIREWALL tab's ISOLATED or CUT names what to switch off, Ruling 205), else the answer.
+function submitErrorText(data) {
+    if (data && typeof data.error === 'string' && data.error) return `Error: ${data.error}`;
+    return `Error: ${JSON.stringify(data)}`;
+}
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
+    const netmode = document.getElementById('submit-netmode').value;
     const btn = document.getElementById('submit-btn');
     const result = document.getElementById('submit-result');
 
@@ -9234,19 +9529,33 @@ async function submitSample() {
     const formData = new FormData();
     formData.append('file', input.files[0]);
     formData.append('target', target);
+    formData.append('netmode', netmode);
+    if (netmode === 'isolated+passthrough') {
+        submitPassthroughNames(document.getElementById('submit-passthrough').value)
+            .forEach(name => formData.append('passthrough', name));
+    }
 
     try {
         LoadingSpinner.start();
         const resp = await fetch('/api/submit', { method: 'POST', body: formData });
-        const data = await resp.json();
+        let data = await resp.json();
+        let ok = resp.ok;
+        if (resp.status === 202 && data && data.submission) {
+            // An isolated submission (Ruling 187): the answer comes at once, the session's start, the agent and the
+            // rest run on the web UI, and GET /api/network/session says when they are done.
+            networkSessionKick();
+            const end = await submitFollow(data, result);
+            ok = end.phase === 'done';
+            data = end.results || { error: end.error || 'the submission did not end' };
+        }
         LoadingSpinner.stop();
 
-        if (resp.ok) {
+        if (ok) {
             result.className = 'submit-result visible success';
             renderDetonationResults(data, result);
         } else {
             result.className = 'submit-result visible error';
-            result.textContent = `Error: ${JSON.stringify(data)}`;
+            result.textContent = netmode === 'online' ? `Error: ${JSON.stringify(data)}` : submitErrorText(data);
         }
     } catch (e) {
         LoadingSpinner.stop();
@@ -9256,6 +9565,7 @@ async function submitSample() {
 
     btn.disabled = false;
     btn.textContent = 'Detonate';
+    networkSessionKick();
     refreshSubmissions();
 }
 
@@ -9279,6 +9589,20 @@ function renderDetonationResults(data, container) {
 
     // Stage cards
     html += `<div class="det-stages">`;
+
+    // Network session stage: started before the agent was called (isolated modes only)
+    if (data.network_session) {
+        const ns = data.network_session;
+        const names = (ns.passthrough || []).length ? ` — allowed through: ${(ns.passthrough || []).join(', ')}` : '';
+        const until = ns.deadline ? ` — ends ${new Date(ns.deadline * 1000).toLocaleTimeString()} unless extended` : '';
+        html += `<div class="det-stage ok">
+            <div class="det-stage-icon">&#x1F50C;</div>
+            <div class="det-stage-info">
+                <div class="det-stage-title">Network session</div>
+                <div class="det-stage-detail">${escapeHtml(String(ns.mode || ''))}${escapeHtml(names)}${escapeHtml(until)} — Network tab</div>
+            </div>
+        </div>`;
+    }
 
     // Agent stage
     if (data.agent) {
@@ -9540,6 +9864,7 @@ function renderDetonationPanels(data) {
     if (!panels) return;
 
     _detRawPayloads = [];
+    state.detonationNetwork = data && data.network ? networkReportOf(data) : null;
     let html = '';
 
     // --- Verdict banner (aggregated CLEAN / SUSPICIOUS / MALICIOUS) ---
@@ -9547,8 +9872,8 @@ function renderDetonationPanels(data) {
         const v = data.verdict;
         const cls = v.label === 'MALICIOUS' ? 'malicious' : (v.label === 'SUSPICIOUS' ? 'suspicious' : 'clean');
         html += `<div class="det-verdict det-verdict-${cls}">
-            <span class="det-verdict-badge">${escapeHtml(v.label)}</span>
-            <span class="det-verdict-reasons">${v.reasons && v.reasons.length ? escapeHtml(v.reasons.join(' · ')) : 'No malicious indicators detected'}</span>
+            <span class="det-verdict-badge">${escapeHtml(v.label)}</span>${verdictIncompleteHtml(v)}
+            <span class="det-verdict-reasons">${verdictReasonsText(v)}</span>
         </div>`;
     }
 
@@ -9705,6 +10030,13 @@ function renderDetonationPanels(data) {
         tabs.push({ id: 'det-tab-pipes', label: 'Named Pipes', count: np.available ? (np.pipes || []).length : undefined, body });
     }
 
+    // Network: the report of an imported or assigned capture, an evidence source of its own
+    const networkReport = data.network ? networkReportOf(data) : null;
+    if (networkReport) {
+        const events = networkEventCount(networkReport);
+        tabs.push({ id: 'det-tab-network', label: 'Network', count: events, body: renderNetworkPanel(data) });
+    }
+
     // Raw JSON tab (full response)
     tabs.push({ id: 'det-tab-raw', label: 'Raw JSON', body: `<pre class="det-raw det-raw-tall">${escapeHtml(JSON.stringify(data, null, 2))}</pre>` });
 
@@ -9815,11 +10147,12 @@ const VERDICT_FLOW_KINDS = [
     { key: 'exit', label: 'exit capture', color: 'var(--accent-blue)' },
     { key: 'network', label: 'network beaconing', color: 'var(--graph-network)' },
     { key: 'pipes', label: 'named pipes', color: 'var(--graph-pipe)' },
+    { key: 'capture', label: 'network capture', color: 'var(--net-http)' },
 ];
 // The LitterBox score (of 10) from which _compute_verdict adds points to the verdict
 const VERDICT_FLOW_LITTERBOX_MIN = 4;
 // The sources of the memory evidence that are a kind of their own; any other is live memory
-const VERDICT_FLOW_SOURCES = { 'exit-capture': 'exit', 'sysmon-network': 'network', 'sysmon-pipes': 'pipes' };
+const VERDICT_FLOW_SOURCES = { 'exit-capture': 'exit', 'sysmon-network': 'network', 'sysmon-pipes': 'pipes', 'network': 'capture' };
 // LINEAR of each view's flow, until the page is reloaded
 const verdictFlowView = { det: { linear: false }, detail: { linear: false } };
 // What the flow of each view was drawn from, for which width, and the card head that is watched for its width
@@ -15155,6 +15488,1358 @@ function logsTabShown() {
     runLogsSearch({ silent: true });
 }
 
+// A verdict whose network analysis is incomplete (verdict.incomplete): a capture cut by a cap or a
+// budget, a lost isolation, a stop from inside the guest - the label is a lower bound and a CLEAN is
+// no "nothing found".
+function verdictIncompleteHtml(v) {
+    if (!v || !v.incomplete) return '';
+    const why = Array.isArray(v.incomplete_reasons) ? v.incomplete_reasons.map(networkText).join('; ') : '';
+    return ` <span class="det-verdict-incomplete" title="${escapeHtml('The network analysis is incomplete' + (why ? ': ' + why : '') + '. Not everything the sample did is in this verdict.')}">INCOMPLETE</span>`;
+}
+
+// The reasons line of a verdict banner, escaped
+function verdictReasonsText(v) {
+    if (v && Array.isArray(v.reasons) && v.reasons.length) return escapeHtml(v.reasons.join(' · '));
+    return v && v.incomplete ? 'Nothing scored in what was analysed, but the analysis is incomplete' : 'No malicious indicators detected';
+}
+
+// ===== NETWORK =====
+// The NETWORK tab: the report of a pcap (/api/network/*). networkTabShown()
+// loads the stored reports the first time the tab opens, renderNetworkReport()
+// draws every sub-tab pane of one report (the buttons only show one of them),
+// renderNetworkPanel() the compact panel of the Submit tab. The report is
+// masked on the server; its header dicts have lower-case keys. Files are
+// listed by their name only, never opened or run.
+// What a report can say, kept apart on purpose:
+//   NOTHING FOUND     every rule was decided and no rule hit or finding came out
+//   COULD NOT DECIDE  a rule timed out, the regex or hash budget was spent,
+//                     the capture was cut or a step failed (the absence of a
+//                     hit then is no answer)
+//   NOT OBSERVED      the capture held no traffic
+//   SUPERSEDED        a finding another finding of the evidence model absorbed
+//   BASELINE          what the clean machine does (suppressed_count, baseline
+//                     "known" on an event or finding)
+const NETWORK_SUBS = ['overview', 'connections', 'dns', 'http', 'tls', 'files', 'iocs'];
+const NETWORK_ROWS_MAX = 1000;
+const NETWORK_ERRORS_SHOWN = 10;
+const NETWORK_CONNECTION_TYPES = ['conn', 'conn_failed', 'udp', 'raw', 'ftp', 'smtp', 'imap', 'pop3', 'websocket', 'beacon', 'retry', 'fanout'];
+// want: the report asked for last, pending while its response is on the way; seq numbers the
+// requests of networkSelectReport so that only the latest answer is shown
+const networkState = { loaded: false, reports: [], id: '', report: null, sub: 'overview', busy: false, want: '', pending: false, seq: 0 };
+
+// A value as the text of a cell: lists joined, objects as JSON, nothing as ''
+function networkText(value) {
+    if (value === null || value === undefined) return '';
+    if (Array.isArray(value)) return value.map(networkText).filter(Boolean).join(', ');
+    if (typeof value === 'object') return JSON.stringify(value);
+    return String(value);
+}
+
+// Unix seconds as HH:MM:SS.mmm (UTC); '' for anything else
+function networkTime(ts) {
+    const n = Number(ts);
+    if (ts === null || ts === undefined || ts === '' || !Number.isFinite(n)) return '';
+    try { return new Date(n * 1000).toISOString().slice(11, 23); } catch (e) { return ''; }
+}
+
+// A header of a dict with lower-case keys (headers, resp_headers)
+function networkHeader(headers, name) {
+    return headers && typeof headers === 'object' && !Array.isArray(headers) ? networkText(headers[name]) : '';
+}
+
+function networkTypeChip(type) {
+    return `<span class="net-type net-type-${cssToken(type)}">${escapeHtml(type)}</span>`;
+}
+
+// What an event is besides its columns: the baseline knows it, or the rule set's known-good list hides it
+function networkFlags(e) {
+    let html = '';
+    if (e && e.baseline === 'known') html += ' <span class="net-flag" title="The network baseline of this VM knows this event: it is kept here but hidden from the rules and the findings.">BASELINE</span>';
+    if (e && e.known_good) html += ' <span class="net-flag" title="The destination is on the known-good list of the rules.">KNOWN GOOD</span>';
+    return html;
+}
+
+function networkRowClass(e) {
+    return e && e.baseline === 'known' ? ' class="net-known"' : '';
+}
+
+function networkProcess(e) {
+    const name = networkText(e && e.process);
+    const pid = e && e.pid !== null && e.pid !== undefined && e.pid !== '' ? ` <span class="muted">(PID ${escapeHtml(networkText(e.pid))})</span>` : '';
+    return escapeHtml(name) + pid;
+}
+
+// The one line of detail of an event of the CONNECTIONS pane
+function networkDetail(e) {
+    const size = n => (Number.isFinite(Number(n)) && n !== null && n !== '' ? formatSize(Number(n)) : '?');
+    const count = list => (Array.isArray(list) ? list.length : 0);
+    switch (e.type) {
+        case 'conn':
+            return `${networkText(e.proto || 'tcp')}${e.app ? ' ' + networkText(e.app) : ''} · out ${size(e.client_bytes)} · in ${size(e.server_bytes)}`
+                + (Number.isFinite(Number(e.duration)) ? ` · ${Number(e.duration)}s` : '');
+        case 'conn_failed':
+            return `${networkText(e.attempts)} attempt(s) · ${e.refused ? 'refused' : 'no answer'}`;
+        case 'udp':
+            return `out ${size(e.client_bytes)} · in ${size(e.server_bytes)} · ${e.answered ? 'answered' : 'no answer'}`;
+        case 'raw':
+            return `${networkText(e.direction)} · ${networkText(e.framing)} · ${networkText(e.message_count)} message(s) · entropy ${networkText(e.entropy)}`;
+        case 'ftp':
+            return `user ${networkText(e.user) || '?'} · ${count(e.commands)} command(s) · ${count(e.files)} file(s)`;
+        case 'imap':
+        case 'pop3':
+            return `user ${networkText(e.user) || '?'} · ${count(e.commands)} command(s)`;
+        case 'smtp':
+            return `${networkText(e.mail_from)} → ${networkText(e.rcpt_to)}${e.subject ? ' · ' + networkText(e.subject) : ''}`;
+        case 'websocket':
+            return `${count(e.messages)} message(s)${e.messages_capped ? ' (capped)' : ''}`;
+        case 'beacon':
+            return `every ${networkText(e.interval)}s · jitter ${networkText(e.jitter)} · ${networkText(e.connections)} connection(s)`
+                + (e.periodic === false ? ' · rhythm not measured' : '');
+        case 'retry':
+            return `${networkText(e.attempts)} attempts`;
+        case 'fanout':
+            return `${networkText(e.hosts)} ${e.nxdomain ? 'names that do not exist' : 'hosts'}`;
+        default:
+            return '';
+    }
+}
+
+// Why a pane has no rows: nothing was observed, or the capture holds none of this kind
+function networkEmpty(report, what) {
+    if (report.observed === false) {
+        return `<div class="net-empty">Not observed: ${escapeHtml(report.note || 'the capture holds no traffic')}</div>`;
+    }
+    return `<div class="net-empty">No ${escapeHtml(what)} in this capture.</div>`;
+}
+
+// "first N of M" when a table is cut
+function networkCut(shown, total) {
+    return total > shown ? `<div class="net-note">The first ${shown} of ${total} rows are listed.</div>` : '';
+}
+
+// How many events a report has: its events, or the number the detonation
+// results send instead of them (event_count)
+function networkEventCount(report) {
+    if (Array.isArray(report.events)) return report.events.length;
+    const n = Number(report.event_count);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function networkEventsOf(report, types) {
+    return (Array.isArray(report.events) ? report.events : []).filter(e => e && typeof e === 'object' && types.includes(e.type));
+}
+
+function networkConnectionsPane(report) {
+    const all = networkEventsOf(report, NETWORK_CONNECTION_TYPES);
+    if (!all.length) return networkEmpty(report, 'connections');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-connections"><thead><tr>
+        <th>Time</th><th>Type</th><th>Destination</th><th>Port</th><th>Process</th>${networkOriginHeads(report)}<th>Detail</th></tr></thead><tbody>`;
+    rows.forEach(e => {
+        html += `<tr${networkRowClass(e)}>
+            <td class="net-mono" data-sort-value="${sortNumberValue(e.ts)}">${escapeHtml(networkTime(e.ts))}</td>
+            <td>${networkTypeChip(e.type)}</td>
+            <td>${escapeHtml(networkText(e.dest))}${networkFlags(e)}</td>
+            <td data-sort-value="${sortNumberValue(e.port)}">${escapeHtml(networkText(e.port))}</td>
+            <td>${networkProcess(e)}</td>${networkOriginCells(report, e)}
+            <td>${escapeHtml(networkDetail(e))}</td></tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+function networkDnsPane(report) {
+    const all = networkEventsOf(report, ['dns']);
+    if (!all.length) return networkEmpty(report, 'DNS lookups');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-dns"><thead><tr>
+        <th>Time</th><th>Name</th><th>Type</th><th>Answers</th><th>Result</th><th>Server</th><th>Process</th>${networkOriginHeads(report)}</tr></thead><tbody>`;
+    rows.forEach(e => {
+        const result = e.nxdomain ? 'NXDOMAIN' : (e.rcode || ((e.answers || []).length ? 'answered' : 'no answer seen'));
+        html += `<tr${networkRowClass(e)}>
+            <td class="net-mono" data-sort-value="${sortNumberValue(e.ts)}">${escapeHtml(networkTime(e.ts))}</td>
+            <td>${escapeHtml(networkText(e.dest))}${networkFlags(e)}</td>
+            <td>${escapeHtml(networkText(e.query_type))}</td>
+            <td>${escapeHtml(networkText(e.answers))}</td>
+            <td>${escapeHtml(networkText(result))}</td>
+            <td>${escapeHtml(networkText(e.server))}</td>
+            <td>${networkProcess(e)}</td>${networkOriginCells(report, e)}</tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+function networkHttpPane(report) {
+    const all = networkEventsOf(report, ['http']);
+    if (!all.length) return networkEmpty(report, 'HTTP requests');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-http"><thead><tr>
+        <th>Time</th><th>Method</th><th>Host</th><th>URL</th><th>Status</th><th>Sent</th><th>Received</th><th>Redirect</th><th>User agent</th><th>Process</th>${networkOriginHeads(report)}</tr></thead><tbody>`;
+    rows.forEach(e => {
+        const header = networkHeader(e.headers, 'host');
+        const hosts = Array.isArray(e.hosts) && e.hosts.length > 1 ? e.hosts : [];
+        const claimed = header && header !== networkText(e.dest) ? `<div class="muted">Host: ${escapeHtml(header)}</div>` : '';
+        const others = hosts.length ? `<div class="muted">names: ${escapeHtml(networkText(hosts))}</div>` : '';
+        html += `<tr${networkRowClass(e)}>
+            <td class="net-mono" data-sort-value="${sortNumberValue(e.ts)}">${escapeHtml(networkTime(e.ts))}</td>
+            <td>${escapeHtml(networkText(e.method))}</td>
+            <td>${escapeHtml(networkText(e.dest))}${e.port ? ':' + escapeHtml(networkText(e.port)) : ''}${networkFlags(e)}${claimed}${others}</td>
+            <td class="net-mono">${escapeHtml(networkText(e.url || e.path))}</td>
+            <td data-sort-value="${sortNumberValue(e.status)}">${escapeHtml(networkText(e.status))}</td>
+            <td data-sort-value="${sortNumberValue(e.body_bytes)}">${e.body_bytes ? escapeHtml(formatSize(e.body_bytes)) : ''}</td>
+            <td data-sort-value="${sortNumberValue(e.resp_bytes)}">${e.resp_bytes ? escapeHtml(formatSize(e.resp_bytes)) : ''}${e.content_type ? ' <span class="muted">' + escapeHtml(networkText(e.content_type)) + '</span>' : ''}</td>
+            <td class="net-mono">${escapeHtml(networkHeader(e.resp_headers, 'location'))}</td>
+            <td>${escapeHtml(networkText(e.ua))}</td>
+            <td>${networkProcess(e)}</td>${networkOriginCells(report, e)}</tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+function networkTlsPane(report) {
+    const all = networkEventsOf(report, ['tls']);
+    if (!all.length) return networkEmpty(report, 'TLS handshakes');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-tls"><thead><tr>
+        <th>Time</th><th>Server name</th><th>Port</th><th>Version</th><th>ALPN</th><th>JA3</th><th>JA4</th><th>Subject</th><th>Issuer</th><th>Expires</th><th>Self-signed</th>${networkSessionOf(report) ? '<th>Process</th>' : ''}${networkOriginHeads(report)}</tr></thead><tbody>`;
+    rows.forEach(e => {
+        html += `<tr${networkRowClass(e)}>
+            <td class="net-mono" data-sort-value="${sortNumberValue(e.ts)}">${escapeHtml(networkTime(e.ts))}</td>
+            <td>${escapeHtml(networkText(e.sni || e.dest))}${networkFlags(e)}${e.hello_incomplete ? ' <span class="net-flag">HELLO CUT</span>' : ''}</td>
+            <td data-sort-value="${sortNumberValue(e.port)}">${escapeHtml(networkText(e.port))}</td>
+            <td>${escapeHtml(networkText(e.version))}</td>
+            <td>${escapeHtml(networkText(e.alpn))}</td>
+            <td class="net-mono">${escapeHtml(networkText(e.ja3_hash))}</td>
+            <td class="net-mono">${escapeHtml(networkText(e.ja4))}</td>
+            <td>${escapeHtml(networkText(e.cert_subject))}</td>
+            <td>${escapeHtml(networkText(e.cert_issuer))}</td>
+            <td>${escapeHtml(networkText(e.cert_not_after))}</td>
+            <td>${e.self_signed ? 'yes' : ''}</td>${networkSessionOf(report) ? `<td>${networkProcess(e)}</td>` : ''}${networkOriginCells(report, e)}</tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+function networkFilesPane(report) {
+    const all = Array.isArray(report.files) ? report.files.filter(f => f && typeof f === 'object') : [];
+    if (!all.length) return networkEmpty(report, 'files');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = `<div class="net-note">What crossed the wire, by hash and kind. These files are never written, opened or run here.</div>`;
+    html += `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-files"><thead><tr>
+        <th>Name</th><th>Kind</th><th>Size</th><th>Direction</th><th>From / to</th><th>Hash of</th><th>Count</th></tr></thead><tbody>`;
+    rows.forEach(f => {
+        html += `<tr${networkRowClass(f)}>
+            <td class="net-mono">${escapeHtml(networkText(f.name))}${networkFlags(f)}${f.truncated ? ' <span class="net-flag">CUT</span>' : ''}</td>
+            <td>${escapeHtml(networkText(f.kind))}</td>
+            <td data-sort-value="${sortNumberValue(f.size)}">${f.size === null || f.size === undefined ? '' : escapeHtml(formatSize(f.size))}</td>
+            <td>${escapeHtml(networkText(f.direction))}</td>
+            <td>${escapeHtml(networkText(f.url || (networkText(f.dest) + networkText(f.path))))}</td>
+            <td>${f.hashed === 'wire' ? 'the bytes on the wire' : 'the file'}</td>
+            <td data-sort-value="${sortNumberValue(f.count)}">${escapeHtml(networkText(f.count))}</td></tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+function networkIocsPane(report) {
+    const all = Array.isArray(report.iocs) ? report.iocs.filter(i => i && typeof i === 'object') : [];
+    if (!all.length) return networkEmpty(report, 'indicators');
+    const rows = all.slice(0, NETWORK_ROWS_MAX);
+    let html = report.iocs_capped ? `<div class="net-note">The list of indicators was capped: more exist than are listed.</div>` : '';
+    html += `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-iocs"><thead><tr>
+        <th>Type</th><th>Value</th><th>Count</th><th>First seen</th><th>Seen in</th><th>Note</th></tr></thead><tbody>`;
+    rows.forEach(i => {
+        const notes = [];
+        if (i.type === 'ip' && i.public === true) notes.push('public address');
+        if (i.type === 'ip' && i.public === false) notes.push('not a public address');
+        if (i.password_captured) notes.push('password captured (masked)');
+        if (i.source === 'blocked') {
+            notes.push(`a hard-coded address the isolation blocked, not answered: port ${networkText(i.port) || '?'}, ${networkWho(i.pid, i.process)}`);
+            if (i.passthrough) notes.push('on the passthrough allowlist, not forwarded in this phase');
+        }
+        html += `<tr>
+            <td>${escapeHtml(networkText(i.type))}</td>
+            <td class="net-mono">${escapeHtml(networkText(i.value))}</td>
+            <td data-sort-value="${sortNumberValue(i.count)}">${escapeHtml(networkText(i.count))}</td>
+            <td class="net-mono" data-sort-value="${sortNumberValue(i.first_ts)}">${escapeHtml(networkTime(i.first_ts))}</td>
+            <td>${escapeHtml(networkText(i.sources))}</td>
+            <td>${escapeHtml(notes.join(', '))}</td></tr>`;
+    });
+    return html + `</tbody></table></div>` + networkCut(rows.length, all.length);
+}
+
+// What the capture could not settle: [text], empty when everything was decided
+function networkUndecided(report) {
+    const out = [];
+    if (report.truncated) out.push('The capture was cut (a size or packet limit): traffic after the cut is missing.');
+    (Array.isArray(report.rule_unevaluated) ? report.rule_unevaluated : []).forEach(u => {
+        if (!u || typeof u !== 'object') return;
+        out.push(`Rule ${networkText(u.rule_id)} could not be decided for ${networkText(u.events)} event(s): ${networkText(u.reasons) || 'unknown reason'}. No hit of this rule does not mean no match.`);
+    });
+    if (report.rule_budget_spent) out.push('The regex time budget was spent: the rules with a regex were left undecided from then on.');
+    if (report.hash_budget_spent) out.push('The hash budget was spent: some files have no full hash.');
+    if (report.events_capped) out.push(`The capture held more than ${networkText(report.max_events)} events: the flows after that were not parsed (only their connections are listed), so the report is cut.`);
+    if (report.flows_capped) out.push(`${networkText(report.flows_capped)} flow(s) held more than ${networkText(report.max_events_per_flow)} events each: the rest of each was not parsed.`);
+    if (report.text_budget_spent) out.push('The analysis text budget was spent: some bodies were analysed only in part, or not at all.');
+    if (report.decoded_capped) out.push(`The decoding budget was spent (at most ${networkText(report.max_decoded)} decoded values per capture, and a share per flow, with a bound on their text and inflating): some encoded values were not decoded, or keep only part of their text.`);
+    if (report.dns_answers_capped) out.push(`Some DNS answers were not kept (at most ${networkText(report.max_dns_answers)} per capture, and a few dozen per message).`);
+    const errors = Array.isArray(report.errors) ? report.errors : [];
+    errors.slice(0, NETWORK_ERRORS_SHOWN).forEach(err => out.push(`A step failed: ${networkText(err)}`));
+    if (errors.length > NETWORK_ERRORS_SHOWN) out.push(`${errors.length - NETWORK_ERRORS_SHOWN} more failed step(s) are not listed.`);
+    const session = networkSessionOf(report);
+    const incomplete = session && Array.isArray(session.incomplete) ? session.incomplete.filter(Boolean) : [];
+    if (incomplete.length) out.push(`The session is incomplete for ${incomplete.length} reason(s), which the SESSION block of OVERVIEW lists: what it missed is not in this report.`);
+    return out;
+}
+
+// The banner of OVERVIEW: not observed, could not decide, or nothing found.
+// `findings` are those the page lists (the report's own unless a scored list is given);
+// only the active ones count: findings the baseline knows or another finding
+// absorbed are no finding of this report.
+function networkStatusHtml(report, findings) {
+    const hits = Array.isArray(report.rule_hits) ? report.rule_hits.length : 0;
+    const groups = networkFindingGroups(findings === undefined ? report.evidence_findings : findings);
+    const active = groups.active.length;
+    const total = active + groups.superseded.length + groups.baseline.length;
+    const undecided = networkUndecided(report);
+    const quiet = report.observed !== false && !hits && !active;
+    const allOut = quiet && total > 0
+        ? `All ${total} finding(s) are suppressed by the baseline or superseded by another finding: none counts.` : '';
+    let html = '';
+    if (report.observed === false) {
+        html += `<div class="net-banner net-banner-unobserved"><span class="net-banner-title">NOT OBSERVED</span>
+            <div>${escapeHtml(report.note || 'The capture holds no traffic.')} This is not a clean result: nothing was seen.</div></div>`;
+    } else if (report.note) {
+        html += `<div class="net-banner"><div>${escapeHtml(report.note)}</div></div>`;
+    }
+    if (report.report_text_cut) {
+        html += `<div class="net-banner"><div>The report keeps at most ${escapeHtml(networkText(report.max_report_text))} characters of body text: some bodies are shown in part. The analysis read them whole.</div></div>`;
+    }
+    if (undecided.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">COULD NOT DECIDE</span>
+            <ul>${undecided.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`
+            + (quiet ? `<div>${allOut ? escapeHtml(allOut) + ' ' : ''}No rule hit and no active finding came out, but that is not &ldquo;nothing found&rdquo;: see above.</div>` : '')
+            + `</div>`;
+    } else if (allOut) {
+        html += `<div class="net-banner"><span class="net-banner-title">NO ACTIVE FINDING</span>
+            <div>${escapeHtml(allOut)} Every rule was decided and none hit.</div></div>`;
+    } else if (quiet) {
+        const count = networkEventCount(report);
+        html += `<div class="net-banner net-banner-clear"><span class="net-banner-title">NOTHING FOUND</span>
+            <div>${count} event(s) were evaluated, every rule was decided, and no rule hit or finding came out.</div></div>`;
+    }
+    return html;
+}
+
+// Findings of the evidence model in three groups that must not be mixed up:
+// those that count, those another finding absorbed (superseded_by), and
+// those the baseline knows (baseline "known")
+function networkFindingGroups(findings) {
+    const groups = { active: [], superseded: [], baseline: [] };
+    (Array.isArray(findings) ? findings : []).forEach(f => {
+        if (!f || typeof f !== 'object') return;
+        if (f.superseded_by) groups.superseded.push(f);
+        else if (f.baseline === 'known') groups.baseline.push(f);
+        else groups.active.push(f);
+    });
+    return groups;
+}
+
+function networkFindingHtml(f) {
+    const why = [];
+    if (typeof f.confidence === 'number') why.push(`confidence ${f.confidence.toFixed(2)}`);
+    if (f.superseded_by) why.push(`superseded by ${networkText(f.superseded_by)}`);
+    if (typeof f.observation === 'number' && f.observation < 1) why.push('partly observed: our own server answered, so this is an attempt, not a delivery');
+    if (f.needs_corroboration) why.push('needs a second signal, none yet');
+    if (Array.isArray(f.corroborated_by) && f.corroborated_by.length) why.push('corroborated by ' + networkText(f.corroborated_by));
+    if (Array.isArray(f.rules) && f.rules.length) why.push('rules ' + networkText(f.rules));
+    if (f.count) why.push(`${networkText(f.count)} time(s)`);
+    return `<div class="mem-finding sev-${cssToken(f.severity || 'info')}"><div class="mem-finding-head">`
+        + (typeof f.score === 'number' ? `<span class="mem-score">${f.score.toFixed(2)}</span>` : '')
+        + `<span class="mem-type">${escapeHtml(networkText(f.label || f.kind))}</span>`
+        + `<span class="mem-chip">${escapeHtml(networkText(f.source || 'network'))}</span>`
+        + (f.evidence ? `<span class="mem-chip">${escapeHtml(evidenceClassLabel(f.evidence))}</span>` : '')
+        + (f.dest ? `<span class="mem-addr">${escapeHtml(networkText(f.dest))}${f.port ? ':' + escapeHtml(networkText(f.port)) : ''}</span>` : '')
+        + `</div>`
+        + (f.detail ? `<div class="mem-desc">${escapeHtml(networkText(f.detail))}</div>` : '')
+        + (f.process ? `<div class="mem-kv">process ${escapeHtml(networkText(f.process))}</div>` : '')
+        + (why.length ? `<div class="mem-kv">${escapeHtml(why.join('  ·  '))}</div>` : '')
+        + `</div>`;
+}
+
+function networkFindingsHtml(findings) {
+    const groups = networkFindingGroups(findings);
+    let html = '';
+    if (groups.active.length) {
+        html += `<div class="net-section-label">FINDINGS (${groups.active.length}) <span class="mem-chip">network</span></div>`;
+        html += groups.active.slice(0, 50).map(networkFindingHtml).join('');
+        if (groups.active.length > 50) html += `<div class="net-note">${groups.active.length - 50} more finding(s) are not listed.</div>`;
+    }
+    if (groups.superseded.length) {
+        html += `<details class="net-group"><summary>${groups.superseded.length} finding(s) superseded by another finding (absorbed into it)</summary>`
+            + groups.superseded.slice(0, 50).map(networkFindingHtml).join('') + `</details>`;
+    }
+    if (groups.baseline.length) {
+        html += `<details class="net-group"><summary>${groups.baseline.length} finding(s) suppressed by the baseline</summary>`
+            + groups.baseline.slice(0, 50).map(networkFindingHtml).join('') + `</details>`;
+    }
+    return html;
+}
+
+function networkRuleHitsHtml(report) {
+    const hits = Array.isArray(report.rule_hits) ? report.rule_hits.filter(h => h && typeof h === 'object') : [];
+    if (!hits.length) return '';
+    let html = `<div class="net-section-label">RULE HITS (${hits.length})</div>
+        <div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-rule-hits"><thead><tr>
+        <th>Rule</th><th>Name</th><th>Severity</th><th>Process</th><th>Count</th><th>ATT&amp;CK</th><th>Family</th></tr></thead><tbody>`;
+    hits.slice(0, NETWORK_ROWS_MAX).forEach(h => {
+        const sev = String(h.severity || 'info').toLowerCase();
+        html += `<tr>
+            <td class="net-mono">${escapeHtml(networkText(h.rule_id))}</td>
+            <td>${escapeHtml(networkText(h.name))}</td>
+            <td data-sort-value="${severitySortValue(sev)}"><span class="det-alert-sev sev-${cssToken(sev)}">${escapeHtml(sev.toUpperCase())}</span></td>
+            <td>${escapeHtml(networkText(h.process))}</td>
+            <td data-sort-value="${sortNumberValue(h.count)}">${escapeHtml(networkText(h.count))}</td>
+            <td>${escapeHtml(networkText(h.attack))}</td>
+            <td>${escapeHtml(networkText(h.family))}</td></tr>`;
+    });
+    return html + `</tbody></table></div>`;
+}
+
+// EVENTS BY TYPE: bars and the same numbers as a table (CHART / TABLE)
+function networkEventTypesCard(report) {
+    const summary = report.event_summary && typeof report.event_summary === 'object' ? report.event_summary : {};
+    const rows = Object.entries(summary).filter(([, n]) => Number.isFinite(Number(n))).map(([type, n]) => [type, Number(n)])
+        .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : 1));
+    if (!rows.length) return '';
+    const max = Math.max(...rows.map(r => r[1]), 1);
+    const total = rows.reduce((sum, r) => sum + r[1], 0) || 1;
+    const id = 'network-events';
+    let html = `<div class="chart-card net-chart-card" id="${id}-card"><div class="chart-card-head">
+        <h3 class="chart-card-title" data-info="The events of the report by type: connections, lookups, requests, handshakes, files that crossed the wire and the behaviour the analysis measured.">EVENTS BY TYPE</h3>
+        <span class="chart-card-tools">${viewToggleHtml(id)}</span></div>`;
+    html += `<div class="net-bars"${cardViewAttrs(id, 'chart')}>`;
+    rows.forEach(([type, n]) => {
+        html += `<div class="net-bar-row"><span>${networkTypeChip(type)}</span>
+            <span class="net-bar-track"><span class="net-bar-fill net-type-${cssToken(type)}" style="width:${Math.max(1, Math.round(n / max * 1000) / 10)}%"></span></span>
+            <span class="net-bar-count">${n}</span></div>`;
+    });
+    html += `</div><div${cardViewAttrs(id, 'table')}><div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-event-types"><thead><tr>
+        <th>Type</th><th>Events</th><th>Share</th></tr></thead><tbody>`;
+    rows.forEach(([type, n]) => {
+        html += `<tr><td>${networkTypeChip(type)}</td><td data-sort-value="${n}">${n}</td>
+            <td data-sort-value="${n / total}">${Math.round(n / total * 1000) / 10}%</td></tr>`;
+    });
+    return html + `</tbody></table></div></div></div>`;
+}
+
+// --- What a fake-internet session's report holds beyond the capture (report.session) ---
+// An imported capture has no session: its tables keep their columns and OVERVIEW has no SESSION block.
+const NETWORK_ORIGIN_LABELS = { sample: 'SAMPLE', own: 'TDC', housekeeping: 'HOUSEKEEPING', unattributed: 'NOT ATTRIBUTED' };
+const NETWORK_SESSION_LISTED = 50;
+
+// report.session when the report is a session's, else null
+function networkSessionOf(report) {
+    const s = report && typeof report === 'object' ? report.session : null;
+    return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
+}
+
+// Whose an event is (origin, with its reason as the tooltip): only the sample's are scored
+function networkOriginHtml(e) {
+    const origin = networkText(e && e.origin);
+    const label = NETWORK_ORIGIN_LABELS[origin] || (origin ? origin.toUpperCase() : 'NOT CLASSIFIED');
+    const why = networkText(e && e.origin_reason) || (origin ? '' : 'This event was not classified, so it was scored.');
+    return `<span class="net-flag"${why ? ` title="${escapeHtml(why)}"` : ''}>${escapeHtml(label)}</span>`;
+}
+
+// How the event's process was found (observed in the TCP table, correlated with Sysmon, none), with why
+function networkAttributionHtml(e) {
+    const how = networkText(e && e.attribution);
+    const why = networkText(e && e.attribution_reason);
+    if (!how && !why) return '';
+    return `<span${why ? ` title="${escapeHtml(why)}"` : ''}>${escapeHtml(how || 'unknown')}</span>`;
+}
+
+// The heads and cells of the two columns a session's event tables have
+function networkOriginHeads(report) {
+    return networkSessionOf(report) ? '<th>Origin</th><th>Owner found by</th>' : '';
+}
+
+function networkOriginCells(report, e) {
+    return networkSessionOf(report) ? `<td>${networkOriginHtml(e)}</td><td>${networkAttributionHtml(e)}</td>` : '';
+}
+
+function networkList(value) {
+    return Array.isArray(value) ? value.filter(v => v !== null && v !== undefined) : [];
+}
+
+// A list of texts as <li>s, the first NETWORK_SESSION_LISTED, with how many more
+function networkItemsHtml(items) {
+    const shown = items.slice(0, NETWORK_SESSION_LISTED);
+    return `<ul>${shown.map(t => `<li>${escapeHtml(networkText(t))}</li>`).join('')}</ul>`
+        + (items.length > shown.length ? `<div class="net-note">${items.length - shown.length} more are not listed.</div>` : '');
+}
+
+function networkWho(pid, process) {
+    const name = networkText(process);
+    const id = pid !== null && pid !== undefined && pid !== '' ? `PID ${networkText(pid)}` : '';
+    return name && id ? `${name} (${id})` : (name || id || 'no process');
+}
+
+// The attempts the isolation blocked: who tried which address, and what that list can and cannot say
+function networkSessionBlockedHtml(blocked) {
+    const b = blocked && typeof blocked === 'object' ? blocked : {};
+    const attempts = networkList(b.attempts).filter(a => typeof a === 'object');
+    let html = `<div class="net-section-label">BLOCKED, NOT ANSWERED (${attempts.length})</div>`;
+    if (b.note) html += `<div class="net-note">${escapeHtml(networkText(b.note))}</div>`;
+    if (attempts.length) {
+        html += `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-session-blocked"><thead><tr>
+            <th>Address</th><th>Port</th><th>Process</th><th>Origin</th><th>Attempts</th><th>First seen</th><th>Note</th></tr></thead><tbody>`;
+        attempts.slice(0, NETWORK_ROWS_MAX).forEach(a => {
+            const notes = [];
+            if (a.passthrough) notes.push('on the passthrough allowlist');
+            if (a.note) notes.push(networkText(a.note));
+            const seen = networkList(a.sources).map(networkText).filter(Boolean);
+            if (seen.length) notes.push(`seen by ${seen.map(x => x === 'wfp-audit' ? 'the WFP audit (5157)' : x === 'syn-sent' ? 'the SYN-SENT rows' : x).join(' and ')}`);
+            if (a.protocol && a.protocol !== 'tcp') notes.push(`protocol ${networkText(a.protocol)}`);
+            html += `<tr>
+                <td class="net-mono">${escapeHtml(networkText(a.dest))}</td>
+                <td data-sort-value="${sortNumberValue(a.port)}">${escapeHtml(networkText(a.port))}</td>
+                <td>${escapeHtml(networkWho(a.pid, a.process))}</td>
+                <td>${networkOriginHtml(a)}</td>
+                <td data-sort-value="${sortNumberValue(a.count)}">${escapeHtml(networkText(a.count))}</td>
+                <td class="net-mono" data-sort-value="${sortNumberValue(a.first)}">${escapeHtml(networkTime(a.first))}</td>
+                <td>${escapeHtml(notes.join('; '))}</td></tr>`;
+        });
+        html += `</tbody></table></div>` + networkCut(Math.min(attempts.length, NETWORK_ROWS_MAX), attempts.length);
+        html += `<div class="net-note">The sample's attempts are indicators (IOCs, source blocked); the others are listed here only.</div>`;
+    }
+    if (Number(b.overflow) > 0) html += `<div class="net-note">${escapeHtml(networkText(b.overflow))} more attempt(s) were counted past the list's cap.</div>`;
+    if (Number(b.poll_errors) > 0) html += `<div class="net-note">${escapeHtml(networkText(b.poll_errors))} of ${escapeHtml(networkText(b.polls))} read(s) of the TCP table failed.</div>`;
+    return html;
+}
+
+// Whose the events were: how many were scored, how many set aside and why
+function networkSessionTrafficHtml(traffic) {
+    const t = traffic && typeof traffic === 'object' ? traffic : null;
+    if (!t) return '';
+    const setAside = t.set_aside && typeof t.set_aside === 'object' ? t.set_aside : {};
+    let html = `<div class="net-section-label">WHOSE THE EVENTS WERE</div><div class="mem-chips">`
+        + `<span class="mem-chip"><span class="mem-chip-val">${escapeHtml(networkText(t.scored === undefined ? 0 : t.scored))}</span>the sample's, scored</span>`
+        + Object.entries(setAside).filter(([, n]) => n !== 0 && n !== '0').map(([cls, n]) => `<span class="mem-chip sev-info"><span class="mem-chip-val">${escapeHtml(networkText(n))}</span>${escapeHtml((NETWORK_ORIGIN_LABELS[cls] || networkText(cls)).toLowerCase())}, set aside</span>`).join('')
+        + `</div>`;
+    if (t.note) html += `<div class="net-note">${escapeHtml(networkText(t.note))}</div>`;
+    const un = t.unattributed && typeof t.unattributed === 'object' ? t.unattributed : {};
+    const reasons = networkList(un.reasons).filter(r => typeof r === 'object').map(r => `${networkText(r.reason)}: ${networkText(r.events)} event(s)`);
+    const processes = networkList(un.processes).filter(p => typeof p === 'object').map(p => `${networkWho(p.pid, p.process)}: ${networkText(p.events)} event(s)`);
+    if (reasons.length) html += `<div class="net-note">Without a process:</div>` + networkItemsHtml(reasons);
+    if (processes.length) html += `<div class="net-note">Processes outside the sample's tree:</div>` + networkItemsHtml(processes);
+    const tree = t.tree && typeof t.tree === 'object' ? t.tree : {};
+    const members = networkList(tree.members).filter(m => typeof m === 'object');
+    html += `<div class="net-note">The sample's tree${tree.complete ? '' : ' (not known in full)'}: ${escapeHtml(members.length ? members.map(m => networkWho(m.pid, m.process) + (m.why ? ' ' + networkText(m.why) : '')).join(', ') : 'no member known')}${tree.note ? '. ' + escapeHtml(networkText(tree.note)) : ''}${tree.error ? '. ' + escapeHtml(networkText(tree.error)) : ''}</div>`;
+    return html;
+}
+
+// What the session said of names: passthrough names (recorded, not forwarded), shared and unaddressed names
+function networkSessionNamesHtml(s) {
+    let html = '';
+    const pass = s.passthrough && typeof s.passthrough === 'object' ? s.passthrough : null;
+    if (pass && (networkList(pass.configured).length || pass.note)) {
+        html += `<div class="net-section-label">PASSTHROUGH (NOT FORWARDED)</div>`;
+        if (pass.note) html += `<div class="net-note">${escapeHtml(networkText(pass.note))}</div>`;
+        html += `<div class="net-meta"><span><b>LISTED</b> ${escapeHtml(networkText(pass.configured) || 'none')}</span>`
+            + `<span><b>ASKED FOR, NO ANSWER</b> ${escapeHtml(networkText(pass.declined) || 'none')}</span></div>`;
+        if (pass.address_note) html += `<div class="net-note">${escapeHtml(networkText(pass.address_note))}</div>`;
+    }
+    const addr = s.addressing && typeof s.addressing === 'object' ? s.addressing : null;
+    if (addr) {
+        const shared = networkList(addr.shared_names);
+        const unaddressed = networkList(addr.unaddressed).filter(u => typeof u === 'object');
+        if (shared.length || unaddressed.length) {
+            html += `<div class="net-section-label">NAMES WITHOUT AN ADDRESS OF THEIR OWN</div>`;
+            if (shared.length) {
+                html += `<div class="net-note">${shared.length} name(s) share the address ${escapeHtml(networkText(addr.shared))}${addr.shared_reason ? ': ' + escapeHtml(networkText(addr.shared_reason)) : ''}</div>` + networkItemsHtml(shared);
+            }
+            if (unaddressed.length) {
+                html += `<div class="net-note">${unaddressed.length} name(s) lead nowhere:</div>`
+                    + networkItemsHtml(unaddressed.map(u => `${networkText(u.name)}: ${networkText(u.reason)}`));
+            }
+        }
+    }
+    return html;
+}
+
+// The ports the session held in advance and bound on demand, the catch-all's profiles and the uploads it kept
+function networkSessionPortsHtml(s) {
+    let html = '';
+    const ports = s.ports && typeof s.ports === 'object' ? s.ports : null;
+    if (ports) {
+        html += `<div class="net-section-label">PORTS</div><div class="net-meta">`
+            + `<span><b>HELD</b> ${escapeHtml(networkText(ports.prebound) || 'none')}</span>`
+            + `<span><b>BOUND ON DEMAND</b> ${escapeHtml(networkText(ports.on_demand) || 'none')}</span>`
+            + (networkList(ports.failed).length ? `<span><b>BIND FAILED</b> ${escapeHtml(networkText(ports.failed))}</span>` : '')
+            + (Number(ports.over_cap) > 0 ? `<span><b>OVER THE CAP OF ${escapeHtml(networkText(ports.cap))}</b> ${escapeHtml(networkText(ports.over_cap))}</span>` : '')
+            + `</div>`;
+        const log = networkList(ports.log).filter(l => typeof l === 'object');
+        if (log.length) {
+            html += networkItemsHtml(log.map(l => `${networkTime(l.at)} port ${networkText(l.port)}: ${networkText(l.reason)}`
+                + (l.dest ? `, to ${networkText(l.dest)}` : '') + (l.pid !== null && l.pid !== undefined ? `, PID ${networkText(l.pid)}` : '')
+                + (l.bound ? '' : `, not bound${l.error ? ' (' + networkText(l.error) + ')' : ''}`)));
+        }
+    }
+    const profiles = networkList(s.catchall).filter(p => typeof p === 'object');
+    if (profiles.length) {
+        html += `<div class="net-section-label">CATCH-ALL PROFILES (${profiles.length})</div>
+            <div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-session-catchall"><thead><tr>
+            <th>Port</th><th>Connections</th><th>TLS</th><th>In</th><th>Framing</th><th>Entropy</th><th>Encrypted-looking</th><th>Heartbeat</th></tr></thead><tbody>`;
+        profiles.slice(0, NETWORK_ROWS_MAX).forEach(p => {
+            const of = (key) => (p[key] && typeof p[key] === 'object' ? p[key].in : null);
+            html += `<tr><td data-sort-value="${sortNumberValue(p.port)}">${escapeHtml(networkText(p.port))}</td>
+                <td data-sort-value="${sortNumberValue(p.connections)}">${escapeHtml(networkText(p.connections))}</td>
+                <td>${escapeHtml(networkText(p.tls))}</td>
+                <td data-sort-value="${sortNumberValue(p.bytes_in)}">${Number.isFinite(Number(p.bytes_in)) ? escapeHtml(formatSize(Number(p.bytes_in))) : ''}</td>
+                <td>${escapeHtml(networkText(of('framing')))}</td>
+                <td>${escapeHtml(networkText(of('entropy')))}</td>
+                <td>${of('encrypted_looking') === true ? 'yes' : (of('encrypted_looking') === false ? 'no' : '')}</td>
+                <td>${of('heartbeat_s') !== null && of('heartbeat_s') !== undefined ? escapeHtml(networkText(of('heartbeat_s'))) + ' s' : ''}</td></tr>`;
+        });
+        html += `</tbody></table></div>`;
+    }
+    const up = s.uploads && typeof s.uploads === 'object' ? s.uploads : null;
+    if (up && (Number(up.kept) || networkList(up.files).length)) {
+        const lost = ['too_large', 'over_budget', 'incomplete', 'failed'].filter(k => Number(up[k]) > 0).map(k => `${networkText(up[k])} ${k.replace('_', ' ')}`);
+        html += `<div class="net-note">Uploads kept as files: ${escapeHtml(networkText(up.kept || 0))}${lost.length ? '; not kept: ' + escapeHtml(lost.join(', ')) : ''}${up.error ? ' (' + escapeHtml(networkText(up.error)) + ')' : ''}. They are never opened or run here.</div>`;
+    }
+    return html;
+}
+
+// What the stop took back, and every step that failed
+function networkSessionCleanupHtml(cleanup) {
+    const c = cleanup && typeof cleanup === 'object' ? cleanup : null;
+    if (!c) return '';
+    const yes = v => (v === true ? 'yes' : (v === false ? 'NO' : networkText(v)));
+    let html = `<div class="net-section-label">CLEAN-UP</div><div class="net-meta">`
+        + `<span><b>FIREWALL RULE REMOVED</b> ${escapeHtml(yes(c.firewall_removed))}</span>`
+        + `<span><b>ADAPTER RESTORED</b> ${escapeHtml(yes(c.adapter_restored))}</span>`
+        + `<span><b>CA REMOVED</b> ${escapeHtml(yes(c.ca_removed))}</span>`
+        + `<span><b>ADDRESSES LEFT</b> ${escapeHtml(c.addresses_left === null || c.addresses_left === undefined ? 'unknown' : networkText(c.addresses_left))}</span>`
+        + `<span><b>CONNECTIONS CLOSED</b> ${escapeHtml(networkText(c.connections_closed))}</span>`
+        + `</div>`;
+    const failed = networkList(c.failed).filter(f => typeof f === 'object');
+    if (failed.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">NOT TAKEN BACK</span>`
+            + networkItemsHtml(failed.map(f => `${networkText(f.step)}: ${networkText(f.error)}`)) + `</div>`;
+    }
+    return html;
+}
+
+// The SESSION block of OVERVIEW: everything report.session holds that the capture cannot carry
+function networkSessionHtml(report) {
+    const s = networkSessionOf(report);
+    if (!s) return '';
+    const meta = [['Id', s.id], ['Mode', s.mode], ['Sample', s.process], ['Ended', s.end_reason]]
+        .filter(([, v]) => v !== null && v !== undefined && v !== '');
+    const started = Number(s.started), stopped = Number(s.stopped);
+    if (Number.isFinite(started) && Number.isFinite(stopped) && stopped >= started) meta.push(['Ran', networkSessionClock(stopped - started)]);
+    let html = `<div class="net-section-label">SESSION</div>`;
+    html += `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
+    const reasons = [...networkList(s.incomplete), ...networkList(report.incomplete)].map(networkText).filter(Boolean);
+    const incomplete = reasons.filter((r, i) => reasons.indexOf(r) === i);
+    if (incomplete.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">INCOMPLETE</span>${networkItemsHtml(incomplete)}</div>`;
+    }
+    const isolation = s.isolation && typeof s.isolation === 'object' ? s.isolation : null;
+    if (isolation && isolation.lost) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">ISOLATION LOST</span><div>The isolation rule ${escapeHtml(networkText(isolation.rule))} was gone when the session ended: something removed it during the detonation.</div></div>`;
+    }
+    html += networkSessionTrafficHtml(s.traffic);
+    html += networkSessionBlockedHtml(s.blocked);
+    const gaps = networkList(s.gaps).map(networkText).filter(Boolean);
+    if (gaps.length) html += `<div class="net-section-label">WHAT THIS SESSION CANNOT SEE</div>` + networkItemsHtml(gaps);
+    html += networkSessionNamesHtml(s);
+    html += networkSessionPortsHtml(s);
+    const extensions = networkList(s.extensions).filter(e => typeof e === 'object');
+    html += `<div class="net-section-label">EXTENSIONS (${extensions.length})</div>`;
+    html += extensions.length
+        ? networkItemsHtml(extensions.map(e => `${networkTime(e.ts)} +${networkSessionSeconds(e.seconds)} s: ${networkText(e.reason)}${e.operator ? ' (operator)' : ''}${e.capped ? ' (capped)' : ''}`))
+        : '<div class="net-empty">No extension.</div>';
+    html += networkSessionSampleHtml(s.sample_processes);
+    html += networkSessionCleanupHtml(s.cleanup);
+    return html;
+}
+
+// What the stop did to the sample's processes before it gave the network back (Ruling 196)
+function networkSessionSampleHtml(sample) {
+    const p = sample && typeof sample === 'object' ? sample : null;
+    if (!p) return '';
+    const named = list => networkList(list).filter(e => typeof e === 'object')
+        .map(e => `${networkText(e.pid)} ${networkText(e.process)}${e.reason ? ' (' + networkText(e.reason) + ')' : ''}${e.error ? ': ' + networkText(e.error) : ''}`);
+    const rows = [['Ended', named(p.terminated)], ['No longer running', named(p.not_running)],
+        ['Not the sample\'s (left alone)', named(p.not_the_samples)], ['Spared', named(p.spared)], ['Could not be ended', named(p.failed)]]
+        .filter(([, v]) => v.length);
+    let html = `<div class="net-section-label">SAMPLE PROCESSES</div><div class="net-note">${escapeHtml(networkText(p.note))}</div>`;
+    html += rows.length ? `<div class="net-meta">${rows.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(v.join(', '))}</span>`).join('')}</div>` : '';
+    // every member left running (Ruling 198): spared, Windows' own, not the sample's any more, not ended
+    const left = networkList(p.may_still_run).map(networkText).filter(Boolean);
+    if (left.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">STILL RUNNING?</span>${networkItemsHtml(left)}</div>`;
+    } else if (networkList(p.failed).length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">STILL RUNNING?</span><div>${escapeHtml(networkText(p.note))}</div></div>`;
+    }
+    return html;
+}
+
+function networkOverviewPane(report) {
+    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);
+    const meta = [['Capture', report.filename], ['Mode', report.mode], ['Process', report.process], ['Format', report.format],
+        ['Packets', report.packet_count], ['Flows', report.flow_count], ['Imported', report.timestamp]]
+        .filter(([, v]) => v !== null && v !== undefined && v !== '');
+    let html = `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
+    html += networkStatusHtml(report);
+    html += `<div class="mem-chips">`
+        + `<span class="mem-chip"><span class="mem-chip-val">${networkEventCount(report)}</span>events</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${count('rule_hits')}</span>rule hits</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${networkFindingGroups(report.evidence_findings).active.length}</span>findings</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${count('iocs')}</span>indicators</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${count('files')}</span>files</span>`
+        + (report.suppressed_count ? `<span class="mem-chip sev-info"><span class="mem-chip-val">${escapeHtml(networkText(report.suppressed_count))}</span>events known to the baseline</span>` : '')
+        + `</div>`;
+    if (report.suppressed_count) {
+        html += `<div class="net-note">The baseline knows ${escapeHtml(networkText(report.suppressed_count))} event(s): they are marked BASELINE in the tables and hidden from the rules and the findings.</div>`;
+    }
+    html += networkSessionHtml(report);
+    html += networkEventTypesCard(report);
+    html += networkRuleHitsHtml(report);
+    html += networkFindingsHtml(report.evidence_findings);
+    return html;
+}
+
+// Every pane of a report, the one of networkState.sub shown; also an empty
+// report ("not observed") draws all of them, so nothing is silently missing
+function renderNetworkReport(report) {
+    if (!report || typeof report !== 'object') return `<div class="net-empty">No report.</div>`;
+    const panes = {
+        overview: networkOverviewPane, connections: networkConnectionsPane, dns: networkDnsPane,
+        http: networkHttpPane, tls: networkTlsPane, files: networkFilesPane, iocs: networkIocsPane,
+    };
+    return NETWORK_SUBS.map(name => `<section class="net-pane" data-net-pane="${name}"${name === networkState.sub ? '' : ' hidden'}>${panes[name](report)}</section>`).join('');
+}
+
+// The network report of a detonation's results (data.network), or null
+function networkReportOf(results) {
+    const report = results && typeof results === 'object' ? results.network : null;
+    return report && typeof report === 'object' && !Array.isArray(report) && (Array.isArray(report.events) || typeof report.observed === 'boolean') ? report : null;
+}
+
+// The findings of the network source: the scored ones of the memory evidence
+// when it holds some (they carry the superseded and baseline marks), else
+// those of the report
+function networkEvidenceOf(results, report) {
+    const ev = results && typeof results === 'object' ? results.memory_evidence : null;
+    const scored = [];
+    if (ev && typeof ev === 'object') {
+        [...(Array.isArray(ev.findings) ? ev.findings : []), ...(Array.isArray(ev.suppressed) ? ev.suppressed : [])]
+            .forEach(f => { if (f && typeof f === 'object' && f.source === 'network') scored.push(f); });
+    }
+    return scored.length ? scored : (Array.isArray(report.evidence_findings) ? report.evidence_findings : []);
+}
+
+// The Submit panel's NOT ANSWERED: the hard-coded addresses of the sample the isolation blocked (S582), and how
+// many attempts of other processes the session's report lists besides
+function networkPanelBlockedHtml(report, iocs) {
+    const session = networkSessionOf(report);
+    if (!session) return '';
+    const mine = iocs.filter(i => i.source === 'blocked');
+    const blocked = session.blocked && typeof session.blocked === 'object' ? session.blocked : {};
+    const all = networkList(blocked.attempts).filter(a => typeof a === 'object');
+    let html = `<div class="net-section-label">NOT ANSWERED: HARD-CODED ADDRESSES (${mine.length})</div>`;
+    if (mine.length) {
+        html += `<div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-panel-blocked"><thead><tr>
+            <th>Address</th><th>Port</th><th>Process</th><th>Attempts</th></tr></thead><tbody>`;
+        mine.slice(0, 10).forEach(i => {
+            html += `<tr><td class="net-mono">${escapeHtml(networkText(i.value))}${i.passthrough ? ' <span class="net-flag" title="On the passthrough allowlist, not forwarded in this phase">PASSTHROUGH</span>' : ''}</td>
+                <td data-sort-value="${sortNumberValue(i.port)}">${escapeHtml(networkText(i.port))}</td>
+                <td>${escapeHtml(networkWho(i.pid, i.process))}</td>
+                <td data-sort-value="${sortNumberValue(i.count)}">${escapeHtml(networkText(i.count))}</td></tr>`;
+        });
+        html += `</tbody></table></div>`;
+        if (mine.length > 10) html += `<div class="net-note">${mine.length - 10} more in the NETWORK tab.</div>`;
+    } else {
+        html += `<div class="net-note">${all.length ? 'None of the sample&rsquo;s.' : escapeHtml(networkText(blocked.note) || 'None seen.')}</div>`;
+    }
+    const others = all.length - all.filter(a => a.origin === 'sample' || !a.origin).length;
+    if (others > 0) html += `<div class="net-note">${others} attempt(s) of other processes were blocked too; they are listed in the NETWORK tab.</div>`;
+    return html;
+}
+
+// The compact panel of the Submit tab: what the report of this run says, its
+// own evidence source (network), and a way into the NETWORK tab. '' when the
+// results hold no network report.
+function renderNetworkPanel(results) {
+    const report = networkReportOf(results);
+    if (!report) return '';
+    const findings = networkEvidenceOf(results, report);
+    const groups = networkFindingGroups(findings);
+    const iocs = (Array.isArray(report.iocs) ? report.iocs : []).filter(i => i && typeof i === 'object');
+    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);
+    let html = `<div class="det-sub-title" data-info="What the network report of this run holds. Network is an evidence source of its own, apart from live memory.">Network &mdash; report of the capture</div>`;
+    html += `<div class="mem-chips">`
+        + `<span class="mem-chip"><span class="mem-chip-val">${networkEventCount(report)}</span>events</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${count('rule_hits')}</span>rule hits</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${groups.active.length}</span>findings</span>`
+        + (groups.superseded.length + groups.baseline.length ? `<span class="mem-chip sev-info"><span class="mem-chip-val">${groups.superseded.length + groups.baseline.length}</span>suppressed or superseded</span>` : '')
+        + `<span class="mem-chip"><span class="mem-chip-val">${iocs.length}</span>indicators</span>`
+        + `<span class="mem-chip"><span class="mem-chip-val">${count('files')}</span>files</span>`
+        + (report.suppressed_count ? `<span class="mem-chip sev-info"><span class="mem-chip-val">${escapeHtml(networkText(report.suppressed_count))}</span>known to the baseline</span>` : '')
+        + `</div>`;
+    html += networkStatusHtml(report, findings);
+    html += networkFindingsHtml(findings);
+    if (iocs.length) {
+        html += `<div class="net-section-label">INDICATORS (${iocs.length})</div>
+            <div class="net-table-wrap"><table class="net-table" data-sortable data-sort-id="net-panel-iocs"><thead><tr>
+            <th>Type</th><th>Value</th><th>Count</th></tr></thead><tbody>`;
+        iocs.slice(0, 10).forEach(i => {
+            html += `<tr><td>${escapeHtml(networkText(i.type))}</td><td class="net-mono">${escapeHtml(networkText(i.value))}</td>
+                <td data-sort-value="${sortNumberValue(i.count)}">${escapeHtml(networkText(i.count))}</td></tr>`;
+        });
+        html += `</tbody></table></div>`;
+        if (iocs.length > 10) html += `<div class="net-note">${iocs.length - 10} more in the NETWORK tab.</div>`;
+    }
+    html += networkPanelBlockedHtml(report, iocs);
+    if (report.id) {
+        html += `<div class="net-panel-links"><button type="button" class="btn btn-sm" onclick="networkOpenReport(${jsArg(report.id)})">Open in the NETWORK tab</button></div>`;
+    }
+    return html;
+}
+
+function networkMessage(text, isError) {
+    const box = document.getElementById('net-message');
+    if (!box) return;
+    box.textContent = text || '';
+    box.hidden = !text;
+    box.classList.toggle('net-message-error', !!isError);
+}
+
+function networkSetSub(name) {
+    if (!NETWORK_SUBS.includes(name)) return;
+    networkState.sub = name;
+    document.querySelectorAll('#net-subtabs [data-net-sub]').forEach(b => {
+        b.setAttribute('aria-pressed', String(b.getAttribute('data-net-sub') === name));
+    });
+    document.querySelectorAll('#net-report [data-net-pane]').forEach(p => {
+        p.hidden = p.getAttribute('data-net-pane') !== name;
+    });
+}
+
+// The JSON body of a response of /api/network/*; an error body that is no JSON (a proxy's
+// HTML page) reads as its status
+async function networkJson(resp) {
+    let data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+        const err = new Error((data && typeof data === 'object' && data.error) || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        err.data = data;
+        throw err;
+    }
+    if (data === null || typeof data !== 'object') throw new Error(`HTTP ${resp.status}: the answer is not JSON`);
+    return data;
+}
+
+function networkShowReport(report) {
+    networkState.report = report;
+    networkState.id = report && report.id ? String(report.id) : '';
+    networkState.want = networkState.id;
+    networkState.pending = false;
+    const target = document.getElementById('net-report');
+    if (target) target.innerHTML = renderNetworkReport(report);
+    const summary = document.getElementById('net-summary');
+    if (summary && report) {
+        const n = key => (Array.isArray(report[key]) ? report[key].length : 0);
+        summary.textContent = `${n('events')} events · ${n('rule_hits')} rule hits · ${networkFindingGroups(report.evidence_findings).active.length} findings · ${n('iocs')} indicators`;
+    }
+    networkSetSub(networkState.sub);
+    networkFillSelect();
+}
+
+function networkFillSelect() {
+    const select = document.getElementById('net-report-select');
+    if (!select) return;
+    if (!networkState.reports.length) {
+        select.innerHTML = `<option value="">No report yet</option>`;
+        return;
+    }
+    select.innerHTML = networkState.reports.map(r => {
+        const s = r && r.summary && typeof r.summary === 'object' ? r.summary : {};
+        const label = `${networkText(r.filename)} · ${networkText(r.timestamp)} · ${networkText(r.mode)} · ${networkText(s.events)} events`;
+        const shown = networkState.pending ? networkState.want : networkState.id;
+        return `<option value="${escapeHtml(networkText(r.id))}"${networkText(r.id) === shown ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+    }).join('');
+}
+
+// Shows the report `id`. Only the latest request is answered: a response that is not
+// of the latest call (a quick change of the select, the first report of the list that
+// networkRefreshReports picks) is dropped, whatever the order it arrives in.
+async function networkSelectReport(id) {
+    if (!id) return;
+    const mine = ++networkState.seq;
+    networkState.want = String(id);
+    networkState.pending = true;
+    try {
+        const resp = await fetch('/api/network/report?id=' + encodeURIComponent(id));
+        const data = await networkJson(resp);
+        if (mine !== networkState.seq) return;
+        networkMessage('');
+        networkShowReport(data);
+    } catch (e) {
+        if (mine !== networkState.seq) return;
+        networkState.pending = false;
+        networkState.want = networkState.id;
+        networkFillSelect();
+        networkMessage(`The report could not be loaded: ${e.message}`, true);
+    }
+}
+
+async function networkRefreshReports() {
+    try {
+        const resp = await fetch('/api/network/reports');
+        const data = await networkJson(resp);
+        networkState.reports = Array.isArray(data.reports) ? data.reports : [];
+        networkFillSelect();
+        if (!networkState.report && !networkState.pending && networkState.reports.length) {
+            await networkSelectReport(networkState.reports[0].id);
+        }
+    } catch (e) {
+        networkMessage(`The reports could not be listed: ${e.message}`, true);
+    }
+}
+
+async function networkRefreshBaseline() {
+    const text = document.getElementById('net-baseline-text');
+    if (!text) return;
+    try {
+        const resp = await fetch('/api/network/baseline');
+        const data = await networkJson(resp);
+        if (data.stale) {
+            text.textContent = `Baseline: ignored (${networkText(data.note) || 'built with an older key scheme'}).`;
+        } else {
+            const types = Object.entries(data.by_type || {}).map(([k, v]) => `${v} ${k}`).join(', ');
+            text.textContent = `Baseline: ${networkText(data.total)} entr${Number(data.total) === 1 ? 'y' : 'ies'}${types ? ' (' + types + ')' : ''}`
+                + (data.updated ? `, updated ${networkText(data.updated)}` : '') + '.';
+        }
+    } catch (e) {
+        text.textContent = `Baseline: not available (${e.message}).`;
+    }
+}
+
+async function networkImport() {
+    const input = document.getElementById('net-file');
+    const file = input && input.files && input.files[0];
+    if (!file) { networkMessage('Choose a pcap or pcapng file first.', true); return; }
+    const sample = ((document.getElementById('net-sample') || {}).value || '').trim();
+    if (sample && !/^[0-9a-fA-F]{64}$/.test(sample)) {
+        networkMessage('The sample SHA256 must be 64 hex digits, or empty.', true);
+        return;
+    }
+    if (networkState.busy) return;
+    networkState.busy = true;
+    const button = document.getElementById('net-import-btn');
+    if (button) button.disabled = true;
+    networkMessage(`Analyzing ${file.name}...`);
+    try {
+        const form = new FormData();
+        form.append('file', file);
+        form.append('mode', (document.getElementById('net-mode') || {}).value || 'online');
+        if (sample) form.append('sha256', sample.toLowerCase());
+        const resp = await fetch('/api/network/import', { method: 'POST', body: form });
+        const data = await networkJson(resp);
+        networkState.seq++;
+        networkState.sub = 'overview';
+        networkShowReport(data);
+        networkMessage(`Analyzed ${data.filename || file.name}: ${(data.events || []).length} events`
+            + (data.sample_sha256 ? `, tied to the sample ${String(data.sample_sha256).slice(0, 12)}\u2026.` : '.'));
+        input.value = '';
+        await networkRefreshReports();
+    } catch (e) {
+        networkMessage(`The capture could not be analyzed: ${e.message}`, true);
+    } finally {
+        networkState.busy = false;
+        if (button) button.disabled = false;
+    }
+}
+
+async function networkCaptureBaseline() {
+    const input = document.getElementById('net-baseline-file');
+    const file = input && input.files && input.files[0];
+    if (!file) { networkMessage('Choose the capture of a clean machine first.', true); return; }
+    if (!confirm('Record this capture as the network baseline?\n\n'
+        + 'Everything in it stops counting as evidence in later imports. '
+        + 'Only do this with a capture of a clean machine.')) return;
+    try {
+        const form = new FormData();
+        form.append('file', file);
+        const resp = await fetch('/api/network/baseline/capture', { method: 'POST', body: form });
+        const data = await networkJson(resp);
+        const cut = [];
+        if (data.truncated) cut.push('the capture was cut, so part of it is not learned');
+        if (Array.isArray(data.errors) && data.errors.length) cut.push(`${data.errors.length} step(s) failed`);
+        if (data.note) cut.push(networkText(data.note));
+        networkMessage(`Baseline: ${networkText(data.added)} new entr${Number(data.added) === 1 ? 'y' : 'ies'} learned, ${networkText(data.count)} in all.`
+            + (cut.length ? ' ' + cut.join('; ') + '.' : ''), cut.length > 0);
+        input.value = '';
+        networkRefreshBaseline();
+    } catch (e) {
+        networkMessage(`The baseline could not be recorded: ${e.message}`, true);
+    }
+}
+
+// From the Submit panel: the NETWORK tab with this report
+function networkOpenReport(id) {
+    // asked for before the tab loads its list: the list must not pick another report meanwhile
+    networkState.want = String(id || '');
+    networkState.pending = !!networkState.want;
+    switchTab('network');
+    networkSelectReport(String(id || ''));
+}
+
+// The tab is opened: the first time the baseline is read too; the list of reports each time
+function networkTabShown() {
+    if (!networkState.loaded) {
+        networkState.loaded = true;
+        networkRefreshBaseline();
+    }
+    networkRefreshReports();
+}
+
+// --- The session panel: the answer of GET /api/network/session drawn on top of the tab ---
+// renderNetworkSession(status) draws what the server says: the mode, the time to go, the number of
+// events, every extension with its reason (the operator's marked) and the reasons the session is
+// incomplete; STOP and EXTEND while it runs. The live part is drawn again at each answer, the controls
+// only when their markup changes, so that a choice the operator is making is not taken away by a poll.
+// Polling: networkSessionPoll asks once, and the next ask is scheduled 2 s after the answer (a chain of
+// timeouts, so two asks never overlap) while the NETWORK tab is on screen and the answer says a session is
+// under way. An idle answer schedules nothing. It is asked once when the tab is shown (that finds a session
+// started from the Submit tab, whose submission also calls networkSessionKick), it stops when the tab is left,
+// and it ends by itself with the first answer that says idle (the reaper ended the session).
+const NETWORK_SESSION_POLL_MS = 2000;
+// a status read that hangs (V1: open across the adapter switch) is given up after this long
+const NETWORK_SESSION_READ_MS = 10000;
+const NETWORK_SESSION_EXTEND_CHOICES = [60, 300, 600];
+const networkSessionState = { status: null, error: '', timer: null, inFlight: false, again: false, busy: false, seconds: 300, note: null, controls: null, stopping: '' };
+
+// Seconds as m:ss (h:mm:ss from an hour); '\u2014' for what is no number
+function networkSessionClock(seconds) {
+    if (seconds === null || seconds === undefined || seconds === '') return '\u2014';
+    const n = Number(seconds);
+    if (!Number.isFinite(n)) return '\u2014';
+    const total = Math.max(0, Math.floor(n));
+    const h = Math.floor(total / 3600), m = Math.floor(total % 3600 / 60), sec = total % 60;
+    const two = v => String(v).padStart(2, '0');
+    return h > 0 ? `${h}:${two(m)}:${two(sec)}` : `${m}:${two(sec)}`;
+}
+
+// A number of seconds as text, rounded to a tenth
+function networkSessionSeconds(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : networkText(value);
+}
+
+// The last session when the answer is idle: how it ended, its report, what the take-back left undone
+function networkSessionLastHtml(last) {
+    if (!last || typeof last !== 'object') return '';
+    let html = `<div class="net-session-last">The last session${last.id ? ' (' + escapeHtml(networkText(last.id)) + ')' : ''} ended: ${escapeHtml(networkText(last.reason) || 'no reason given')}.`;
+    if (last.report_id) {
+        html += ` Report ${escapeHtml(networkText(last.report_id))} <button type="button" class="btn btn-sm" onclick="networkOpenReport(${jsArg(networkText(last.report_id))})">Open</button>`;
+    }
+    html += '</div>';
+    const failed = Array.isArray(last.failed) ? last.failed : [];
+    if (failed.length) {
+        html += `<div class="net-session-note net-session-note-error">The take-back left these undone: ${escapeHtml(failed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; '))}</div>`;
+    }
+    return html;
+}
+
+function networkSessionLiveHtml(status, view) {
+    view = view || networkSessionState;
+    const st = status && typeof status === 'object' ? status : null;
+    let html = '';
+    if (view.error) {
+        html += `<div class="net-session-note net-session-note-error" role="status">The session status could not be read: ${escapeHtml(view.error)}</div>`;
+    }
+    if (!st) {
+        if (!view.error) html += '<div class="net-empty">Looking for a network session&hellip;</div>';
+    } else if (st.phase === 'recovering') {
+        html += '<div class="net-empty net-session-recovering" role="status">Taking back what a killed session left (the adapter, the isolation rule, the fake internet&rsquo;s addresses, the session CA)&hellip; A session can be started once this is done.</div>';
+    } else if (!st.busy) {
+        html += '<div class="net-empty net-session-none">No network session is running.</div>';
+        html += networkSessionLastHtml(st.last);
+        if (st.last_start_error) {
+            html += `<div class="net-session-note net-session-note-error">The last start failed: ${escapeHtml(networkText(st.last_start_error))}</div>`;
+        }
+        const recovery = st.recovery && typeof st.recovery === 'object' ? st.recovery : null;
+        const recoveryFailed = recovery && Array.isArray(recovery.failed) ? recovery.failed : [];
+        if (recoveryFailed.length) {
+            html += `<div class="net-session-note net-session-note-error net-session-recovery">At the start of the web UI, taking back what a killed session left did not work for: ${escapeHtml(recoveryFailed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; '))}</div>`;
+        }
+    } else {
+        const phase = networkText(st.phase) || 'running';
+        const passthrough = Array.isArray(st.passthrough) ? st.passthrough.map(networkText).filter(Boolean) : [];
+        html += `<div class="net-session-head">
+            <span class="net-session-mode net-session-phase-${cssToken(phase)}" data-net-session="mode">${escapeHtml(networkText(st.mode))}</span>
+            <span class="net-session-phase">${escapeHtml(phase.toUpperCase())}</span>
+        </div>
+        <div class="net-meta">
+            <span><b>REMAINING</b> <span class="net-session-remaining" data-net-session="remaining">${escapeHtml(networkSessionClock(st.remaining))}</span></span>
+            <span><b>EVENTS</b> <span data-net-session="events">${escapeHtml(networkText(st.events === undefined ? 0 : st.events))}</span></span>
+            <span><b>SAMPLE</b> ${escapeHtml(networkText(st.process) || 'not named')}</span>
+            ${st.sha256 ? `<span><b>SHA256</b> ${escapeHtml(networkText(st.sha256).slice(0, 16))}&hellip;</span>` : ''}
+            <span><b>SESSION</b> ${escapeHtml(networkText(st.id))}</span>
+            ${passthrough.length ? `<span><b>PASSTHROUGH, NOT FORWARDED</b> ${escapeHtml(passthrough.join(', '))}</span>` : ''}
+        </div>`;
+        if (st.ended) {
+            html += `<div class="net-session-note" role="status">Ending: ${escapeHtml(networkText(st.end_reason) || 'no reason given')}</div>`;
+        }
+        const log = Array.isArray(st.log) ? st.log : [];
+        html += '<div class="net-section-label">EXTENSIONS</div>';
+        if (!log.length) {
+            html += '<div class="net-empty">No extension so far.</div>';
+        } else {
+            const started = Number(st.started);
+            html += '<ul class="net-session-log">' + log.map(entry => {
+                const e = entry && typeof entry === 'object' ? entry : {};
+                const when = Number.isFinite(started) && Number.isFinite(Number(e.ts)) ? networkSessionClock(Number(e.ts) - started) + ' in' : networkTime(e.ts);
+                return `<li class="net-session-ext${e.operator ? ' net-session-ext-by-operator' : ''}">`
+                    + `<span class="net-session-time" title="${escapeHtml(networkTime(e.ts))} UTC">${escapeHtml(when)}</span>`
+                    + `<span class="net-session-secs">+${escapeHtml(networkSessionSeconds(e.seconds))} s</span>`
+                    + `<span class="net-session-reason">${escapeHtml(networkText(e.reason))}</span>`
+                    + (e.operator ? '<span class="net-session-operator">operator</span>' : '')
+                    + (e.capped ? '<span class="net-session-capped">capped</span>' : '')
+                    + '</li>';
+            }).join('') + '</ul>';
+        }
+        const incomplete = Array.isArray(st.incomplete) ? st.incomplete : [];
+        if (incomplete.length) {
+            html += `<div class="net-banner net-banner-undecided"><div class="net-banner-title">INCOMPLETE</div><ul>`
+                + incomplete.map(r => `<li class="net-session-incomplete">${escapeHtml(networkText(r))}</li>`).join('') + '</ul></div>';
+        }
+    }
+    const note = view.note;
+    if (note && note.text) {
+        html += `<div class="net-session-note${note.error ? ' net-session-note-error' : ''}" role="status">${escapeHtml(note.text)}`
+            + (note.reportId ? ` <button type="button" class="btn btn-sm" onclick="networkOpenReport(${jsArg(note.reportId)})">Open report</button>` : '')
+            + '</div>';
+    }
+    return html;
+}
+
+// STOP and EXTEND with the fixed choice of how much; only while the session runs
+function networkSessionControlsHtml(status, view) {
+    view = view || networkSessionState;
+    if (!status || typeof status !== 'object' || !status.running) return '';
+    const off = view.busy ? ' disabled' : '';
+    const options = NETWORK_SESSION_EXTEND_CHOICES.map(n =>
+        `<option value="${n}"${n === view.seconds ? ' selected' : ''}>+${n / 60} min</option>`).join('');
+    return `<label class="net-field"><span>EXTEND BY</span>`
+        + `<select class="etw-select net-session-choice" aria-label="How long to extend the session by" onchange="networkSessionPick(this.value)"${off}>${options}</select></label>`
+        + `<button type="button" class="etw-btn" onclick="networkSessionExtend()"${off}>EXTEND</button>`
+        + `<button type="button" class="btn btn-sm net-session-stop" onclick="networkSessionStopSession()"${off}>STOP</button>`;
+}
+
+function renderNetworkSession(status, view) {
+    view = view || networkSessionState;
+    return `<div class="net-session-live" data-net-session-part="live">${networkSessionLiveHtml(status, view)}</div>`
+        + `<div class="net-session-controls" data-net-session-part="controls">${networkSessionControlsHtml(status, view)}</div>`;
+}
+
+function networkSessionDraw() {
+    const s = networkSessionState;
+    const live = document.getElementById('net-session-live');
+    const controls = document.getElementById('net-session-controls');
+    if (live) live.innerHTML = networkSessionLiveHtml(s.status, s);
+    const markup = networkSessionControlsHtml(s.status, s);
+    if (controls && markup !== s.controls) {
+        controls.innerHTML = markup;
+        s.controls = markup;
+    }
+}
+
+// What is asked of the select: only the fixed choices are taken
+function networkSessionPick(value) {
+    const s = networkSessionState;
+    const n = Number(value);
+    if (!NETWORK_SESSION_EXTEND_CHOICES.includes(n)) return;
+    s.seconds = n;
+    s.controls = networkSessionControlsHtml(s.status, s);   // the select already shows it: nothing to draw again
+}
+
+// fetch() that gives up after `ms`: a request open while the session switches the adapter or writes its rule never
+// gets an answer (V1), and a read waiting for it would hold the polling for good. The abort is a failed read.
+async function networkFetchTimed(url, options, ms) {
+    if (!ms || typeof AbortController !== 'function') return fetch(url, options);
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), ms);
+    try {
+        return await fetch(url, Object.assign({}, options, { signal: abort.signal }));
+    } catch (e) {
+        if (abort.signal.aborted) throw new Error(`the web UI did not answer within ${Math.round(ms / 1000)} s; asking again`);
+        throw e;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function networkSessionCall(method, url, body) {
+    const options = { method };
+    if (body !== undefined) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+    }
+    // only the reads are given up: a STOP or an EXTEND that was sent is answered at once (202, Ruling 187)
+    const resp = await networkFetchTimed(url, options, method === 'GET' ? NETWORK_SESSION_READ_MS : 0);
+    return networkJson(resp);
+}
+
+function networkSessionApply(data) {
+    const s = networkSessionState;
+    const was = s.status;
+    s.status = data;
+    s.error = '';
+    if (s.note && s.note.sessionId && data.running && data.id !== s.note.sessionId) s.note = null;
+    // a STOP answered 202 (Ruling 187): its end is the idle answer's `last`, or why it failed
+    if (s.stopping && !data.busy) {
+        const last = data.last && typeof data.last === 'object' ? data.last : null;
+        if (last && networkText(last.id) === s.stopping) {
+            s.note = Object.assign(networkSessionStopWords(last), { sessionId: s.stopping });
+        } else if (data.last_stop_error) {
+            s.note = { text: `The session could not be stopped cleanly: ${networkText(data.last_stop_error)}`, error: true, sessionId: s.stopping };
+        }
+        s.stopping = '';
+    }
+    // a session that ended (stopped, or by itself) has stored its report: list it
+    if (was && was.busy && !data.busy) networkRefreshReports();
+    networkSessionDraw();
+}
+
+function networkSessionSchedule() {
+    const s = networkSessionState;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    if (state.activeTab !== 'network' || !s.status || !s.status.busy) return;
+    s.timer = setTimeout(() => { s.timer = null; return networkSessionPoll(); }, NETWORK_SESSION_POLL_MS);
+}
+
+async function networkSessionPoll() {
+    const s = networkSessionState;
+    if (s.inFlight) return;
+    s.inFlight = true;
+    try {
+        networkSessionApply(await networkSessionCall('GET', '/api/network/session'));
+    } catch (e) {
+        s.error = e.message;
+        networkSessionDraw();
+    } finally {
+        s.inFlight = false;
+    }
+    networkSessionSchedule();
+    if (s.again) {
+        s.again = false;
+        await networkSessionPoll();
+    }
+}
+
+// One look now, from outside the tab (the Submit tab's submission): the answer is drawn, and the
+// polling goes on if the tab is on screen. A look asked for while another is on its way is run after it.
+function networkSessionKick() {
+    const s = networkSessionState;
+    if (s.inFlight) { s.again = true; return Promise.resolve(); }
+    return networkSessionPoll();
+}
+
+// The tab is left: no more asks (an answer on its way is drawn but schedules nothing)
+function networkSessionPause() {
+    const s = networkSessionState;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+}
+
+// The tab is shown: what is known is drawn at once, then one ask; the chain goes on while a session runs
+function networkSessionShown() {
+    networkSessionDraw();
+    return networkSessionPoll();
+}
+
+function networkSessionExtendWords(data, asked) {
+    if (data.granted === undefined && data.phase) {
+        return { text: 'The extension was asked for; the panel follows the session.', error: false };
+    }
+    const granted = Number(data.granted);
+    const requested = data.requested === undefined ? asked : data.requested;
+    if (data.capped && !(granted > 0)) {
+        return { text: `Nothing more can be granted: the session already runs to its hard cap, ${networkSessionSeconds(data.cap_remaining)} s from now.`, error: true };
+    }
+    if (data.capped) {
+        return { text: `Asked for ${networkSessionSeconds(requested)} s; ${networkSessionSeconds(granted)} s granted, because the hard cap cut it. ${networkSessionSeconds(data.remaining)} s remain.`, error: false };
+    }
+    return { text: `Extended by ${networkSessionSeconds(granted)} s; ${networkSessionSeconds(data.remaining)} s remain.`, error: false };
+}
+
+async function networkSessionExtend() {
+    const s = networkSessionState;
+    if (s.busy) return;
+    s.busy = true;
+    s.note = null;
+    networkSessionDraw();
+    const asked = s.seconds;
+    try {
+        const data = await networkSessionCall('POST', '/api/network/session/extend', { seconds: asked });
+        s.note = networkSessionExtendWords(data, asked);
+    } catch (e) {
+        // 409 with nothing left to grant carries the numbers; any other refusal says its own text
+        s.note = e.data && typeof e.data === 'object' && e.data.capped !== undefined
+            ? networkSessionExtendWords(e.data, asked) : { text: e.message, error: true };
+    } finally {
+        s.busy = false;
+    }
+    s.note.sessionId = s.status && s.status.id ? s.status.id : '';
+    networkSessionDraw();
+    await networkSessionPoll();
+}
+
+function networkSessionStopWords(data) {
+    const parts = [`Session stopped (${networkText(data.reason) || 'operator'}).`];
+    let error = false;
+    const reportId = data.report_id && data.stored !== false ? networkText(data.report_id) : '';
+    if (reportId) parts.push(`Report ${reportId} is stored.`);
+    if (data.stored === false) { parts.push('The report could not be stored, so it cannot be opened.'); error = true; }
+    const failed = Array.isArray(data.failed) ? data.failed : [];
+    if (failed.length) {
+        parts.push(`The take-back left these undone: ${failed.map(f => `${networkText(f && f.step)}: ${networkText(f && f.error)}`).join('; ')}.`);
+        error = true;
+    }
+    const incomplete = Array.isArray(data.incomplete) ? data.incomplete : [];
+    if (incomplete.length) parts.push(`The report is incomplete: ${incomplete.map(networkText).join('; ')}.`);
+    return { text: parts.join(' '), error, reportId };
+}
+
+async function networkSessionStopSession() {
+    const s = networkSessionState;
+    if (s.busy) return;
+    s.busy = true;
+    s.note = null;
+    networkSessionDraw();
+    const id = s.status && s.status.id ? s.status.id : '';
+    try {
+        const data = await networkSessionCall('DELETE', '/api/network/session');
+        if (data.phase === 'stopping' && data.report_id === undefined) {
+            // 202: the stop runs on the web UI (Ruling 187); the polling brings its end
+            s.stopping = networkText(data.session_id || data.id) || id;
+            s.note = { text: 'Stopping: the web UI is taking everything back and making the report; this panel shows its end.', error: false };
+        } else {
+            s.note = networkSessionStopWords(data);
+        }
+    } catch (e) {
+        s.note = { text: `The session could not be stopped: ${e.message}`, error: true };
+    } finally {
+        s.busy = false;
+    }
+    s.note.sessionId = id;
+    networkSessionDraw();
+    await networkSessionPoll();
+}
+
 // --- A jump in from another tab (openLogsTab) and the way back ---
 // The search a jump brought, run as one of the analyst's own (it goes to the
 // recent ones) over its own range; the result of the search before it is
@@ -19916,14 +21601,25 @@ function renderMemoryEvidence(ev, meta) {
     // Baseline-suppressed findings stay visible but collapsed: they are the
     // host's own noise, and hiding them entirely would make the baseline
     // impossible to sanity-check.
+    // A finding another one absorbed (superseded_by) is no baseline noise and
+    // is listed on its own, never under the baseline.
+    const absorbed = (ev.suppressed || []).filter(f => f && f.superseded_by);
+    const known = (ev.suppressed || []).filter(f => f && !f.superseded_by);
+    const suppressedLine = f => {
+        let line = `<div class="mem-kv">${escapeHtml(f.label)}`;
+        if (f.detail) line += ` \u2014 ${escapeHtml(f.detail)}`;
+        return line + ` <span class="mem-foot-inline">${escapeHtml(f.source)}</span></div>`;
+    };
     if (ev.suppressed_count) {
         html += `<details class="mem-suppressed"><summary>`
             + `${ev.suppressed_count} finding(s) suppressed by the host baseline</summary>`;
-        (ev.suppressed || []).slice(0, 30).forEach(f => {
-            html += `<div class="mem-kv">${escapeHtml(f.label)}`;
-            if (f.detail) html += ` \u2014 ${escapeHtml(f.detail)}`;
-            html += ` <span class="mem-foot-inline">${escapeHtml(f.source)}</span></div>`;
-        });
+        known.slice(0, 30).forEach(f => { html += suppressedLine(f); });
+        html += `</details>`;
+    }
+    if (absorbed.length) {
+        html += `<details class="mem-suppressed"><summary>`
+            + `${absorbed.length} finding(s) superseded by another finding (absorbed into it)</summary>`;
+        absorbed.slice(0, 30).forEach(f => { html += suppressedLine(f); });
         html += `</details>`;
     }
     return html;
@@ -26812,14 +28508,26 @@ function syscallWhen(iso) {
 }
 
 // The choices of the past-measurement control: the measurements /api/syscalls/measurements names, newest first, each
-// as process · PID · time · view. `selected` is the id on the map; `error` a list that could not be read, which is
-// said instead of looking like an empty history.
+// as process · PID · time · view · build. `selected` is the id on the map; `error` a list that could not be read,
+// which is said instead of looking like an empty history.
+//
+// The build is in the label because the banner over the map named it and the control did not: a measurement of
+// another build read like any other until it was opened, so a reader looking for one of this system picked blind.
+// One that is not the build the map shows is marked here, where the choice is made. It marks only what it knows -
+// before the baseline is read there is no build to compare against, and then nothing is marked: an option called
+// foreign on a guess is worse than one left unnamed.
 function syscallPastOptionsHtml(list, selected, error) {
     let html = '<option value="">— a past measurement —</option>';
     if (error) html += `<option value="" disabled>the scan history could not be read: ${escapeHtml(error)}</option>`;
+    const here = syscallState.baseline && syscallState.baseline.build ? String(syscallState.baseline.build) : '';
     for (const m of Array.isArray(list) ? list : []) {
         if (!m || typeof m.id !== 'string' || !m.id) continue;
-        const label = `${m.process || 'unknown process'} · PID ${m.pid} · ${syscallWhen(m.at)} · ${m.view || 'unknown view'}`;
+        // every field has a fallback: a history entry an older version wrote may name no pid, and "PID null" is
+        // not a reading of anything
+        let label = `${m.process || 'unknown process'} · PID ${m.pid || m.pid === 0 ? m.pid : 'not recorded'}`
+            + ` · ${syscallWhen(m.at)} · ${m.view || 'unknown view'}`;
+        label += ` · ${m.build ? `build ${m.build}` : 'build not recorded'}`;
+        if (here && m.build && String(m.build) !== here) label += ' · another build';
         html += `<option value="${escapeHtml(m.id)}"${m.id === selected ? ' selected' : ''}>${escapeHtml(label)}</option>`;
     }
     return html;
@@ -27369,8 +29077,62 @@ async function syscallLoadBaseline(view) {
     syscallState.bands = syscallBands(items);
     syscallState.bandsKey++;
     if (syscallState.selected && !items.some(item => item.name === syscallState.selected)) syscallState.selected = '';
+    // In this order, and ruling 3 is why: a measurement that was placed and loses its view is put away, while one
+    // that was already refused stays (it draws no cell on any baseline). So drop-foreign decides on the refusal as
+    // it stood, and only then is the refusal asked again against the baseline that just arrived.
     syscallDropForeignScan();
+    syscallRecheckPast();
     return { ok: true };
+}
+
+// Why a past measurement's cells may not be drawn, or "". Two kinds of ground, and only one of them can go stale:
+// `problem` is the server's own and is about the measurement, while the rest is a verdict about the baseline the
+// map holds - whether it is there, whether it is the measurement's view, whether it is its build - and the map's
+// baseline changes. Recorded once, that part outlived its cause: "the x64 baseline of this system could not be
+// loaded" stayed on the banner after that baseline had been loaded, and a refusal that outlives its cause reads as
+// a refusal of now. So it is asked again whenever a baseline is loaded or dropped (syscallRecheckPast).
+//
+// Three grounds, three sentences. An adversarial review found one sentence carrying two different facts: a read
+// that failed, and a map that simply holds another view's baseline right now. Two clicks produced the second with
+// nothing having failed - choose an x64 measurement of another build, then REFRESH, which loads the host's own
+// view - and the page then claimed a failed read of a baseline it had read seconds earlier. The reason of a failed
+// read (`unloaded`) belongs only to the sentence about a read.
+function syscallPastVerdict(data, baseline, unloaded) {
+    const view = String(data.view || '');
+    if (data.problem) return String(data.problem);
+    if (!data.states || typeof data.states !== 'object') return 'the server sent no map of it';
+    if (unloaded) return `the ${view} baseline of this system could not be loaded (${unloaded})`;
+    if (!baseline) return `the map holds no baseline to draw its ${view} cells on`;
+    if (baseline.view !== view) {
+        return `it measured the ${view} view, and the map shows the ${baseline.view} baseline: ` +
+               'its cells are not drawn on the baseline of another view';
+    }
+    if (String(baseline.build) !== String(data.build)) {
+        return `it was measured on build ${data.build}, and the map holds only this system's baseline, build ${baseline.build} ` +
+               `(${baseline.view}): its cells are not drawn on the baseline of another build`;
+    }
+    return '';
+}
+
+// Ask the open past measurement again against the baseline the map now holds, and let its cells follow: one that
+// may be drawn is drawn, one that may not is not. Called where a baseline was loaded or dropped, beside
+// syscallDropForeignScan, which is there for the same kind of reason.
+//
+// A reason that was disproved is written back, not dropped locally: `past.unloaded` survived a later successful
+// read of that very baseline and came back as the reason of now, which is the fault this whole function exists to
+// prevent. An adversarial review found that; it took one call site that does not exist yet to reach it.
+function syscallRecheckPast() {
+    const past = syscallState.past;
+    if (!past || !past.data) return false;
+    const baseline = syscallState.baseline;
+    if (past.unloaded && baseline && baseline.view === String(past.data.view || '')) past.unloaded = '';
+    const refusal = syscallPastVerdict(past.data, baseline, past.unloaded);
+    if (refusal === past.refusal) return false;
+    past.refusal = refusal;
+    syscallState.states = refusal || !past.data.states ? null
+        : new Map(Object.entries(past.data.states).map(([name, s]) => [name, s && s.state]));
+    syscallApplyFilter();
+    return true;
 }
 
 // The states of a scan belong to the view it measured. When the baseline on the map is another one (or none), the
@@ -27416,6 +29178,7 @@ async function syscallRefresh(force) {
                 syscallState.bandsKey++;
                 syscallState.baselineError = loaded.error;
                 syscallDropForeignScan();
+                syscallRecheckPast();       // the map lost its baseline: a verdict naming it has no ground left
             }
         }
     } finally {
@@ -27946,7 +29709,8 @@ function renderSyscallPastList() {
     const past = syscallState.past, list = syscallState.pastList.slice();
     if (past && past.data && !list.some(m => m && m.id === past.id)) {
         const d = past.data;
-        list.unshift({ id: past.id, at: d.measured_at, pid: d.pid, process: String(d.process || '').split(/[\\/]/).pop(), view: d.view });
+        list.unshift({ id: past.id, at: d.measured_at, pid: d.pid, process: String(d.process || '').split(/[\\/]/).pop(),
+                       view: d.view, build: d.build });
     }
     select.innerHTML = syscallPastOptionsHtml(list, past ? past.id : '', syscallState.pastListError);
     select.value = past ? past.id : '';
@@ -28004,22 +29768,25 @@ async function syscallOpenMeasurement(id) {
     // decides nothing: it is read again
     for (let tries = 0; !data.problem && view && tries < 3 && !(syscallState.baseline && syscallState.baseline.view === view); tries++) {
         const loaded = await syscallLoadBaseline(view);
-        if (seq !== syscallState.pastSeq) return false;
+        if (seq !== syscallState.pastSeq) {
+            // Overtaken - by BACK TO LIVE or another measurement, both of which the page allows while this reads.
+            // The load has already replaced the baseline, the bands and bandsKey, and the action that overtook us
+            // rendered before that swap: the canvases on the screen were painted from the baseline before it and
+            // their cells would be read against the one after. A cell drawn against one reference and read against
+            // another is a false statement, so the screen is brought to the state that is, and only then do we
+            // give up. Found in an adversarial review, with the two tooltips of the same pixel to prove it.
+            syscallApplyFilter();
+            syscallRenderAll();
+            return false;
+        }
         if (!loaded.ok && !loaded.superseded) {
             unloaded = loaded.error;
             break;
         }
     }
     const baseline = syscallState.baseline;
-    let refusal = '';
-    if (data.problem) refusal = String(data.problem);
-    else if (!data.states || typeof data.states !== 'object') refusal = 'the server sent no map of it';
-    else if (!baseline || baseline.view !== view) refusal = `the ${view} baseline of this system could not be loaded${unloaded ? ` (${unloaded})` : ''}`;
-    else if (String(baseline.build) !== String(data.build)) {
-        refusal = `it was measured on build ${data.build}, and the map holds only this system's baseline, build ${baseline.build} ` +
-                  `(${baseline.view}): its cells are not drawn on the baseline of another build`;
-    }
-    syscallState.past = { id: wanted, data, refusal };
+    const refusal = syscallPastVerdict(data, baseline, unloaded);
+    syscallState.past = { id: wanted, data, refusal, unloaded };
     syscallState.scan = data;
     syscallState.states = refusal ? null : new Map(Object.entries(data.states).map(([name, s]) => [name, s && s.state]));
     syscallApplyFilter();
@@ -28661,7 +30428,8 @@ function binaryGraphOrigin(edge) {
 // `module` is what the start field holds, whichever parameter the query sends it as; `function` the second field's
 // figures: the table of the whole stock (null until it was read), figuresNote why it could not be; metric: the list of a figure the detail panel shows
 const binaryGraphState = { answer: null, query: 'path-to-syscall', module: '', function: '', depth: 1, loading: false, selected: null, note: '', nodes: [], edges: [],
-    figures: null, figuresNote: '', figuresLoading: false, metric: null, maxed: false, maxedByHand: false };
+    figures: null, figuresNote: '', figuresLoading: false, metric: null, maxed: false, maxedByHand: false,
+    caveatFolded: true };
 // numbers the queries, of which only the last answer counts
 const binaryGraphRequests = { seq: 0, metric: 0 };
 
@@ -29385,6 +31153,27 @@ function binaryGraphExploreCut(st) {
 }
 
 // The line above the canvas: that the picture is cut, in words, and the note of the last step. { tone, html }
+// The short form of the caveat, in one place because two readers draw it: the strip on the canvas and the bar over
+// the folded prose.
+//
+// The cap is named only when the canvas really dropped something. It was appended to every sentence, so a reader
+// whose neighbours were cut by the SERVER read that the 400-node cap was why - the canvas blamed for a cut it did
+// not make, which is rule 1. Found in an adversarial review, which also found the state that forced `parents` in
+// here: `importers` alone leaves every other count at zero, and a bar whose only number is a constant reads as no
+// caveat. `hidden` is the whole count, the dropped one included, so the breakdown stays in the prose.
+function binaryGraphCutShort(cut) {
+    const pieces = [];
+    if (cut.hidden) pieces.push(`${cut.hidden.toLocaleString('en-US')} not shown`);
+    if (cut.functions) pieces.push(`${cut.functions.toLocaleString('en-US')} imported functions not shown`);
+    if (cut.tables) {
+        pieces.push(`${cut.tables.toLocaleString('en-US')} ${cut.tables === 1 ? 'opened node has' : 'opened nodes have'} a table cut short`);
+    }
+    if (cut.importers) pieces.push('importers may be incomplete (some tables cut short, the figures say how many)');
+    const of = `of ${cut.parents.toLocaleString('en-US')} opened node${cut.parents === 1 ? '' : 's'}`;
+    const cap = cut.dropped ? `, and the canvas holds ${BINARY_GRAPH_EXPLORE.cap} nodes` : '';
+    return `Not the whole neighbourhood, ${of}: ${pieces.join(', ')}${cap}`;
+}
+
 function binaryGraphExploreStatus(st) {
     if (st.loading) return { tone: 'info', html: '' };
     const cut = binaryGraphExploreCut(st);
@@ -29407,9 +31196,28 @@ function binaryGraphExploreStatus(st) {
                 + 'and a binary whose table was cut may be one that imports it; the figures say how many');
         }
         if (cut.dropped) why.push(`${n(cut.dropped, 'did', 'did')} not fit on this canvas, which holds at most ${escapeHtml(String(BINARY_GRAPH_EXPLORE.cap))} nodes`);
-        html += `<strong class="binary-graph-cut">Not the whole neighbourhood${cut.hidden ? `: ${n(cut.hidden, 'neighbour is', 'neighbours are')} not shown, ` : ', '}`
-            + `of ${n(cut.parents, 'opened node', 'opened nodes')}: ${why.join(' and ')}. Whole neighbours were dropped, in name order: `
-            + 'a node that is missing here is not shown, which does not mean it is not imported.</strong> ';
+        // Measured on the VM at 1280x900: this prose was 731 characters over four lines and 73px tall, above a
+        // canvas that had 318px, and the strip painted on the canvas already carries the short form. So it folds
+        // the way GRAPH folds the scan panels. The bar keeps the claim, how many opened nodes it is about and the
+        // counts of what is missing - a caveat whose numbers are hidden reads as no caveat - while the prose says
+        // what each number means and which part of it was the server's and which the canvas's. The breakdown of
+        // `hidden` into the server's cut and the dropped nodes lives there, not in the bar.
+        const folded = !!binaryGraphState.caveatFolded;
+        const title = folded ? 'Say what is missing and what that means' : 'Fold away what the counts mean';
+        html += '<div class="binary-explore-caveat-bar">'
+            + '<button type="button" class="binary-explore-caveat-fold" id="binary-explore-caveat-fold"'
+            + ` aria-expanded="${!folded}" aria-controls="binary-explore-caveat-body"`
+            + ` title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"`
+            + ' onclick="binaryGraphToggleCaveat()">\u25be</button>'
+            + `<span class="binary-explore-caveat-note binary-graph-cut">${escapeHtml(binaryGraphCutShort(cut))}</span>`
+            + '</div>'
+            + `<div class="binary-explore-caveat-body" id="binary-explore-caveat-body"${folded ? ' hidden' : ''}>`
+            + `<strong class="binary-graph-cut">Not the whole neighbourhood${cut.hidden ? `: ${n(cut.hidden, 'neighbour is', 'neighbours are')} not shown, ` : ', '}`
+            + `of ${n(cut.parents, 'opened node', 'opened nodes')}: ${why.join(' and ')}.`
+            // only when the canvas really dropped one: it was said with nothing dropped, ever since the guard
+            // widened from `cut.hidden` (which was the dropped count) to `cut.any`
+            + `${cut.dropped ? ' Whole neighbours were dropped, in name order:' : ''} `
+            + 'a node that is missing here is not shown, which does not mean it is not imported.</strong></div>';
     }
     if (st.note) html += `<span class="binary-graph-note">${escapeHtml(st.note)}</span>`;
     return { tone: cut.any ? 'warn' : 'info', html };
@@ -29700,6 +31508,23 @@ function binaryGraphToggleMax() {
     return binaryGraphApplyMax();
 }
 
+// The prose under the caveat's bar. It starts folded because the strip on the canvas carries the short form, and
+// the reader's choice holds from then on - not through a flag, as `maxedByHand` keeps `maxed` against a default the
+// view sets per mode, but because nothing else ever writes `caveatFolded`. There is no default to defend it from.
+//
+// The render rewrites the whole status, button included, as every list and panel of this view does - so the
+// element that was just clicked is gone and a keyboard user would land on the body. Found in an adversarial
+// review. The focus is handed to the new button, the way setDashboardRangeChip and the alerts drill bar do it.
+// Unlike `syscallApplyLower`, which this follows in looks, the mechanism here is a rewrite, not a mutation.
+function binaryGraphToggleCaveat() {
+    const had = typeof document !== 'undefined' && document.activeElement
+        && document.activeElement.id === 'binary-explore-caveat-fold';
+    binaryGraphState.caveatFolded = !binaryGraphState.caveatFolded;
+    binaryGraphExploreRender();
+    if (had) document.getElementById('binary-explore-caveat-fold')?.focus();
+    return true;
+}
+
 function binaryGraphSetMode(mode) {
     if (mode !== 'path' && mode !== 'explore') return false;
     binaryGraphExplore.mode = mode;
@@ -29759,6 +31584,32 @@ function binaryGraphExploreRender() {
     const zoom = el('binary-explore-zoom');
     if (zoom) zoom.textContent = `${Math.round(st.camera.zoom * 100)}%`;
     binaryGraphDraw();
+}
+
+// Whether the canvas has to carry the caveat itself. The bar above it says the same words, so drawing both put the
+// same sentence on the screen twice, 20px apart - seen in Chrome on the VM. The strip was added for one case and
+// this is it: measured at 1280x640, scrolled to the canvas, 14 of the status's 73px were left in view while the
+// canvas was whole. The rect is of an element outside the canvas, so a pan - binaryGraphOnCanvasMove, which calls
+// binaryGraphDraw directly - writes to the bitmap and not to the DOM and reads a layout that is already clean;
+// the 0.0002 to 0.0006 ms measured on the chamber is that call site. A render is not: binaryGraphExploreRender
+// writes the status's innerHTML and then draws, so there the read is a forced layout, and the wheel goes through
+// it. An adversarial review pointed that out; the number covers the pan, not the render.
+//
+// It fails towards saying it: no element, no rect, no box at all (a hidden view answers 0 and 0, which would pass
+// a bare top/bottom test and read as "in view"), or a read that throws, and the strip is drawn. A caveat said
+// twice is a nuisance; a caveat said nowhere is a measurement reading as something it is not.
+function binaryGraphCaveatNeedsStrip() {
+    const host = document.getElementById('binary-explore-status');
+    if (!host || host.hidden || typeof host.getBoundingClientRect !== 'function') return true;
+    try {
+        const box = host.getBoundingClientRect();
+        const height = typeof window !== 'undefined' ? window.innerHeight : 0;
+        if (!height || !box || typeof box.top !== 'number') return true;
+        if (!(box.bottom > box.top)) return true;          // no box, so it says nothing: the canvas says it
+        return !(box.top >= 0 && box.bottom <= height);
+    } catch (e) {
+        return true;
+    }
 }
 
 function binaryGraphDraw() {
@@ -29852,18 +31703,55 @@ function binaryGraphDraw() {
     ctx.font = '12px monospace';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    if (cut.any) {
-        const pieces = [];
-        if (cut.hidden) pieces.push(`${cut.hidden.toLocaleString('en-US')} not shown`);
-        if (cut.functions) pieces.push(`${cut.functions.toLocaleString('en-US')} imported functions not shown`);
-        if (cut.tables) pieces.push(`${cut.tables.toLocaleString('en-US')} ${cut.tables === 1 ? 'opened node has' : 'opened nodes have'} a table cut short`);
-        if (cut.importers) pieces.push('importers may be incomplete (some tables cut short, the figures say how many)');
+    // The texts the canvas carries are painted on it, not above it, so panning and zooming cannot scroll them out
+    // of sight. The caveat is wrapped to as many lines as the canvas holds, so "two lines" is no longer the count. That puts them over the drawing: once the surface grew from 240px to 661px the caveat ran through the
+    // node labels (seen at 1920x1080 with 400 nodes, through the label of bi.dll). So each gets a strip of the
+    // backdrop behind it first, as wide as it measures and no wider. Opaque on purpose: the caveat says a count is
+    // a lower bound, and a reader who cannot read it is worse off than one who has to pan a little.
+    //
+    // Only correct for textAlign left and textBaseline top, which this block sets. Without a backdrop colour it
+    // fills nothing: a canvas ignores an invalid fillStyle, so the strip would take the text's own colour and the
+    // caveat would be drawn on itself - unreadable, and worse than no strip.
+    const onCanvas = (text, x, y) => {
+        const backdrop = themeColor('--bg-secondary');
+        if (backdrop) {
+            const colour = ctx.fillStyle;
+            ctx.fillStyle = backdrop;
+            ctx.fillRect(x - 4, y - 3, Math.ceil(ctx.measureText(text).width) + 8, 18);
+            ctx.fillStyle = colour;
+        }
+        ctx.fillText(text, x, y);
+    };
+    // Measured in Chrome on the VM with kernelbase.dll opened and 400 nodes drawn: the caveat measured 1,344px
+    // while the canvas was 1,250px wide at 1280x900 and 1,352px at 1920x1080. So its end - "(the canvas holds 400
+    // nodes)", the part that names the cap - was painted past the right edge, 106px of it at the smaller width.
+    // A caveat a reader cannot read is worse than none, which is the rule the strip itself was added for. So it is
+    // wrapped at word boundaries to lines the canvas holds; a word wider than the canvas is still drawn, because a
+    // line that overflows says more than a line that is missing.
+    const onCanvasWrapped = (text, x, y, step) => {
+        const room = canvas.width - x - 12;
+        const lines = [];
+        let line = '';
+        for (const word of String(text).split(' ')) {
+            const grown = line ? `${line} ${word}` : word;
+            if (line && ctx.measureText(grown).width > room) {
+                lines.push(line);
+                line = word;
+            } else {
+                line = grown;
+            }
+        }
+        if (line) lines.push(line);
+        lines.forEach((one, i) => onCanvas(one, x, y + i * step));
+        return lines.length;
+    };
+    if (cut.any && binaryGraphCaveatNeedsStrip()) {
         ctx.fillStyle = themeColor('--severity-medium');
-        ctx.fillText(`Not the whole neighbourhood: ${pieces.join(', ')} (the canvas holds ${BINARY_GRAPH_EXPLORE.cap} nodes)`, 12, 10);
+        onCanvasWrapped(binaryGraphCutShort(cut), 12, 10, 18);
     }
     if (st.loading) {
         ctx.fillStyle = themeColor('--text-muted');
-        ctx.fillText('Opening…', 12, canvas.height - 22);
+        onCanvas('Opening…', 12, canvas.height - 22);
     }
     ctx.restore();
     return true;

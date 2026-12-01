@@ -177,6 +177,262 @@ the other tables. Screenshots:
   alerts every 5 s, the dashboard every 10 s), and not while their tab is
   hidden.
 
+## Network analysis
+
+The NETWORK tab turns a packet capture (pcap or pcapng) into a report: import
+one, or open a stored report. The import takes a mode - *online* when the real
+internet answered the sample, *isolated* when the chamber's own server did, so
+an upload or a login there is an attempt and not a success - and optionally the
+SHA256 of the detonated sample, whose detonation results then carry the newest
+such report as `network` and score its findings in the verdict. The weights of
+the network findings are proposed values, not yet calibrated on real runs; that
+waits for Phase 3, whose C2 listener keeps a beacon alive long enough.
+
+- **OVERVIEW** says what the rules in `rules/network/default.yaml` and the
+  evidence model (source `network`, apart from live memory) found, and what
+  could *not* be decided: a rule that timed out, a spent regex or hash budget,
+  a capture cut by a cap, a step that failed. That is not the same as nothing
+  found, and a verdict built on such a capture is marked INCOMPLETE. Findings
+  the baseline knows and findings another finding absorbed are listed apart;
+  EVENTS BY TYPE has a CHART / TABLE switch. The report of a session adds a
+  SESSION block: the reasons it is incomplete, whose the events were (the
+  sample's, scored, and what was set aside and why), the attempts the isolation
+  blocked, what the session cannot see, the passthrough names (recorded, not
+  forwarded), names without an address of their own, the ports held and bound
+  on demand, the catch-all's profiles, the extensions and the clean-up.
+- **CONNECTIONS, DNS, HTTP, TLS, FILES and IOCs** list the events, sortable.
+  A session's tables also say whose each event is (its origin) and how its
+  process was found. Files are shown by hash and kind only and are never opened
+  or run.
+- **Capture baseline** learns what a clean machine does on the wire from a
+  capture of the clean VM, analysed without the baseline.
+
+The Submit tab draws a Network panel from the report a run's results carry. The
+routes are under [Network](api.md#network). Tracing shows a session's events
+of the selected process and the processes it started; an imported capture
+knows no processes, so its events are shown capture-wide.
+
+### Fake internet: the isolated session
+
+![The NETWORK tab while a fake-internet session runs: the SESSION panel says isolated RUNNING with the time left, the events so far, the sample and its SHA256, the extension it took for first contact, and EXTEND and STOP; under it the report the session before it left, with its counts, the one reason it is incomplete and the addresses it blocked and never answered](../static/fake_internet.png)
+
+A run of it, 29 s: the Submit tab's Network field, a real isolated detonation of
+a harmless probe, the session from starting through running to its own end, and
+the report it leaves with every pane of it —
+[fake_internet.gif](../static/fake_internet.gif), or
+[fake_internet.mp4](../static/fake_internet.mp4). What both of them show is
+under [What the recording shows](#what-the-recording-shows).
+
+How it works and what to keep in mind, 45 s with a caption on each step:
+[fake_internet_howto.gif](../static/fake_internet_howto.gif). It is recorded
+live as well, a second isolated run of the same probe: the Network field, the
+FIREWALL tab's ISOLATED left open (looked at, not pressed), the submission,
+the SESSION panel counting down with EXTEND and STOP, the quiet end after 2:09
+with everything given back, and the report with its one reason for INCOMPLETE,
+the probe's blocked `203.0.113.7` and the IOCs.
+
+**What to keep in mind:**
+
+- `online` is the default and changes nothing. `isolated+passthrough` records
+  its names in the report and, in this phase, forwards nothing.
+- Switch the FIREWALL tab's ISOLATED or CUT off first: under it a session (an
+  isolated submission included) is refused with 409.
+- One session at a time: a second start, and an online submission, is refused
+  with 409 while one is under way.
+- At its end (quiet, STOP or the cap) the session gives everything back: the
+  adapter's addressing, the isolation rule, the fake internet's addresses, the
+  session CA, the system proxy and the audit setting. What could not be taken
+  back is named in the SESSION panel.
+- A sample with administrator rights can remove the isolation: it is the
+  guest's own firewall, not the hypervisor's. The report is then incomplete.
+- A stop from inside the guest is carried out (the routes have no login), and
+  the report is marked incomplete.
+- What crossed the wire is kept as `files\*.bin` and never opened or run.
+
+The Submit tab's **Network** field says who answers the sample's network:
+
+| Mode | What happens |
+|------|--------------|
+| `online` (default) | Nothing changes: the VM talks to the real internet, no session starts. While a session is under way (or the recovery at the web UI's start runs) an online submission is refused (409): its sample would run in the isolated network. |
+| `isolated` | TDC answers every outgoing connection itself (DNS, HTTP, HTTPS, SMTP, FTP, IMAP, POP3, a catch-all for the rest), so an upload or a login is an attempt and not a success. |
+| `isolated+passthrough` | As `isolated`, with a free field of names (`host` or `ip:port`, separated by commas, spaces or new lines). In this phase the names are recorded in the report and nothing is forwarded: the lookup gets no answer and the isolation blocks every other way out. The report says so. |
+
+Every name the sample looks up gets an address of its own from `198.18.0.0/15`
+(registered on the VM's adapter when it is first asked for), so the server knows
+which name was meant. While a session runs the VM is cut off from the real
+network: a firewall rule (`TDC-NET-ISOLATE`) blocks everything but that range
+and the loopback.
+
+**One session at a time.** A second start (a submission in an isolated mode
+included) is refused with 409 while one runs, starts or stops. A submission in an
+isolated mode starts its session before the agent is called.
+
+**Not under the FIREWALL tab's ISOLATED or CUT.** A session (a submission in an
+isolated mode included) is refused with 409 while the FIREWALL tab holds
+ISOLATED or CUT in any stage but open, and the Submit tab shows the reason:
+switch ISOLATED/CUT off first. The tab's ISOLATED or CUT press is refused with
+409 while a session is starting, running, stopping or recovering (the FIREWALL
+tab shows why); leaving ISOLATED always works. Measured on the VM: under
+ISOLATED the sample does not reach the fake servers on the guest's own `198.18`
+addresses (only loopback), and the stop gives the adapter back to DHCP while
+DHCP is blocked, which left the VM on `169.254` without network.
+
+**The start and the stop run in the background.** A request that is open while
+the session writes its isolation rule or switches the adapter never gets its
+answer (measured on the VM: the start, the stop and the submission all timed
+out, though the guest had finished). So `POST` and `DELETE /api/network/session`
+answer 202 at once, and an isolated submission answers 202 with the id of the
+submission; the work starts once that answer has gone out. The Submit tab then
+says that the session is starting and follows `GET /api/network/session` until
+the submission is done, and draws its results as for an online submission (an
+error when the session could not be started, and the sample was not run, or the
+agent failed, and the session was stopped). The NETWORK tab's STOP says
+"Stopping" and shows the end (the report, what the take-back left undone) once
+the session is idle. An online submission answers at its end, as before.
+
+#### What the recording shows
+
+The recording is a real run, not an arrangement: the probe is
+`scripts/smoke/phase2-probe` of the Phase 2 smoke test, which only talks to the
+network and exits, submitted through `/api/submit` with `netmode=isolated`. The
+session went `starting` → `running` → `stopping` → `idle` by itself and left the
+report the second half walks through. Every number below is read back from that
+report, not from the picture:
+
+| In the recording | Read back from the report |
+|------------------|---------------------------|
+| 284 packets, 44 flows, 75 events | `packet_count`, `flow_count`, and 26 conn, 21 dns, 15 http, 13 tls |
+| 27 the sample's, 48 set aside | `in_tree`: 27 true, 48 false; by `origin` 27 the sample's, 40 housekeeping of Windows, 8 unattributed |
+| INCOMPLETE, one reason | four ports of the fake internet (1337, 8000, 8080, 8888) are held on that machine by TDC's own services, so addresses of it got no listener of their own there and connections to them are **not** recorded |
+| BLOCKED, NOT ANSWERED (2) | `203.0.113.7`, the probe's hard-coded TEST-NET-3 address with no lookup before it, one attempt; and `172.211.123.250` of a process outside the tree, five attempts. Both `answered: false` |
+| EXTENSIONS (1) | reason `first contact`, +60.9 s |
+| 11 indicators, 0 findings, 0 files | `iocs` 11, no rule hit and no active finding, which the OVERVIEW says is not the same as nothing found |
+| CLEAN-UP | `firewall_removed`, `adapter_restored` and `ca_removed` true, `addresses_left` 0, `connections_closed` 0, nothing `failed` |
+
+The still above is of a different run of the same probe, caught while its
+session was still running: 289 packets in 36 flows, 67 events, ended quiet after
+2:37.
+
+**How long a session lasts** (the NETWORK tab's **SESSION** panel shows the time
+left, the events and every extension with its reason):
+
+- It starts with a budget of 300 s.
+- It ends by itself when the sample goes quiet: 60 s without a network event,
+  never before 90 s. After a first contact the deadline is at least that contact
+  plus 360 s, and a periodic pattern (a beacon) extends it to four intervals
+  from the first contact, so that a beacon with 300 s sleep is measured and not
+  cut after one check-in.
+- The hard cap is 30 min after the start; nothing extends past it.
+- **STOP** ends the session at once and takes everything back; **EXTEND**
+  (by 60 s, 300 s or 600 s) adds time, up to the cap, and holds the quiet end
+  off until the new deadline.
+
+**A stop or an extension from inside the guest.** The session routes have no
+login, and the isolation lets the loopback through, so a program in the VM
+without admin rights can stop or extend the session itself. Such a request
+(from the loopback, the guest's own address or `198.18.0.0/15`) is carried
+out, since an operator at the VM's console may do the same, but the stop ends
+the session as `guest` instead of `operator`, the log and the report's
+`session.controls` name the address it came from, and the report is
+incomplete ("the session was stopped from inside the guest ... possibly by the
+sample"). A stop or an extension from the host's browser is recorded with its
+address too and changes nothing else.
+
+**The sample does not outlive the isolation.** Before the stop takes the
+isolation back, it ends the sample's processes: the pid the agent said it
+started the sample as, and every member of the sample's process tree that has a
+pid. It never ends one of TDC's own processes (the web UI, the agent and the
+other services found at the start), one of Windows' own (`svchost.exe`,
+`explorer.exe`, `lsass.exe` and the like, by the exact folder the running
+program is in: System32 or SysWOW64, `%SystemRoot%` itself for `explorer.exe`, a
+package of SystemApps, Defender's platform folder; a `svchost.exe` in
+`C:\Users\Public`, `C:\Windows\Temp` or `System32\Tasks` is the sample's and is
+ended), or a process the sample only injected into; a pid that belongs to
+another program by now (another image, or started before the session) is left
+alone. The report lists each one under `session.sample_processes` (ended, no
+longer running, not the sample's, spared, failed). Every member of the tree that
+is left running makes the report incomplete ("... may still run, now with the
+real network"), and the panel's SAMPLE PROCESSES block shows it as a warning:
+an injected-into host still runs the sample's code. If one cannot be ended, the
+stop says so loudly: the step `sample` is in what the take-back left undone, and the
+isolation is still taken back, because the VM must never be left without its
+network. A sample whose processes are ended this way is no longer there for a
+memory scan after the session; the scans start at the submission, so they run
+before.
+
+**Session CA.** For HTTPS the session makes a certificate authority and puts it
+into the machine's trusted roots *only while the session runs*; it is removed at
+the stop and, if one was left, at the next start. The store is the machine's:
+Windows' own clients accept it too during that time.
+
+**What it keeps.** Under `C:\dumps\network\<time>_<sha256-prefix>\`: `capture.pcap`
+(written by TDC: what the sample sent, as a real network would show it),
+`events.json` (every event with all its fields), `report.json`, `files\*.bin`
+(what went over the wire; never opened or run) and `session.log`. The newest 20
+folders are kept. The report is also stored and opens in the NETWORK tab like an
+imported one.
+
+**What is scored.** Everything is recorded, but only the events of the sample's
+process tree count in the verdict. TDC's own services, Windows' housekeeping
+(connectivity check, update, time) and traffic no process could be named for are
+kept in the report and `events.json`, counted and explained, and not scored. A
+report is marked **incomplete** (and the verdict says so) when it could not be
+the whole story: the isolation rule was removed during the run, events had no
+process, events of processes outside a tree that is not known in full were set
+aside, the capture or the recorder dropped something, or the capture was cut.
+
+**What it does not see (accepted gaps).**
+
+- **UDP is a gap.** Only ports bound in advance are served: 53, 69, 123, 137,
+  161, 443, 500, 1194, 1900, 4500, 5353 and 51820. DNS (53) and NTP (123) are
+  answered; the datagrams on the others are logged as `udp` events and not
+  answered. UDP to any other port is dropped by Windows before a server sees it
+  and is not in the capture. A datagram that is not DNS is received on a
+  socket bound to every address, so in the capture its destination is the shared
+  address, not the one the sample sent it to (a named gap).
+- **The system proxy** is set for the session as well: WinINet machine-wide
+  and WinHTTP point at the fake internet's proxy on `127.0.0.1:8899` (bypassing
+  only `<local>` and the loopback), so a program that follows it (WinINet,
+  WinHTTP, .NET) reaches the fake servers even without a DNS lookup of its own. A
+  request in absolute form (`GET http://name/...`) is answered as the HTTP server
+  answers that name, and `CONNECT name:port` as TLS with a certificate for that
+  name; the name gets its own address like a looked-up one and the capture shows
+  the connection to that address. `report.session.proxy` says whether the proxy
+  was set and which names went through it. Its registry values are kept in the
+  adapter's note before they change and given back byte for byte at the stop,
+  after a failed start and by the recovery; a proxy that could not be read,
+  bound or set leaves the report `incomplete`. See
+  [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
+- **A hard-coded IP address** (no DNS, no proxy) is seen and blocked, never
+  answered. The address, port and process come from two sources: the SYN_SENT
+  rows of the TCP table, read during the session (that Windows shows a
+  connection the firewall blocks as SYN_SENT is not verified: on the test VM it
+  never did), and the Windows Filtering
+  Platform's audit of the connections it blocked (Security event 5157). For the
+  session the failure audit of the subcategory Filtering Platform Connection
+  (`{0CCE9226-69AE-11D9-BED3-505054503030}`) is switched on; its setting before
+  is kept in the adapter's note and put back at the stop, after a failed start
+  and by the recovery at the web UI's start. The events of the session's span
+  (outbound, to an address outside `198.18.0.0/15` and the loopback; multicast,
+  broadcast and link-local ones, Windows' own LLMNR, mDNS, SSDP and NetBIOS,
+  are only counted as `local_set_aside`; at most
+  5000, oldest first; a read that reaches the cap makes the report
+  `incomplete`) are read at the stop and merged with the SYN_SENT rows by
+  address, port and pid; each attempt says which source saw it (`sources`
+  `syn-sent`, `wfp-audit`). With the audit read, an empty list is "none seen" by
+  both; without it (the setting could not be read or changed, the log could not
+  be read) the note says why and that the SYN_SENT rows alone cannot say "none
+  made". The sample's attempts
+  are indicators of the report (`ip`, with the port, the process and the source
+  `blocked`), listed in IOCs and in the Submit panel; those of other processes
+  are listed in the session block of OVERVIEW only.
+- **A sample with administrator rights** can remove the isolation rule: the
+  isolation is the guest's own firewall, not the hypervisor's, and the sample can
+  also see the fake servers. The report is then `incomplete`. A hard isolation
+  is the hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at
+  boot and not per detonation. See
+  [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
+
 ## ETW Browser
 
 The ETW tab provides a multi-channel Windows Event Log viewer with automatic threat classification:

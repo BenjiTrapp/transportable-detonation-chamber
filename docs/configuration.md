@@ -190,4 +190,33 @@ Set-MpPreference -DisableRealtimeMonitoring $true
 - **Headers:** no framing (clickjacking), `nosniff`, same-origin referrers.
 - `WEBUI_HOST=127.0.0.1` restricts the listener to the VM itself.
 
+### Network sessions (fake internet)
+
+What an isolated [network session](web-ui.md#fake-internet-the-isolated-session)
+changes on the VM, and what it cannot guarantee:
+
+- **The isolation is the guest's own firewall** (the rule `TDC-NET-ISOLATE`),
+  not the hypervisor's: a sample with administrator rights can remove it, and
+  the report is then `incomplete`. A hard isolation is the hypervisor's (QEMU
+  `restrict=on`, a private Hyper-V switch), set at boot.
+- **A stop or an extension from inside the guest** (the loopback, the guest's
+  own address or `198.18.0.0/15`) is carried out, since the session routes have
+  no login, but the session ends as `guest` and the report is `incomplete`.
+  Stop from the host's browser.
+- **The sample's processes are ended** before the isolation is taken back
+  (never TDC's own or Windows' own, nor one it only injected into); one left
+  running makes the report `incomplete`.
+- **The session CA** is in the machine's trusted roots only while the session
+  runs, and Windows' own clients accept it during that time.
+- **The system proxy and the audit setting** of Filtering Platform Connection
+  are changed for the session and given back at the stop, after a failed start,
+  and by the recovery at the Web UI's start.
+- **The notes** that record what to give back live in
+  `C:\ProgramData\TDC\network`, a folder with an access list of SYSTEM and
+  Administrators only; a note someone else owns or may write, or a folder
+  someone else owns, is refused, not read.
+
+What to do when a session left the machine changed is in
+[Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
+
 **Next:** [Workflow](workflow.md)

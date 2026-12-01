@@ -725,7 +725,7 @@ def test_the_curated_edge_and_the_match_do_not_look_like_a_deviation():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 94), ("theme-cyberpunk.css", 38), ("app.js", 162)):
+    for asset, minimum in (("style.css", 94), ("theme-cyberpunk.css", 38), ("app.js", 166)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
 
@@ -791,15 +791,18 @@ const ctx = { globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 1, font
   fill() { log.push({ op: 'fill', color: this.fillStyle, alpha: this.globalAlpha }); },
   stroke() { log.push({ op: 'stroke', color: this.strokeStyle, width: this.lineWidth, alpha: this.globalAlpha, dash: this.dash.join(' ') }); },
   fillText(text, x, y) { log.push({ op: 'text', text: String(text), x, y, color: this.fillStyle }); },
-  fillRect() {}, measureText: t => ({ width: String(t).length * 6 }) };
+  fillRect(x, y, w, h) { log.push({ op: 'rect', x, y, w, h, color: this.fillStyle }); },
+  measureText: t => ({ width: String(t).length * 6 }) };
 els['binary-explore-canvas'].ctx = ctx; els['binary-explore-canvas'].getContext = () => ctx;
 els['binary-explore-canvas'].width = 600; els['binary-explore-canvas'].height = 400;
 // the last frame: node discs (an arc that is filled), rings (an arc that is only stroked) and edges (a stroked line,
 // in the order of the edges that are drawn)
 const frame = () => {
   const shapes = []; let cur = null;
-  for (const e of log) { if (e.op === 'begin') { cur = { ops: [] }; shapes.push(cur); } else if (cur && e.op !== 'text') cur.ops.push(e); }
-  const f = { discs: [], rings: [], lines: [], texts: log.filter(e => e.op === 'text').map(e => e.text) };
+  for (const e of log) { if (e.op === 'begin') { cur = { ops: [] }; shapes.push(cur); } else if (cur && e.op !== 'text' && e.op !== 'rect') cur.ops.push(e); }
+  const f = { discs: [], rings: [], lines: [], texts: log.filter(e => e.op === 'text').map(e => e.text),
+              placed: log.filter(e => e.op === 'text'), strips: log.filter(e => e.op === 'rect'),
+              order: log.filter(e => e.op === 'text' || e.op === 'rect') };
   for (const s of shapes) {
     const arc = s.ops.find(o => o.op === 'arc'), stroke = s.ops.find(o => o.op === 'stroke'), fill = s.ops.find(o => o.op === 'fill');
     if (arc && fill) f.discs.push({ x: arc.x, y: arc.y, r: arc.r, fill: fill.color, stroke: stroke && stroke.color, dash: stroke && stroke.dash });
@@ -899,7 +902,9 @@ routes['/api/binary-graph/query'] = queryRoute;
 def _explore_flow(script):
     consts = "\n".join(_const(c) for c in FLOW_CONSTS + EXPLORE_CONSTS)
     return _run_node(FLOW_FUNCTIONS + EXPLORE_FUNCTIONS, FLOW_DOM + EXPLORE_DOM + script,
-                     "const themeColor = (name, alpha) => alpha === undefined ? name : name + '/' + alpha;\n" + consts)
+                     "// a test that needs a variable to be missing sets globalThis.noColour to its name\n"
+                     "const themeColor = (name, alpha) => name === globalThis.noColour ? ''\n"
+                     "    : alpha === undefined ? name : name + '/' + alpha;\n" + consts)
 
 
 def _explore_markup():
@@ -910,6 +915,14 @@ def _explore_markup():
 
 def _plain(html):
     return " ".join(re.sub(r"<[^>]+>", " ", html).split())
+
+
+def _strip_text(placed):
+    """The caveat on the canvas, joined: it is wrapped to as many lines as the canvas holds, so no single drawn
+    text carries the whole sentence any more. Its lines are the ones at x 12 on the 18px ladder from y 10."""
+    lines = [t for t in placed if t.get("x") == 12 and (t.get("y", 0) - 10) % 18 == 0 and t.get("y", 0) >= 10
+             and not str(t.get("text", "")).startswith("Opening")]
+    return " ".join(str(t["text"]) for t in sorted(lines, key=lambda t: t["y"]))
 
 
 def test_the_explore_view_is_in_the_page_with_its_canvas_and_its_depth_control():
@@ -1219,7 +1232,10 @@ def test_an_answer_that_hit_the_node_cap_says_so_on_the_canvas():
     assert cut["count"] == 400 and cut["edges"] == 399 and cut["discs"] == 400
     assert cut["has398"] and not cut["has399"] and cut["last"] == "c398.dll", "the first parts in name order are kept"
     banner = [t for t in cut["texts"] if "not shown" in t]
-    assert len(banner) == 1 and "400" in banner[0] and "51" in banner[0], banner
+    # the cap is the canvas's own reason, and this canvas dropped nothing yet - see the assertion three lines down.
+    # It was named here whatever the cause, which blamed the canvas for the server's cut
+    assert len(banner) == 1 and "51" in banner[0] and "400" not in banner[0], banner
+    assert "of 1 opened node" in banner[0], banner
     status = _plain(cut["status"])
     assert cut["hidden"] is False and "51 neighbours are not shown" in status and "cut by the server" in status, status
     assert "does not mean" in status and "not shown" in status and "did not fit" not in status, "nothing of this canvas's own was dropped yet"
@@ -1552,11 +1568,13 @@ def test_an_edge_that_could_not_be_drawn_because_its_head_is_drawn_but_its_alias
         await binaryGraphExploreStart('hub.dll'); await binaryGraphExpand('hub.dll');
         await binaryGraphExpand('c007.dll');
         out({ count: st.nodes.length, alias: !!at('api-ms-x-l1-1-0.dll'), edge: st.edges.some(e => e.source === 'c003.dll' && e.target === 'api-ms-x-l1-1-0.dll'),
-              status: els['binary-explore-status'].innerHTML, texts: frame().texts });
+              status: els['binary-explore-status'].innerHTML, texts: frame().texts, placed: frame().placed });
       })();""")
     assert r["count"] == 400 and not r["alias"] and not r["edge"]
     assert "1 did not fit" in _plain(r["status"]), "c003 is drawn, but its path to c007 is not: that is said, not hidden"
-    assert "Not the whole neighbourhood: 52 not shown (the canvas holds 400 nodes)" in r["texts"], "the server's 51 and the one path that did not fit"
+    strip = _strip_text(r["placed"])
+    assert "52 not shown" in strip and "the canvas holds 400 nodes" in strip, \
+        f"the server's 51 and the one path that did not fit, and the cap because one was dropped: {strip}"
 
 
 @needs_node
@@ -1575,12 +1593,14 @@ def test_held_parts_whose_heads_are_drawn_count_the_one_alias_they_miss_not_thei
         await binaryGraphExploreStart('hub.dll'); await binaryGraphExpand('hub.dll');
         await binaryGraphExpand('c007.dll');
         out({ count: st.nodes.length, heads: !!at('c003.dll') && !!at('c004.dll'), alias: !!at('api-ms-x-l1-1-0.dll'),
-              status: els['binary-explore-status'].innerHTML, texts: frame().texts });
+              status: els['binary-explore-status'].innerHTML, texts: frame().texts, placed: frame().placed });
       })();""")
     assert r["count"] == 400 and r["heads"] and not r["alias"]
     status = _plain(r["status"])
     assert "1 did not fit" in status and "2 did not fit" not in status, status
-    assert "Not the whole neighbourhood: 52 not shown (the canvas holds 400 nodes)" in r["texts"], "the server's 51 and the one api set"
+    strip = _strip_text(r["placed"])
+    assert "52 not shown" in strip and "the canvas holds 400 nodes" in strip, \
+        f"the server's 51 and the one api set, and the cap because one was dropped: {strip}"
 
 
 @needs_node
@@ -1698,7 +1718,7 @@ def test_importers_that_may_be_missing_because_a_table_was_cut_are_said_so():
         GRAPH['odd.dll'] = { in_degree: 1, partial: true, imports: {} };
         await binaryGraphExploreStart('ntdll.dll'); await binaryGraphExpand('ntdll.dll');
         out({ whole, status: els['binary-explore-status'].innerHTML, info: els['binary-explore-info'].innerHTML, texts: frame().texts,
-              ids: drawnIds(), labels: st.edges.map(e => e.label) });
+              placed: frame().placed, ids: drawnIds(), labels: st.edges.map(e => e.label) });
       })();""")
     assert r["whole"]["status"] == "" and not any("cut short" in t for t in r["whole"]["texts"])
     status = _plain(r["status"])
@@ -1709,7 +1729,8 @@ def test_importers_that_may_be_missing_because_a_table_was_cut_are_said_so():
     assert "does not mean" in status
     assert "importers may be incomplete" in r["info"] and "the figures say how many" in r["info"]
     assert "some tables (import, delay-load or export) were cut short when the graph was read" in r["info"] and "import tables" not in r["info"]
-    assert any("importers" in t and "cut short" in t and "figures" in t for t in r["texts"])
+    strip = _strip_text(r["placed"])
+    assert "importers" in strip and "cut short" in strip and "figures" in strip, strip
     assert r["ids"] == ["app.exe", "kernel32.dll", "kernelbase.dll", "ntdll.dll", "win32u.dll"], "the importers that are known are still drawn"
 
 
@@ -2294,3 +2315,376 @@ def test_a_file_the_graph_could_not_read_at_all_is_said_beside_the_cut_tables():
     assert "7" in r["both"] and "5" in r["both"], r["both"]
     assert r["both"].index("cut short") < r["both"].index("not read"), \
         "the cut tables first, then the files that were not read"
+
+
+@needs_node
+def test_a_text_on_the_canvas_gets_a_strip_behind_it_so_it_never_crosses_the_drawing():
+    """Seen in Chrome on the VM at 1920x1080 with 400 nodes: the caveat is painted on the canvas, at (12, 10), so
+    that panning and zooming cannot scroll it out of sight - and since the surface grew from 240px to 661px it has
+    the whole neighbourhood under it. The orange text crossed the drawing and ran through the label of bi.dll.
+
+    So each text the canvas carries - the caveat, on as many lines as the canvas holds, and "Opening…" - gets a
+    strip of the backdrop filled behind it first, as wide as the text measures and no wider. The strip is opaque on purpose: the caveat says a
+    count is a lower bound, and a reader who cannot read it is worse off than one who has to pan a little. It is
+    drawn before its text, or it would cover what it is there to protect."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, imports: { 'kernel32.dll': ['CloseHandle'] }, partial: true };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const cut = frame();
+        st.loading = true; binaryGraphDraw();
+        const busy = frame();
+        st.loading = false;
+        out({ cut: { order: cut.order, strips: cut.strips, placed: cut.placed },
+              busy: { order: busy.order, strips: busy.strips, placed: busy.placed } });
+      })();""")
+    caveat = next((t for t in r["cut"]["placed"] if t["text"].startswith("Not the whole")), None)
+    assert caveat, [t["text"][:40] for t in r["cut"]["placed"]]
+    strip = next((s for s in r["cut"]["strips"] if abs(s["y"] - caveat["y"]) < 6), None)
+    assert strip, f"no strip behind the caveat: {r['cut']['strips']}"
+    assert strip["x"] <= caveat["x"] and strip["w"] >= len(caveat["text"]) * 6, \
+        f"the strip is narrower than the text it covers: {strip['w']} for {len(caveat['text']) * 6}"
+    assert strip["w"] <= len(caveat["text"]) * 6 + 40, "and no wider than it needs to be"
+    assert strip["h"] >= 12, strip
+    order = [e["op"] for e in r["cut"]["order"] if e["op"] == "rect" or (e.get("text") or "").startswith("Not the whole")]
+    assert order[:2] == ["rect", "text"], f"the strip must be filled before its text: {order[:3]}"
+    assert "bg" in strip["color"] or strip["color"] != caveat["color"], \
+        f"the strip takes the backdrop, not the text's colour: {strip['color']}"
+    opening = next((t for t in r["busy"]["placed"] if t["text"].startswith("Opening")), None)
+    assert opening, [t["text"][:30] for t in r["busy"]["placed"]]
+    assert any(abs(s["y"] - opening["y"]) < 6 for s in r["busy"]["strips"]), \
+        "Opening… lies on the drawing just as the caveat does"
+
+
+@needs_node
+def test_without_a_backdrop_colour_the_caveat_keeps_its_own_and_gets_no_strip():
+    """Found in review. `themeColor` gives '' for a variable that is not there, and a real canvas ignores an
+    invalid fillStyle: the strip would then be filled in the caveat's own colour and the text drawn orange on
+    orange - unreadable, and strictly worse than no strip at all. So an empty backdrop skips the fill, which is
+    the behaviour before the strip existed. Not reachable with the shipped CSS, where --bg-secondary is defined
+    in both themes; it is the direction of the failure that matters, because this caveat is the line that says a
+    count is only a lower bound."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, imports: { 'kernel32.dll': ['CloseHandle'] }, partial: true };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const withColour = frame();
+        globalThis.noColour = '--bg-secondary';
+        binaryGraphDraw();
+        const without = frame();
+        out({ withStrip: withColour.strips.length, withoutStrip: without.strips.length,
+              text: without.placed.filter(t => t.text.startsWith('Not the whole')).map(t => t.color) });""" + r"""
+      })();""")
+    assert r["withStrip"] >= 1, "the strip is there when the backdrop is"
+    assert r["withoutStrip"] == 0, "an empty backdrop fills nothing rather than filling in the text's colour"
+    assert r["text"] == ["--severity-medium"], f"and the caveat keeps its own colour: {r['text']}"
+
+
+@needs_node
+def test_the_caveat_on_the_canvas_is_wrapped_to_lines_that_fit_it():
+    """Measured in Chrome on the VM, kernelbase.dll opened, 400 nodes drawn: the caveat measured 1,344px at 12px
+    monospace while the canvas was 1,250px wide at 1280x900 and 1,352px at 1920x1080. So 106px of it were painted
+    past the right edge at the smaller width and 4px at the larger - and what fell off was the end of the
+    sentence, "(the canvas holds 400 nodes)", the part that names the cap.
+
+    A caveat a reader cannot read is worse than none, which is the rule the strip behind it was added for; running
+    off the edge breaks it just as crossing a node label did. So the text is wrapped at word boundaries to as many
+    lines as it needs, each with its own strip, and a word longer than the canvas is still drawn rather than
+    dropped: a line that overflows says more than a line that is missing."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, partial: true,
+            imports: { 'kernel32.dll': ['CloseHandle'], 'user32.dll': ['MessageBoxW'] } };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const f = frame();
+        out({ width: els['binary-explore-canvas'].width, placed: f.placed, strips: f.strips });
+      })();""")
+    caveat = [t for t in r["placed"] if t.get("x") == 12 and (t.get("y", 0) - 10) % 18 == 0
+              and not str(t["text"]).startswith("Opening")]
+    assert caveat, [t["text"][:40] for t in r["placed"]]
+    assert len(caveat) > 1, f"a caveat this long is not one line on a {r['width']}px canvas: {caveat}"
+    for line in caveat:
+        assert line["x"] + len(line["text"]) * 6 <= r["width"], \
+            f"this line runs past the right edge: {line['text']!r} at x={line['x']} on {r['width']}px"
+        assert any(abs(s["y"] - line["y"]) < 6 for s in r["strips"]), f"no strip behind {line['text'][:30]!r}"
+    joined = _strip_text(r["placed"])
+    assert joined.startswith("Not the whole neighbourhood"), joined[:60]
+    assert joined.endswith("the figures say how many)"), \
+        f"the end of the sentence is drawn, not lost over the edge: {joined[-40:]!r}"
+
+
+@needs_node
+def test_the_html_caveat_folds_to_a_bar_that_keeps_naming_what_is_missing():
+    """Measured on the VM at 1280x900: the status above the canvas was 731 characters over four lines and 73px
+    tall, while the canvas it sits over had 318px. The same facts were said three times - 731 characters above,
+    186 on the canvas, 432 under it - and the strip on the canvas already carries the short form.
+
+    So it folds, the way GRAPH folds the scan panels (syscallApplyLower): a bar names the claim and every count,
+    and the prose that explains them is one click away. Folded is not silent, and that is the whole point - the
+    claim "Not the whole neighbourhood" and the numbers stay in the bar, because a caveat whose counts are hidden
+    reads as no caveat. Only the sentences that explain what the numbers mean go behind the fold.
+
+    It starts folded because the strip carries the short form, and the reader's choice holds from then on: a view
+    that keeps reclosing what the reader opened is worse than one that never folded. Unlike the figures' rows,
+    which need a flag to hold out against a default the view sets per mode, nothing else writes `caveatFolded` -
+    there is no default to defend it from, which an adversarial review of this change established after the first
+    version of it carried a `caveatByHand` flag that was written and never read."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, partial: true,
+            imports: { 'kernel32.dll': ['CloseHandle'], 'user32.dll': ['MessageBoxW'] } };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        // the fake DOM holds innerHTML, not a tree: the bar, the body and the button are read out of the markup
+        const read = () => {
+          const html = els['binary-explore-status'].innerHTML || '';
+          const plain = h => (h || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          const between = (open, close) => {
+            const a = html.indexOf(open); if (a < 0) return null;
+            const b = html.indexOf(close, a); return plain(html.slice(a + open.length, b < 0 ? undefined : b));
+          };
+          const button = (html.match(/<button[^>]*class="binary-explore-caveat-fold"[^>]*>/) || [''])[0];
+          const body = (html.match(/<div class="binary-explore-caveat-body"([^>]*)>([\s\S]*?)<\/div>/) || [null, '', '']);
+          return { bar: between('class="binary-explore-caveat-note binary-graph-cut">', '</span>'),
+                   body: plain(body[2]), bodyHidden: body[1].includes('hidden'),
+                   expanded: (button.match(/aria-expanded="(\w+)"/) || [null, null])[1],
+                   title: (button.match(/title="([^"]*)"/) || [null, ''])[1], whole: plain(html) };
+        };
+        const folded = read();
+        binaryGraphToggleCaveat();
+        const open = read();
+        // a redraw must not reclose what was opened by hand
+        await binaryGraphExpand('kernel32.dll');
+        const stillOpen = read();
+        out({ folded, open, stillOpen });
+      })();""")
+    folded, open_, still = r["folded"], r["open"], r["stillOpen"]
+    assert folded["bodyHidden"] and folded["expanded"] == "false", "it starts folded: the strip carries the short form"
+    assert "Not the whole neighbourhood" in folded["bar"], folded["bar"]
+    # this scenario cuts no neighbours: ntdll's own table was cut short, which is also why its importers may be
+    # incomplete. Both of those are counts, and both are in the bar
+    assert "1 opened node has a table cut short" in folded["bar"], f"the counts stay in the bar: {folded['bar']}"
+    assert "importers may be incomplete" in folded["bar"], folded["bar"]
+    assert "of 1 opened node" in folded["bar"], "and how many opened nodes it is about: the count every state has"
+    assert "canvas holds" not in folded["bar"], \
+        "this canvas dropped nothing, so its cap is not the reason for anything here"
+    assert folded["title"], "the button says what it does"
+    assert not open_["bodyHidden"] and open_["expanded"] == "true"
+    assert "does not mean it is not imported" in open_["body"], \
+        f"the sentence that says what a missing node means: {open_['body']}"
+    assert "does not mean it is not imported" not in folded["bar"], "the prose is what folds, not the claim"
+    # what keeps it open is pinned by test_the_caveat_stays_open_once_opened_because_nothing_resets_it; the flag
+    # this once asserted enforced nothing and is gone
+    assert not still["bodyHidden"], "a redraw after an unfold by hand leaves it open"
+
+
+@needs_node
+def test_the_strip_is_drawn_only_while_the_bar_that_says_the_same_is_out_of_view():
+    """Seen in Chrome on the VM after the caveat was folded to a bar: the bar and the strip then carried the same
+    186 characters, 20px apart - the bar directly above the canvas, the strip at the top of it. Reading the same
+    sentence twice in a row is worse than the prose it replaced.
+
+    The strip was added for one case, and it is the only case it is needed in: measured at 1280x640, scrolled to
+    the canvas, 14 of the status's 73px were left in view while the canvas was whole. So the strip is drawn while
+    the bar is not fully in view, and left out while it is. The rect read is of an element outside the canvas, so
+    a pan - which writes to the bitmap and not to the DOM - reads it from a layout that is already clean.
+
+    It fails towards saying it: no element, no rect, or anything the read throws, and the strip is drawn. A caveat
+    said twice is a nuisance; a caveat said nowhere is a measurement reading as something it is not."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, partial: true,
+            imports: { 'kernel32.dll': ['CloseHandle'], 'user32.dll': ['MessageBoxW'] } };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const host = els['binary-explore-status'];
+        const strip = () => frame().placed.some(t => t.text.startsWith('Not the whole'));
+        globalThis.innerHeight = 900;      // without a viewport there is no "in view": then it is always drawn
+        // the bar whole in view
+        host.getBoundingClientRect = () => ({ top: 100, bottom: 173, left: 0, right: 900, height: 73 });
+        binaryGraphDraw();
+        const inView = strip();
+        // scrolled away, as measured at 1280x640: 14 of its 73px left
+        host.getBoundingClientRect = () => ({ top: -59, bottom: 14, left: 0, right: 900, height: 73 });
+        binaryGraphDraw();
+        const scrolledOff = strip();
+        // and pushed off the bottom
+        host.getBoundingClientRect = () => ({ top: 1200, bottom: 1273, left: 0, right: 900, height: 73 });
+        binaryGraphDraw();
+        const below = strip();
+        host.getBoundingClientRect = () => { throw new Error('no layout'); };
+        binaryGraphDraw();
+        const threw = strip();
+        // `delete` leaves Node.prototype's, so the "not a function" branch was never entered and the assertion
+        // passed on an undefined-comparison accident - found in an adversarial review. Stubbed, not deleted.
+        host.getBoundingClientRect = undefined;
+        binaryGraphDraw();
+        const noRect = strip();
+        host.getBoundingClientRect = () => ({ top: 100, bottom: 173, left: 0, right: 900, height: 73 });
+        host.hidden = true;
+        binaryGraphDraw();
+        const hiddenHost = strip();
+        host.hidden = false;
+        host.getBoundingClientRect = () => ({ top: 100, bottom: 173, left: 0, right: 900, height: 73 });
+        delete globalThis.innerHeight;
+        binaryGraphDraw();
+        const noViewport = strip();
+        out({ inView, scrolledOff, below, threw, noRect, hiddenHost, noViewport });
+      })();""")
+    assert not r["inView"], "the bar above the canvas already says it: the strip would be the same words twice"
+    assert r["scrolledOff"], "scrolled to the canvas, the strip is all the reader has"
+    assert r["below"], "and when the bar is below the fold too"
+    assert r["threw"] and r["noRect"] and r["noViewport"] and r["hiddenHost"], \
+        "every way the bar can say nothing leaves the caveat drawn, never swallowed"
+
+
+@needs_node
+def test_a_status_without_a_box_is_not_in_view_and_the_canvas_carries_the_caveat():
+    """Found in an adversarial review of my own change. `binaryGraphCaveatNeedsStrip` asked whether the bar is
+    wholly in view as `top >= 0 && bottom <= innerHeight`, and an element with no box at all answers 0 and 0 -
+    which passes that test and reads as "in view". Measured in Chrome on the VM in PATH mode, where the EXPLORE
+    view is hidden: the status rect was [0, 0, 0] and the function said no strip was needed.
+
+    Nothing is visible there today, because the canvas is hidden too. But the rule the strip exists for is that a
+    caveat said nowhere is worse than one said twice, and an element with no box says nothing - so it is not in
+    view, and the canvas carries the caveat. This is the same direction every other branch of that function takes.
+    """
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, partial: true,
+            imports: { 'kernel32.dll': ['CloseHandle'], 'user32.dll': ['MessageBoxW'] } };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const host = els['binary-explore-status'];
+        const strip = () => frame().placed.some(t => t.text.startsWith('Not the whole'));
+        globalThis.innerHeight = 900;
+        // the box of an element that is not laid out, as a hidden view gives it
+        host.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, height: 0 });
+        binaryGraphDraw();
+        const noBox = strip();
+        // and one that is laid out but has no height, which says just as little
+        host.getBoundingClientRect = () => ({ top: 300, bottom: 300, left: 0, right: 900, height: 0 });
+        binaryGraphDraw();
+        const noHeight = strip();
+        host.getBoundingClientRect = () => ({ top: 100, bottom: 173, left: 0, right: 900, height: 73 });
+        binaryGraphDraw();
+        const real = strip();
+        delete globalThis.innerHeight;
+        out({ noBox, noHeight, real });
+      })();""")
+    assert r["noBox"], "an element with no box is not in view: the canvas carries the caveat"
+    assert r["noHeight"], "nor is one with no height"
+    assert not r["real"], "a bar that is really there still spares the canvas the same words"
+
+
+@needs_node
+def test_the_caveat_stays_open_once_opened_because_nothing_resets_it():
+    """Found in an adversarial review of my own change: `binaryGraphState.caveatByHand` was written by
+    binaryGraphToggleCaveat and never read anywhere. The comment beside it claimed "a fold or unfold by hand wins
+    from then on", the rule `maxedByHand` really does enforce - there the view sets `maxed` per mode, so a flag is
+    needed to keep a reader's choice. Nothing sets `caveatFolded` but the reader, so the flag enforced nothing and
+    the claim was a false one about the code.
+
+    The behaviour it claimed is the behaviour there is, and this pins it so that a later default cannot take it
+    away unnoticed: an unfold survives a redraw, an expansion, a mode switch and a whole new exploration."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['ntdll.dll'] = { in_degree: 9, partial: true,
+            imports: { 'kernel32.dll': ['CloseHandle'], 'user32.dll': ['MessageBoxW'] } };
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const open = () => {
+          const m = (els['binary-explore-status'].innerHTML || '')
+              .match(/<div class="binary-explore-caveat-body"([^>]*)>/);
+          return m ? !m[1].includes('hidden') : null;
+        };
+        const folded = open();
+        binaryGraphToggleCaveat();
+        const byHand = open();
+        binaryGraphExploreRender();
+        const redrawn = open();
+        await binaryGraphExpand('kernel32.dll');
+        const expanded = open();
+        binaryGraphSetMode('path'); binaryGraphSetMode('explore');
+        const switched = open();
+        await binaryGraphExploreStart('ntdll.dll');
+        await binaryGraphExpand('ntdll.dll');
+        const restarted = open();
+        out({ folded, byHand, redrawn, expanded, switched, restarted,
+              noDeadFlag: !('caveatByHand' in binaryGraphState) });
+      })();""")
+    assert r["folded"] is False and r["byHand"] is True, "it starts folded and the hand opens it"
+    for step in ("redrawn", "expanded", "switched", "restarted"):
+        assert r[step] is True, f"{step} reclosed what the reader opened"
+    assert r["noDeadFlag"], "the flag that enforced nothing is gone, with the claim it carried"
+
+
+@needs_node
+def test_the_caveat_names_the_canvas_only_for_what_the_canvas_dropped():
+    """Found in an adversarial review, and it is rule 1: the short form ended every sentence with "(the canvas
+    holds 400 nodes)" whatever the cause, so a reader whose 105 neighbours were cut by the SERVER read that the
+    400-node cap was why. The sentence naming the real cause sat in the prose, behind a fold that starts closed -
+    so the change that folded the prose promoted a misattribution to the only thing a reader sees.
+
+    The cap explains one thing, the node that did not fit, so it is said when there is one and not otherwise. The
+    same holds for the prose: "Whole neighbours were dropped, in name order" was printed with nothing dropped,
+    which has been true since the guard widened from `cut.hidden` to `cut.any` and this is the first test to catch
+    it.
+
+    And the claim "the bar keeps every count" was false in a reachable state: a node whose own table is whole but
+    whose importers were read while some other table of the graph was cut gives `importers: 1` and nothing else, so
+    the bar held exactly one number - 400, a constant. The count it does have, how many opened nodes the caveat is
+    about, is now in the bar too, so no state leaves it with none."""
+    r = _explore_flow(r"""
+      (async () => {
+        // the server cuts its own answer at 400 nodes: 450 importers, so 51 never reach the canvas, and the
+        // canvas itself drops nothing because every node the server sent fits
+        GRAPH['hub.dll'] = { in_degree: 450, imports: {} };
+        for (let i = 0; i < 450; i++) GRAPH['c' + String(i).padStart(3, '0') + '.dll'] = { in_degree: 1, imports: { 'hub.dll': ['F'] } };
+        await binaryGraphExploreStart('hub.dll');
+        await binaryGraphExpand('hub.dll');
+        const cut = binaryGraphExploreCut(st);
+        const html = els['binary-explore-status'].innerHTML;
+        const plain = h => (h || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        const bar = (html.match(/class="binary-explore-caveat-note binary-graph-cut">([^<]*)</) || [null, ''])[1];
+        const body = plain((html.match(/<div class="binary-explore-caveat-body"[^>]*>([\s\S]*?)<\/div>/) || [null, ''])[1]);
+        out({ cut: { hidden: cut.hidden, server: cut.server, dropped: cut.dropped, parents: cut.parents },
+              bar: plain(bar), body, short: binaryGraphCutShort(cut) });
+      })();""")
+    assert r["cut"]["dropped"] == 0 and r["cut"]["server"] > 0, r["cut"]
+    assert "canvas holds" not in r["bar"], \
+        f"the canvas dropped nothing: naming its cap blames it for the server's cut: {r['bar']}"
+    assert "canvas holds" not in r["body"], r["body"]
+    assert "Whole neighbours were dropped" not in r["body"], \
+        f"nothing was dropped, so that sentence is a statement about nothing: {r['body']}"
+    assert "does not mean it is not imported" in r["body"], "what a missing node means is said either way"
+    assert "opened node" in r["bar"], f"the bar names how many opened nodes it is about: {r['bar']}"
+    assert str(r["cut"]["server"]) in r["bar"], "and the count"
+
+
+@needs_node
+def test_the_caveat_bar_always_carries_a_measured_count():
+    """The reachable state the review found: `importers` alone, where the only number is how many opened nodes the
+    caveat is about. A bar whose numbers are all constants reads as no caveat."""
+    r = _explore_flow(r"""
+      (async () => {
+        GRAPH['lonely.dll'] = { in_degree: 0, imports: { 'kernel32.dll': ['A'] } };
+        GRAPH['cutbin.exe'] = { in_degree: 0, partial: true, imports: { 'kernel32.dll': ['B'] } };
+        await binaryGraphExploreStart('lonely.dll');
+        await binaryGraphExpand('lonely.dll');
+        const cut = binaryGraphExploreCut(st);
+        out({ cut: { hidden: cut.hidden, functions: cut.functions, tables: cut.tables,
+                     importers: cut.importers, dropped: cut.dropped, parents: cut.parents, any: cut.any },
+              short: cut.any ? binaryGraphCutShort(cut) : '' });
+      })();""")
+    if not r["cut"]["any"]:
+        import pytest
+        pytest.skip(f"this fixture draws no cut: {r['cut']}")
+    counts = [v for k, v in r["cut"].items() if k not in ("any", "parents") and v]
+    assert r["short"], r["cut"]
+    digits = [p for p in r["short"].replace(",", "").split() if p.strip("(),.").isdigit()]
+    assert [d for d in digits if d != "400"], \
+        f"every number in the bar is a constant, so it says nothing measured: {r['short']} ({r['cut']})"

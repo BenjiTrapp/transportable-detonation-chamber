@@ -26,6 +26,12 @@ resource is loaded over the network) and the documentation website
 push (`.github/workflows/tests.yml`). `make test` is different: it submits a
 test sample to the running VM.
 
+To run test files with every warning as an error, keep the one warning
+`pytest.ini` filters out ignored as well: a `-W error` on the command line comes
+after the ini's filters and overrides them, and a Python built with LibreSSL
+(the macOS system one) makes urllib3 warn at import:
+`webui/.venv/bin/python -m pytest -o addopts="" -q -W error -W "ignore:urllib3 v2 only supports OpenSSL:Warning" tests/test_net_runner.py`.
+
 The wiki's markdown parser carries what the guide uses and no more — headings,
 paragraphs, lists, fenced code blocks with a language, inline code, bold,
 italic, links, images, tables, blockquotes, rules and fenced `mermaid` blocks.
@@ -37,6 +43,15 @@ instead: read that list before adding a page.
 `tests/fake_rizin.py` stands in for rizin's pipe mode, and
 `tests/samples/pipesim.c` is a harmless named-pipe sample (build it with
 `zig cc`).
+
+The fake internet has an end-to-end check against a running VM as well,
+`scripts/smoke-phase2.py`: it runs on the host after `make deploy`, needs Go
+(it builds its harmless test program at each run) and `pywinrm`, and reads the
+session's capture with `webui/.venv`, which has `dpkt`
+(`python3 -m venv webui/.venv` and `webui/.venv/bin/pip install -r
+webui/requirements.txt`). `python3 scripts/smoke-phase2.py --dry-run` builds the
+program and touches nothing. What it checks and how to undo what it leaves is in
+[How to run the Phase 2 smoke test](troubleshooting.md#how-to-run-the-phase-2-smoke-test).
 
 ## Developer Experience
 

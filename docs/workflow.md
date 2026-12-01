@@ -7,10 +7,17 @@ command line.
 
 1. Open the Web UI at `http://<vm-ip>:9000` (`make open`)
 2. Go to the **Submit** tab and drop (or browse) a sample
-3. Select the target: **Agent** (execution), **LitterBox** (analysis) or **Both**
+3. Select the target: **Agent** (execution), **LitterBox** (analysis) or **Both**,
+   and the **Network** mode: `online` (the default, the real internet), or
+   `isolated` / `isolated+passthrough`, where TDC's
+   [fake internet](web-ui.md#fake-internet-the-isolated-session) answers the
+   sample for the length of a session (target Agent or Both only)
 4. Click **Detonate** and watch the stages: agent execution, LitterBox, EDR
    alerts, exit capture, live memory. Live-memory results arrive 1-2 minutes
-   after the start; the verdict updates while they come in
+   after the start; the verdict updates while they come in. In an isolated
+   mode the session starts before the agent runs the sample, the **NETWORK**
+   tab's SESSION panel shows it (STOP, EXTEND), and its report joins the
+   verdict as `network` once the session has ended
 5. **Tracing** shows the sample's events and alerts; **Graph** its process tree
    (the landing page links each executed sample to its tree)
 6. Earlier detonations: **Submit → Submissions → View results**, or MCP

@@ -37,7 +37,9 @@ tools, in the order you meet them:
 6. **[Firewall](firewall.md)** — every connection of the sample on a map, blocking
    per process or endpoint, download decisions and the panic cut.
 7. **[Tool updates](updates.md)** — checking, installing and pinning the VM's tools.
-8. **[Web UI](web-ui.md)** — the two themes, the charts of every tab and the
+8. **[Web UI](web-ui.md)** — the two themes, the charts of every tab, the
+   [network analysis](web-ui.md#network-analysis), the
+   [fake internet](web-ui.md#fake-internet-the-isolated-session) and the
    screenshots.
 9. **[API](api.md)** — every REST route and every MCP tool; the RIZIN tab's
    routes have a page of their own.

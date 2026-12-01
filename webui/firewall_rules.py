@@ -756,6 +756,16 @@ def cut_stands(run) -> Optional[bool]:
         return None
 
 
+def cut_rule_present(run) -> Optional[bool]:
+    """Whether ``CUT_RULE`` is there and enabled, read now (one ``Get``): it blocks outbound wherever it covers, in
+    the catch-all shape or not. ``None`` when it cannot be read, never taken for either answer."""
+    try:
+        view = _describe(run, CUT_RULE)
+    except RuleError:
+        return None
+    return bool(view is not None and view.get("enabled"))
+
+
 # ---- the way out of ISOLATED, one fetch at a time --------------------------------------------
 
 

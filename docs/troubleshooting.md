@@ -150,6 +150,265 @@ make uninstall  # or: .\make.ps1 uninstall
 make install    # or: .\make.ps1 install
 ```
 
+## A network session left the machine changed
+
+While an isolated [network session](web-ui.md#fake-internet-the-isolated-session)
+runs, the VM is changed on purpose, and put back at its end (STOP, the quiet end
+or the 30 min cap):
+
+- **The adapter is configured statically for the duration of a session.** Adding
+  an address to a DHCP adapter switches DHCP off and the leased address goes with
+  it (measured), so a session reads the adapter first, sets the same address
+  statically, and only then adds anything. The adapter's DNS points at TDC's own
+  server on the loopback. At the end the original addressing is restored (DHCP
+  switched on again and the lease renewed, or the static address and DNS it had).
+  The original is written down in `C:\ProgramData\TDC\network\session_adapter.json`
+  before anything is changed (outside the web UI's folder, which a redeploy
+  deletes). The adapter is the one of the IPv4 default route (`0.0.0.0/0`) with
+  the lowest metric; without a default route a start is refused and says so.
+- **198.18.0.0/15 addresses** (one per faked name, `skipassource`) on the
+  adapter, and **one firewall rule**, `TDC-NET-ISOLATE`, that blocks outbound
+  traffic to everything else. A new connection to the web UI or WinRM works
+  during the session; a request that is open while the rule is written or the
+  adapter is switched (measured: the start, the stop and a submission that
+  started a session never got their answer) does not, so the start and the stop
+  run in the background and answer 202 at once. A new connection out of the VM
+  does not work.
+- **The audit of Filtering Platform Connection**
+  (`{0CCE9226-69AE-11D9-BED3-505054503030}`): failure auditing is switched on so
+  that the connections the rule blocks are logged (Security event 5157). The
+  setting it had is written into `session_adapter.json` before it is changed and
+  put back at the end; `auditpol /get /subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}`
+  shows it.
+- **The system proxy** (WinINet and WinHTTP, machine-wide): programs that follow
+  it reach the fake internet's proxy on `127.0.0.1:8899` instead of resolving a
+  name, and it bypasses only `<local>`, `localhost`, `127.0.0.1` and `[::1]`.
+  WinINet is made machine-wide by the policy value `ProxySettingsPerUser` = 0
+  under `HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`
+  ("Make proxy settings per-machine"), with `ProxyEnable`, `ProxyServer` and
+  `ProxyOverride` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`
+  and `DefaultConnectionSettings`/`SavedLegacySettings` under its `Connections`;
+  WinHTTP by `netsh winhttp set proxy`, whose value `WinHttpSettings` (same
+  `Connections` key) is copied to the 32-bit view. Each of these values, in the
+  64-bit and the 32-bit (`WOW6432Node`) view, is read before anything changes and
+  written into `session_adapter.json` (`proxy`, and `proxy_restored` false just
+  before the set), and given back byte for byte at the end (a value that was
+  not there is removed again, a key the session made is removed once empty). The
+  proxy is set only once its listener listens; one that could not be read, bound
+  or set is left as it was, and the report is `incomplete` with the reason.
+- **The session CA** in the machine's *Root* store, noted by thumbprint in
+  `C:\ProgramData\TDC\network\session_ca.json` before it goes in.
+
+**A session that was aborted** (the web UI was killed, the VM rebooted, a stop that
+reported `failed` steps) can leave any of these. The web UI takes them back
+when it starts (in the background; a session start meanwhile is refused with
+409 until it is done), and the next start of a session cleans up first as well: the
+rule and the leftover addresses are removed, the original addressing is taken
+from the note, the audit setting and the system proxy the note recorded are put back, and the CA the note names is removed. `GET /api/network/session`
+says in `recovery` what the start of the web UI took back and which step failed,
+and in `last` what the end of the last session could not do (`failed`). A note
+that cannot be read leaves the adapter as it is (it is named in
+`recovery.failed`, and a session start refuses until it is fixed). So does a
+note that someone other than SYSTEM or Administrators owns or may write, or one
+in a folder (`C:\ProgramData\TDC\network` or `C:\ProgramData\TDC`) someone
+else owns: ProgramData lets any user create files, and a planted note would have
+its own DNS restored or a trusted root of its choosing deleted. Both folders are
+made with an access list of SYSTEM and Administrators only (by the deploy and
+before the first note is written); a folder of TDC's own whose list lets others
+write is set back, a folder someone else made first is refused — delete it in an
+elevated PowerShell and redeploy. A link (a junction or symbolic link) in place of
+either folder or of a note is refused and never followed; the deploy removes such a
+link as a link (never what it points at), removes a folder someone else owns with
+`rmdir /s /q` after showing the raw text of any note in it (an adapter note with
+`"cleaned": false` means that adapter may still be static), and when it could not
+secure the folders it says so in a warning at its end but installs and starts the
+web UI as usual (network sessions stay refused until the folders are secure). A
+planted folder whose access list denies even Administrators cannot be removed so;
+empty it without changing any access list and without following a junction in it
+(one to `C:\Windows` would otherwise take system files along), in an elevated
+prompt: `mkdir %TEMP%\tdc-empty`, `robocopy %TEMP%\tdc-empty C:\ProgramData\TDC
+/MIR /B /XJ` (`/B`: backup rights, past the access list; `/XJ`: junctions are
+skipped), `rmdir /s /q C:\ProgramData\TDC`, `rmdir %TEMP%\tdc-empty`, and redeploy. Should `rmdir /s /q` still
+answer "Access is denied", remove the emptied folders one by one without `/s`, innermost first:
+`rmdir C:\ProgramData\TDC\network`, then `rmdir C:\ProgramData\TDC` (without `/s` `rmdir` removes only an
+empty folder and follows nothing). A note that changes while it is
+checked is refused as well, and so is a note that others could write before TDC
+set its folder's access list back (the folder is then left as found, and the
+CA note beside it is still read: only TDC session CAs are ever removed). A noted thumbprint whose certificate is not a
+TDC session CA is never removed from the store; it is named and dropped from the
+note. So the
+simplest fix is to restart the web UI, or to start a session and stop it. A
+redeploy (`scripts/install-webui.ps1`) asks the running session to stop before
+it stops the web UI. By
+hand, in an elevated PowerShell on the VM:
+
+```powershell
+Remove-NetFirewallRule -Name TDC-NET-ISOLATE                    # the isolation rule
+Get-NetIPAddress -InterfaceIndex <if> | ? IPAddress -like '198.18.*' | Remove-NetIPAddress -Confirm:$false
+netsh interface ipv4 set address name=<if> source=dhcp          # the adapter was on DHCP before
+netsh interface ipv4 set dnsservers name=<if> source=dhcp       # and its DNS came from DHCP
+ipconfig /renew
+Get-ChildItem Cert:\LocalMachine\Root | ? Subject -like '*TDC fake internet*'   # the session CA, with its thumbprint
+certutil -delstore Root <thumbprint>
+```
+
+The system proxy, when it still points at `127.0.0.1:8899` (`(Get-ItemProperty
+'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyServer`):
+the values it had before are the `proxy` of `session_adapter.json` (`type` null
+means the value was not there; binary values are hex). On a VM that had no
+machine-wide proxy, which is the usual case:
+
+```powershell
+$is = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
+foreach ($root in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node') {
+    $k = $root + $is.Substring(8)
+    Remove-ItemProperty -Path $k -Name ProxyEnable, ProxyServer, ProxyOverride -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "$k\Connections" -Name DefaultConnectionSettings, SavedLegacySettings -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path ($root + '\Policies\Microsoft\Windows\CurrentVersion\Internet Settings') `
+        -Name ProxySettingsPerUser -ErrorAction SilentlyContinue
+}
+netsh winhttp reset proxy                                      # WinHTTP direct (the 64-bit view)
+C:\Windows\SysWOW64\netsh.exe winhttp reset proxy               # and the 32-bit one
+```
+
+Where the note holds a value that was there (`type` not null), write that value
+back instead of removing it (`Set-ItemProperty -Type Binary -Value ([byte[]]...)`
+for the hex ones). Programs read the proxy when they start: restart one that ran
+during the session.
+
+An adapter that had a static address before has it in `session_adapter.json`:
+set it back with `netsh interface ipv4 set address name=<if> source=static
+address=<ip> mask=<mask> gateway=<gw>` and its DNS with `set dnsservers`. If the
+VM has no network at all, do that from the console (RDP and WinRM need the
+address).
+
+Once the adapter, the audit setting and the proxy are back by hand, delete
+`C:\ProgramData\TDC\network\session_adapter.json`: a note not marked cleaned
+is the record of a session that died, and the next start would put the adapter
+back to what it holds. A `session_ca.json` that is empty or cannot be read
+refuses the start (500, its path in the error) rather than being read as "no
+CA": look for a TDC session CA in the store (the `Get-ChildItem` above), delete
+any with `certutil -delstore Root <thumbprint>`, then delete the note.
+
+**The isolation can be removed by the sample.** The rule is the guest's own
+firewall, and a sample with administrator rights can delete it (or switch the
+firewall profile off). That is an accepted weakness, not a fault: the run goes on
+with the real internet in reach, the session sees at the end that the rule is
+gone, and the report is marked `incomplete` with the reason. Treat what it
+holds after that point as a lower bound. For a hard isolation use the
+hypervisor's (QEMU `restrict=on`, a private Hyper-V switch), set at boot.
+
+**A stop or an extension from inside the guest.** The session routes have no
+login, and the rule lets the loopback through, so a program in the VM without
+admin rights can stop or extend the session (`DELETE /api/network/session`).
+It is carried out, but a stop from the loopback, the guest's own address or
+`198.18.0.0/15` ends the session as `guest` (not `operator`), the log and the
+report's `session.controls` name the address, and the report is `incomplete`
+("possibly by the sample"). An operator at the VM's own console gets the same
+marking; stop from the host's browser to avoid it.
+
+**The sample's processes at the end.** Before the stop gives the network back
+it ends the sample's processes (the agent's pid for it and its tree's), never
+TDC's own, Windows' own (by the exact folder its program is in) or one the sample
+only injected into; the report lists them in `session.sample_processes`. Every
+one left running makes the report `incomplete` ("may still run, now with the
+real network"); one that could not be ended is also the failed step `sample`. End it by hand (`Stop-Process -Id <pid> -Force`) or revert the VM.
+
+**The FIREWALL tab beside a session.** A session is refused (409, nothing
+changed) while the FIREWALL tab's ISOLATED (`DefaultOutboundAction Block`) or
+CUT (the catch-all rule `TDC-FW-ISO-cut`) is on, in any stage but open; the
+answer says to switch ISOLATED/CUT off first. A `DefaultOutboundAction Block`
+set outside TDC refuses it too, and so does a cut rule or a profile that
+cannot be read (after a restart the cut rule is read once, as a rule left
+without its marker must still count). The other way round, the tab's
+ISOLATED or CUT press is refused (409) while a session is starting, running,
+stopping or recovering; leaving ISOLATED always works. Measured on the VM: under
+ISOLATED the sample does not reach the fake servers on this machine's own
+`198.18` addresses (only loopback), and the stop gives the adapter back to DHCP
+while DHCP is blocked, so the VM fell to `169.254` and lost its network. Should
+outbound be blocked all the same when the adapter goes back to DHCP, the
+take-back still restores the addressing, the report's `note` and
+`session.cleanup.warnings` (or the recovery's `warnings` and its `adapter`
+step) say "DHCP may fail while outbound is blocked", and the web UI's log has a
+`WARNING`. Then switch the block off (LEAVE ISOLATED, or
+`scripts/tdc-unisolate.ps1`) and run `ipconfig /renew`. Outbound found blocked
+during a session or at its stop (ISOLATED or CUT switched on outside TDC, or a
+`DefaultOutboundAction Block` set otherwise) makes the report `incomplete`:
+"outbound was blocked during the session; the sample may not have reached the
+fake servers", with `session.outbound_blocked` saying by what and when. While a session is
+under way the tab does not ask about, and does not block the loader of, a
+download from `198.18.0.0/15`: that is the session's own server answering.
+Each one skipped is listed in `session.firewall.ask_skipped`, named in the
+report's `note` and written to LOGS as `/internal/firewall/skip`. A download
+from any other address is asked about as before.
+
+## How to run the Phase 2 smoke test
+
+`scripts/smoke-phase2.py` checks the fake internet on the VM end to end, with a
+harmless test program instead of a sample. It runs on the host (Python 3.9 with
+`pywinrm`, as `scripts/deploy-utm.py`, and Go to build the program) and deploys
+nothing: run `make deploy` first.
+
+```bash
+python3 scripts/smoke-phase2.py                    # the whole run against 192.168.64.4
+python3 scripts/smoke-phase2.py --skip-abort       # without the forced abort
+python3 scripts/smoke-phase2.py --dry-run          # build the probe, render the guest scripts, touch nothing
+python3 scripts/smoke-phase2.py --vm-ip <vm> --vm-user <user> --vm-pass <pass> --out <folder>
+```
+
+The test program (`scripts/smoke/phase2-probe/main.go`) is built for Windows and
+the VM's architecture at each run. It looks up a few names, makes an HTTP GET, an
+HTTPS GET and a small HTTPS POST with Go's default certificate check (so the
+session CA has to be trusted), connects once to `203.0.113.7:443` without DNS,
+makes three GETs 5 s apart and exits. It writes no file and starts nothing.
+
+The script:
+
+1. reads the guest's state before: the adapter of the default route, DHCP, its
+   addresses, DNS and lease, any 198.18 address, `TDC-NET-ISOLATE*` rules and
+   TDC session CAs. It refuses to start while a session runs or something of one
+   is left.
+2. registers a dead man's switch: the scheduled task `TDC-Smoke-DeadMan`
+   (SYSTEM), with its script in `C:\ProgramData\TDC-smoke`. It fires after 45
+   min and takes back what a session left. It puts the adapter back on DHCP only
+   if the adapter was on DHCP before and is now static with DNS 127.0.0.1, and
+   gives the system proxy the registry values read before only while it still
+   points at `127.0.0.1:8899`.
+3. checks ports 9000 and 5985 every second for the whole run. An outage of more
+   than 3 s fails, except for the web UI while the run has killed it itself.
+4. submits the program through `/api/submit` with netmode `isolated` (it answers
+   202 at once), follows `GET /api/network/session` until the submission is
+   done, and waits for the session to end. After 240 s (`--session-bound`) it stops the session
+   itself (a 202 too; the stop's length is measured to the idle status). A
+   WinRM call that fails on its connection is tried once more. It then checks the report for `dns`, `http` and `tls` events, for the
+   decrypted HTTPS requests and for the hard-coded address (mandatory once the
+   WFP audit was read). It also compares the audit setting of Filtering Platform
+   Connection and the system proxy's registry values (both views) before and
+   after. While the session runs it asks once through WinINet's settings
+   (`Invoke-WebRequest http://proxy-check.smoke-probe.example/`) and once through
+   WinHTTP's (`WinHttp.WinHttpRequest.5.1` to `winhttp-check.smoke-probe.example`),
+   over WinRM, and the report's proxy summary must name both: the probe cannot do
+   it, because Go's standard library reads no WinINet setting and reaching WinINet
+   from Go needs `syscall` and `unsafe`, which the probe may not use. It fetches
+   `capture.pcap`, `events.json`, `report.json` and `session.log`, and reads the
+   capture with `net_analyze.analyze_pcap` on the host.
+5. compares the state after the session with the state before.
+6. starts a second session and kills the web UI in the middle of it. It records
+   what is left, restarts the web UI with `scripts/deploy-utm.py --action
+   restart`, waits for `recovery.ran` and compares the state again.
+7. answers the VM questions it measured, and says NOT MEASURED, with the reason,
+   for the others.
+
+Every check prints PASS or FAIL with the measured value. The whole run is
+written to `.superpowers/smoke/phase2/<UTC time>/run.json` (git-ignored), next
+to the fetched artifacts. The exit code is 0 only if every mandatory check
+passed. After an exception, the script stops its session and runs the dead man's
+switch at once. Anything of a session still on the guest at the end is taken
+back the same way (`--no-repair` leaves it there for inspection). If the script
+loses the VM, the switch fires by itself. To disarm a switch that was left
+behind, in an elevated PowerShell on the VM:
+`Unregister-ScheduledTask -TaskName TDC-Smoke-DeadMan -Confirm:$false`.
+
 ## File Structure
 
 ```text
@@ -206,6 +465,31 @@ transportable-detonation-chamber/
 │   ├── firewall_rules.ps1         # One firewall verb per call, values as -File parameters
 │   ├── firewall_fetch.py          # FIREWALL tab: the guarded fetch of a stage-2 file
 │   ├── geoip.py                   # Offline IP -> country / AS lookup
+│   ├── net_analyze.py             # NETWORK tab: a pcap to one report (flows, parsers, decoding, behaviour, rules, evidence)
+│   ├── net_flows.py               # NETWORK tab: a pcap read into flows and reassembled TCP streams
+│   ├── net_events.py              # NETWORK tab: the network event schema
+│   ├── net_divert.py              # Fake internet: one address per faked name, handed out on demand
+│   ├── net_dns.py                 # NETWORK tab: DNS messages to dns events
+│   ├── net_http.py                # NETWORK tab: HTTP streams to http, download, upload and websocket events
+│   ├── net_tls.py                 # NETWORK tab: TLS handshakes to tls events, with JA3 and JA4
+│   ├── net_mail_ftp.py            # NETWORK tab: FTP, SMTP, IMAP and POP3 control streams to events
+│   ├── net_pcap.py                # Fake internet: the capture the fake servers write, and the context they are given
+│   ├── net_raw.py                 # NETWORK tab: traffic no other parser could name, profiled into raw events
+│   ├── net_resolve.py             # Fake internet: the DNS server, where a faked name gets its address
+│   ├── net_answers.py             # Fake internet: the answers to IP, geolocation and bot-API lookups, one location per session
+│   ├── net_servers.py             # Fake internet: the HTTP and HTTPS servers, DNS over HTTPS and WebSocket, and the ports bound in advance
+│   ├── net_mail.py                # Fake internet: the SMTP, IMAP, POP3 and FTP servers, and the uploads kept in files\
+│   ├── net_catchall.py            # Fake internet: the catch-all on every other port and its protocol profile, ports bound on demand, UDP
+│   ├── net_session.py             # Fake internet: how long a session lasts: start budget, quiet end, extension by interval, hard cap, operator stop
+│   ├── net_runner.py              # Fake internet: one session from start to report: the machine taken over and given back, the servers, the artifacts
+│   ├── net_listen.py              # Fake internet: the sockets of a session: listeners, connection threads, UDP, FTP data, the polls and the reaper
+│   ├── net_decode.py              # NETWORK tab: encoded values decoded when the result means something
+│   ├── net_behavior.py            # NETWORK tab: beacons, retries and fanout over time
+│   ├── net_rules.py               # NETWORK tab: YAML rules over network events (rules/network/default.yaml)
+│   ├── net_evidence.py            # NETWORK tab: network findings in the shared evidence model
+│   ├── net_baseline.py            # NETWORK tab: what a clean machine does on the wire
+│   ├── net_ca.py                  # Fake internet: a CA for one session and a certificate per faked name
+│   ├── net_system.py              # Fake internet: addresses, firewall rule, CA and TCP table behind one seam
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload
@@ -251,6 +535,8 @@ transportable-detonation-chamber/
 │   ├── build-worldmap.py         # Build webui/static/data/world.json from Natural Earth
 │   ├── deploy-utm.py             # Push code to a UTM VM over WinRM, restart, run installers
 │   ├── pipe-roundtrip-test.py    # Interception round trip on the VM (observe, edit, squat)
+│   ├── smoke-phase2.py           # Phase 2 smoke test of the fake internet, run on the host
+│   ├── smoke/phase2-probe/       # main.go: its harmless test program, built at run time (no binary committed)
 │   ├── build-wiki.py             # Builds the offline wiki from docs/ (make docs)
 │   ├── wiki/                     # The pinned Mermaid 10 bundle and its licence
 │   └── configure-services.ps1    # Service registration (runs on every boot)
@@ -276,6 +562,7 @@ C:\tools\Aether\                        Memory forensics scanner + rules\
 C:\tools\ProcessDump\                   pd64.exe + clean-hash database
 C:\tools\zig\                           Zig 0.16 (only when Aether was built in the VM)
 C:\dumps\                               Process Dump output; exit\ holds exit-time dumps
+C:\dumps\network\                       One folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
 C:\tools\theZoo-WebUI\                  theZoo malware sample browser (:8888)
 C:\tools\detection-rules\               Sigma + YARA + IOC rules
 C:\ProgramData\chocolatey\lib\die\      Detect It Easy (DiE 3.21)
