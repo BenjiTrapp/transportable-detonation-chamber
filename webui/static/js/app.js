@@ -13533,6 +13533,7 @@ const LOGS_COMMANDS = [
         { text: 'source=netflow', hint: 'connections of the VM', kind: 'source' },
         { text: 'source=dns', hint: 'names the VM looked up', kind: 'source' },
         { text: 'source=firewall', hint: 'what it let through or dropped', kind: 'source' },
+        { text: 'source=drivers', hint: 'drivers found and the BYOVD verdicts', kind: 'source' },
     ] },
 ];
 // --- The result area: the three tabs, the form of the chart ---
@@ -32257,7 +32258,7 @@ let driversState = {
     rows: [], selected: '', record: null, recordError: '',
     query: '', stateFilter: '', sourceFilter: '',
     run: null, posture: null, postureError: '', catalog: null, catalogError: '',
-    notice: '', error: '', loaded: false, busy: false, lowerFolded: false,
+    runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false,
 };
 
 async function driversApi(url, options) {
@@ -32452,26 +32453,44 @@ function driversMatches(row, query, state, source) {
 // `dim` is what the filter does: a row that does not match keeps its place and
 // loses its tone, because a list that removes rows moves the rest under the
 // reader's hand (the syscall map's decision).
+//
+// The `aria-label` of a button replaces everything inside it, so whatever is
+// not in the label is not announced at all. It therefore carries what makes the
+// state a finding rather than the state alone: a row read out as "rtcore64.sys,
+// no rule matched" would hand a screen reader the benign reading of exactly the
+// state this tab exists to qualify.
 function driverRowHtml(row, selected, dim) {
     const blocklist = row.blocklist || {};
     const state = DRIVER_STATES.includes(blocklist.state) ? blocklist.state : 'unknown';
     const word = driverStateWord(blocklist);
-    const flags = Number(row.flag_count) || 0;
+    // `flag_count` is len(record["flags"]) and driver_record writes [] on every
+    // record, because the static findings are plan B's: a 0 in this column would
+    // be a measured zero where nothing was measured. Until a driver can carry a
+    // finding, the cell says nothing was counted - and once plan B lands, a real
+    // zero and this one are two different things that need two different fields.
+    const flags = driversHasNumber(row.flag_count) && row.flag_count > 0 ? row.flag_count : null;
     const loaded = row.loaded && typeof row.loaded === 'object';
     const known = row.catalog && typeof row.catalog === 'object';
     const title = [driverStateText(blocklist, row.catalog), blocklist.complete === false
         ? 'The comparison is not complete: a rule kind of the policy had nothing to be held against.' : '']
         .filter(Boolean).join(' ');
+    const label = [row.name || row.id, word,
+                   blocklist.complete === false ? 'the comparison is not complete' : '',
+                   known ? 'known to the LOLDrivers catalog' : '',
+                   row.signer ? `signed by ${row.signer}` : 'no signer',
+                   loaded ? 'loaded in the kernel' : 'not loaded',
+                   flags === null ? '' : `${flags} static findings`].filter(Boolean).join(', ');
     return `<button type="button" class="drivers-row${selected ? ' selected' : ''}${dim ? ' drivers-row-dim' : ''}"`
         + `${selected ? ' aria-current="true"' : ''} data-id="${escapeHtml(row.id)}" `
-        + `aria-label="${escapeHtml(`${row.name || row.id}, ${word}`
-            + (blocklist.complete === false ? ', the comparison is not complete' : ''))}" `
-        + `onclick="driverOpenDetail(${jsArg(row.id)})">`
+        + `aria-label="${escapeHtml(label)}" onclick="driverOpenDetail(${jsArg(row.id)})">`
         + `<span class="drivers-row-state drivers-state-${cssToken(state)}" title="${escapeHtml(title)}">${escapeHtml(word)}`
         + `${blocklist.complete === false ? '<span class="drivers-row-partial" aria-hidden="true">*</span>' : ''}</span>`
         + `<span class="drivers-row-name">${escapeHtml(row.name)}${known ? '<span class="drivers-row-known" title="The LOLDrivers catalog knows this file">known</span>' : ''}</span>`
         + `<span class="drivers-row-signer" title="${escapeHtml(row.signer || '')}">${escapeHtml(row.signer || 'no signer')}</span>`
-        + `<span class="drivers-row-flags" title="Static findings of this driver">${escapeHtml(String(flags))}</span>`
+        + `<span class="drivers-row-flags" title="${escapeHtml(flags === null
+            ? 'Static findings are not counted yet: the analysis that reads a .sys itself is plan B, and a 0 here '
+              + 'would be a measured zero.'
+            : 'Static findings of this driver')}">${escapeHtml(flags === null ? '–' : String(flags))}</span>`
         + `<span class="drivers-row-loaded" title="${escapeHtml(driversSourceWord(row.source))}">${loaded ? 'loaded' : '—'}</span>`
         + '</button>';
 }
@@ -32780,7 +32799,7 @@ function driversRenderPosture() {
 function driversRenderNotice() {
     const host = document.getElementById('drivers-notice');
     if (!host) return;
-    const text = [driversState.notice, driversState.error, driversState.recordError, driversState.catalogError]
+    const text = [driversState.runNotice, driversState.error, driversState.recordError, driversState.catalogError]
         .filter(Boolean).join(' ');
     host.textContent = text;
     host.hidden = !text;
@@ -32912,24 +32931,30 @@ async function driversRefresh() {
 // Build the inventory anew. The run is on a thread of the server's and takes
 // minutes on a box with 400 drivers; a request that gives up gets a 504 and the
 // run goes on, so what it built is read again either way.
+//
+// What the press said lives in `runNotice`, a slot of its own, and never in
+// `error`: the re-read below asks /api/drivers, which answers perfectly well
+// while this route is answering 504, 409 or 501, and clearing `error` there
+// would wipe the only reason the reader is given. A 504 is the normal outcome
+// here, so that sentence is the one that has to survive.
 async function driversRunInventory() {
     if (driversState.busy) return false;
     driversState.busy = true;
     const button = document.getElementById('drivers-inventory');
     if (button) button.disabled = true;
-    driversState.notice = 'The inventory is running: the three system sources, then a digest and a signature per file.';
+    driversState.runNotice = 'The inventory is running: the three system sources, then a digest and a signature per file.';
     driversRenderNotice();
     const r = await driversApi('/api/drivers/inventory', { method: 'POST' });
     driversState.busy = false;
     if (button) button.disabled = false;
-    driversState.notice = '';
-    driversState.error = r.ok ? '' : driversErrorText(r);
+    driversState.runNotice = r.ok ? '' : driversErrorText(r);
     if (!r.ok && r.status === 504) {
-        driversState.error += ' The run goes on and stores what it builds; the line below says what each source '
-            + 'answered so far.';
+        driversState.runNotice += ' The run goes on and stores what it builds; the line below says what each '
+            + 'source answered so far.';
     }
+    const said = driversState.runNotice;
     await driversRefresh();
-    if (!r.ok) showToast('error', 'The driver inventory did not finish', driversState.error);
+    if (!r.ok) showToast('error', 'The driver inventory did not finish', said);
     return r.ok;
 }
 

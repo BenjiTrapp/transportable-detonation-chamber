@@ -40,8 +40,8 @@ import os
 import re
 
 from test_frontend import SOURCE, _function_source, _run_node as _run, needs_node
-from test_theme import (INDEX_HTML, STYLE_CSS, THEME_CSS, _const_source, _contrast, _cyberpunk_palette, _Elements,
-                        _raw, _read, _root_values, _rules, _same_value, _strip_comments, _tab_markup)
+from test_theme import (INDEX_HTML, STYLE_CSS, THEME_CSS, _const_source, _contrast, _css_blocks, _cyberpunk_palette,
+                        _Elements, _raw, _read, _root_values, _rules, _same_value, _strip_comments, _tab_markup)
 
 OUT = "const out = value => console.log(JSON.stringify(value));\n"
 
@@ -84,7 +84,8 @@ def _run_async(functions, script, prelude=""):
 # out of the rows the test put in driversState.
 PRELUDE = r"""
 let driversState = { rows: [], selected: '', query: '', stateFilter: '', sourceFilter: '', run: null,
-    posture: null, postureError: '', catalog: null, record: null, error: '', loaded: false, lowerFolded: false };
+    posture: null, postureError: '', catalog: null, catalogError: '', record: null, recordError: '',
+    runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false };
 const classes = () => {
     const set = new Set();
     return { add: c => set.add(c), remove: c => set.delete(c),
@@ -238,9 +239,12 @@ def test_the_help_guide_carries_the_tab_and_says_what_the_three_words_mean():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 104), ("theme-cyberpunk.css", 42), ("app.js", 179)):
+    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 180)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
+    # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
+    # style.css, so bumping it would re-download a large sheet that did not change
+    assert "theme-layout.css?v=14" in html, "theme-layout.css was bumped without changing"
 
 
 def test_the_lists_of_the_tests_cover_the_whole_block():
@@ -582,6 +586,123 @@ def test_a_row_whose_bytes_could_not_be_read_opens_without_asking_for_a_400():
     assert r["second"]["calls"] == r["first"]["calls"], "the row without a digest was asked for over the API"
     assert r["second"]["selected"] == r"path:c:\temp\x.sys"
     assert "x.sys" in r["second"]["identity"] and "cannot be read" in r["second"]["identity"]
+
+
+@needs_node
+def test_pressing_inventory_says_why_it_did_not_finish_in_the_line_and_in_the_toast():
+    """A 504 is the normal outcome on a box with 400 drivers: the route gives up
+    after DRIVER_INVENTORY_TIMEOUT while the run goes on. The press is followed
+    by a re-read of /api/drivers, which answers fine and used to clear the one
+    slot the reason was in, so the line was empty and the toast had a title and
+    no detail. The run's own message lives in a slot of its own."""
+    rows = [_row()]
+    answers = {
+        "ok": {"status": 200, "data": {"ok": True, "count": 1}},
+        "busy": {"status": 409, "data": {"error": "an inventory run is already going on"}},
+        "late": {"status": 504, "data": {"error": "the driver inventory timed out (240s)"}},
+        "windows": {"status": 501, "data": {"error": "the drivers of this machine can only be read on Windows"}},
+    }
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = %s;
+      const cases = %s;
+      const out_ = {};
+      for (const [key, answer] of Object.entries(cases)) {
+          answers['/api/drivers/inventory'] = { ok: answer.status < 400, status: answer.status,
+                                                json: async () => answer.data };
+          toasts.length = 0;
+          const ok = await driversRunInventory();
+          out_[key] = { ok, notice: els['drivers-notice'].textContent, hidden: els['drivers-notice'].hidden,
+                        toast: toasts.map(t => [t[0], t[2]]), disabled: els['drivers-inventory'].disabled,
+                        busy: driversState.busy };
+      }
+      out(out_);
+    """ % (json.dumps(rows), json.dumps(answers)), PRELUDE)
+    # a run that finished says nothing and leaves no toast
+    assert r["ok"] == {"ok": True, "notice": "", "hidden": True, "toast": [], "disabled": False, "busy": False}
+    for key in ("busy", "late", "windows"):
+        said = answers[key]["data"]["error"]
+        assert said in r[key]["notice"], (key, r[key]["notice"])
+        assert r[key]["hidden"] is False, key
+        assert r[key]["toast"] and r[key]["toast"][0][0] == "error", key
+        assert said in r[key]["toast"][0][1], (key, "the toast fired without its reason", r[key]["toast"])
+        assert r[key]["ok"] is False and r[key]["busy"] is False and r[key]["disabled"] is False, key
+    # and the 504, which is the normal one, says that the run goes on
+    assert "The run goes on and stores what it builds" in r["late"]["notice"], r["late"]["notice"]
+    assert "The run goes on and stores what it builds" in r["late"]["toast"][0][1]
+
+
+@needs_node
+def test_a_second_press_of_inventory_while_one_runs_is_no_request():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.busy = true;
+      const ok = await driversRunInventory();
+      out({ ok, calls: calls.filter(u => u === '/api/drivers/inventory').length });
+    """, PRELUDE)
+    assert r == {"ok": False, "calls": 0}
+
+
+@needs_node
+def test_a_row_announces_the_catalog_hit_that_makes_its_state_a_finding():
+    """The aria-label of a <button> replaces everything inside it, so what is not
+    in the label is not announced at all. A BYOVD row that reads only
+    "rtcore64.sys, no rule matched" hands a screen reader the benign reading of
+    the state this whole tab exists to qualify."""
+    rows = {"byovd": _row(), "plain": _row(catalog=None, blocklist=dict(NOT_IN_CATALOG), severity="low",
+                                           signer=None, loaded=None)}
+    r = _run_node(["driverRowHtml"], """
+      const rows = %s;
+      out(Object.fromEntries(Object.entries(rows).map(([key, row]) =>
+          [key, /aria-label="([^"]*)"/.exec(driverRowHtml(row, false, false))[1]])));
+    """ % json.dumps(rows))
+    byovd = r["byovd"]
+    assert "rtcore64.sys" in byovd and "no rule matched" in byovd
+    assert "known to the LOLDrivers catalog" in byovd, byovd
+    assert "the comparison is not complete" in byovd, byovd
+    assert "MICRO-STAR" in byovd and "loaded in the kernel" in byovd, byovd
+    # and a row the catalog does not know says neither of the two loud things
+    assert "known to the LOLDrivers catalog" not in r["plain"], r["plain"]
+    assert "no signer" in r["plain"] and "not loaded" in r["plain"], r["plain"]
+
+
+@needs_node
+def test_the_findings_column_shows_no_measured_zero_before_plan_b():
+    """`flag_count` is `len(record["flags"])` and driver_record writes `flags=[]`
+    on every record, because the static findings are plan B's. A `0` in the
+    column would be a measured zero where no measurement exists - and the tab
+    says the opposite in two other places."""
+    r = _run_node(["driverRowHtml"], """
+      out({ none: driverRowHtml(%s, false, false), some: driverRowHtml(%s, false, false) });
+    """ % (json.dumps(_row(flag_count=0)), json.dumps(_row(flag_count=3))))
+    cell = lambda html: re.search(r'class="drivers-row-flags"[^>]*>([^<]*)<', html).group(1)
+    title = lambda html: re.search(r'class="drivers-row-flags" title="([^"]*)"', html).group(1)
+    assert cell(r["none"]) != "0", r["none"]
+    assert cell(r["none"]) == "–"
+    assert "plan B" in title(r["none"]), title(r["none"])
+    assert "0 static findings" not in r["none"]
+    # and a count that is really there is shown as the number it is
+    assert cell(r["some"]) == "3" and "plan B" not in title(r["some"])
+    assert "3 static findings" in re.search(r'aria-label="([^"]*)"', r["some"]).group(1)
+
+
+def test_the_narrow_layout_scrolls_instead_of_clipping_the_dossier():
+    """Read from the sheet, not measured: below 1400 px the list, the dossier and
+    the foldable row stack as three rows of a grid inside a tab of fixed height
+    with `overflow: hidden`. The work area has to scroll there, or whatever does
+    not fit is simply gone - and the three panels of the later plans have to
+    give way before the one section that carries something."""
+    css = _strip_comments(_raw(STYLE_CSS))
+    # the narrow block of this tab, not the first one in the sheet (the SYSCALLS tab
+    # has one at the same width)
+    block = next((body for prelude, body in _css_blocks(css)
+                  if prelude.startswith("@media") and "1399px" in prelude and body and ".drivers-work" in body), None)
+    assert block, "no narrow media query for the DRIVERS work area in style.css"
+    work = re.search(r"\.drivers-work \{([^}]*)\}", block)
+    assert work and re.search(r"overflow-y:\s*auto", work.group(1)), \
+        "the stacked work area does not scroll: what does not fit is clipped by .tab-content"
+    later = _rules(STYLE_CSS)[".drivers-panel-later"]
+    assert not re.search(r"flex:\s*0\s+0\b", later), \
+        "the placeholders of the later plans cannot shrink, so Identity yields first"
+    assert re.search(r"flex:\s*0\s+1\b", later), later
 
 
 # --- The catalog panel ----------------------------------------------------------

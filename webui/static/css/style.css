@@ -14459,6 +14459,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     .drivers-work {
         grid-template-columns: minmax(0, 1fr);
         grid-template-rows: minmax(260px, 1fr) auto auto;
+        /* Three rows stacked inside a tab of fixed height with overflow: hidden.
+           Without a scroll of its own, whatever the dossier and the foldable row
+           do not fit into is simply gone, with no scrollbar to find it by. */
+        overflow-y: auto;
     }
     .drivers-list-panel {
         grid-column: 1;
@@ -14584,9 +14588,12 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     font-size: 12px;
     color: var(--text-secondary);
 }
-/* The three sections of the dossier a later plan fills: there, named, and quiet. */
+/* The three sections of the dossier a later plan fills: there, named, and quiet.
+   They may shrink, and Identity - the one that carries something - is what the
+   room left over goes to: three placeholders that keep their full height would
+   push the only filled section out of a narrow dossier. */
 .drivers-panel-later {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
     opacity: 0.72;
 }
 .drivers-dossier-name {
