@@ -11362,6 +11362,10 @@ body.maintenance-active #app {
 .logs-src-netflow, .logs-source-netflow { --logs-src: var(--c-purple-500); --logs-src-rgb: var(--c-purple-500-rgb); }
 .logs-src-dns, .logs-source-dns { --logs-src: var(--c-blue-400); --logs-src-rgb: var(--c-blue-400-rgb); }
 .logs-src-firewall, .logs-source-firewall { --logs-src: var(--c-amber-400); --logs-src-rgb: var(--c-amber-400-rgb); }
+/* drivers: the findings of the DRIVERS tab and the driver loads of Sysmon 6 - red, the
+   one source that is a verdict about this machine. The chips are rendered from
+   /api/logs/sources, so a source without a rule here has no colour at all. */
+.logs-src-drivers, .logs-source-drivers { --logs-src: var(--accent-red); --logs-src-rgb: var(--accent-red-rgb); }
 .logs-source {
     display: inline-flex;
     align-items: center;

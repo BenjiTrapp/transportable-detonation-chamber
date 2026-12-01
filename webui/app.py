@@ -16841,7 +16841,8 @@ def api_firewall_capture(capture_id):
 # what a file is and what a rule says about it, driver_inventory finds the drivers and
 # driver_record joins the three into the record the store keeps. What is here is only
 # what those cannot be: the ctypes fetcher for this box, the Authenticode batch, the
-# posture read and the routes. Every decision stays in the modules.
+# posture read, the mirror of every finding into the LOGS store and the routes. Every
+# decision stays in the modules.
 #
 # One run reads every driver file of this box twice (Ruling 13: the inventory reads it
 # for its state, the record for its digests), identifies each as a PE and verifies the
@@ -17652,6 +17653,34 @@ def _driver_store(record, store):
     store.put(_DRIVER_KEY, record, sha256=_driver_identity(record))
 
 
+def _driver_log_time(stamp):
+    """A record's `analyzed_at` as the LOGS store spells a time: ISO-8601 UTC ending in
+    `Z`. `_driver_stamp` writes the offset as `+00:00`, and the store sorts its events and
+    reports the newest time of a source as text."""
+    if isinstance(stamp, str) and stamp.endswith("+00:00"):
+        return stamp[:-len("+00:00")] + "Z"
+    return stamp
+
+
+def _driver_log(record):
+    """One record's findings in the LOGS store, as the source `drivers`.
+
+    It is what makes a BYOVD verdict searchable beside the events it was found in -
+    `blocklist=allowed`, `sha256=<hex>`, `severity=high` - and what puts it on the shared
+    timeline. `driver_record.log_events` decides what a finding says; nothing is judged
+    here.
+
+    The store is a set of ring buffers and these findings age out of it: the durable copy
+    is the record, which the tab reads. So the records are what a run must not lose - a
+    store that cannot take the events costs only them, and never a record or the run.
+    """
+    try:
+        for event in driver_record.log_events(record):
+            _logs.add("drivers", _driver_log_time(event["time"]), event["message"], event["fields"])
+    except Exception:
+        _log_logger.debug("a driver finding could not be logged", exc_info=True)
+
+
 def _driver_stored():
     """Every stored record, including those of runs before this one."""
     prefix = _DRIVER_KEY + "_"
@@ -17724,6 +17753,7 @@ def _driver_inventory_job(reader, store):
                                       now=analyzed_at)
         for record in records:
             _driver_store(record, store)
+            _driver_log(record)
         rows = _driver_rows(records)
     except BaseException as exc:
         _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
