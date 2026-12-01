@@ -25,15 +25,19 @@ by the same patterns:
     at the stop, a capture file that reached its size limit, a capture file that is not there, a capture file that
     could not even be looked at (which says nothing about what the recording holds, unlike one that is absent), a
     conversion that failed, a converted capture that cannot be read as a capture, a cut that could not be written
-    (``CutResult.failed``, read as the field it is and never as the wording of a note), a window that ends before
-    its own submission, and every step of the stop that failed. The readings that cut the recording short name the
-    last moment the recording holds rather than the moment it was stopped - the difference between "nothing was on
-    the wire" and "the recording does not reach that far".
+    and one that was broken off part-way and left a short file (``CutResult.failed``, read as the field it is and
+    never as the wording of a note; which of the two reasons is said depends on whether a file is there, because
+    naming a file that exists as absent is the same false statement in the other direction), a window that ends
+    before its own submission, a submission the clock could not time, and every step of the stop that failed. The
+    readings that cut the recording short name the last moment the recording holds rather than the moment it was
+    stopped - the difference between "nothing was on the wire" and "the recording does not reach that far".
   * **Nothing is invented.** Without a converted capture no window is cut and no file is claimed; a window with
     nothing in it gets no file either, because ``net_cut`` writes none and an empty capture reads to every tool as
     "nothing happened on the wire". ``submissions[i]["file"]`` is None in both cases and the reason is beside it.
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
-    ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock.
+    ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock, which
+    every public method here reads through ``_now`` and none of them passes on (``_stop_time``, ``CLOCK_UNREADABLE``,
+    ``SUBMISSION_NOT_TIMED``).
   * **What a web UI that died left is taken back when the next one starts** (``recover``): a stop has a ``finally``,
     a killed process has none. A capture still running is stopped - nothing owns it any more, and until it is
     stopped no recording can start at all - and the folders of recordings that never stopped are named, never
@@ -131,6 +135,8 @@ WINDOW_STOPPED_AFTER = ("the recording was stopped %g s after it, inside the %g 
                         "submission")
 CUT_FAILED = ("the window of submission %s could not be cut out of the recording: %s. What that window held is in "
               "%s and in no file of its own")
+CUT_BROKEN_OFF = ("the cut of submission %s was broken off after %d packet(s): %s. Its file is there but short - it "
+                  "holds the beginning of the window and not the rest, and the whole of the window is in %s")
 NOT_A_CAPTURE = ("the converted capture %s could not be read as a capture at all (%s), so no window was cut out of "
                  "it: what the submissions of this recording say about their traffic is the absence of a capture, "
                  "not a quiet wire")
@@ -140,6 +146,12 @@ ETL_UNMEASURED = ("whether the capture file %s is there, and how large it is, co
 STOP_NOT_TIMED = ("the clock of this recording could not be read when it was stopped (the failed step above says "
                   "why), so the stop has no time of its own: the last moment this recording knows of (%s) stands in "
                   "for it, and the window of the last submission ends there rather than at the stop")
+CLOCK_UNREADABLE = ("the clock this recording was given could not be read when it started (it is the caller's), so "
+                    "the machine's own clock timed the start instead (%s); a submission whose moment that clock "
+                    "cannot name gets no window in this recording")
+SUBMISSION_NOT_TIMED = ("submission %s came in while this recording ran, but the clock could not be read at that "
+                        "moment (it is the caller's), so it has no window and no file of its own here: what it did "
+                        "is in the recording of the whole adapter and nowhere else")
 LAST_MOMENT = "Nothing in the recording is later than %s"
 LAST_MOMENT_UNKNOWN = "How far the recording got cannot be told: it holds no packet that could be read and dated"
 STEP_FAILED = "the step %s of the stop failed: %s"
@@ -273,6 +285,21 @@ class Recorder:
 
     # --- the phases ---------------------------------------------------------------------------------------------
 
+    def _now(self, fallback=None):
+        """``(moment, read)``: the recording's clock, read so that it cannot raise into a caller.
+
+        The clock is the caller's own and a route's thread is on the other side of it, so a clock that raises is
+        this module's to absorb rather than to pass on - the same rule the steps of a stop follow, where ``attempt``
+        does the absorbing and keeps the error's own words. Outside a stop there is no step machinery, so the read
+        comes through here, and every caller of it picks a stand-in it can defend and says where it matters that
+        the stand-in was used (``CLOCK_UNREADABLE``, ``SUBMISSION_NOT_TIMED``). ``read`` is False when the clock
+        could not be read, so a caller never has to tell a stand-in from a real moment by its value.
+        """
+        try:
+            return float(self.clock()), True
+        except Exception:               # noqa: BLE001 - the caller's clock; nothing of it may reach the caller back
+            return fallback, False
+
     def _busy(self, what):
         if self._phase == RECOVERING:
             return RecorderBusy("the recovery of what a recording that died left behind is running (the web UI has "
@@ -285,14 +312,20 @@ class Recorder:
 
     def claim_start(self):
         """The first half of the start: the ``starting`` phase taken, nothing changed on the machine. Returns
-        ``status()``; ``RecorderBusy`` when a recording is under way."""
+        ``status()``; ``RecorderBusy`` when a recording is under way. A clock that cannot be read does not refuse
+        the start: the machine's own clock times it, and the recording says so."""
         with self._lock:
             if self._phase != IDLE:
                 raise self._busy("started")
             self._phase = STARTING
             self._last_start_error = None
-            self._state = {"id": uuid.uuid4().hex, "dir": None, "started": float(self.clock()), "stopped": None,
+            # no recording exists yet, so there is no moment of its own to stand in: the machine's clock is the
+            # nearest defensible one, and a recording whose start it timed says that in its own report
+            started, read = self._now(time.time())
+            self._state = {"id": uuid.uuid4().hex, "dir": None, "started": started, "stopped": None,
                            "reason": None, "submissions": [], "incomplete": [], "cleanup": self._new_cleanup()}
+            if not read:
+                self._state["incomplete"].append(CLOCK_UNREADABLE % _stamp(started))
         return self.status()
 
     def release_claim(self):
@@ -348,37 +381,51 @@ class Recorder:
         if state is not None:
             for key in ("id", "dir", "started", "stopped", "reason", "submissions", "incomplete", "cleanup"):
                 out[key] = state[key]
-            end = state["stopped"] if state["stopped"] is not None else float(self.clock())
-            out["elapsed"] = max(0.0, end - state["started"])
-            out["remaining"] = max(0.0, self.cap_s - out["elapsed"])
+            end = state["stopped"] if state["stopped"] is not None else self._now()[0]
+            if end is not None:         # a clock that cannot be read leaves both unknown, which is what None says
+                out["elapsed"] = max(0.0, end - state["started"])
+                out["remaining"] = max(0.0, self.cap_s - out["elapsed"])
         return out
 
     def note_submission(self, submission_id, sha256, filename):
         """A submission came in now: it owns the window of this recording from now less ``LEAD_S`` to the next
         window's start or to the stop. Nothing when no recording runs - a submission outside a recording is one
-        nobody recorded, and saying so is the route's business, not this one's."""
+        nobody recorded, and saying so is the route's business, not this one's. A submission the clock cannot time
+        gets no window either, and the recording says that rather than inventing one."""
         with self._lock:
             if self._phase != RUNNING or self._state is None:
                 return
             state = self._state
-            at = float(self.clock())
-            state["submissions"].append(
-                {"id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
-                 "filename": str(filename or "")[:260], "submitted_at": at,
-                 # never before the recording itself: there is no traffic of this recording before it started
-                 "at": max(state["started"], at - LEAD_S), "until": None, "file": None, "packets": None, "note": ""})
-            count, recording = len(state["submissions"]), state["id"]
-        net_runner._say("[network] recording %s: submission %s noted, the %d. of this recording"
-                        % (recording, _part(submission_id, "unknown"), count))
+            at, read = self._now()
+            if not read:
+                # a moment nobody can name is no window: every file here is cut by time
+                state["incomplete"].append(SUBMISSION_NOT_TIMED % _part(submission_id, "unknown"))
+                line = ("submission %s came in, but the clock could not be read: it has no window here"
+                        % _part(submission_id, "unknown"))
+            else:
+                state["submissions"].append(
+                    {"id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
+                     "filename": str(filename or "")[:260], "submitted_at": at,
+                     # never before the recording itself: there is no traffic of this recording before it started
+                     "at": max(state["started"], at - LEAD_S), "until": None, "file": None, "packets": None,
+                     "note": ""})
+                line = ("submission %s noted, the %d. of this recording"
+                        % (_part(submission_id, "unknown"), len(state["submissions"])))
+            recording = state["id"]
+        net_runner._say("[network] recording %s: %s" % (recording, line))
 
     def should_stop(self, now=None):
         """Whether the recording has run past ``cap_s``, and the reason to stop it with: for the caller that polls,
-        as a session's own end is ``net_listen``'s loop to notice. ``(False, None)`` when none runs."""
+        as a session's own end is ``net_listen``'s loop to notice. ``(False, None)`` when none runs, and the same
+        when the clock cannot be read - a recording is never ended on a moment nobody could name."""
         with self._lock:
             state = self._state
             if self._phase != RUNNING or state is None:
                 return False, None
-            elapsed = (float(self.clock()) if now is None else float(now)) - state["started"]
+            moment, read = (float(now), True) if now is not None else self._now()
+            if not read:
+                return False, None
+            elapsed = moment - state["started"]
         if elapsed < self.cap_s:
             return False, None
         return True, AT_THE_CAP % int(self.cap_s)
@@ -453,7 +500,7 @@ class Recorder:
             attempt("capture", capture)
             attempt("recordings", leftovers)
         finally:
-            recovery = {"ran": True, "at": float(self.clock()), "taken_back": taken, "failed": failed}
+            recovery = {"ran": True, "at": self._now()[0], "taken_back": taken, "failed": failed}
             with self._lock:
                 self._recovery = recovery
                 self._phase = IDLE
@@ -641,6 +688,25 @@ class Recorder:
             reasons.append(NO_CAPTURE_FILE % os.path.join(state["dir"], ETL_NAME))
         elif not cleanup["converted"]:
             reasons.append(NOT_CONVERTED % os.path.join(state["dir"], PCAPNG_NAME))
+        # and whether what is there can be read as a capture at all, asked of the recording and not of a cut: a
+        # recording without a single submission has no cut to learn it from, and its own report must still say it
+        source = os.path.join(state["dir"], PCAPNG_NAME)
+        if os.path.isfile(source):
+            unreadable = self._unreadable(source)
+            if unreadable is not None:
+                reasons.append(NOT_A_CAPTURE % (source, unreadable))
+
+    def _unreadable(self, path):
+        """Why the converted capture cannot be read as a capture at all, or None when it can be.
+
+        Only its first bytes are read for this: ``net_flows.read_packets`` decides the format from the magic bytes
+        before the first record, so an empty ``format`` is the whole answer and the records are never walked. A
+        file ``pktmon etl2pcap`` left as something else is then one reason of the recording, said once, whether or
+        not a submission was there to run into it.
+        """
+        result, records = net_flows.read_packets(path)
+        records.close()
+        return None if result.format else (result.note or "it is not a pcap or a pcapng file")
 
     def _last_moment(self, path):
         """The latest moment the converted capture holds, or None when it holds no packet that can be dated.
@@ -668,16 +734,20 @@ class Recorder:
         one whose cut failed, and the cut's own words are beside it either way. With nothing to cut from, no
         submission is cut at all and ``packets`` stays None, which is not the statement 0 makes.
 
-        A cut that **failed** (``CutResult.failed``: the write, or the output refused - a full disk is the case the
-        byte budget exists for) and a source that could not be read as a capture at all (``format`` empty) are
-        reasons in ``incomplete``, not only notes on a row: the recording's own answer to "is this complete?" must
-        not be "nothing to say" while a window could not be written. Both are read as the fields they are, never as
-        the wording of ``note``.
+        A cut that **failed** (``CutResult.failed``: the write, the close, or the output refused - a full disk is
+        the case the byte budget exists for) is a reason in ``incomplete``, not only a note on a row: the
+        recording's own answer to "is this complete?" must not be "nothing to say" while a window could not be
+        written. Which reason depends on what is on disk, because ``net_cut`` removes an output only when it wrote
+        no packet into it: with none written there is no file and the recording holds that window alone; with some
+        written the file is there and **short**, and saying "in no file of its own" about it would be the false
+        statement this whole module exists to avoid. A short file is not counted in ``cleanup["cuts"]`` either -
+        that counts the windows that came out - and ``packets`` is what its file holds, which is less than its
+        window did.
         """
         source = os.path.join(state["dir"], PCAPNG_NAME)
         if not os.path.isfile(source):
             return                      # there is nothing to cut from; the findings say so
-        taken, truncated, unreadable = set(), False, None
+        taken, truncated = set(), False
         for submission in state["submissions"]:
             out = os.path.join(state["dir"], _unique(_submission_name(submission["id"], submission["sha256"]), taken))
             result = net_cut.cut(source, out, submission["at"], submission["until"])
@@ -686,18 +756,17 @@ class Recorder:
             # the window's own reason, where there is one, keeps its place in front of the cut's
             submission["note"] = "; ".join([text for text in (submission["note"], result.note) if text])
             truncated = truncated or result.truncated
-            if result.failed:
+            if result.failed and result.written:
+                state["incomplete"].append(CUT_BROKEN_OFF % (_part(submission["id"], "unknown"), result.written,
+                                                             result.note, source))
+            elif result.failed:
                 state["incomplete"].append(CUT_FAILED % (_part(submission["id"], "unknown"), result.note, source))
-            if result.format == "" and unreadable is None:
-                unreadable = result.note
-            if result.written:
+            elif result.written:
                 state["cleanup"]["cuts"] += 1
             net_runner._say("[network] recording %s: submission %s, %s to %s: %d packet(s)%s"
                             % (state["id"], _part(submission["id"], "unknown"), _stamp(submission["at"]),
                                _stamp(submission["until"]), result.written,
                                ", %s" % result.note if result.note else ""))
-        if unreadable is not None:
-            state["incomplete"].append(NOT_A_CAPTURE % (source, unreadable))
         if truncated:
             state["incomplete"].append(TRUNCATED)
 

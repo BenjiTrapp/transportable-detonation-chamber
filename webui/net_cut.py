@@ -12,12 +12,16 @@ and this is the knife: ``cut`` reads the source once through
     that claim about the window: it may have started late, been stopped early
     or been cut, and traffic the window really held would then be missing from
     it. An absent file says "there is nothing to show", which is true. A cut
-    that fails after it has opened its file removes it again, so the promise
-    outlives the failure, and ``note`` then says the cut failed rather than
-    that the window was empty - "nothing was on the wire" and "the cut could
-    not be written" are the two statements this module exists to keep apart.
-    ``CutResult.failed`` carries that difference as a boolean, because a caller
-    that has to report on its windows cannot be made to read prose.
+    that fails before it has written a packet removes the file it had opened,
+    so that promise outlives the failure, and ``note`` then says the cut failed
+    rather than that the window was empty - "nothing was on the wire" and "the
+    cut could not be written" are the two statements this module exists to
+    keep apart. ``CutResult.failed`` carries that difference as a boolean,
+    because a caller that has to report on its windows cannot be made to read
+    prose. A cut that fails *later* keeps what it had written, a short file
+    that ``failed`` and ``note`` describe together: dropping packets that are
+    already on disk would turn a disk that filled up into a window that looks
+    empty.
   * **Claim a boundary twice.** The window is half-open, so two submissions
     whose windows meet at one instant divide that instant's packets between
     them and neither finds a packet of the other in its file.
@@ -85,14 +89,23 @@ class CutResult:
     the source's ("pcap", "pcapng", or "" when the file is neither) and
     ``truncated`` is True when the source ended mid-record.
 
-    ``failed`` is True when the cut itself could not be done: the output was
-    refused before anything was read, the write failed, or a file it had
-    opened could not be removed again. It is False for the ordinary case of a
-    window that simply held no packet, which is ``written == 0`` as well. A
-    caller that has to say whether its windows came out reads this and not the
-    wording of ``note``: "nothing was on the wire" and "the cut could not be
-    written" are the two statements this module keeps apart, and a boolean is
-    the only form of that distinction another module can rely on.
+    ``failed`` is True when the cut could not be carried out: the output was
+    refused before anything was read, a write or the close failed, or a file it
+    had opened could not be removed again. On its own it says nothing about
+    whether a file is there, because an output is removed only when no packet
+    went into it: with ``written == 0`` nothing was left behind, and with
+    ``written > 0`` the file is there and **short** - it holds the first
+    ``written`` packets of the window and not the rest. A write that fails
+    part-way is the ordinary shape of a full disk, where buffered output
+    reports the error after the first packets are already through, and what it
+    had written is kept, because a short capture of real traffic is worth more
+    than none; ``note`` says what happened. ``failed`` is False for the
+    ordinary case of a window that simply held no packet, which is
+    ``written == 0`` as well. A caller that has to say whether its windows came
+    out reads this and not the wording of ``note``: "nothing was on the wire"
+    and "the cut could not be written" are the two statements this module keeps
+    apart, and a boolean is the only form of that distinction another module
+    can rely on.
     """
 
     def __init__(self):
