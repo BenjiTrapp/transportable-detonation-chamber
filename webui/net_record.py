@@ -44,12 +44,12 @@ Every system call goes through ``net_system.SystemOps`` (``capture_start``, ``ca
 here, as in ``net_runner``: the caller that polls asks ``should_stop()`` whether the recording is over its time.
 
 The files of one recording, in ``C:\\dumps\\network\\rec-<time>\\``: ``adapter.etl`` (pktmon's own),
-``adapter.pcapng`` (``pktmon etl2pcap``, what the windows are cut from), one
-``submission-<id>-<sha256[:16]>.pcapng`` per submission whose window held a packet, and ``recording.json``, the
-recording as ``status()`` says it, so the folder says for itself what it holds. The submission files carry the names
-the design fixed; their content is what ``net_cut`` writes, which is a classic pcap with the recording's link type
-(see ``net_cut``'s own reasoning) - every reader dispatches on the magic bytes rather than the name, but the name
-says pcapng where the bytes say pcap, and that is worth correcting the next time the names are touched.
+``adapter.pcapng`` (``pktmon etl2pcap``, which really does write pcapng, and what the windows are cut from), one
+``submission-<id>-<sha256[:16]>.pcap`` per submission whose window held a packet, and ``recording.json``, the
+recording as ``status()`` says it, so the folder says for itself what it holds. Each name says what its bytes are:
+a window is what ``net_cut`` writes, a classic pcap of one link type on one clock (its own reasoning says why), so
+``.pcap`` is what a window is called - a name that said pcapng would be a false statement about the file, and
+readers that dispatch on the magic bytes would not make it a true one.
 
 The moment of each submission also lives in the web UI's own submissions file, so a web UI that dies mid-recording
 does not take the windows with it; ``recording.json`` is written when the recording stops.
@@ -172,9 +172,9 @@ def _part(value, fallback):
 
 
 def _submission_name(submission_id, sha256):
-    """The file name of one submission's window: ``submission-<id>-<the hash's first 8 bytes, 16 hex digits>``, and
-    the extension the design fixed (``net_cut`` writes a classic pcap into it; see the module)."""
-    return "submission-%s-%s.pcapng" % (_part(submission_id, "unknown"), _part(sha256, "nosha256")[:16])
+    """The file name of one submission's window: ``submission-<id>-<the hash's first 8 bytes, 16 hex digits>.pcap``,
+    ``.pcap`` because that is what ``net_cut`` writes into it."""
+    return "submission-%s-%s.pcap" % (_part(submission_id, "unknown"), _part(sha256, "nosha256")[:16])
 
 
 def _unique(name, taken):

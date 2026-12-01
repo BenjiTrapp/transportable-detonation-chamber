@@ -133,7 +133,7 @@ def test_a_recording_notes_its_submissions_and_cuts_one_file_for_each(tmp_path):
     assert (first["at"], first["until"]) == (1008.0, 1018.0)      # 2 s of lead, up to the next one
     assert (second["at"], second["until"]) == (1018.0, 1030.0)    # up to the stop
     assert first["packets"] == 1 and second["packets"] == 1
-    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcap"
     # and each file holds that window's packet and no other: the packet before the recording's first window
     # (1005.0) is in neither, and neither file holds the other's
     assert _packets(first["file"]) == [(1012.0, b"y")]
@@ -299,7 +299,7 @@ def test_a_submission_id_that_could_leave_the_folder_is_kept_inside_it(tmp_path)
     status = rec.stop()
     written = status["submissions"][0]["file"]
     assert os.path.dirname(written) == directory
-    assert os.path.basename(written) == "submission-evil-1111111111111111.pcapng"
+    assert os.path.basename(written) == "submission-evil-1111111111111111.pcap"
 
 
 def test_two_submissions_that_would_take_one_file_name_keep_their_own(tmp_path):
@@ -315,8 +315,8 @@ def test_two_submissions_that_would_take_one_file_name_keep_their_own(tmp_path):
     _plant_pcapng(directory, [(1012.0, b"y"), (1025.0, b"z")])
     status = rec.stop()
     first, second = status["submissions"]
-    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
-    assert os.path.basename(second["file"]) == "submission-aaa-1111111111111111-2.pcapng"
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcap"
+    assert os.path.basename(second["file"]) == "submission-aaa-1111111111111111-2.pcap"
     assert _packets(first["file"]) == [(1012.0, b"y")] and _packets(second["file"]) == [(1025.0, b"z")]
 
 
