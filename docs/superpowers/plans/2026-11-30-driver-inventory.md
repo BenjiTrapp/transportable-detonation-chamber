@@ -823,3 +823,45 @@ Run: `node --check webui/static/js/app.js && python -m pytest -v` → PASS
 ```bash
 git commit -m "docs(drivers): README, docs pages and MCP tools for the driver inventory"
 ```
+
+---
+
+### Task 10: Signer-Regeln über den TBS-Hash
+
+Nachgetragen während der Ausführung (Ruling 15). Ohne diese Aufgabe treffen die
+**Signer**-Deny-Regeln der Blocklist nichts, und ein großer Teil der
+Microsoft-Liste blockt genau darüber. Die Lücke ist nach Task 5 sichtbar
+(`complete: False`, kein `signer_tbs` in `basis`), aber sie ist eine Lücke.
+
+**Files:**
+- Modify: `webui/app.py` (die `verify`-Implementierung aus Task 5)
+- Test: `tests/test_drivers_api.py` (erweitern)
+
+**Interfaces:**
+- Produces: `verify(path)` liefert `tbs` als kleingeschriebenen Hex-Hash
+
+- [ ] **Step 1: Failing test schreiben**
+
+```python
+def test_the_verifier_computes_the_tbs_hash_not_the_thumbprint():
+    # Ein DER-Zertifikat aus einer Fixture: der TBS-Hash ist SHA-1 über
+    # tbs_certificate_bytes, NICHT der Thumbprint über das ganze Zertifikat.
+    assert _tbs_hash(der) == "..." and _tbs_hash(der) != hashlib.sha1(der).hexdigest()
+
+def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client):
+    ...
+```
+
+- [ ] **Step 2: Test laufen lassen, Fehlschlag prüfen**
+
+- [ ] **Step 3: `_tbs_hash(der: bytes) -> str` implementieren und in `verify` einhängen**
+
+`cryptography` ist schon Abhängigkeit:
+`x509.load_der_x509_certificate(der).tbs_certificate_bytes`, darüber SHA-1 und
+SHA-256 (CI-Policies nutzen beide Längen, wie bei den Hash-Regeln). Die Kette
+kommt aus der eingebetteten Signatur, die `_pe_embedded_signature`
+(`webui/app.py:12593`) schon liest.
+
+- [ ] **Step 4: Tests laufen lassen, Erfolg prüfen**
+
+- [ ] **Step 5: Commit**
