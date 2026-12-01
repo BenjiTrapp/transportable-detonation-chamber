@@ -267,8 +267,14 @@ def do_install(sess, args):
         prebuilt_dir = os.path.join(REPO, "prebuilt")
         if os.path.isdir(prebuilt_dir):
             print("[*] Pushing prebuilt/ ...")
+            # Every folder under prebuilt/, not only rules/: the DRIVERS tab's
+            # catalog and blocklist sit in prebuilt/loldrivers, and
+            # Invoke-WebRequest cannot write into a folder that is not there.
+            dirs = {"C:\\vagrant\\prebuilt", "C:\\vagrant\\prebuilt\\rules"}
+            for root, _dirs, _files in os.walk(prebuilt_dir):
+                dirs.add("C:\\vagrant\\" + os.path.relpath(root, REPO).replace("/", "\\"))
             run_ps(sess, 'New-Item -ItemType Directory -Force -Path '
-                         'C:\\vagrant\\prebuilt,C:\\vagrant\\prebuilt\\rules | Out-Null')
+                         + ",".join('"%s"' % d for d in sorted(dirs)) + ' | Out-Null')
             for root, _dirs, files in os.walk(prebuilt_dir):
                 for name in files:
                     full = os.path.join(root, name)

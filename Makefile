@@ -125,6 +125,7 @@ help:
 	@echo "    make open            Open Web UI in browser"
 	@echo "    make logs            Show recent Web UI logs"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
+	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
 	@echo ""
 	@echo "  Interaction:"
 	@echo "    make ssh             SSH into the VM"
@@ -537,6 +538,15 @@ alerts:
 geoip:  ## Refresh the offline IP-to-country/ASN index (needs internet)
 	@echo "[geoip] each refresh adds a new few-MB blob to git history: refresh rarely"
 	python3 scripts/fetch-geoip.py
+
+# The two data files of the DRIVERS tab. They land in prebuilt/loldrivers, which
+# provisioning copies into the VM; install-loldrivers.ps1 prefers that copy and
+# downloads the same two sources itself where there is none. Not committed: the
+# catalog is tens of MB, and the blocklist is Microsoft's to publish.
+.PHONY: loldrivers
+loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (needs internet)
+	@echo "[loldrivers] into prebuilt/loldrivers; run 'make provision' afterwards to carry it up"
+	python3 scripts/fetch-loldrivers.py
 
 .PHONY: unit-test
 unit-test: $(VENV_DIR)/bin/activate

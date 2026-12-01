@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit',
+        'site','site-serve','submit','loldrivers',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -84,6 +84,7 @@ switch ($Target) {
         Write-Host ""
         Write-Host "  Setup:" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 prerequisites   Check/install all prerequisites"
+        Write-Host "    .\make.ps1 loldrivers      Fetch the DRIVERS tab's catalog + blocklist -> prebuilt\loldrivers"
         Write-Host ""
         Write-Host "  Documentation:" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 docs            Build the offline wiki -> webui\static\wiki.html"
@@ -158,6 +159,22 @@ switch ($Target) {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         } else {
             Write-Host "[unit-test] MCP tests skipped (mcp\.venv not found)" -ForegroundColor Yellow
+        }
+    }
+
+    'loldrivers' {
+        # The two data files of the DRIVERS tab, fetched on the host into
+        # prebuilt\loldrivers: provisioning copies that folder into the VM, and
+        # install-loldrivers.ps1 prefers it over downloading them again. Neither
+        # file is committed - the catalog is tens of MB, the blocklist is
+        # Microsoft's to publish.
+        Write-Host "[loldrivers] into prebuilt\loldrivers; run '.\make.ps1 provision' afterwards to carry it up" -ForegroundColor Cyan
+        $LolPy = "webui\.venv\Scripts\python.exe"
+        if (-not (Test-Path $LolPy)) { $LolPy = "python" }
+        & $LolPy scripts\fetch-loldrivers.py
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[loldrivers] not everything was refreshed - see prebuilt\loldrivers\SOURCES.md" -ForegroundColor Yellow
+            exit $LASTEXITCODE
         }
     }
 
