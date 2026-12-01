@@ -24,7 +24,7 @@ Exact values from the spec. Every task's requirements implicitly include this se
 - **A submission's window** runs from its `submitted_at` minus 2 s to the next submission's `submitted_at` or the stop of the recording, whichever comes first. The lead is named in the report.
 - **TDC's own traffic is set aside**: the analysis is called with `own_hosts`, `attribute` and `classify`, as a session calls it — never as a bare import.
 - **A recording's report never displaces a session's** in `_net_report_for_sample`.
-- **Artifacts** live under `C:\dumps\network\rec-<time>\`: `adapter.etl`, `adapter.pcapng`, `submission-<id>-<sha8>.pcapng`, `recording.json`.
+- **Artifacts** live under `C:\dumps\network\rec-<time>\`: `adapter.etl`, `adapter.pcapng`, `submission-<id>-<sha8>.pcap`, `recording.json`.
 - **Nothing raises into a route.** A step that fails is recorded with its reason and the recording goes on or stops cleanly, as `net_runner` does.
 
 ## Review Focus
@@ -184,7 +184,7 @@ def test_a_recording_notes_its_submissions_and_cuts_one_file_for_each(tmp_path):
     assert (first["at"], first["until"]) == (1008.0, 1018.0)      # 2 s of lead, up to the next one
     assert (second["at"], second["until"]) == (1018.0, 1030.0)    # up to the stop
     assert first["packets"] == 1 and second["packets"] == 1
-    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcap"
 
 
 def test_a_second_recording_is_refused_while_one_runs(tmp_path):

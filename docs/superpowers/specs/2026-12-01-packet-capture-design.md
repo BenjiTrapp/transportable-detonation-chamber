@@ -61,8 +61,10 @@ IOC-Gewinn, um den es geht:
 
 1. **Ein roter Knopf im NETWORK-Tab**, der eine Aufnahme des Adapters startet und
    stoppt, und der im Blick behält, dass eine läuft.
-2. **Eine Aufnahme, ein Adapter**: der mit der Standardroute (auf dieser VM
-   Interface 7, derselbe, auf dem das Fake Internet seine Adressen anlegt).
+2. **Eine Aufnahme, alle Netzkarten**: `--comp nics` nimmt jede auf und wählt keine.
+   Auf dieser VM ist das Interface 7, dasselbe, auf dem das Fake Internet seine Adressen
+   anlegt — aber das ist eine Eigenschaft der Maschine, keine Wahl der Aufnahme. Siehe
+   die zurückgezogene Entscheidung 3.
 3. **Die Detonation als eigene Datei**: fiel eine in das Fenster, entsteht beim
    Stoppen eine zweite pcapng, die nur deren Zeitraum enthält.
 4. **Das Fenster im Bericht markiert**: der Bericht der ganzen Aufnahme sagt,
@@ -194,8 +196,14 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
 2. **`--pkt-size 0` und `--comp nics`.** Ganze Pakete, weil eine auf 128 Byte
    gekürzte Nutzlast für IOCs wertlos ist; nur Netzkarten, weil jede weitere
    Komponente dasselbe Paket ein zweites Mal liefert.
-3. **Der Adapter ist der mit der Standardroute**, gelesen über
-   `SystemOps.default_routes` — dieselbe Quelle, die die Session schon benutzt.
+3. ~~**Der Adapter ist der mit der Standardroute**, gelesen über
+   `SystemOps.default_routes`.~~ **Zurückgezogen am 01.12.2026, beim Bau von Aufgabe 3.**
+   `pktmon start --capture --comp nics` nimmt **jede** Netzkarte auf und bekommt keinen
+   Adapter übergeben — die Erfassung wählt also keinen, und eine Angabe, welcher es sei,
+   behauptete eine Entscheidung, die nicht getroffen wird. Der Aufnehmer nennt darum
+   keinen Adapter, und Ziel 2 heißt genauer: **jede Netzkarte dieser Maschine**, was auf
+   dieser VM die mit der Standardroute und sonst nichts ist. Aufgabe 8 misst, ob das auch
+   den Verkehr zwischen zwei eigenen Adressen einschließt; nur dann trägt Ziel 6.
 4. **Das Fenster einer Einreichung reicht von ihrem `submitted_at` bis zur
    nächsten Einreichung oder zum Stopp der Aufnahme, je was zuerst kommt.**
 
