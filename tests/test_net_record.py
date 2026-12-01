@@ -413,13 +413,14 @@ def test_the_analysis_is_called_the_way_a_session_calls_it_not_as_a_bare_import(
     traffic = report["recording"]["traffic"]
     assert (traffic["scored"], traffic["set_aside"]) == (1, {"own": 0, "housekeeping": 3, "unattributed": 3})
     assert traffic["unattributed"]["without_process"] == 3
-    assert "no Sysmon reader" in traffic["unattributed"]["reasons"][0]["reason"]
     assert "events" not in traffic             # they are report["events"]; a report holds them once
     assert "1 event(s) are the sample's and were scored" in report["note"]
     assert "3 unattributed (3 without a process" in report["note"]
     reason = "3 event(s) could not be attributed to any process and were not scored"
     assert any(reason in r for r in report["recording"]["incomplete"])
     assert any(reason in r for r in report["incomplete"])
+    # the path a reason points at resolves from the report's root, which is where a reader of one stands
+    assert any("recording.traffic.unattributed.reasons" in r for r in report["incomplete"])
     # and it survives the recompute every reader of a report makes, so it reaches the list and the verdict
     assert any(reason in r for r in memory_evidence.network_incomplete(report))
     # what the recording still says about the sample: the lookup it could not attribute to anyone else counts, so
@@ -432,6 +433,74 @@ def test_the_analysis_is_called_the_way_a_session_calls_it_not_as_a_bare_import(
     assert all(e.get("origin") is None for e in bare["events"])          # everything is scored
     assert any(f["kind"] == "exfil_upload" for f in bare["evidence_findings"])
     assert OWN_HOST in [i["value"] for i in bare["iocs"]]                # and TDC's own errand is an indicator
+
+
+def test_the_adapter_report_counts_what_it_set_aside_without_claiming_a_sample(tmp_path):
+    """The whole adapter is no one sample's, so its report may not say "all N event(s) are the sample's and were
+    scored" - the sentence a session's report carries, and the one field of this the web UI already renders. The
+    report of a submission's window does name a sample, and keeps the session's own words."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, own_hosts=(OWN_HOST,))
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, _own_and_sample_traffic())
+    status = rec.stop()
+    adapter, window = [r["report"] for r in status["reports"]]
+
+    assert adapter["sample_sha256"] is None
+    assert "the sample's" not in adapter["note"]
+    assert "names no one sample" in adapter["note"]
+    # the same counts as the window's report, said without attributing any of them to anybody
+    assert "1 event(s) were scored" in adapter["note"] and "6 were set aside" in adapter["note"]
+    assert "3 housekeeping of Windows" in adapter["note"]
+    assert "3 that no process could be named for" in adapter["note"]
+    assert adapter["recording"]["traffic"]["scored"] == 1
+    reason = [r for r in adapter["recording"]["incomplete"] if "could not be attributed" in r]
+    assert len(reason) == 1, adapter["recording"]["incomplete"]
+    assert "may be the sample's" not in reason[0]
+    assert "this report names no sample" in reason[0]
+
+    # the window's report names one, so the session's own sentences are exact there and are what it says
+    assert window["sample_sha256"] == "11" * 32
+    assert "1 event(s) are the sample's and were scored" in window["note"]
+    assert any("they may be the sample's" in r for r in window["recording"]["incomplete"])
+
+    # and neither report describes itself as a session or as the fake internet: a session that ran beside the
+    # recording has a Sysmon reader of its own, so those words would be false of the one a report names
+    for report in (adapter, window):
+        said = report["recording"]["traffic"]
+        reasons = [r["reason"] for r in said["unattributed"]["reasons"]]
+        assert reasons == [net_record.NO_PROCESS_HERE]
+        assert "the session" not in reasons[0] and "fake internet" not in reasons[0]
+        assert "a recording of the adapter" in reasons[0]
+        assert "the session" not in said["tree"]["note"]
+        assert net_record.NO_TREE_HERE in said["tree"]["note"]
+
+
+def test_a_submission_outside_a_recording_asks_nothing_of_the_session_hook(tmp_path):
+    """Every submission of this machine comes through ``note_submission``, recording or no recording: a hook on
+    the submission path that is read when there is nothing to note it in is a cost nobody asked for."""
+    asked = []
+
+    def hook():
+        asked.append(1)
+        return {"phase": "running", "id": "ses-1", "mode": "isolated"}
+
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path), clock=_Clock(1000.0),
+                              session_status=hook)
+    rec.note_submission("aaa", "11" * 32, "a.exe")      # nothing records: nothing to note it in, nothing to ask
+    assert asked == []
+    rec.claim_start()
+    rec.note_submission("bbb", "22" * 32, "b.exe")      # the capture has not started yet either
+    assert asked == []
+    rec.run_start()                                      # the start asks once
+    assert len(asked) == 1
+    rec.note_submission("ccc", "33" * 32, "c.exe")       # and a submission with a recording to go in asks
+    assert len(asked) == 2
+    assert [s["id"] for s in rec.status()["sessions"]] == ["ses-1"]
 
 
 def test_a_session_that_ran_during_the_recording_is_a_note_and_not_the_mode(tmp_path):

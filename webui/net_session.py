@@ -933,28 +933,30 @@ class Traffic:
         }
 
 
-def unattributed_incomplete(summary):
+def unattributed_incomplete(summary, section="session"):
     """The reason a report is incomplete when events had no process (``Traffic.summarise``), else None: they may be
     the sample's, and they were not scored.
 
-    The path it points at is relative to the section the summary sits in, because two things write one there: a
-    session (``report["session"]["traffic"]``, ``net_runner``) and a recording of the adapter
-    (``report["recording"]["traffic"]``, ``net_record``). A reason that named one of the two would send the reader
-    of the other to a path its report does not have.
+    The path it points at is written from the report's root, because this reason is also copied to the report's own
+    top-level ``incomplete`` (``net_runner``, ``net_record``), where a path relative to the section would resolve
+    to a key no report has. ``section`` is the key the summary sits under: ``"session"`` for a session of the fake
+    internet (``report["session"]["traffic"]``, ``net_runner``) and ``"recording"`` for a recording of the adapter
+    (``report["recording"]["traffic"]``, ``net_record``).
     """
     without = summary["unattributed"]["without_process"]
     if not without:
         return None
     return ("%d event(s) could not be attributed to any process and were not scored: they may be the sample's "
-            "(see traffic.unattributed.reasons)" % without)
+            "(see %s.traffic.unattributed.reasons)" % (without, section))
 
 
-def traffic_incomplete(summary):
+def traffic_incomplete(summary, section="session"):
     """Every reason a report is incomplete for whose its events are (``Traffic.summarise``), in order: the events
-    without a process (``unattributed_incomplete``), and, when the sample's tree is not ``complete``, the events of
-    processes outside it, which were set aside and could be the sample's children or the processes it injected."""
+    without a process (``unattributed_incomplete``, whose ``section`` this is), and, when the sample's tree is not
+    ``complete``, the events of processes outside it, which were set aside and could be the sample's children or
+    the processes it injected."""
     reasons = []
-    unattributed = unattributed_incomplete(summary)
+    unattributed = unattributed_incomplete(summary, section)
     if unattributed:
         reasons.append(unattributed)
     tree = summary.get("tree") or {}

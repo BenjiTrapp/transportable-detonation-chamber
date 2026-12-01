@@ -53,7 +53,9 @@ by the same patterns:
     empty ``evidence_findings`` would read as "nothing was found on the wire" when what is true is that nothing
     could be shown to be the sample's. The reasons go where every reader of a report looks for them,
     ``report["recording"]["incomplete"]`` (``memory_evidence.network_incomplete``), because that list is
-    recomputed by its readers and not carried.
+    recomputed by its readers and not carried. **In whose words** is ``_traffic_words``: a session's own
+    sentences for the report of one submission's window, where they are exact, and this module's own for the
+    report of the whole adapter, which names no sample and may not say that anything in it is a sample's.
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
     ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock, which
     every public method here reads through ``_now`` and none of them passes on (``_stop_time``, ``CLOCK_UNREADABLE``,
@@ -197,6 +199,36 @@ SESSION_RAN = ("a session of the fake internet ran while this recording was made
                "this recording is the cross-check of the capture that session generated for itself. The mode of "
                "this report is %s all the same: these are the packets that went over the wire. A session that "
                "began and ended between two of the moments this recording was asked anything is in no note here")
+
+# What the report of the *whole adapter* says of what it scored and what it set aside. A session's own sentences
+# (``net_session._traffic_note``, ``net_session.unattributed_incomplete``) are exact for the report of one
+# submission's window - that file is one submission's, and an event in it is the sample's or is not - and false
+# here, because this capture is of every network card of the machine and names no sample at all. "all 12 event(s)
+# are the sample's and were scored" about it would be the plainest false statement this module could make, and
+# ``report["note"]`` is the one field of this the web UI already renders. The session's constants are left exactly
+# as they are: a session's report depends on them being about a session.
+ADAPTER_TRAFFIC = ("this is the recording of the whole adapter and it names no one sample, so nothing in it is "
+                   "scored as a sample's doing: %d event(s) were scored (a lookup through the DNS Client service "
+                   "is scored whoever asked it, Ruling 164) and %d were set aside - %d of TDC's own, %d "
+                   "housekeeping of Windows, %d that no process could be named for. Whose an event is, is asked "
+                   "in the report of a submission's window and only there")
+ADAPTER_UNATTRIBUTED = ("%d event(s) of this recording could not be attributed to any process and were not "
+                        "scored. Whose they are is not decided here either: this report names no sample, and the "
+                        "report of a submission's window is where that question is asked (see "
+                        "recording.traffic.unattributed.reasons)")
+
+# A recording's own words for the two sentences ``net_session`` writes about a session's attribution, which would
+# otherwise be carried into ``recording.traffic`` verbatim: NO_READER names "the session" and NOT_ASKED "the fake
+# internet", and a reader who has just read SESSION_RAN would take them for statements about *that* session -
+# which has a Sysmon reader of its own (``net_runner``), so they would be false of the only session the report
+# mentions. Said once here, because this module gives the attribution no Sysmon reader and accepts no connection,
+# so this is the one reason every unattributed event of a recording has. A task that gives the recorder a reader
+# must let the attribution's own reasons through again instead of this one.
+NO_PROCESS_HERE = ("no process could be named for it: a recording of the adapter accepts no connection of its "
+                   "own, so the TCP table is asked about nothing, and it gives the attribution no Sysmon records "
+                   "to correlate against - so no event of an adapter capture carries a process, whoever sent it")
+NO_TREE_HERE = ("no process tree of a sample was looked for: a recording records the adapter and runs no "
+                "detonation of its own, so nothing here knows which processes are a sample's")
 
 CAPTURE_TAKEN_BACK = ("a packet capture was still running when the web UI started: pktmon reports one and no "
                       "recording of this web UI owns it, so it was stopped - pktmon has one capture, and until it "
@@ -462,13 +494,20 @@ class Recorder:
         window's start or to the stop. Nothing when no recording runs - a submission outside a recording is one
         nobody recorded, and saying so is the route's business, not this one's. A submission the clock cannot time
         gets no window either, and the recording says that rather than inventing one."""
-        seen = self._read_session()      # before the lock, never under it (``_read_session``)
+        with self._lock:
+            if self._phase != RUNNING or self._state is None:
+                return                  # and nothing is asked of the caller's hook: every submission of this
+                                        # machine comes through here, recording or no recording
+        # the submission's own moment first, before anything that can be slow: its window is cut from it. Then the
+        # session, outside the lock (``_read_session``). The phase is asked again below because both of these are
+        # read with the lock given up, and the recording may have stopped in between.
+        at, read = self._now()
+        seen = self._read_session()
         with self._lock:
             if self._phase != RUNNING or self._state is None:
                 return
             state = self._state
             self._keep_session(state, seen)
-            at, read = self._now()
             if not read:
                 # a moment nobody can name is no window: every file here is cut by time
                 state["incomplete"].append(SUBMISSION_NOT_TIMED % _part(submission_id, "unknown"))
@@ -1001,7 +1040,7 @@ class Recorder:
         its reasons an empty ``evidence_findings`` would read as "nothing was found on the wire", when what
         happened is that nothing could be shown to be the sample's. The events themselves are already
         ``report["events"]``, so the copy ``summarise`` hands back with them is dropped, as ``net_runner`` drops
-        it.
+        it. What is said of the summary, and in whose words, is ``_traffic_words``.
 
         Three of the arguments a session passes are not passed, each for a reason of this module's own:
 
@@ -1023,6 +1062,11 @@ class Recorder:
         sample = submission["filename"] if submission is not None else ""
         attribution = net_session.Attribution(self.ops, own_pids=[os.getpid()])
         traffic = net_session.Traffic(sample=sample, own=own, own_hosts=self.own_hosts)
+        # the tree note is the provider's to write, and here there is no provider: a recording looks for no tree,
+        # and saying so in this module's words keeps ``NO_TREE``'s "given to the session" out of a report that has
+        # no session. It changes no classification: with no member of a tree, the names that count as the
+        # sample's are the sample's own name, which is what the Traffic already had.
+        traffic.set_tree(None, error=NO_TREE_HERE)
         report = net_analyze.analyze_pcap(path, rules=self.rules, baseline=self.baseline, process=sample,
                                           mode=REPORT_MODE, attribute=attribution.apply,
                                           classify=traffic.classify_events)
@@ -1030,23 +1074,48 @@ class Recorder:
         # summary counts them as scored and as ``unclassified`` rather than deciding them a second time
         summary = traffic.summarise(report.get("events") or [], classify_missing=False)
         summary.pop("events", None)
+        said, reasons = self._traffic_words(summary, submission)
         marked = copy.deepcopy(marks)
         if submission is not None:
             marked["submissions"] = [copy.deepcopy(submission)]
         marked["traffic"] = summary
-        marked["incomplete"] = marked["incomplete"] + net_session.traffic_incomplete(summary)
+        marked["incomplete"] = marked["incomplete"] + reasons
         report["id"] = uuid.uuid4().hex
         report["filename"] = os.path.basename(path)
         # only a window belongs to a sample; the whole adapter belongs to none of them, and a report of it must
         # never be read as one sample's (``_net_report_for_sample`` takes the newest report of a sha256)
         report["sample_sha256"] = (submission["sha256"] or None) if submission is not None else None
         report["recording"] = marked
-        _add_note(report, summary["note"])      # what was scored and what was set aside, as a session says it
+        _add_note(report, said)                 # what was scored and what was set aside
         _add_note(report, note)
         # the recording's reasons beside the analysis's own, for the stored copy; every reader recomputes this
         # list, and ``memory_evidence.network_incomplete`` reads ``report["recording"]["incomplete"]`` for them
         report["incomplete"] = list(report.get("incomplete") or []) + list(marked["incomplete"])
         return report
+
+    def _traffic_words(self, summary, submission):
+        """What a report says of what it scored and what it set aside, and the summary's own reasons put into this
+        module's words: ``(note, reasons)``, with ``summary["unattributed"]["reasons"]`` replaced in place.
+
+        A session's own sentences for the report of one submission's window, because they are exact there - that
+        file is one submission's, and an event in it is that sample's or is not - and this module's own for the
+        report of the whole adapter, which names no sample at all (``ADAPTER_TRAFFIC``, ``ADAPTER_UNATTRIBUTED``).
+        The reasons of the window's report point at their own section (``section="recording"``).
+
+        The reasons the attribution gave for the events it could name no process for are replaced by this
+        module's (``NO_PROCESS_HERE``) in both: they are written about a session, and a reader of a report that
+        has just named a session in ``SESSION_RAN`` would read them as statements about *that* session, of which
+        they are false.
+        """
+        without = summary["unattributed"]["without_process"]
+        summary["unattributed"]["reasons"] = [{"reason": NO_PROCESS_HERE, "events": without}] if without else []
+        if submission is not None:
+            return summary["note"], net_session.traffic_incomplete(summary, section="recording")
+        set_aside = summary["set_aside"]
+        note = ADAPTER_TRAFFIC % (summary["scored"], sum(set_aside.values()), set_aside.get(net_session.OWN, 0),
+                                  set_aside.get(net_session.HOUSEKEEPING, 0),
+                                  set_aside.get(net_session.UNATTRIBUTED_TRAFFIC, 0))
+        return note, [ADAPTER_UNATTRIBUTED % without] if without else []
 
     def _write_state(self, state):
         """``recording.json``: the recording as it ended, so its folder says for itself what it holds."""
