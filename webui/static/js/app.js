@@ -27147,8 +27147,18 @@ function rizinEmuPatchesHtml(patches, functions, options) {
         const size = Number.isSafeInteger(patch.size) ? patch.size : 0;
         const before = rizinEmuBytes(patch.before), after = rizinEmuBytes(patch.after);
         const over = own && patch.over_run === true;
+        // The mark is about the file's bytes, which stay what a run decrypted whoever wrote over them
+        // since; the cause names who wrote the bytes on the left. before_run false means an earlier
+        // patch of this session did, and calling those the run's was wrong (R73, measured on the VM).
+        // An answer from before that field keeps the older wording.
+        const cause = !over ? ''
+            : patch.before_run === false
+                ? ' · written over an earlier patch of yours, in a range a run wrote: the bytes on the left are that patch\'s,'
+                  + ' the file\'s are neither, and the export\'s note says what the file holds there'
+                : ' · written over bytes a run wrote: the bytes on the left are the run\'s, which need not be the file\'s,'
+                  + ' and the export\'s note says what the file holds there';
         const title = `${addr || 'an address that cannot be shown exactly'} · ${size} byte${size === 1 ? '' : 's'}${fn ? ` · ${fn}` : ''} · ${before} → ${after}`
-            + (over ? ' · written over bytes a run wrote: the bytes on the left are the run\'s, which need not be the file\'s, and the export\'s note says what the file holds there' : '');
+            + cause;
         return `<div class="rizin-row rizin-emu-row rizin-emu-patch${addr ? '' : ' rizin-row-none'}"${addr ? ` data-addr="${addr}"` : ''} title="${escapeHtml(title)}">`
             + `<span class="rz-addr">${escapeHtml(addr || '?')}</span><span class="rizin-emu-fn">${escapeHtml(fn || '—')}</span>`
             + `<span class="rizin-emu-bytes">${size} B · ${over ? '<span class="rizin-emu-over-mark">⚠</span>' : ''}${escapeHtml(before)} → ${escapeHtml(after)}</span>`

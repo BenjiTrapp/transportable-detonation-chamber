@@ -3427,7 +3427,7 @@ def test_patch_writes_through_the_cache_and_lists_before_and_after(rz):
     rows = _patches(rz, sid)
     # one row per write operation, not per byte (measured: wx 9090 gives {"size": 2, "after": "9090"})
     assert rows == [{"addr": 0x140001440, "size": 2, "before": bytes(before).hex(),
-                     "after": "9090", "mine": True, "over_run": False}]
+                     "after": "9090", "mine": True, "over_run": False, "before_run": False}]
     assert all(r["mine"] is True for r in rows)
     # and the bytes rizin shows are the patched ones: HEX and DISASSEMBLY read through the cache
     assert rz.read(f"/api/rizin/{sid}/hex?addr=0x140001440&len=2")["bytes"] == [0x90, 0x90]
@@ -4584,7 +4584,7 @@ def test_a_patch_and_a_breakpoint_come_back_when_the_file_is_opened_again(rz):
     assert [r["addr"] for r in _patches(rz, sid)] == [0x140001440]
     assert _patches(rz, sid) == [
         {"addr": 0x140001440, "size": 2, "before": bytes(original).hex(), "after": "9090", "mine": True,
-         "over_run": False}]
+         "over_run": False, "before_run": False}]
     assert rz.read(f"/api/rizin/{sid}/breakpoints") == [{"addr": 0x1400014B7, "enabled": True}]
     # back in effect, not only in the list: the patch was written before the open answered, so the first
     # disassembly and the first hexdump already show it
@@ -5449,7 +5449,7 @@ def test_real_rizin_patches_through_the_cache(tdc, tmp_path, monkeypatch):
         assert api.read(f"/api/rizin/{sid}/patches") == {"patches": [], "waiting": [], "restore": {"actions": 0, "reason": None, "digests": 0, "refused": _NO_RECORD}}
         answer = api.send(f"/api/rizin/{sid}/patch", {"addr": main, "bytes": "9090"})
         assert answer["patches"] == [{"addr": main, "size": 2, "before": bytes(original).hex(),
-                                      "after": "9090", "mine": True, "over_run": False}]
+                                      "after": "9090", "mine": True, "over_run": False, "before_run": False}]
         # rizin 0.9.1 prints the rows without the [] of an array, so wcj is read as text, not as JSON
         assert session.text("wcj").strip().startswith('{"idx":0,')
         # and the patch shows through px: HEX and DISASSEMBLY need no plumbing of their own
@@ -5680,7 +5680,7 @@ def test_real_rizin_keeps_a_patch_and_a_breakpoint_in_the_project(tdc, tmp_path,
         assert session.text(f"CC. @ {stop:#x}").strip() == "", "the command never ran"
         assert api.read(f"/api/rizin/{sid}/patches")["patches"] == [
             {"addr": main, "size": size, "before": bytes(original).hex(), "after": nops, "mine": True,
-             "over_run": False}]
+             "over_run": False, "before_run": False}]
         # in effect, not merely listed: px reads through the cache again
         assert api.read(f"/api/rizin/{sid}/hex?addr={main}&len={size}")["bytes"] == [0x90] * size
         assert api.read(f"/api/rizin/{sid}/breakpoints") == [{"addr": stop, "enabled": True}]
