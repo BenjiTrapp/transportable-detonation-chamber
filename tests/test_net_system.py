@@ -84,6 +84,10 @@ CALLS = [
     ("set_audit_policy", (net_system.WFP_CONNECTION_AUDIT, False, True)),
     ("wfp_blocked", (0.0, 1.0, 100)),
     ("terminate_process", (4242, "x.exe", 0.0)),
+    ("capture_start", ("C:\\dumps\\network\\rec-1\\adapter.etl", 512)),
+    ("capture_stop", ()),
+    ("capture_running", ()),
+    ("capture_to_pcapng", ("C:\\x\\adapter.etl", "C:\\x\\adapter.pcapng")),
 ]
 # what the fake and the Windows class both refuse: (method, arguments) that must raise ValueError
 REFUSED = [
@@ -164,6 +168,16 @@ REFUSED = [
     ("terminate_process", (4242, "x.exe", float("nan"))),
     ("terminate_process", (4242, "x.exe", "0")),
     ("terminate_process", (4242, "x.exe", None)),
+    ("capture_start", ("C:\\x\\adapter.etl", 0)),
+    ("capture_start", ("C:\\x\\adapter.etl", "512")),
+    ("capture_start", ("C:\\x\\adapter.etl", True)),
+    ("capture_start", ("C:\\x\\adapter.etl", 1.5)),
+    ("capture_start", ("", 512)),
+    ("capture_start", (None, 512)),
+    ("capture_start", ("--log-mode", 512)),
+    ("capture_start", ("C:\\x\0y.etl", 512)),
+    ("capture_to_pcapng", ("C:\\x\\adapter.etl", "")),
+    ("capture_to_pcapng", ("--out", "C:\\x\\adapter.pcapng")),
 ]
 
 
@@ -1914,3 +1928,124 @@ def test_every_one_of_windows_own_processes_has_its_folders_or_has_no_image_file
     named = set(net_system.WINDOWS_FOLDERS) | net_system._PSEUDO_PROCESSES
     assert named == set(net_system.WINDOWS_PROCESSES)
     assert net_system.windows_own("Registry") is True and net_system.windows_own("svchost.exe") is False
+
+
+# --------------------------------------------------------------------------------------------------
+# the packet capture: pktmon's one session
+# --------------------------------------------------------------------------------------------------
+
+# What pktmon status prints when no capture is under way, as the web UI's runner hands it over. Measured on the
+# project's VM (a German Windows): "Paketmonitor wird nicht ausgef" + u-umlaut + "hrt." - and the runner decodes the
+# console as UTF-8, so a single byte of an OEM code page arrives as the replacement character.
+NOT_RUNNING_DE = "\r\nPaketmonitor wird nicht ausgef\ufffdhrt.\r\n"
+# What a *running* session prints was not measured. This stands for any output that is not the "not running" line,
+# which is all these tests need: everything else counts as running.
+OTHER_STATUS = "\r\nPaketmonitor l\ufffduft\r\nPaketzaehler: 1234\r\n"
+
+
+def test_the_fake_records_the_capture_calls_and_answers_whether_one_runs():
+    ops = net_system.FakeSystemOps()
+    ops.capture_start(r"C:\dumps\network\rec-1\adapter.etl", 512)
+    ops.capture_to_pcapng(r"C:\x\adapter.etl", r"C:\x\adapter.pcapng")
+    ops.capture_stop()
+    assert ops.calls == [
+        ("capture_start", r"C:\dumps\network\rec-1\adapter.etl", 512),
+        ("capture_to_pcapng", r"C:\x\adapter.etl", r"C:\x\adapter.pcapng"),
+        ("capture_stop",),
+    ]
+    assert ops.capture_running() is False
+    ops.capture_is_running = True
+    assert ops.capture_running() is True
+
+
+def test_a_capture_call_that_fails_raises_after_it_was_recorded():
+    ops = net_system.FakeSystemOps(fail={"capture_start": net_system.SystemOpsError("pktmon: boom")})
+    with pytest.raises(net_system.SystemOpsError):
+        ops.capture_start("p", 1)
+    assert ops.calls == [("capture_start", "p", 1)]
+
+
+def test_asking_whether_a_capture_runs_is_not_recorded_because_it_is_polled():
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    assert ops.capture_running() is True
+    assert ops.calls == []
+    ops.fail["capture_running"] = net_system.SystemOpsError("pktmon status cannot be read")
+    with pytest.raises(net_system.SystemOpsError, match="cannot be read"):
+        ops.capture_running()
+
+
+def test_the_capture_takes_whole_packets_of_the_network_cards_and_never_overwrites_the_oldest(win):
+    ops, run = _ops()
+    ops.capture_start(r"C:\dumps\network\rec-1\adapter.etl", 512)
+    [args] = run.calls
+    assert args[0] == net_system.PKTMON and args[0].lower().endswith("\\system32\\pktmon.exe")
+    assert args[1:] == ["start", "--capture", "--comp", "nics", "--pkt-size", "0",
+                        "--file-name", r"C:\dumps\network\rec-1\adapter.etl", "--file-size", "512"]
+    # --log-mode circular overwrites the *oldest* packets: a recording that loses its beginning is the first thing
+    # this must not do, so the mode is never given at all
+    assert "--log-mode" not in args and "circular" not in args
+
+
+def test_a_failed_pktmon_start_is_an_error_with_its_first_line(win):
+    ops, _ = _ops({"pktmon.exe": [(1, "", "\r\nError: a capture is already running.\r\nmore\r\n")]})
+    with pytest.raises(net_system.SystemOpsError, match="already running"):
+        ops.capture_start(r"C:\x\adapter.etl", 512)
+
+
+def test_the_capture_file_is_converted_to_pcapng_by_etl2pcap(win):
+    ops, run = _ops()
+    ops.capture_to_pcapng(r"C:\x\adapter.etl", r"C:\x\adapter.pcapng")
+    assert [c[1:] for c in run.calls] == [["etl2pcap", r"C:\x\adapter.etl", "--out", r"C:\x\adapter.pcapng"]]
+    ops, _ = _ops({"pktmon.exe": [(1, "The file is not an ETL file.", "")]})
+    with pytest.raises(net_system.SystemOpsError, match="not an ETL file"):
+        ops.capture_to_pcapng(r"C:\x\adapter.etl", r"C:\x\adapter.pcapng")
+
+
+def test_a_capture_runs_unless_the_status_says_it_does_not(win):
+    ops, run = _ops({"pktmon.exe": [(0, NOT_RUNNING_DE, "")]})
+    assert ops.capture_running() is False
+    assert [c[1:] for c in run.calls] == [["status"]]
+    # the English words of the same message are read too, so a machine that is not the project's German VM is not
+    # read as "a capture is running" for ever
+    ops, _ = _ops({"pktmon.exe": [(0, "Packet Monitor is not running.", "")]})
+    assert ops.capture_running() is False
+    # which of the two streams pktmon writes that line to was not measured, so both are read
+    ops, _ = _ops({"pktmon.exe": [(0, "", NOT_RUNNING_DE)]})
+    assert ops.capture_running() is False
+
+
+@pytest.mark.parametrize("out", ["", OTHER_STATUS, "Packet Monitor is running", "garbage that is no status at all"])
+def test_a_status_that_cannot_be_read_counts_as_running_so_that_a_stop_is_attempted(win, out):
+    ops, _ = _ops({"pktmon.exe": [(0, out, "")]})
+    assert ops.capture_running() is True
+
+
+def test_a_status_that_cannot_be_run_is_an_error_and_never_a_stopped_capture(win):
+    ops, _ = _ops({"pktmon.exe": [(127, "", "FileNotFoundError: PktMon.exe")]})
+    with pytest.raises(net_system.SystemOpsError, match="PktMon.exe"):
+        ops.capture_running()
+
+
+def test_a_capture_that_stops_is_stopped_with_one_command(win):
+    ops, run = _ops()
+    ops.capture_stop()
+    assert [c[1:] for c in run.calls] == [["stop"]]
+
+
+def test_stopping_a_capture_that_is_not_running_is_not_an_error(win):
+    # pktmon's exit code and message are localised and a capture that is not running is one of its failures, so
+    # absence is judged by looking, as remove_ca does
+    ops, run = _ops({"pktmon.exe": [(1, "", "Error: no capture is running."), (0, NOT_RUNNING_DE, "")]})
+    ops.capture_stop()
+    assert [c[1:] for c in run.calls] == [["stop"], ["status"]]
+
+
+def test_a_capture_that_will_not_stop_is_an_error_with_the_first_line_of_the_stop(win):
+    ops, run = _ops({"pktmon.exe": [(5, "", "Error: access is denied."), (0, OTHER_STATUS, "")]})
+    with pytest.raises(net_system.SystemOpsError, match="access is denied"):
+        ops.capture_stop()
+    assert [c[1:] for c in run.calls] == [["stop"], ["status"]]
+    # the status cannot be read either: the stop's own reason is the one reported, not the status's
+    ops, run = _ops({"pktmon.exe": [(5, "", "Error: access is denied."), (127, "", "cannot start PktMon.exe")]})
+    with pytest.raises(net_system.SystemOpsError, match="access is denied"):
+        ops.capture_stop()
