@@ -34,6 +34,11 @@ packet, and cannot tell a cut block from a short one, so a capture with a
 second interface would be decoded with the wrong clock or the wrong link layer.
 Here each packet carries the link type and resolution of its own interface.
 
+``read_packets`` is that reading on its own, for a caller that wants the
+packets and not the flows (``net_cut``, which cuts a time window out of a
+recording). ``read_pcap`` is built on it, so one magic-byte dispatch and one
+pair of record readers decide what a pcap and a pcapng are for both.
+
 Parsers that need the time of a byte in a stream (the request that began at
 offset N, the command at offset M) use ``stream_time_index`` and
 ``time_at_offset``, which map the reassembled stream back onto the captured
@@ -292,8 +297,8 @@ def time_at_offset(index, offset, default):
 class _Reader:
     """State of one read_pcap call."""
 
-    def __init__(self):
-        self.result = PcapResult()
+    def __init__(self, result):
+        self.result = result
         self.active = {}
         self.total_kept = 0
         self.fragments = 0
@@ -564,44 +569,96 @@ def _ng_records(fh, result):
             yield ts, body[20:20 + caplen], linktype
 
 
-def read_pcap(path):
-    """Read a classic pcap into a PcapResult. Never raises on bad input."""
-    reader = _Reader()
-    result = reader.result
+def _counted_records(fh, records, result):
+    """Yield ``records``, count them in ``result``, and close ``fh`` after.
+
+    The reads happen while the caller iterates, so an I/O error on the file
+    lands here rather than out of ``read_packets``: it ends the iteration with
+    the reason in ``result.note``, like a truncation.
+
+    The first ``yield`` is the file's guard. ``read_packets`` consumes it
+    before it hands the iterator over, so the generator is already suspended
+    inside the ``try`` and anything the caller does with it - exhaust it, close
+    it, drop it unread - runs the ``finally`` and closes the file. A generator
+    that was never started would skip it and leave the file to the garbage
+    collector.
+    """
     try:
-        with open(path, "rb") as fh:
-            head = fh.read(24)
-            if head[:4] == _PCAPNG_MAGIC:
-                result.format = "pcapng"
-                fh.seek(0)
-                records = _ng_records(fh, result)
-            elif len(head) >= 24 and head[:4] in _MAGICS:
-                result.format = "pcap"
-                endian, divisor = _MAGICS[head[:4]]
-                linktype = struct.unpack(endian + "I", head[20:24])[0] & 0x0FFFFFFF
-                records = _records(fh, endian, divisor, linktype, result)
-            else:
-                result.note = "not a pcap or pcapng file: unrecognised header"
-                return result
-            for ts, frame, linktype in records:
-                result.packet_count += 1
-                if frame is None:
-                    reader.undecodable += 1
-                    continue
-                if linktype not in _LINKS:
-                    reader.bad_links.add(linktype)
-                    continue
-                try:
-                    ip = _ip_from_frame(frame, linktype)
-                    if ip is not None:
-                        reader.add_packet(ts, ip)
-                except Exception:
-                    # a frame from a capture is untrusted; one that dpkt cannot
-                    # decode is skipped and counted, whatever way it fails
-                    reader.undecodable += 1
+        yield                       # the guard, consumed by read_packets
+        for record in records:
+            result.packet_count += 1
+            yield record
+    except OSError as exc:
+        result.truncated = True
+        result.note = "could not read pcap file: %s" % exc.strerror
+    finally:
+        try:
+            if fh is not None:
+                fh.close()
+        except OSError:
+            pass                # nothing is left to read, so nothing to report
+
+
+def read_packets(path):
+    """``(PcapResult, iterator of (ts, frame, linktype))``: a capture's packets.
+
+    The raw records ``read_pcap`` consumes, for a caller that wants the packets
+    and not the flows. ``result.format`` is decided by the file's magic bytes
+    and is set before this returns; ``packet_count``, ``truncated`` and ``note``
+    fill in as the iterator is consumed, so read them after it is exhausted.
+    ``ts`` is seconds since the epoch; a ``frame`` of None is a packet block
+    that could not be used.
+
+    The iterator owns the open file and closes it when it ends, is closed or is
+    dropped, so a caller that wanted only the format leaves nothing open and
+    one that wants the packets reads them once rather than storing them. Never
+    raises on bad input: a file that is not a capture, cannot be opened or ends
+    mid-record yields what was readable and leaves the reason in
+    ``result.note``.
+    """
+    result = PcapResult()
+    fh = None
+    records = iter(())
+    try:
+        fh = open(path, "rb")
+        head = fh.read(24)
+        if head[:4] == _PCAPNG_MAGIC:
+            result.format = "pcapng"
+            fh.seek(0)
+            records = _ng_records(fh, result)
+        elif len(head) >= 24 and head[:4] in _MAGICS:
+            result.format = "pcap"
+            endian, divisor = _MAGICS[head[:4]]
+            linktype = struct.unpack(endian + "I", head[20:24])[0] & 0x0FFFFFFF
+            records = _records(fh, endian, divisor, linktype, result)
+        else:
+            result.note = "not a pcap or pcapng file: unrecognised header"
     except OSError as exc:
         result.note = "could not read pcap file: %s" % exc.strerror
-        return result
+    packets = _counted_records(fh, records, result)
+    next(packets)                   # the guard; see _counted_records
+    return result, packets
+
+
+def read_pcap(path):
+    """Read a classic pcap into a PcapResult. Never raises on bad input."""
+    result, packets = read_packets(path)
+    reader = _Reader(result)
+    for ts, frame, linktype in packets:
+        if frame is None:
+            reader.undecodable += 1
+            continue
+        if linktype not in _LINKS:
+            reader.bad_links.add(linktype)
+            continue
+        try:
+            ip = _ip_from_frame(frame, linktype)
+            if ip is not None:
+                reader.add_packet(ts, ip)
+        except Exception:
+            # a frame from a capture is untrusted; one that dpkt cannot
+            # decode is skipped and counted, whatever way it fails
+            reader.undecodable += 1
     for flow in result.flows:
         flow._finish()
     _write_note(reader)

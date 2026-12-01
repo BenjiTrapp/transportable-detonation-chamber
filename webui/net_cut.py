@@ -1,0 +1,133 @@
+"""Cut one time window out of a capture into a pcap of its own.
+
+The red record button records a whole adapter into one file. A sample that was
+submitted while it recorded owns a window of that recording and nothing else,
+and this is the knife: ``cut`` reads the source once through
+``net_flows.read_packets``, keeps the packets whose timestamp is in
+``[start, end)`` and writes them as a classic pcap. What it refuses to do:
+
+  * **Invent a capture.** A window that holds no packet writes no file and
+    says so in ``note``. An empty pcap is 24 bytes of header that every reader
+    shows as "nothing happened on the wire", and the recording does not support
+    that claim about the window: it may have started late, been stopped early
+    or been cut, and traffic the window really held would then be missing from
+    it. An absent file says "there is nothing to show", which is true.
+  * **Claim a boundary twice.** The window is half-open, so two submissions
+    whose windows meet at one instant divide that instant's packets between
+    them and neither finds a packet of the other in its file.
+  * **Mix link layers in one file.** A pcap names its link type once, in its
+    global header, and every frame in it is read that way. A source holding
+    more than one keeps the first link type the window showed; frames of the
+    others are skipped and named in ``note``, because a raw IP frame decoded
+    as Ethernet is not a corrupt packet, it is a plausible wrong one.
+  * **Raise on a bad source.** A capture is untrusted data. A source that is
+    not a capture, cannot be read or ends mid-record comes back as a
+    ``CutResult`` that says so, exactly as ``net_flows.read_pcap`` promises.
+
+The output is a classic pcap rather than a pcapng because of what a cut is: one
+window of one adapter, carrying one link type on one clock. That is precisely
+what a pcap's global header states, while pcapng's blocks exist to describe
+several interfaces, their names, their resolutions and the host that recorded
+them - a cut has none of that to describe, so the format would add structure
+without adding information, and dpkt's pcapng writer would emit a single
+interface description block anyway. The microsecond fields of a pcap are also
+the honest resolution here: a timestamp travels through this module as a float
+of seconds since the epoch, which around 2026 resolves to roughly a fifth of a
+microsecond, so nanosecond fields would record digits the number does not have.
+And a classic pcap is what every reader takes, from tcpdump and Wireshark
+through Zeek and Suricata to the analysis in this web UI.
+"""
+
+import dpkt
+
+import net_flows
+
+# The frames are copied whole, so the file's header must not claim a smaller
+# limit than the largest frame in it; net_pcap writes the same.
+_SNAPLEN = 65535
+
+
+class CutResult:
+    """What a cut wrote. ``note`` is empty when nothing needs saying.
+
+    ``written`` is the number of packets in the file (0 means no file was
+    created) and ``read`` how many records were read from the source, which is
+    all of them unless a failure ended the cut early - the window is only a
+    part of what has to be read. ``linktypes`` is a sorted tuple of the link
+    types the window held; only the first one seen was written. ``format`` is
+    the source's ("pcap", "pcapng", or "" when the file is neither) and
+    ``truncated`` is True when the source ended mid-record.
+    """
+
+    def __init__(self):
+        self.written = 0
+        self.read = 0
+        self.linktypes = ()
+        self.format = ""
+        self.truncated = False
+        self.note = ""
+
+
+def cut(source, out, start, end):
+    """Write the packets of ``source`` timed in ``[start, end)`` to ``out``.
+
+    ``start`` and ``end`` are seconds since the epoch, as
+    ``net_flows.read_packets`` reports a packet's time. ``out`` becomes a
+    classic pcap of the link type of the first packet kept, and is not created
+    at all when no packet is kept. Never raises: what went wrong with either
+    file is in ``CutResult.note``.
+    """
+    result = CutResult()
+    source_result, packets = net_flows.read_packets(source)
+    problems = []
+    links = set()
+    kept_link = None
+    skipped = 0
+    unusable = 0
+    fh = None
+    writer = None
+    try:
+        for ts, frame, linktype in packets:
+            if frame is None or linktype is None:
+                unusable += 1
+                continue
+            if ts < start or ts >= end:
+                continue
+            links.add(linktype)
+            if kept_link is None:
+                # the file is opened by the first packet that goes into it, so
+                # a window with nothing in it leaves nothing behind
+                fh = open(out, "wb")
+                writer = dpkt.pcap.Writer(fh, snaplen=_SNAPLEN, linktype=linktype)
+                kept_link = linktype
+            if linktype != kept_link:
+                skipped += 1
+                continue
+            writer.writepkt(frame, ts)
+            result.written += 1
+    except OSError as exc:
+        problems.append("could not write the cut: %s" % exc.strerror)
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError as exc:      # the flush of the last packets failed
+                problems.append("could not write the cut: %s" % exc.strerror)
+        packets.close()
+    result.read = source_result.packet_count
+    result.format = source_result.format
+    result.truncated = source_result.truncated
+    result.linktypes = tuple(sorted(links))
+    if skipped:
+        problems.append(
+            "%d frame(s) of link type %s skipped: a pcap holds one link type, "
+            "and this one holds %d"
+            % (skipped, ", ".join(str(n) for n in sorted(links - {kept_link})),
+               kept_link))
+    if unusable:
+        problems.append("%d record(s) of the source could not be used" % unusable)
+    if not result.written:
+        problems.append("no packet to write, so no file was written")
+    notes = [source_result.note] if source_result.note else []
+    result.note = "; ".join(notes + problems)
+    return result
