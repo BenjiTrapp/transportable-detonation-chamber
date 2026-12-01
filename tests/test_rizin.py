@@ -636,9 +636,115 @@ def test_sessions_limit_idle_and_takeover(sessions, sample):
     assert last.closed and not last._pipe.alive
 
 
+def _wait_progress(read, *states, timeout=20.0):
+    """Wait until `read()` reports one of `states`; `timeout` is how long it may stand still.
+
+    Not a wall clock on the whole wait: a real rizin under load takes longer than any number written
+    here, and raising the numbers only moves the load at which the next run goes red (two tests have
+    flaked this way, see the ones below). What stands still when something is wrong is the progress, so
+    that is what is watched.
+
+    Progress is read from the fields that only change when something happened -- `state`, `step`,
+    `done_steps`, `level`, `note`. **Not** `elapsed`: a running session recomputes it from
+    time.monotonic() on every read, so a snapshot that included it would always look like progress and
+    a hung rizin would hold the suite for ever instead of failing it.
+
+    `4 * timeout` is a backstop for the other pathological case -- an analysis that keeps moving and
+    never arrives -- so that the suite fails rather than hangs. The message says which of the two fired.
+
+    `read` gives the analysis: a session's own attribute, or what an API status answers with. Both ways
+    into it (`_wait_state`, `_Api.wait_done`) are the same wait, so the rule lives here once.
+    """
+    last, moved, began = None, time.monotonic(), time.monotonic()
+    while True:
+        analysis = read()
+        if analysis["state"] in states:
+            return analysis
+        here = (analysis.get("state"), analysis.get("step"), tuple(analysis.get("done_steps") or ()),
+                analysis.get("level"), analysis.get("note"))
+        now = time.monotonic()
+        if here != last:
+            last, moved = here, now
+        else:
+            assert now - moved <= timeout, \
+                "the analysis stood still for %.1f s (budget %.1f): %s" % (now - moved, timeout, analysis)
+        assert now - began <= 4 * timeout, \
+            "the analysis kept moving for %.1f s without arriving (budget %.1f): %s" % (
+                now - began, 4 * timeout, analysis)
+        time.sleep(0.01)
+
+
 def _wait_state(session, *states, timeout=20.0):
-    assert wait_for(lambda: session.analysis["state"] in states, timeout), session.analysis
-    return session.analysis
+    """The analysis of a session, waited for by `_wait_progress`'s rule."""
+    return _wait_progress(lambda: session.analysis, *states, timeout=timeout)
+
+
+def test_wait_state_waits_while_the_analysis_moves_and_not_by_a_wall_clock():
+    """The budget says how long nothing may change, not how long the wait may take.
+
+    A real rizin under load takes longer than any number written here: on 01.12. the full suite failed
+    test_real_rizin_full_analysis_runs_the_steps at timeout=120 while another suite ran on the machine,
+    and the same test was green on its own a minute later (docs/superpowers/plans/
+    2026-11-26-rizin-vm-walkthrough.md names the second such test). Raising the numbers only moves the
+    load at which it happens again. What actually stands still when something is wrong is the progress,
+    so that is what the wait watches: it goes on as long as the analysis keeps changing.
+    """
+    class Slow:
+        """An analysis that takes five steps of 20 ms, so about 100 ms in all."""
+
+        def __init__(self, steps):
+            self.steps, self.at, self.moved = steps, 0, time.monotonic()
+
+        @property
+        def analysis(self):
+            if self.at < self.steps and time.monotonic() - self.moved >= 0.02:
+                self.at, self.moved = self.at + 1, time.monotonic()
+            return {"state": "done" if self.at >= self.steps else "running",
+                    "done_steps": ["aa"] * self.at}
+
+    began = time.monotonic()
+    state = _wait_state(Slow(5), "done", timeout=0.05)      # 100 ms of work, 50 ms of standing still
+    assert state["state"] == "done" and len(state["done_steps"]) == 5
+    assert time.monotonic() - began > 0.05, "the work cannot have been done inside the budget"
+
+
+def test_wait_state_gives_up_when_the_analysis_stands_still():
+    """The other half, which the change may not cost: an analysis that moves no more fails, and fast.
+
+    Without this the fix above would be a wait that never ends, which is worse than a flaky test: a
+    hung rizin would hold the suite instead of failing it.
+    """
+    class Stuck:
+        analysis = {"state": "running", "done_steps": []}
+
+    began = time.monotonic()
+    with pytest.raises(AssertionError):
+        _wait_state(Stuck(), "done", timeout=0.05)
+    assert time.monotonic() - began < 2, "a standing-still analysis has to fail quickly"
+
+
+def test_wait_state_gives_up_on_an_analysis_that_moves_for_ever():
+    """The backstop: progress that never arrives fails the suite instead of hanging it.
+
+    `elapsed` is the field this guards against by name — a running session recomputes it from
+    time.monotonic() on every read, so anything that treats the whole answer as the progress signal
+    waits for ever. The snapshot leaves it out; this test holds the case where the signal itself keeps
+    moving.
+    """
+    class Forever:
+        def __init__(self):
+            self.at = 0
+
+        @property
+        def analysis(self):
+            self.at += 1
+            return {"state": "running", "done_steps": ["aa"] * self.at}
+
+    began = time.monotonic()
+    with pytest.raises(AssertionError) as caught:
+        _wait_state(Forever(), "done", timeout=0.05)
+    assert "kept moving" in str(caught.value), caught.value
+    assert time.monotonic() - began < 2, "the backstop has to fire inside four budgets"
 
 
 FULL = ["aa", "aac", "aar", "aaft", "Fa", "aanr", "aaC", "avrr"]
@@ -1809,7 +1915,9 @@ class _Api:
         return self.get(f"/api/rizin/{sid}/status").get_json()
 
     def wait_done(self, sid, timeout=20.0):
-        assert wait_for(lambda: self.status(sid)["analysis"]["state"] == "done", timeout), self.status(sid)
+        """The analysis behind the API, waited for by `_wait_progress`'s rule (the same wait as
+        `_wait_state`: 80 calls here and 90 there went red under load otherwise)."""
+        _wait_progress(lambda: self.status(sid)["analysis"], "done", timeout=timeout)
 
     def rizin_runs(self):
         """The commands of each rizin session process (not the status probe's runs)."""
