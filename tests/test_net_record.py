@@ -1,0 +1,480 @@
+"""One recording of the whole adapter, from the red button to the files it leaves (webui/net_record.py).
+
+The recorder owns a pktmon capture for its lifetime, the moments the submissions came in while it ran, and the
+windows it cuts out of the converted capture when it stops. What these tests hold it to:
+
+  * **the windows are the submissions', and they are disjoint**: one file per submission, from its ``submitted_at``
+    less the lead to the next window's start, or to the stop for the last one - so no packet is in two files and
+    none is missing between them
+  * **one recording at a time**, because pktmon has one capture: a second claim is ``RecorderBusy``, and a claim
+    nobody runs can be given back
+  * **it never reads as complete when it is not**: a capture the sample stopped, a capture file at its size limit, a
+    capture file that is not there and a conversion that failed each put their own reason in ``incomplete``, and the
+    two readings that need a time name the last moment the recording holds rather than the stop
+  * **a step that fails does not stop the ones after it** and never raises into a route: the recording stops, the
+    failure is in ``cleanup["failed"]`` and in ``incomplete``, and the phase is idle again
+  * **nothing is invented**: without a converted capture no window is cut and no file is claimed, and a window with
+    nothing in it has no file either (``net_cut`` writes none)
+  * **what a web UI that died left is taken back at the next start**: a capture still running is stopped (pktmon has
+    only one, so the next recording could not start), and the folders of recordings that never stopped are named
+  * **the disk cannot be filled unseen**: the newest ``KEEP`` recordings are kept, and only as many as the byte
+    budget holds
+
+Everything runs against ``net_system.FakeSystemOps``, so none of it touches Windows. The fake writes no files - the
+capture and its conversion are pktmon's - so a test that wants a capture to cut from plants it itself
+(``_plant_pcapng``, ``_plant_etl``), which is also how the size limit of the ``.etl`` is driven.
+"""
+
+import json
+import os
+import time
+
+import pytest
+
+import net_flows
+import net_record
+import net_runner
+import net_session
+import net_system
+from test_net_cut import _pcapng
+
+
+class _Clock:
+    """The recording's clock, the test's to move: ``clock()`` is now, ``at(t)`` sets it."""
+
+    def __init__(self, now=0.0):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def at(self, now):
+        self.now = float(now)
+        return self.now
+
+
+def _plant_pcapng(directory, packets):
+    """``adapter.pcapng`` in a recording's folder, as ``pktmon etl2pcap`` would have left it.
+
+    ``FakeSystemOps.capture_to_pcapng`` records the call and writes nothing - the conversion is Windows' - so a test
+    that wants a converted capture to cut from plants it here: one Ethernet interface at the default microsecond
+    clock, from ``(ts, frame)`` pairs.
+    """
+    return _pcapng(os.path.join(directory, net_record.PCAPNG_NAME), [(1, None)],
+                   [(0, int(round(ts * 10 ** 6)), frame) for ts, frame in packets])
+
+
+def _plant_etl(directory, size):
+    """``adapter.etl`` of ``size`` bytes, as pktmon would have left it (the fake writes none either)."""
+    path = os.path.join(directory, net_record.ETL_NAME)
+    with open(path, "wb") as fh:
+        fh.truncate(size)
+    return path
+
+
+def _stamp(ts):
+    """``ts`` as the reasons write a moment (``net_runner``'s format, UTC)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _running(tmp_path, clock=None, ops=None, **kw):
+    """A recording that runs, on a machine whose capture runs: the ordinary case to start from."""
+    ops = ops if ops is not None else net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock or _Clock(1000.0), **kw)
+    rec.claim_start()
+    rec.run_start()
+    return rec, ops
+
+
+def _packets(path):
+    """The ``(ts, frame)`` pairs of a capture, read back."""
+    _result, records = net_flows.read_packets(path)
+    try:
+        return [(ts, frame) for ts, frame, _linktype in records]
+    finally:
+        records.close()
+
+
+def _folder(root, name, etl_bytes=0, finished=False, mtime=None):
+    """An earlier recording's folder, for the pruning and the recovery.
+
+    ``mtime`` is set explicitly where the order matters: the pruning sorts by it, and folders made in one test are
+    made in one instant.
+    """
+    directory = os.path.join(str(root), name)
+    os.makedirs(directory)
+    with open(os.path.join(directory, net_record.ETL_NAME), "wb") as fh:
+        fh.truncate(etl_bytes)
+    if finished:
+        with open(os.path.join(directory, net_record.STATE_NAME), "w", encoding="utf-8") as fh:
+            json.dump({"id": name}, fh)
+    if mtime is not None:
+        os.utime(directory, (mtime, mtime))
+    return directory
+
+
+# --- the brief's behaviours -----------------------------------------------------------------------------------------
+
+def test_a_recording_notes_its_submissions_and_cuts_one_file_for_each(tmp_path):
+    ops = net_system.FakeSystemOps()
+    clock = _Clock(1000.0)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock)
+    rec.claim_start()
+    rec.run_start()
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1020.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    _plant_pcapng(rec.status()["dir"], [(1005.0, b"x"), (1012.0, b"y"), (1025.0, b"z")])
+    status = rec.stop()
+    assert status["phase"] == "idle"
+    first, second = status["submissions"]
+    assert (first["at"], first["until"]) == (1008.0, 1018.0)      # 2 s of lead, up to the next one
+    assert (second["at"], second["until"]) == (1018.0, 1030.0)    # up to the stop
+    assert first["packets"] == 1 and second["packets"] == 1
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
+    # and each file holds that window's packet and no other: the packet before the recording's first window
+    # (1005.0) is in neither, and neither file holds the other's
+    assert _packets(first["file"]) == [(1012.0, b"y")]
+    assert _packets(second["file"]) == [(1025.0, b"z")]
+    # the capture is started and stopped and nothing else is asked of pktmon: no .etl was planted here, so there
+    # was no capture file to convert, and a conversion of one that is not there is never attempted
+    assert ops.calls == [("capture_start", os.path.join(status["dir"], net_record.ETL_NAME), net_record.SIZE_MB),
+                         ("capture_stop",)]
+
+
+def test_a_second_recording_is_refused_while_one_runs(tmp_path):
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path))
+    rec.claim_start()
+    with pytest.raises(net_record.RecorderBusy):
+        rec.claim_start()
+
+
+def test_a_capture_the_sample_stopped_is_noticed_and_said(tmp_path):
+    ops = net_system.FakeSystemOps()
+    ops.capture_is_running = True
+    rec = net_record.Recorder(ops, root=str(tmp_path))
+    rec.claim_start()
+    rec.run_start()
+    ops.capture_is_running = False                    # a sample with admin rights ran pktmon stop
+    status = rec.stop()
+    assert any("no longer running" in r for r in status["incomplete"])
+    # and the stop is attempted all the same: a capture that is not running is not an error (net_system)
+    assert ("capture_stop",) in ops.calls and status["cleanup"]["capture_was_running"] is False
+
+
+def test_a_capture_that_hit_its_size_limit_says_from_when_it_is_cut(tmp_path):
+    """The ``.etl`` at its limit: pktmon stops logging there and never overwrites the oldest packets, so the end of
+    the recording is missing. ``incomplete`` must name the limit and the last moment the recording holds - without
+    it a submission late in the recording reads as having been quiet."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, size_mb=1)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 1024 * 1024)                          # the file pktmon stopped at its --file-size of 1 MB
+    _plant_pcapng(directory, [(1009.0, b"x"), (1012.0, b"y")])   # and nothing in it after 1012
+    status = rec.stop()
+    cut = [r for r in status["incomplete"] if "limit" in r]
+    assert len(cut) == 1, status["incomplete"]
+    assert "1 MB" in cut[0] and "1048576" in cut[0]
+    # the last moment the recording holds, not the moment it was stopped: the recording ends at its last packet
+    assert _stamp(1012.0) in cut[0] and _stamp(1030.0) not in cut[0]
+    # the numbers the judgement was made on are in the report too, so it can be checked rather than believed
+    assert status["cleanup"]["etl_bytes"] == 1024 * 1024
+    assert status["cleanup"]["etl_limit_bytes"] == 1024 * 1024
+    # and what is in the file is still cut: a recording cut at its end is not a recording of nothing
+    assert status["submissions"][0]["packets"] == 2
+
+
+# --- a recording that has nothing to say ----------------------------------------------------------------------------
+
+def test_a_recording_whose_capture_ran_throughout_claims_nothing_and_says_nothing(tmp_path):
+    clock = _Clock(1000.0)
+    rec, ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    assert status["incomplete"] == []
+    assert status["cleanup"]["failed"] == []
+    assert status["cleanup"]["capture_stopped"] is True and status["cleanup"]["converted"] is True
+    assert status["cleanup"]["cuts"] == 1
+    assert status["elapsed"] == 30.0 and status["remaining"] == net_record.CAP_S - 30.0
+    assert status["lead_s"] == 2.0 and status["reason"] == net_record.BY_OPERATOR
+    # the capture is stopped before it is converted: a file still being written is not one to convert
+    assert ops.calls[-2:] == [("capture_stop",),
+                              ("capture_to_pcapng", os.path.join(directory, net_record.ETL_NAME),
+                               os.path.join(directory, net_record.PCAPNG_NAME))]
+
+
+def test_the_finished_recording_is_on_disk_as_recording_json(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    with open(os.path.join(directory, net_record.STATE_NAME), encoding="utf-8") as fh:
+        document = json.load(fh)
+    assert document["id"] == status["id"] and document["started"] == 1000.0 and document["stopped"] == 1030.0
+    assert document["lead_s"] == 2.0
+    assert [(s["id"], s["at"], s["until"], s["packets"]) for s in document["submissions"]] \
+        == [("aaa", 1008.0, 1030.0, 1)]
+
+
+# --- what the recorder refuses to claim -----------------------------------------------------------------------------
+
+def test_a_capture_file_that_is_not_there_is_said_and_no_window_is_invented(tmp_path):
+    clock = _Clock(1000.0)
+    rec, ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    status = rec.stop()                 # nothing planted: pktmon wrote neither the .etl nor its conversion
+    assert any(net_record.ETL_NAME in r and "not there" in r for r in status["incomplete"])
+    assert status["cleanup"]["converted"] is False
+    assert [c for c in ops.calls if c[0] == "capture_to_pcapng"] == []   # nothing is asked of pktmon
+    submission = status["submissions"][0]
+    assert submission["file"] is None and submission["packets"] is None
+    assert os.listdir(status["dir"]) == [net_record.STATE_NAME]
+
+
+def test_a_conversion_that_fails_is_said_and_the_recording_still_stops(tmp_path):
+    clock = _Clock(1000.0)
+    ops = net_system.FakeSystemOps(capture_is_running=True,
+                                   fail={"capture_to_pcapng": net_system.SystemOpsError("etl2pcap: boom")})
+    rec, _ops = _running(tmp_path, clock=clock, ops=ops)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    _plant_etl(rec.status()["dir"], 4096)
+    status = rec.stop()
+    assert status["phase"] == "idle"
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["convert"]
+    assert "etl2pcap: boom" in status["cleanup"]["failed"][0]["error"]
+    assert any("etl2pcap: boom" in r for r in status["incomplete"])
+    assert any(net_record.PCAPNG_NAME in r for r in status["incomplete"])
+    assert status["submissions"][0]["file"] is None
+    assert status["cleanup"]["capture_stopped"] is True     # the steps before it ran, and the capture is stopped
+    # and the folder's own record carries the failure: it is written after the steps that can fail before it
+    with open(os.path.join(status["dir"], net_record.STATE_NAME), encoding="utf-8") as fh:
+        assert any("etl2pcap: boom" in r for r in json.load(fh)["incomplete"])
+
+
+def test_a_window_with_nothing_in_it_has_no_file_of_its_own(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1005.0, b"x")])              # before the window, which starts at 1008
+    status = rec.stop()
+    submission = status["submissions"][0]
+    assert submission["packets"] == 0 and submission["file"] is None
+    assert "no packet" in submission["note"]
+    assert sorted(os.listdir(directory)) == sorted([net_record.ETL_NAME, net_record.PCAPNG_NAME,
+                                                    net_record.STATE_NAME])
+
+
+def test_a_submission_id_that_could_leave_the_folder_is_kept_inside_it(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("../../evil", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    written = status["submissions"][0]["file"]
+    assert os.path.dirname(written) == directory
+    assert os.path.basename(written) == "submission-evil-1111111111111111.pcapng"
+
+
+def test_two_submissions_that_would_take_one_file_name_keep_their_own(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("a/a/a", "11" * 32, "a.exe")         # both make the same safe name
+    clock.at(1020.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y"), (1025.0, b"z")])
+    status = rec.stop()
+    first, second = status["submissions"]
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
+    assert os.path.basename(second["file"]) == "submission-aaa-1111111111111111-2.pcapng"
+    assert _packets(first["file"]) == [(1012.0, b"y")] and _packets(second["file"]) == [(1025.0, b"z")]
+
+
+# --- the phases -----------------------------------------------------------------------------------------------------
+
+def test_a_submission_outside_a_recording_is_ignored(tmp_path):
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path), clock=_Clock(1000.0))
+    rec.note_submission("aaa", "11" * 32, "a.exe")          # nothing records: there is nothing to note it on
+    assert rec.status()["submissions"] == []
+    rec.claim_start()
+    rec.note_submission("bbb", "22" * 32, "b.exe")          # the capture has not started yet either
+    assert rec.status()["submissions"] == []
+    rec.run_start()
+    rec.note_submission("ccc", "33" * 32, "c.exe")
+    assert [s["id"] for s in rec.status()["submissions"]] == ["ccc"]
+
+
+def test_a_start_that_fails_leaves_no_recording_and_says_why(tmp_path):
+    ops = net_system.FakeSystemOps(fail={"capture_start": net_system.SystemOpsError("pktmon: not elevated")})
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=_Clock(1000.0))
+    rec.claim_start()
+    with pytest.raises(net_system.SystemOpsError):
+        rec.run_start()
+    status = rec.status()
+    assert status["phase"] == "idle" and status["id"] is None
+    assert "not elevated" in status["last_start_error"]
+    assert os.listdir(str(tmp_path)) == []                  # the folder of a start that did nothing is not kept
+    rec.claim_start()                                       # and a recording can be started again
+
+
+def test_a_claim_nobody_runs_can_be_given_back(tmp_path):
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path))
+    rec.claim_start()
+    assert rec.release_claim() is True
+    assert rec.status()["phase"] == "idle"
+    assert rec.release_claim() is False                     # nothing to give back
+    rec.claim_start()                                       # a claim nobody ran does not keep the recorder busy
+
+
+def test_a_start_nobody_claimed_is_refused(tmp_path):
+    ops = net_system.FakeSystemOps()
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=_Clock(1000.0))
+    with pytest.raises(net_record.NoRecording):
+        rec.run_start()
+    rec.claim_start()
+    rec.run_start()
+    with pytest.raises(net_record.NoRecording):              # a second one would be a second capture
+        rec.run_start()
+    assert [c for c in ops.calls if c[0] == "capture_start"] == \
+        [("capture_start", os.path.join(rec.status()["dir"], net_record.ETL_NAME), net_record.SIZE_MB)]
+
+
+def test_a_stop_without_a_recording_is_refused(tmp_path):
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path))
+    with pytest.raises(net_record.NoRecording):
+        rec.stop()
+    rec.claim_start()
+    with pytest.raises(net_record.RecorderBusy):             # it is starting: there is no capture to stop yet
+        rec.stop()
+
+
+def test_a_recording_can_hold_a_whole_session_and_says_when_it_is_over_its_time(tmp_path):
+    assert net_record.CAP_S >= net_session.HARD_CAP_S
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    assert rec.should_stop() == (False, None)
+    clock.at(1000.0 + net_record.CAP_S - 1.0)
+    assert rec.should_stop() == (False, None)
+    assert rec.status()["remaining"] == 1.0
+    clock.at(1000.0 + net_record.CAP_S)
+    over, reason = rec.should_stop()
+    assert over is True and str(int(net_record.CAP_S)) in reason
+    assert rec.status()["remaining"] == 0.0
+    status = rec.stop(reason)
+    assert status["reason"] == reason
+    assert rec.should_stop() == (False, None)               # nothing runs any more
+
+
+# --- what a web UI that died left -----------------------------------------------------------------------------------
+
+def test_a_capture_still_running_at_the_web_uis_start_is_stopped(tmp_path):
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=_Clock(1000.0))
+    recovery = rec.recover()
+    assert ops.calls == [("capture_stop",)]
+    assert recovery["ran"] is True and recovery["failed"] == []
+    assert [t["step"] for t in recovery["taken_back"]] == ["capture"]
+    assert "pktmon" in recovery["taken_back"][0]["what"]
+    assert rec.status()["phase"] == "idle" and rec.status()["recovery"]["at"] == 1000.0
+
+
+def test_a_recovery_with_nothing_left_only_reads(tmp_path):
+    ops = net_system.FakeSystemOps()
+    rec = net_record.Recorder(ops, root=str(tmp_path))
+    recovery = rec.recover()
+    assert ops.calls == []
+    assert recovery["taken_back"] == [] and recovery["failed"] == []
+
+
+def test_the_folder_of_a_recording_that_never_stopped_is_named_and_kept(tmp_path):
+    _folder(tmp_path, "rec-20261201T120000Z", etl_bytes=2048)
+    _folder(tmp_path, "rec-20261201T130000Z", etl_bytes=4096, finished=True)
+    rec = net_record.Recorder(net_system.FakeSystemOps(), root=str(tmp_path))
+    recovery = rec.recover()
+    named = [t["what"] for t in recovery["taken_back"] if t["step"] == "recording"]
+    assert len(named) == 1 and "rec-20261201T120000Z" in named[0] and "2048" in named[0]
+    assert os.path.isfile(os.path.join(str(tmp_path), "rec-20261201T120000Z", net_record.ETL_NAME))
+
+
+def test_a_recovery_while_a_recording_runs_is_refused(tmp_path):
+    rec, ops = _running(tmp_path)
+    with pytest.raises(net_record.RecorderBusy):
+        rec.recover()                   # it would stop the capture of the recording that runs
+    assert ("capture_stop",) not in ops.calls
+
+
+def test_a_capture_that_cannot_be_stopped_at_the_web_uis_start_says_so(tmp_path):
+    ops = net_system.FakeSystemOps(capture_is_running=True,
+                                   fail={"capture_stop": net_system.SystemOpsError("pktmon stop failed (1)")})
+    rec = net_record.Recorder(ops, root=str(tmp_path))
+    recovery = rec.recover()
+    assert [f["step"] for f in recovery["failed"]] == ["capture"]
+    assert "pktmon stop failed (1)" in recovery["failed"][0]["error"]
+    assert rec.status()["phase"] == "idle"          # and the recorder is not left recovering for good
+
+
+# --- the space it may take ------------------------------------------------------------------------------------------
+
+def test_only_the_newest_recordings_are_kept(tmp_path):
+    for n in range(1, 5):
+        _folder(tmp_path, "rec-2026120%dT120000Z" % n, etl_bytes=16, finished=True, mtime=100.0 * n)
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, keep=3)
+    clock.at(1030.0)
+    rec.stop()
+    kept = sorted(f for f in os.listdir(str(tmp_path)) if f.startswith("rec-"))
+    assert len(kept) == 3                           # the two newest of the four, and the one just made
+    assert "rec-20261203T120000Z" in kept and "rec-20261204T120000Z" in kept
+
+
+def test_recordings_beyond_the_byte_budget_are_dropped(tmp_path):
+    for n in range(1, 4):
+        _folder(tmp_path, "rec-2026120%dT120000Z" % n, etl_bytes=100000, finished=True, mtime=100.0 * n)
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, keep=20, budget_bytes=150000)
+    clock.at(1030.0)
+    rec.stop()
+    kept = sorted(f for f in os.listdir(str(tmp_path)) if f.startswith("rec-"))
+    # the newest of the three fits beside the new recording; the two older ones do not, and the count kept none out
+    assert len(kept) == 2 and "rec-20261203T120000Z" in kept
+
+
+def test_the_limits_hold_together():
+    """The three numbers Measurement 1 of the spec will set, in the relations that must hold whatever it measures."""
+    # a recording that ended mid-session would cut a detonation in half (the spec's open question)
+    assert net_record.CAP_S >= net_session.HARD_CAP_S
+    # a recording folder holds an .etl, its conversion and the cuts; a session folder holds a generated capture
+    assert net_record.KEEP < net_runner.NETWORK_KEEP
+    # a budget that cannot hold one recording would delete every older one at every stop
+    assert net_record.BUDGET_BYTES > net_record.SIZE_MB * 1024 * 1024
+    assert net_record.LEAD_S > 0

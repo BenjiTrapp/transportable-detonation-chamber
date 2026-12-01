@@ -1,0 +1,650 @@
+"""One recording of the whole adapter, from the red button to the files it leaves behind.
+
+The red button in the NETWORK tab records the machine's network cards once, with Windows' own ``pktmon``, and every
+submission that falls inside that recording comes out as a capture of its own, cut from the one recording by time.
+This module owns all of it for its lifetime, the way ``net_runner.SessionRunner`` owns a fake-internet session, and
+by the same patterns:
+
+  * **One recording at a time.** ``pktmon`` has one capture - one ``start``, one ``stop``, one ``status`` - so a
+    second ``claim_start`` is ``RecorderBusy`` naming the one that runs. The start is two halves (``claim_start``
+    then ``run_start``, Ruling 187) so a route can answer 202 between them, and a claim whose second half never ran
+    is given back (``release_claim``): a claim nobody runs would keep the recorder busy for good.
+  * **A submission owns a window of the recording and nothing else.** It runs from the submission's own moment less
+    ``LEAD_S`` of lead - so the SYN of a connection that began just before the submission is in it - up to the next
+    window's start, or to the stop of the recording for the last one. The next window's start, not the next
+    submission's moment: the lead has to come out of somewhere, and if it came out of nothing the two files would
+    both hold the lead's seconds, which is a packet in two files and a false statement about one of them. The report
+    names the lead (``lead_s``) so a window is never read as more precise than it is, and what a submission's file
+    holds is *the traffic from that submission to the next one*, which is true without any further bookkeeping -
+    not "the detonation", which the server has no way to know the end of.
+  * **It never reads as complete when it is not** (the spec's first anti-goal, the rule under which a session keeps
+    its own ``incomplete``). A capture that is no longer running at the stop, a capture file that reached its size
+    limit, a capture file that is not there and a conversion that failed are each a reason in ``incomplete``, and the
+    two that cut the recording short name the last moment the recording holds rather than the moment it was
+    stopped - the difference between "nothing was on the wire" and "the recording does not reach that far".
+  * **Nothing is invented.** Without a converted capture no window is cut and no file is claimed; a window with
+    nothing in it gets no file either, because ``net_cut`` writes none and an empty capture reads to every tool as
+    "nothing happened on the wire". ``submissions[i]["file"]`` is None in both cases and the reason is beside it.
+  * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
+    ``incomplete`` and in the web UI's log; nothing raises into a route.
+  * **What a web UI that died left is taken back when the next one starts** (``recover``): a stop has a ``finally``,
+    a killed process has none. A capture still running is stopped - nothing owns it any more, and until it is
+    stopped no recording can start at all - and the folders of recordings that never stopped are named, never
+    removed: their ``.etl`` may hold a detonation's traffic. A recovery while a recording runs is refused, because
+    it would stop that recording's own capture.
+  * **The disk cannot be filled unseen** (the third anti-goal): the newest ``KEEP`` recordings are kept and only as
+    many of them as ``BUDGET_BYTES`` holds, counted from the newest.
+
+What this module does *not* claim: ``pktmon --comp nics`` records every network card of the machine, not the one
+adapter of the default route, so "the adapter" here is the machine's cards. On this chamber that is one adapter; on
+a machine with two it would be both, and nothing below says otherwise.
+
+Every system call goes through ``net_system.SystemOps`` (``capture_start``, ``capture_stop``, ``capture_running``,
+``capture_to_pcapng``), so all of this is tested off Windows against ``FakeSystemOps``. No thread, socket or poll is
+here, as in ``net_runner``: the caller that polls asks ``should_stop()`` whether the recording is over its time.
+
+The files of one recording, in ``C:\\dumps\\network\\rec-<time>\\``: ``adapter.etl`` (pktmon's own),
+``adapter.pcapng`` (``pktmon etl2pcap``, what the windows are cut from), one
+``submission-<id>-<sha256[:16]>.pcapng`` per submission whose window held a packet, and ``recording.json``, the
+recording as ``status()`` says it, so the folder says for itself what it holds. The submission files carry the names
+the design fixed; their content is what ``net_cut`` writes, which is a classic pcap with the recording's link type
+(see ``net_cut``'s own reasoning) - every reader dispatches on the magic bytes rather than the name, but the name
+says pcapng where the bytes say pcap, and that is worth correcting the next time the names are touched.
+
+The moment of each submission also lives in the web UI's own submissions file, so a web UI that dies mid-recording
+does not take the windows with it; ``recording.json`` is written when the recording stops.
+"""
+
+import copy
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+
+import net_cut
+import net_flows
+import net_runner
+import net_session
+
+ARTIFACT_ROOT = net_runner.ARTIFACT_ROOT
+
+ETL_NAME = "adapter.etl"                # pktmon's own capture file
+PCAPNG_NAME = "adapter.pcapng"          # what ``pktmon etl2pcap`` makes of it; the windows are cut from this
+STATE_NAME = "recording.json"           # the recording itself
+
+MB = 1024 * 1024
+
+# The three numbers of the space a recording may take are **provisional**: nobody has measured how large a minute of
+# recording is on this chamber (Measurement 1 of docs/superpowers/specs/2026-12-01-packet-capture-design.md, which
+# Task 8 of its plan runs on the VM and which then replaces these values and this comment). They are named here,
+# with what they are for, rather than written into the code as numbers that would look measured.
+SIZE_MB = 512                           # --file-size of one recording's .etl: pktmon stops logging there
+KEEP = 5                                # recording folders kept, newest first - fewer than the session's
+                                        # net_runner.NETWORK_KEEP = 20, because a recording folder holds an .etl,
+                                        # its conversion and the cuts, where a session folder holds a generated
+                                        # capture with limits of its own
+BUDGET_BYTES = 8 * 1024 * MB            # and no more of them than this many bytes (8 GiB), counted from the newest
+
+# A session runs for at most ``net_session.HARD_CAP_S``, so a recording must be able to hold a whole one: written as
+# a multiple of it, because a recording that ended mid-session would cut a detonation in half. Twice over leaves
+# room for a session that starts after the recording did.
+CAP_S = 2 * net_session.HARD_CAP_S
+
+# The lead of a window, in seconds: the SYN of a connection that began just before the submission was sent is part
+# of what that submission did. It is named in the report, because a window with a lead is not the submission's own
+# span and must not be read as one.
+LEAD_S = 2.0
+
+BY_OPERATOR = "the operator stopped it"
+AT_THE_CAP = "it reached the time limit of a recording (%d s)"
+
+CAPTURE_GONE = ("the packet capture was no longer running when the recording was stopped: pktmon reports no "
+                "capture, so something other than this recording stopped it - a sample with administrator rights "
+                "can run 'pktmon stop' - and the recording ends where that happened, not at its stop. %s")
+NO_CAPTURE_FILE = ("the capture file %s is not there after the stop: pktmon wrote none, or something removed it, so "
+                   "this recording holds no packet at all and no window was cut")
+NOT_CONVERTED = ("there is no converted capture (%s) of this recording, so no window was cut out of it: what the "
+                 "submissions of this recording say about their traffic is nothing at all, and that is the absence "
+                 "of a capture, not a quiet wire")
+ETL_AT_LIMIT = ("the capture file reached its size limit of %d MB (%d bytes of %d): pktmon stops logging there and "
+                "never overwrites the oldest packets, so this recording is cut at its end. %s. A submission late in "
+                "the recording reads as quiet when its traffic is simply not in the file")
+TRUNCATED = ("the converted capture ends in the middle of a record: the recording was cut off, and what was on the "
+             "wire after that point is in no file of this recording")
+LAST_MOMENT = "Nothing in the recording is later than %s"
+LAST_MOMENT_UNKNOWN = "How far the recording got cannot be told: it holds no packet that could be read and dated"
+STEP_FAILED = "the step %s of the stop failed: %s"
+
+CAPTURE_TAKEN_BACK = ("a packet capture was still running when the web UI started: pktmon reports one and no "
+                      "recording of this web UI owns it, so it was stopped - pktmon has one capture, and until it "
+                      "is stopped no recording can start")
+LEFT_BEHIND = ("the folder of a recording that never stopped is left as it is: %s (%s), %s. Its capture file may "
+               "hold a detonation's traffic; it is counted and pruned like any other recording's folder")
+
+IDLE, STARTING, RUNNING, STOPPING, RECOVERING = "idle", "starting", "running", "stopping", "recovering"
+
+_FOLDER = re.compile(r"rec-\d{8}T\d{6}Z(?:-\d+)?")
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+MAX_NAME_PART = 32          # of the id and the hash in a file name: a name of this folder, not a path and not long
+
+# Every moment a classic pcap can name (its record header holds the seconds in an unsigned 32-bit field), which is
+# what ``net_cut`` writes and what it drops a record for. A capture's own numbers are vetted by no reader, so the
+# same bound keeps a corrupt record from dating this module's findings.
+_MAX_TS = float(1 << 32)
+
+
+class RecorderBusy(RuntimeError):
+    """A start, a stop or a recovery while a recording is starting, running or stopping. ``recording`` is what
+    runs."""
+
+    def __init__(self, message, recording=None):
+        super().__init__(message)
+        self.recording = dict(recording or {})
+
+
+class NoRecording(RuntimeError):
+    """A stop with no recording to stop."""
+
+
+def _error_text(exc):
+    try:
+        return str(exc) or exc.__class__.__name__
+    except Exception:                   # an exception whose own text cannot be made
+        return exc.__class__.__name__
+
+
+def _stamp(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _part(value, fallback):
+    """One part of a file name, made a name of the recording's own folder and nothing else.
+
+    A submission's id and hash come from a request, so they are not paths: everything but letters, digits, dot,
+    dash and underscore goes, leading and trailing dots go with it (``..`` is a folder, not a name), and what is
+    left is cut to ``MAX_NAME_PART``. A part that is empty afterwards is ``fallback``.
+    """
+    text = _UNSAFE.sub("", str(value or ""))[:MAX_NAME_PART].strip(".")
+    return text or fallback
+
+
+def _submission_name(submission_id, sha256):
+    """The file name of one submission's window: ``submission-<id>-<the hash's first 8 bytes, 16 hex digits>``, and
+    the extension the design fixed (``net_cut`` writes a classic pcap into it; see the module)."""
+    return "submission-%s-%s.pcapng" % (_part(submission_id, "unknown"), _part(sha256, "nosha256")[:16])
+
+
+def _unique(name, taken):
+    """``name``, or a numbered variant when another submission of this recording took it already.
+
+    Two ids that look alike once they are made safe would otherwise write over each other's window, and the
+    operator would believe both were recorded (the design's decision 4b: every submission gets its own file).
+    """
+    base, extension = os.path.splitext(name)
+    candidate, n = name, 1
+    while candidate in taken:
+        n += 1
+        candidate = "%s-%d%s" % (base, n, extension)
+    taken.add(candidate)
+    return candidate
+
+
+def _folder_bytes(directory):
+    """How many bytes a recording's folder holds; what cannot be read counts as nothing."""
+    total = 0
+    try:
+        for entry in os.scandir(directory):
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def _write_json(path, data):
+    """Replace ``path`` whole: a reader never sees half a ``recording.json``."""
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, default=str)
+    os.replace(temporary, path)
+
+
+class Recorder:
+    """Runs one recording of the adapter at a time (see the module).
+
+    ``ops`` is the machine's ``net_system.SystemOps``, ``root`` the folder that holds one folder per recording,
+    ``clock`` the recording's clock. ``keep`` is how many recording folders are kept and ``budget_bytes`` how many
+    of their bytes; ``size_mb`` is the limit pktmon is given for the ``.etl`` and ``cap_s`` the longest a recording
+    may run before ``should_stop()`` says it is over its time.
+    """
+
+    def __init__(self, ops, root=ARTIFACT_ROOT, clock=time.time, keep=KEEP, size_mb=SIZE_MB, cap_s=CAP_S,
+                 budget_bytes=BUDGET_BYTES):
+        self.ops = ops
+        self.root = root
+        self.clock = clock
+        self.keep = int(keep)
+        self.size_mb = int(size_mb)
+        self.cap_s = float(cap_s)
+        self.budget_bytes = int(budget_bytes)
+        self._lock = threading.Lock()
+        self._phase = IDLE
+        self._state = None              # the recording that runs, or the last one that ran
+        self._claim_running = False     # the second half of a claim is under way
+        self._last_start_error = None
+        self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
+
+    # --- the phases ---------------------------------------------------------------------------------------------
+
+    def _busy(self, what):
+        if self._phase == RECOVERING:
+            return RecorderBusy("the recovery of what a recording that died left behind is running (the web UI has "
+                                "just started); a recording cannot be %s until it has finished" % what)
+        state = self._state or {}
+        # what runs, as three flat values: nothing of the recorder's own state goes out with an exception
+        running = {"id": state.get("id"), "dir": state.get("dir"), "started": state.get("started")}
+        return RecorderBusy("a recording of the adapter is %s: %s (started %s); it cannot be %s now"
+                            % (self._phase, running["id"], _stamp(running["started"] or 0), what), running)
+
+    def claim_start(self):
+        """The first half of the start: the ``starting`` phase taken, nothing changed on the machine. Returns
+        ``status()``; ``RecorderBusy`` when a recording is under way."""
+        with self._lock:
+            if self._phase != IDLE:
+                raise self._busy("started")
+            self._phase = STARTING
+            self._last_start_error = None
+            self._state = {"id": uuid.uuid4().hex, "dir": None, "started": float(self.clock()), "stopped": None,
+                           "reason": None, "submissions": [], "incomplete": [], "cleanup": self._new_cleanup()}
+        return self.status()
+
+    def release_claim(self):
+        """Give back a claim whose second half never ran (the caller failed between the halves): True when one was
+        given back. A claim whose work runs, or none, is left as it is."""
+        with self._lock:
+            if self._claim_running or self._phase != STARTING:
+                return False
+            self._phase, self._state = IDLE, None
+            return True
+
+    def run_start(self):
+        """The second half of the start, after ``claim_start``: the capture started. Returns ``status()``. What the
+        machine raises is raised unchanged, with the phase back to idle, nothing of the recording left and the
+        reason in ``status()["last_start_error"]``. ``NoRecording`` without a claim to run: a second ``run_start``
+        would start a second capture of the one pktmon has."""
+        with self._lock:
+            if self._phase != STARTING or self._state is None:
+                raise NoRecording("there is no claimed start to run (claim_start first); the recorder is %s"
+                                  % self._phase)
+            self._claim_running = True
+            state = self._state
+        try:
+            self._begin(state)
+        except BaseException as exc:
+            with self._lock:
+                self._last_start_error = _error_text(exc)
+                self._phase, self._state, self._claim_running = IDLE, None, False
+            self._discard_empty_dir(state.get("dir") if state else None)
+            net_runner._say("[network] the recording could not be started: %s" % _error_text(exc))
+            raise
+        with self._lock:
+            self._phase = RUNNING
+            self._claim_running = False
+        return self.status()
+
+    def status(self):
+        """``phase`` (``idle``, ``starting``, ``running``, ``stopping``, and ``recovering`` while a recovery runs),
+        and the recording that runs or the last one that ran: ``id``, ``dir``, ``started``, ``stopped``, ``elapsed``,
+        ``remaining`` (of ``cap_s``), ``reason`` (why it stopped), ``submissions`` (``id``, ``sha256``, ``filename``,
+        ``submitted_at``, ``at`` and ``until`` - the window, with ``lead_s`` of lead in it - ``file``, ``packets``
+        and the cut's own ``note``; ``until``, ``file`` and ``packets`` are None until the recording stops, which is
+        when the window's end is known), ``incomplete`` (every reason this recording is not to be read as a complete
+        one) and ``cleanup`` (what the stop did). ``last_start_error`` says why the last start failed, ``recovery``
+        what ``recover()`` took back when the web UI started."""
+        with self._lock:
+            phase, error = self._phase, self._last_start_error
+            state = copy.deepcopy(self._state)
+            recovery = copy.deepcopy(self._recovery)
+        out = {"phase": phase, "id": None, "dir": None, "started": None, "stopped": None, "elapsed": None,
+               "remaining": None, "lead_s": LEAD_S, "cap_s": self.cap_s, "reason": None, "submissions": [],
+               "incomplete": [], "cleanup": None, "last_start_error": error, "recovery": recovery}
+        if state is not None:
+            for key in ("id", "dir", "started", "stopped", "reason", "submissions", "incomplete", "cleanup"):
+                out[key] = state[key]
+            end = state["stopped"] if state["stopped"] is not None else float(self.clock())
+            out["elapsed"] = max(0.0, end - state["started"])
+            out["remaining"] = max(0.0, self.cap_s - out["elapsed"])
+        return out
+
+    def note_submission(self, submission_id, sha256, filename):
+        """A submission came in now: it owns the window of this recording from now less ``LEAD_S`` to the next
+        window's start or to the stop. Nothing when no recording runs - a submission outside a recording is one
+        nobody recorded, and saying so is the route's business, not this one's."""
+        with self._lock:
+            if self._phase != RUNNING or self._state is None:
+                return
+            state = self._state
+            at = float(self.clock())
+            state["submissions"].append(
+                {"id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
+                 "filename": str(filename or "")[:260], "submitted_at": at,
+                 # never before the recording itself: there is no traffic of this recording before it started
+                 "at": max(state["started"], at - LEAD_S), "until": None, "file": None, "packets": None, "note": ""})
+            count, recording = len(state["submissions"]), state["id"]
+        net_runner._say("[network] recording %s: submission %s noted, the %d. of this recording"
+                        % (recording, _part(submission_id, "unknown"), count))
+
+    def should_stop(self, now=None):
+        """Whether the recording has run past ``cap_s``, and the reason to stop it with: for the caller that polls,
+        as a session's own end is ``net_listen``'s loop to notice. ``(False, None)`` when none runs."""
+        with self._lock:
+            state = self._state
+            if self._phase != RUNNING or state is None:
+                return False, None
+            elapsed = (float(self.clock()) if now is None else float(now)) - state["started"]
+        if elapsed < self.cap_s:
+            return False, None
+        return True, AT_THE_CAP % int(self.cap_s)
+
+    def stop(self, reason=BY_OPERATOR):
+        """Stop the capture, convert it, cut one file per submission out of it and answer ``status()``.
+
+        Every step runs whatever the one before it did; what fails is in ``cleanup["failed"]``, in ``incomplete``
+        and in the web UI's log, and nothing of it is raised. ``NoRecording`` when none runs, ``RecorderBusy``
+        while one starts or stops.
+        """
+        with self._lock:
+            if self._phase == IDLE:
+                raise NoRecording("no recording of the adapter is running")
+            if self._phase == RECOVERING:
+                raise NoRecording("no recording of the adapter is running: the web UI is still taking back what a "
+                                  "recording that died left (the recovery at its start)")
+            if self._phase != RUNNING:
+                raise self._busy("stopped")
+            self._phase = STOPPING
+            state = self._state
+        try:
+            self._end(state, str(reason))
+        finally:
+            with self._lock:
+                self._phase = IDLE
+        return self.status()
+
+    # --- what a web UI that died left ---------------------------------------------------------------------------
+
+    def recover(self):
+        """Take back what a web UI that died left: the capture it had running (nothing owns it any more, and pktmon
+        has one capture, so no recording could start while it runs) and the folders of recordings that never
+        stopped, which are named and left as they are. Each step is attempted whatever the other does; what fails
+        is in the web UI's log and in the answer.
+
+        Returns ``{"ran", "at", "taken_back" ({"step", "what"}), "failed" ({"step", "error"})}``, which is also
+        ``status()["recovery"]``. ``RecorderBusy`` while a recording is under way: the stop below would be that
+        recording's own capture. With nothing left it only reads.
+        """
+        with self._lock:
+            if self._phase != IDLE:
+                raise self._busy("recovered")
+            self._phase = RECOVERING
+        taken, failed = [], []
+
+        def attempt(step, action):
+            try:
+                action()
+            except BaseException as exc:            # noqa: BLE001 - the next step runs all the same
+                failed.append({"step": step, "error": _error_text(exc)[:500]})
+                net_runner._say("[network] recovery of the recording: %s failed: %s" % (step, _error_text(exc)[:500]))
+
+        def took(step, what):
+            taken.append({"step": step, "what": what})
+            net_runner._say("[network] recovery of the recording: %s" % what)
+
+        def capture():
+            if not self.ops.capture_running():
+                return
+            self.ops.capture_stop()
+            took("capture", CAPTURE_TAKEN_BACK)
+
+        def leftovers():
+            for directory in self._unfinished():
+                etl = os.path.join(directory, ETL_NAME)
+                held = "%d byte(s) of capture file" % _folder_bytes(directory) if os.path.isfile(etl) \
+                    else "no capture file"
+                took("recording", LEFT_BEHIND % (os.path.basename(directory), directory, held))
+
+        try:
+            attempt("capture", capture)
+            attempt("recordings", leftovers)
+        finally:
+            recovery = {"ran": True, "at": float(self.clock()), "taken_back": taken, "failed": failed}
+            with self._lock:
+                self._recovery = recovery
+                self._phase = IDLE
+        return copy.deepcopy(recovery)
+
+    def _unfinished(self):
+        """The folders under ``root`` of recordings that never wrote their ``recording.json``: a web UI that was
+        killed between the start and the stop of a recording leaves one."""
+        if not os.path.isdir(self.root):
+            return []
+        found = []
+        for name in sorted(os.listdir(self.root)):
+            directory = os.path.join(self.root, name)
+            if _FOLDER.fullmatch(name) and os.path.isdir(directory) \
+                    and not os.path.isfile(os.path.join(directory, STATE_NAME)):
+                found.append(directory)
+        return found
+
+    # --- the start ----------------------------------------------------------------------------------------------
+
+    def _begin(self, state):
+        state["dir"] = self._make_dir(state["started"])
+        self.ops.capture_start(os.path.join(state["dir"], ETL_NAME), self.size_mb)
+        net_runner._say("[network] recording %s: the adapter's packets into %s, at most %d MB"
+                        % (state["id"], os.path.join(state["dir"], ETL_NAME), self.size_mb))
+
+    def _make_dir(self, started):
+        base = os.path.join(self.root, "rec-%s" % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)))
+        path, n = base, 1
+        while os.path.exists(path):
+            n += 1
+            path = "%s-%d" % (base, n)
+        os.makedirs(path)
+        return path
+
+    def _discard_empty_dir(self, directory):
+        """The folder of a start that failed, removed when nothing was written into it. A folder that holds
+        anything - a capture file pktmon had begun - stays: what holds packets is never thrown away here."""
+        try:
+            if directory and os.path.isdir(directory) and not os.listdir(directory):
+                os.rmdir(directory)
+        except OSError:
+            pass
+
+    def _new_cleanup(self):
+        return {"capture_was_running": None, "capture_stopped": False, "converted": False, "etl_bytes": None,
+                "etl_limit_bytes": self.size_mb * MB, "cuts": 0, "failed": []}
+
+    # --- the stop -----------------------------------------------------------------------------------------------
+
+    def _end(self, state, reason):
+        """Every step of the stop, each whatever the ones before it did. A step that fails is named where it
+        happened - in ``cleanup["failed"]`` and in ``incomplete`` at once, so that ``recording.json``, written as
+        the last step but one, carries every failure before it rather than a list that was true too early."""
+        cleanup = state["cleanup"]
+        state["stopped"] = float(self.clock())
+        state["reason"] = reason
+        self._windows(state)
+        interrupt = []
+
+        def attempt(step, action):
+            try:
+                action()
+            except BaseException as exc:            # noqa: BLE001 - the steps after it still run
+                error = _error_text(exc)[:500]
+                cleanup["failed"].append({"step": step, "error": error})
+                state["incomplete"].append(STEP_FAILED % (step, error))
+                net_runner._say("[network] recording %s: %s failed: %s" % (state["id"], step, error))
+                if not isinstance(exc, Exception):
+                    interrupt.append(exc)
+
+        net_runner._say("[network] recording %s: stopping (%s), %d submission(s)"
+                        % (state["id"], reason, len(state["submissions"])))
+        # the status first: our own stop would hide that something else had stopped the capture already
+        attempt("capture_status", lambda: self._notice_capture(state))
+        attempt("capture_stop", lambda: self._stop_capture(state))
+        attempt("capture_file", lambda: self._measure_etl(state))
+        attempt("convert", lambda: self._convert(state))
+        attempt("findings", lambda: self._findings(state))
+        attempt("cuts", lambda: self._cut_submissions(state))
+        attempt("recording_file", lambda: self._write_state(state))
+        # last, so that the folder it counts holds everything this recording wrote; a failure of it is in
+        # ``status()`` and in the log, and says nothing about this recording's own completeness
+        attempt("prune", lambda: self._prune(state["dir"]))
+        if interrupt:
+            raise interrupt[0]
+
+    def _windows(self, state):
+        """Each submission's window closed: at the next window's start, or at the stop for the last one. The
+        windows are adjacent and half-open (``net_cut`` keeps ``[start, end)``), so they are disjoint and no packet
+        is in two files; a window that would end before it starts holds nothing instead."""
+        submissions = state["submissions"]
+        for n, submission in enumerate(submissions):
+            end = submissions[n + 1]["at"] if n + 1 < len(submissions) else state["stopped"]
+            submission["until"] = max(submission["at"], end)
+
+    def _notice_capture(self, state):
+        """Whether pktmon still has the capture this recording started (Review Focus 1). Asked before the stop: a
+        sample with administrator rights can run ``pktmon stop``, and after our own stop the answer says nothing."""
+        state["cleanup"]["capture_was_running"] = bool(self.ops.capture_running())
+
+    def _stop_capture(self, state):
+        self.ops.capture_stop()
+        state["cleanup"]["capture_stopped"] = True
+
+    def _measure_etl(self, state):
+        """How large the capture file is, now that it is closed, and how large it was allowed to be. Both are in
+        the report: whether pktmon stops exactly at its ``--file-size``, just under or just over it is not measured
+        (Measurement 1), so the reading is there to be checked rather than believed."""
+        path = os.path.join(state["dir"], ETL_NAME)
+        state["cleanup"]["etl_bytes"] = os.path.getsize(path) if os.path.isfile(path) else None
+
+    def _convert(self, state):
+        """``pktmon etl2pcap``, unless there is no capture file to convert. ``converted`` is whether the converted
+        capture is there afterwards, which is the question the windows depend on."""
+        cleanup = state["cleanup"]
+        if cleanup["etl_bytes"] is None:
+            return                      # nothing to convert, and nothing is asked of pktmon
+        out = os.path.join(state["dir"], PCAPNG_NAME)
+        self.ops.capture_to_pcapng(os.path.join(state["dir"], ETL_NAME), out)
+        cleanup["converted"] = os.path.isfile(out)
+
+    def _at_limit(self, cleanup):
+        # ``>=`` and nothing looser: whether pktmon stops exactly at its ``--file-size``, just under or just over it
+        # is not measured, so a file that ends just under its limit is not read as cut here - the size and the limit
+        # are both in the report (``_measure_etl``) for exactly that case.
+        return cleanup["etl_bytes"] is not None and cleanup["etl_bytes"] >= cleanup["etl_limit_bytes"]
+
+    def _findings(self, state):
+        """Every reason this recording is not to be read as a complete one."""
+        cleanup, reasons = state["cleanup"], state["incomplete"]
+        gone, at_limit = cleanup["capture_was_running"] is False, self._at_limit(cleanup)
+        if gone or at_limit:
+            # only then is the whole converted capture read for its latest moment: a recording that ends before its
+            # stop has to say where it ends, or a submission after that point reads as having been quiet
+            last = self._last_moment(os.path.join(state["dir"], PCAPNG_NAME))
+            how_far = LAST_MOMENT % _stamp(last) if last is not None else LAST_MOMENT_UNKNOWN
+            if gone:
+                reasons.append(CAPTURE_GONE % how_far)
+            if at_limit:
+                reasons.append(ETL_AT_LIMIT % (self.size_mb, cleanup["etl_bytes"], cleanup["etl_limit_bytes"],
+                                               how_far))
+        if cleanup["etl_bytes"] is None:
+            reasons.append(NO_CAPTURE_FILE % os.path.join(state["dir"], ETL_NAME))
+        elif not cleanup["converted"]:
+            reasons.append(NOT_CONVERTED % os.path.join(state["dir"], PCAPNG_NAME))
+
+    def _last_moment(self, path):
+        """The latest moment the converted capture holds, or None when it holds no packet that can be dated.
+
+        The whole file is read for it, once and only where a finding needs it: the records of a capture are not
+        promised to be in order, and their numbers are vetted by no reader, so the latest readable one inside what
+        a pcap can name is the answer. A file that is not there or is no capture holds no moment
+        (``net_flows.read_packets`` never raises on either).
+        """
+        _result, records = net_flows.read_packets(path)
+        latest = None
+        try:
+            for ts, frame, _linktype in records:
+                if frame is None or not 0.0 <= ts < _MAX_TS:
+                    continue
+                if latest is None or ts > latest:
+                    latest = ts
+        finally:
+            records.close()
+        return latest
+
+    def _cut_submissions(self, state):
+        """One file per submission, cut out of the converted capture by its window. A submission whose window held
+        no packet keeps no file (``net_cut`` writes none, and an empty capture would read as a quiet wire); so does
+        one whose cut failed, and the cut's own words are beside it either way. With nothing to cut from, no
+        submission is cut at all and ``packets`` stays None, which is not the statement 0 makes.
+        """
+        source = os.path.join(state["dir"], PCAPNG_NAME)
+        if not os.path.isfile(source):
+            return                      # there is nothing to cut from; the findings say so
+        taken, truncated = set(), False
+        for submission in state["submissions"]:
+            out = os.path.join(state["dir"], _unique(_submission_name(submission["id"], submission["sha256"]), taken))
+            result = net_cut.cut(source, out, submission["at"], submission["until"])
+            submission["packets"] = result.written
+            submission["file"] = out if result.written else None
+            submission["note"] = result.note
+            truncated = truncated or result.truncated
+            if result.written:
+                state["cleanup"]["cuts"] += 1
+            net_runner._say("[network] recording %s: submission %s, %s to %s: %d packet(s)%s"
+                            % (state["id"], _part(submission["id"], "unknown"), _stamp(submission["at"]),
+                               _stamp(submission["until"]), result.written,
+                               ", %s" % result.note if result.note else ""))
+        if truncated:
+            state["incomplete"].append(TRUNCATED)
+
+    def _write_state(self, state):
+        """``recording.json``: the recording as it ended, so its folder says for itself what it holds."""
+        document = copy.deepcopy(state)
+        document["lead_s"] = LEAD_S
+        document["cap_s"] = self.cap_s
+        _write_json(os.path.join(state["dir"], STATE_NAME), document)
+
+    def _prune(self, current):
+        """Keep the newest ``keep`` recording folders, and of those only as many as ``budget_bytes`` holds, counted
+        from the newest (the pattern of ``net_runner._prune``, with a byte budget of its own: a recording folder
+        holds a capture file of a size nobody has measured yet).
+
+        The recording that was just made is never counted out and never removed; a folder that is not a recording's
+        is never touched. A folder a web UI that died left is pruned like any other: it is the recovery that names
+        it, and a leftover nothing ever removed would fill the disk the button must not fill.
+        """
+        if not os.path.isdir(self.root):
+            return
+        folders = [os.path.join(self.root, name) for name in os.listdir(self.root) if _FOLDER.fullmatch(name)]
+        folders = sorted((f for f in folders if os.path.isdir(f) and f != current),
+                         key=os.path.getmtime, reverse=True)
+        used = _folder_bytes(current) if current else 0
+        full = False
+        for n, old in enumerate(folders):
+            size = _folder_bytes(old)
+            if full or n >= max(0, self.keep - 1) or used + size > self.budget_bytes:
+                full = True             # and nothing older than the first that did not fit is kept either
+                shutil.rmtree(old, ignore_errors=True)
+                net_runner._say("[network] recording folder %s removed: %d recording(s) and %d byte(s) are kept"
+                                % (os.path.basename(old), self.keep, self.budget_bytes))
+                continue
+            used += size

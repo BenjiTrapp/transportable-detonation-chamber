@@ -345,6 +345,8 @@ deploy:
 		vagrant upload webui/net_listen.py C:\\DetonationChamberUI\\net_listen.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
+		vagrant upload webui/net_cut.py C:\\DetonationChamberUI\\net_cut.py; \
+		vagrant upload webui/net_record.py C:\\DetonationChamberUI\\net_record.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \
 		vagrant upload rules/network/default.yaml C:\\DetonationChamberUI\\rules\\network\\default.yaml; \
 		vagrant upload webui/syscall_baseline.py C:\\DetonationChamberUI\\syscall_baseline.py; \
@@ -420,6 +422,8 @@ deploy-app:
 		vagrant upload webui/net_listen.py C:\\DetonationChamberUI\\net_listen.py; \
 		vagrant upload webui/net_system.py C:\\DetonationChamberUI\\net_system.py; \
 		vagrant upload webui/net_tls.py C:\\DetonationChamberUI\\net_tls.py; \
+		vagrant upload webui/net_cut.py C:\\DetonationChamberUI\\net_cut.py; \
+		vagrant upload webui/net_record.py C:\\DetonationChamberUI\\net_record.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Path C:\\DetonationChamberUI\\rules\\network -Force | Out-Null"; \
 		vagrant upload rules/network/default.yaml C:\\DetonationChamberUI\\rules\\network\\default.yaml; \
 		vagrant upload webui/syscall_baseline.py C:\\DetonationChamberUI\\syscall_baseline.py; \
