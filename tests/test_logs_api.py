@@ -387,6 +387,20 @@ def test_a_driver_event_is_searchable_by_its_fields(tdc, client, logs, monkeypat
     assert sources["drivers"]["count"] == 2 and sources["drivers"]["status"] == "ok"
 
 
+def test_the_provenance_of_a_finding_is_reachable_by_a_query(tdc, client, logs, monkeypatch,
+                                                             tmp_path):
+    """Ruling 18: the field is `driver_source`, because `source` is a name the search
+    resolves off the event itself - a field of that name would be in every row of this
+    source and `source=loaded` would answer "no results" like an answer."""
+    _byovd_run(tdc, client, monkeypatch, tmp_path)
+    body = client.get("/api/logs/search?q=driver_source%3Dloaded").get_json()
+    assert body["count"] == 2            # the find and the verdict, both of one record
+    assert {e["fields"]["driver_source"] for e in body["events"]} == {"loaded"}
+    assert "source" not in body["events"][0]["fields"]
+    # and the event's own source is still the one the chips count
+    assert {e["source"] for e in body["events"]} == {"drivers"}
+
+
 def test_a_driver_is_searchable_by_the_digest_a_sysmon_load_names_it_by(tdc, client, logs,
                                                                         monkeypatch, tmp_path):
     """The finding and the load of one file answer to the same `sha256=<hex>`: Sysmon

@@ -126,11 +126,18 @@ def log_events(record: dict) -> list[dict]:
     scalars, because the search makes a `field=value` of a scalar and text of
     anything else: `blocklist` is the state and `posture` the switches that are on,
     while the record the `sha256` names keeps the whole of both.
+
+    No field is named `id`, `time`, `source` or `message` (nor `sourcetype`, `index`,
+    `_time`, `_raw`): `log_search` resolves those off the event itself before it looks
+    in `fields`, so a field of one of those names would sit in every row and no query
+    would reach it. Hence `driver_source` for the provenance (Ruling 18) - and the
+    provenance is the field this tab can least afford to lose, because a driver
+    reachable only through its service key is the BYOVD row it exists for.
     """
     entry = record["catalog"]
     fields = {"sha256": record["sha256"], "name": record["name"], "signer": record["signer"],
               "blocklist": record["blocklist"]["state"], "severity": _severity(record),
-              "posture": _switches(record["posture"]), "source": record["source"],
+              "posture": _switches(record["posture"]), "driver_source": record["source"],
               "kind": record["kind"], "state": record["state"]}
     events = [_event(record, "driver_found", _found_message(record), fields)]
     if entry:

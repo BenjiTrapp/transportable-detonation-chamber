@@ -442,6 +442,23 @@ def test_log_events_expose_the_searchable_fields():
         assert value is None or isinstance(value, (str, int, bool)), name
 
 
+def test_the_provenance_is_a_field_a_query_can_reach(): # Ruling 18
+    """`driver_source` and not `source`: log_search resolves `id`, `time`, `source` and
+    `message` (and the aliases `sourcetype`, `index`, `_time`, `_raw`) off the event
+    before it looks in `fields`, so a field of one of those names sits in every row and no
+    query reaches it - `source=loaded` would answer "no results" and look like an answer.
+    And the provenance is what the inventory works hardest to get right: a driver
+    reachable only through its service key is the BYOVD row this tab exists for.
+    """
+    import log_search                      # noqa: WPS433 - after conftest set sys.path
+    record = built([found(r"C:\a.sys", "loaded", base=0x1000, size=0x8000)],
+                   catalog=catalog_of(TINY_SHA256))[0]
+    for event in log_events(record):
+        assert event["fields"]["driver_source"] == "loaded"
+        shadowed = set(event["fields"]) & set(log_search._TOP_LEVEL)
+        assert not shadowed, shadowed
+
+
 def test_a_known_vulnerable_driver_no_rule_blocks_is_the_high_event():
     """The BYOVD finding: in the catalog, and `allowed` - which means no deny rule
     matched, never "not blocked". That is the one event of this tab worth a high

@@ -489,6 +489,16 @@ def test_a_driver_load_whose_time_cannot_be_read_is_skipped():
     assert ls.drivers_from_sysmon([load(ts=""), load(ts="not a time")]) == []
 
 
+def test_no_field_of_a_driver_load_is_one_the_search_resolves_itself():   # Ruling 18
+    """log_search reads `id`, `time`, `source` and `message` (and `sourcetype`, `index`,
+    `_time`, `_raw`) off the event before it looks in `fields`: a field of one of those
+    names is in every row and reachable by no query."""
+    import log_search                      # noqa: WPS433 - after conftest set sys.path
+    (event,) = ls.drivers_from_sysmon([dict(load(), pid="4242")])
+    shadowed = set(event["fields"]) & set(log_search._TOP_LEVEL)
+    assert not shadowed, shadowed
+
+
 # ---- collector ---------------------------------------------------------------------------
 
 
