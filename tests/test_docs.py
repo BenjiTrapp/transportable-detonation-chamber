@@ -67,7 +67,7 @@ def test_api_page_documents_each_network_route_exactly_once():
     for route in sorted(r for r in ROUTES if r.startswith("/api/network/")):
         rows = [line for line in lines if re.match(r"\|\s*[A-Z /]+\s*\|\s*`" + re.escape(route) + "`", line)]
         assert len(rows) == 1, (route, rows)
-    assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 7
+    assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 9
 
 
 def _h2_section(text, title):

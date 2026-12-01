@@ -1516,9 +1516,11 @@ def test_the_runner_is_made_at_the_first_request_and_needs_no_windows(client, td
 
 
 _WITHOUT_SESSION = _WITHOUT_PACKAGES.split('out = {"net_analyze"')[0] + r'''
-out = {"net_runner": tdc.net_runner is None}
+out = {"net_runner": tdc.net_runner is None, "net_record": tdc.net_record is None}
 for method, url in (("post", "/api/network/session"), ("get", "/api/network/session"),
-                    ("post", "/api/network/session/extend"), ("delete", "/api/network/session")):
+                    ("post", "/api/network/session/extend"), ("delete", "/api/network/session"),
+                    ("post", "/api/network/recording"), ("get", "/api/network/recording"),
+                    ("delete", "/api/network/recording"), ("get", "/api/network/recording/file")):
     r = getattr(client, method)(url, json={"mode": "isolated", "seconds": 5})
     out[method + " " + url] = [r.status_code, r.get_json().get("error", "")]
 out["reports"] = client.get("/api/network/reports").status_code
@@ -1538,9 +1540,12 @@ def test_the_routes_answer_503_naming_the_fix_when_a_dependency_is_missing(block
                          capture_output=True, text=True, timeout=300)
     assert run.returncode == 0, run.stderr[-2000:]
     out = json.loads(run.stdout.strip().splitlines()[-1])
-    assert out["net_runner"] is True
+    # the recording of the adapter is built on the same packages, so its four routes answer the same 503
+    assert out["net_runner"] is True and out["net_record"] is True
     for key in ("post /api/network/session", "get /api/network/session",
-                "post /api/network/session/extend", "delete /api/network/session"):
+                "post /api/network/session/extend", "delete /api/network/session",
+                "post /api/network/recording", "get /api/network/recording",
+                "delete /api/network/recording", "get /api/network/recording/file"):
         status, error = out[key]
         assert status == 503 and "pip install -r webui/requirements.txt" in error, key
     assert out["reports"] == 200 and out["/"] == 200
