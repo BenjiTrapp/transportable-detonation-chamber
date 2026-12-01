@@ -70,6 +70,7 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "CATALOG_FILE", str(tmp_path / "loldrivers" / "loldrivers.json"))
     monkeypatch.setattr(m, "POLICY_FILE", str(tmp_path / "loldrivers" / "policy.xml"))
     monkeypatch.setattr(m, "_posture_cache", (0.0, None))
+    monkeypatch.setattr(m, "_driver_last_run", None)
     m._alerts_body_cache["entry"] = None
     # the syscall baselines, NTSleuth and the hook allowlist are files of the test's own; no symbol server is asked
     monkeypatch.setattr(m, "NTSLEUTH_DIR", str(tmp_path / "ntsleuth"))

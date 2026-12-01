@@ -20,7 +20,6 @@ import hashlib
 import json
 import ntpath
 import os
-import threading
 import time
 
 import pytest
@@ -127,6 +126,20 @@ def inventory(tdc, monkeypatch, reader):
     monkeypatch.setattr(tdc, "_win32_system_reader", lambda: reader)
     monkeypatch.setattr(tdc, "_save_scan_history", lambda history: None)
     return reader
+
+
+def overrunning(tdc, monkeypatch, reader, seconds=0.4):
+    """A run of `reader` that will not be finished when its request gives up: its listing
+    of the disk is held up, and the timeout is shorter than that."""
+    disk = reader.driver_files
+
+    def slow():
+        time.sleep(seconds)
+        return disk()
+    reader.driver_files = slow
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
+    return inventory(tdc, monkeypatch, reader)
 
 
 def module_buffer(tdc, rows):
@@ -287,8 +300,44 @@ def test_a_source_that_cannot_be_enumerated_is_named_and_the_rest_is_inventoried
     assert answer["sources"][source]["state"] == "failed"
     assert "cannot be enumerated here" in answer["sources"][source]["detail"]
     for other in {"kernel_modules", "kernel_services", "driver_files"} - {source}:
-        assert answer["sources"][other] == {"state": "ok", "count": 1, "detail": None}
+        assert answer["sources"][other] == {"state": "ok", "count": 1, "skipped": 0,
+                                            "detail": None}
     assert answer["count"] == 1 and answer["drivers"][0]["sha256"] == TINY_SHA256
+
+
+def test_a_source_that_had_to_leave_rows_out_is_partial_and_says_how_many(tdc, client, monkeypatch):
+    """A service key the registry refuses is the row that matters most: a driver outside
+    System32\\drivers - `C:\\temp\\vuln.sys` from an `sc create`, the BYOVD case - is
+    reachable only through its service key, so a source that lost one must not read as
+    complete. A short count with nothing beside it is not readable as short."""
+    reader = machine()
+    reader.skipped = {"kernel_services": {"count": 2, "detail": r"vuln: [Error 5] Access is denied"}}
+    inventory(tdc, monkeypatch, reader)
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["sources"]["kernel_services"] == {
+        "state": "partial", "count": 1, "skipped": 2,
+        "detail": "2 of 3 could not be read: vuln: [Error 5] Access is denied"}
+    # the other two said nothing about losses, and nothing is invented for them
+    assert answer["sources"]["driver_files"] == {"state": "ok", "count": 1, "skipped": 0,
+                                                "detail": None}
+    assert answer["count"] == 1              # and the run still answers what it has
+
+
+@pytest.mark.parametrize("kind,is_driver", [
+    (1, True),                  # SERVICE_KERNEL_DRIVER
+    (2, True),                  # SERVICE_FILE_SYSTEM_DRIVER
+    (16, False),                # SERVICE_WIN32_OWN_PROCESS
+    (32, False),                # SERVICE_WIN32_SHARE_PROCESS
+    (None, False),              # a key with no Type value at all
+])
+def test_only_a_kernel_or_file_system_service_is_a_driver(tdc, kind, is_driver):
+    """The other half of the two `None`s: a key whose `Type` is not a driver's is a row
+    that is not there, and must not be counted as a loss or degrade the source. A key that
+    could not be *read* raises instead, one level up, where it is counted."""
+    row = tdc._driver_service_row("vuln", kind, r"\??\C:\temp\vuln.sys", 3)
+    assert bool(row) is is_driver
+    if is_driver:
+        assert row == {"service": "vuln", "image_path": r"\??\C:\temp\vuln.sys", "start": 3}
 
 
 def test_a_run_whose_every_source_failed_answers_what_it_has(tdc, client, monkeypatch):
@@ -462,24 +511,75 @@ def test_an_overrun_run_is_a_504_and_its_work_is_not_thrown_away(tdc, client, mo
     """The run is on a thread of its own with a timeout, as `_syscall_read_process` is.
     What it finished after the request gave up is still stored: every run of this box
     takes about as long, so dropping it would leave the tab empty for good."""
-    started = threading.Event()
-    reader = machine()
-    disk = reader.driver_files
-
-    def slow():
-        started.set()
-        time.sleep(0.4)
-        return disk()
-    reader.driver_files = slow
-    inventory(tdc, monkeypatch, reader)
-    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
-    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
-
+    overrunning(tdc, monkeypatch, machine())
     answer = client.post("/api/drivers/inventory")
     assert answer.status_code == 504 and "timed out" in answer.get_json()["error"]
-    assert started.is_set()
     assert tdc._driver_inventory_wait(10), "the run of a request that gave up never ended"
     assert client.get("/api/drivers").get_json()["drivers"][0]["sha256"] == TINY_SHA256
+
+
+def test_what_each_source_answered_is_readable_after_a_504(tdc, client, monkeypatch):
+    """A slow box 504s routinely, which is why the 504 is survivable - so it must not be
+    the one path that throws the provenance away. A run whose `kernel_modules` enumeration
+    was refused would otherwise look exactly like a complete one: the inventory has
+    silently lost the loaded modules, which is the failure carried finding 1 names.
+
+    The thread publishes its own state, because the request has stopped listening, and
+    `GET /api/drivers` carries it.
+    """
+    overrunning(tdc, monkeypatch, machine(fails=["kernel_modules"]))
+    gave_up = client.post("/api/drivers/inventory")
+    assert gave_up.status_code == 504
+    # while it runs, the rows are already appearing one by one: the run says it is not done
+    running = client.get("/api/drivers").get_json()["run"]
+    assert running["state"] == "running" and running["count"] is None
+    assert running["sources"]["kernel_modules"]["state"] == "failed"
+
+    assert tdc._driver_inventory_wait(10), "the run of a request that gave up never ended"
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "done" and run["count"] == 1 and run["analyzed_at"]
+    assert run["sources"]["kernel_modules"]["state"] == "failed"
+    assert "cannot be enumerated here" in run["sources"]["kernel_modules"]["detail"]
+    assert run["sources"]["driver_files"]["state"] == "ok" and run["took"] is not None
+    assert "drivers" not in run                   # the rows are the list's, not the run's
+    # and the answer of the request that gave up names it too, without waiting for a poll
+    assert gave_up.get_json()["run"]["state"] == "running"
+
+
+def test_a_partial_source_is_readable_after_a_504_as_well(tdc, client, monkeypatch):
+    """The same for the loss that does not fail a source: `skipped` has to survive the one
+    path on which nobody reads the run's answer."""
+    reader = machine()
+    reader.skipped = {"kernel_services": {"count": 3, "detail": "WinError 5"}}
+    overrunning(tdc, monkeypatch, reader)
+    assert client.post("/api/drivers/inventory").status_code == 504
+    assert tdc._driver_inventory_wait(10)
+    services = client.get("/api/drivers").get_json()["run"]["sources"]["kernel_services"]
+    assert services["state"] == "partial" and services["skipped"] == 3
+
+
+def test_there_is_no_run_to_read_before_the_first_one(tdc, client):
+    """A run nobody started is null and not an empty report: "no source came up short" is
+    a statement about a run that happened."""
+    assert client.get("/api/drivers").get_json()["run"] is None
+
+
+def test_a_run_that_broke_names_what_broke_and_publishes_what_it_had(tdc, client, monkeypatch):
+    """Whatever a run raises is the run's and not the thread's: the request says what it
+    was, the history keeps it as an error, the box is free for the next run, and the run
+    state is `failed` with what each source had said before it broke."""
+    def broken(found, **kwargs):
+        raise RuntimeError("pefile is gone")
+
+    monkeypatch.setattr(tdc.driver_record, "build", broken)
+    inventory(tdc, monkeypatch, machine(fails=["driver_files"]))
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 500 and "RuntimeError: pefile is gone" in answer.get_json()["error"]
+    assert tdc._driver_inventory_wait(10)
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "failed" and run["detail"] == "RuntimeError: pefile is gone"
+    assert run["sources"]["driver_files"]["state"] == "failed"
+    assert run["sources"]["kernel_modules"]["state"] == "ok" and run["count"] is None
 
 
 def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):
@@ -487,19 +587,6 @@ def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):
     monkeypatch.setattr(tdc, "_driver_inventory_running", True)
     answer = client.post("/api/drivers/inventory")
     assert answer.status_code == 409 and "already" in answer.get_json()["error"]
-
-
-def test_a_run_that_broke_names_what_broke_and_frees_the_box(tdc, client, monkeypatch):
-    """Whatever a run raises is the run's and not the thread's: the request says what it
-    was, the history keeps it as an error, and the next run is not refused."""
-    def broken(reader, store):
-        raise RuntimeError("pefile is gone")
-
-    monkeypatch.setattr(tdc, "_driver_inventory_job", broken)
-    inventory(tdc, monkeypatch, machine())
-    answer = client.post("/api/drivers/inventory")
-    assert answer.status_code == 500 and "RuntimeError: pefile is gone" in answer.get_json()["error"]
-    assert tdc._driver_inventory_wait(10)
 
 
 def test_one_scan_history_entry_per_run_and_not_one_per_record(tdc, client, monkeypatch, tmp_path):
@@ -521,15 +608,16 @@ def test_a_run_that_timed_out_is_recorded_as_a_timeout(tdc, client, monkeypatch)
     recorded = []
     monkeypatch.setattr(tdc, "_record_scan",
                         lambda tool, filename, result, status="ok":
-                        recorded.append((tool, status, result.get("error"))) or "")
-    reader = machine()
-    reader.driver_files = lambda: time.sleep(0.3) or []
-    inventory(tdc, monkeypatch, reader)
-    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
-    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
+                        recorded.append((tool, status, result)) or "")
+    overrunning(tdc, monkeypatch, machine(fails=["kernel_modules"]))
     assert client.post("/api/drivers/inventory").status_code == 504
     assert len(recorded) == 1 and recorded[0][:2] == ("Drivers", "timeout")
-    assert "timed out" in recorded[0][2]
+    result = recorded[0][2]
+    assert "timed out" in result["error"]
+    # the entry in the shared timeline is not a measurement without provenance: it keeps
+    # the run as it stood when the request gave up
+    assert result["run"]["state"] == "running"
+    assert result["run"]["sources"]["kernel_modules"]["state"] == "failed"
     assert tdc._driver_inventory_wait(10)
 
 
@@ -553,22 +641,27 @@ def test_the_win32_fetcher_refuses_on_this_machine(tdc):
         tdc._win32_system_reader()
 
 
-def test_a_module_buffer_is_decoded_into_rows(tdc):
+def test_a_module_buffer_is_decoded_into_rows_and_counts_what_it_left_out(tdc):
     """What `NtQuerySystemInformation(SystemModuleInformation)` answers, decoded: the
     count decides how many rows are read, `FullPathName` is NUL-terminated ANSI, and a
-    module that names no path is left out (nothing could read or hash it). This holds
-    the decoding loop, not the struct layout - only Windows can hold that."""
-    rows = tdc._driver_modules(module_buffer(tdc, [(r"\SystemRoot\System32\drivers\a.sys", 0x1000, 0x200),
-                                                   (r"\??\C:\temp\b.sys", 0x2000, 0x300),
-                                                   ("", 0, 0)]))
+    module that names no path is left out *and counted* - nothing could read or hash it,
+    but a row the inventory never saw must not read as a module that is not there. This
+    holds the decoding loop, not the struct layout - only Windows can hold that."""
+    rows, left_out = tdc._driver_modules(module_buffer(
+        tdc, [(r"\SystemRoot\System32\drivers\a.sys", 0x1000, 0x200),
+              (r"\??\C:\temp\b.sys", 0x2000, 0x300),
+              ("", 0, 0)]))
     assert rows == [{"name": "a.sys", "path": r"\SystemRoot\System32\drivers\a.sys",
                      "base": 0x1000, "size": 0x200},
                     {"name": "b.sys", "path": r"\??\C:\temp\b.sys", "base": 0x2000, "size": 0x300}]
+    assert left_out == 1
 
 
-def test_a_count_larger_than_the_buffer_reads_only_the_buffer(tdc):
+def test_a_count_larger_than_the_buffer_reads_only_the_buffer_and_counts_the_rest(tdc):
     """The count and the rows come out of one buffer the kernel filled; a count that
-    does not fit in it is read down to what does, never past the end."""
+    does not fit in it is read down to what does, never past the end, and what did not
+    fit is what the run reports as left out."""
     buffer = module_buffer(tdc, [(r"C:\a.sys", 0x1000, 0x200)])
     ctypes.memmove(buffer, ctypes.byref(ctypes.c_ulong(4096)), ctypes.sizeof(ctypes.c_ulong))
-    assert [row["path"] for row in tdc._driver_modules(buffer)] == [r"C:\a.sys"]
+    rows, left_out = tdc._driver_modules(buffer)
+    assert [row["path"] for row in rows] == [r"C:\a.sys"] and left_out == 4095

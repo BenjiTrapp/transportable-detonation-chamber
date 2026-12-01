@@ -16862,6 +16862,15 @@ _DRIVER_KEY = "driver"           # the store's tool name, so a record is "driver
 _DRIVER_SEVERITIES = ("high", "medium", "low")        # the loudest finding first in the list
 DRIVER_BLOCKLIST_STATES = ("blocked", "allowed", "unknown")
 DRIVER_ENUMERATIONS = ("kernel_modules", "kernel_services", "driver_files")
+# What a source says about itself in a run's report, before it has said anything
+_DRIVER_SOURCE_OK = {"state": "ok", "count": 0, "skipped": 0, "detail": None}
+# What the last run of the inventory says about itself, in one shape whatever happened to
+# it: every field a finished run reports is a key while it still runs, because a client
+# that polls after a 504 reads the run's own `sources` here and a missing key would read
+# as "nothing came up short" (review Important 1).
+_DRIVER_RUN_FIELDS = ("state", "analyzed_at", "took", "detail", "sources", "count", "found",
+                      "known_vulnerable", "blocked", "allowed", "unknown", "flag_count",
+                      "catalog", "policy", "posture")
 DRIVER_WINDOWS_ONLY = "the drivers of this machine can only be read on Windows"
 POSTURE_WINDOWS_ONLY = "the posture of this machine can only be read on Windows"
 VERIFY_WINDOWS_ONLY = "a signature can only be verified on Windows"
@@ -16896,6 +16905,8 @@ _driver_artifacts = {}           # path -> ((mtime, size), the parsed artifact o
 _driver_artifacts_lock = threading.Lock()
 _driver_inventory_lock = threading.Lock()
 _driver_inventory_running = False
+_driver_run_lock = threading.Lock()
+_driver_last_run = None          # what the last run of the inventory said about itself
 
 
 def _driver_stamp(epoch=None):
@@ -17025,7 +17036,7 @@ def _posture_makemeppl():
     answer to the same question: a service can be registered and stopped, while a module
     in this list is in the kernel now - which is what the banner means by "MakeMePPL".
     """
-    modules = _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION, _MODULE_BUFFER))
+    modules, _ = _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION, _MODULE_BUFFER))
     loaded = any(module["name"].lower() == MAKEMEPPL_MODULE for module in modules)
     return loaded, "%s is %samong the %d loaded kernel modules" % (
         MAKEMEPPL_MODULE, "" if loaded else "not ", len(modules))
@@ -17116,31 +17127,32 @@ def _nt_system_struct(information_class, structure, length=None):
 
 
 def _driver_modules(buffer):
-    """The loaded kernel modules in a SystemModuleInformation buffer: `name`, `path`,
-    `base` and `size` each.
+    """`(the loaded kernel modules, how many were left out)`: `name`, `path`, `base` and
+    `size` each.
 
     Paths come out as Windows wrote them (`\\SystemRoot\\System32\\drivers\\x.sys`);
-    _DriverSources resolves them. A module that names no path is left out - nothing could
-    read or hash it. The count and the rows are in one buffer the kernel filled, so a
-    count that does not fit in it is read down to what does. `OffsetToFileName` is not
+    _DriverSources resolves them. A module that names no path is left out *and counted* -
+    nothing could read or hash it, but a row the inventory never saw must not read as a
+    module that is not there (the shape of syscall_scan.Win32Reader._listing). The count
+    and the rows are in one buffer the kernel filled, so a count that does not fit in it
+    is read down to what does, and the rest counts as left out. `OffsetToFileName` is not
     used: the base name comes from the path, which cannot point outside itself.
     """
     at = _RTL_PROCESS_MODULES.Modules.offset
     row = ctypes.sizeof(_RTL_PROCESS_MODULE_INFORMATION)
-    count = _RTL_PROCESS_MODULES.from_buffer(buffer).NumberOfModules
-    count = max(0, min(count, (len(buffer) - at) // row))
+    listed = _RTL_PROCESS_MODULES.from_buffer(buffer).NumberOfModules
+    count = max(0, min(listed, (len(buffer) - at) // row))
     out = []
-    if not count:
-        return out
-    for module in (_RTL_PROCESS_MODULE_INFORMATION * count).from_buffer(buffer, at):
-        # a driver path is ASCII in practice; the house decoder answers for the rest
-        # without raising, which is what a path off a machine under analysis needs
-        path = _decode_console(module.FullPathName).strip()
-        if not path:
-            continue
-        out.append({"name": ntpath.basename(path), "path": path,
-                    "base": module.ImageBase or 0, "size": module.ImageSize})
-    return out
+    if count:
+        for module in (_RTL_PROCESS_MODULE_INFORMATION * count).from_buffer(buffer, at):
+            # a driver path is ASCII in practice; the house decoder answers for the rest
+            # without raising, which is what a path off a machine under analysis needs
+            path = _decode_console(module.FullPathName).strip()
+            if not path:
+                continue
+            out.append({"name": ntpath.basename(path), "path": path,
+                        "base": module.ImageBase or 0, "size": module.ImageSize})
+    return out, listed - len(out)
 
 
 class _Win32DriverReader:
@@ -17150,42 +17162,68 @@ class _Win32DriverReader:
     list, `System32\\drivers\\...` or `\\??\\C:\\...` out of a service's ImagePath. Resolving
     them is _DriverSources', and so is the catch: an enumeration that fails raises here,
     and loses its own source there rather than the whole inventory.
+
+    What it *can* answer but had to leave out is in `skipped`, per source, and
+    _DriverSources puts it in the run's report: a registry key that is refused is a row
+    that may be gone, and a source that dropped one must not read as complete.
     """
 
     def __init__(self):
         if os.name != "nt":
             raise OSError(DRIVER_WINDOWS_ONLY)
+        self.skipped = {}
+
+    def _skip(self, source, count, detail=None):
+        """What one enumeration had to leave out: how many, and the first reason."""
+        self.skipped[source] = {"count": int(count or 0), "detail": detail}
 
     def kernel_modules(self):
         """The modules loaded in the kernel. Reading them needs the privilege this
         process is started with; without it the call fails rather than answering less."""
-        return _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION, _MODULE_BUFFER))
+        rows, left_out = _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION,
+                                                           _MODULE_BUFFER))
+        self._skip("kernel_modules", left_out,
+                   "the kernel listed a module with no path, or more than the buffer held"
+                   if left_out else None)
+        return rows
 
     def kernel_services(self):
         """The kernel and file-system driver services out of the registry.
 
         Every subkey of Services is looked at and only `Type` 1 and 2 are drivers. A key
-        this process may not open is left out and does not end the enumeration: the count
-        in the run's report is then short, which is the honest answer. A driver service
-        without an `ImagePath` is left out too - Windows defaults it to
-        System32\\drivers\\<name>.sys and nothing here guesses that; the file itself is
-        found by `driver_files` anyway, only without its service name.
+        this process may not open or read is counted in `skipped` and left out: it is the
+        one source that can name a driver outside System32\\drivers - `C:\\temp\\vuln.sys`
+        from an `sc create`, the BYOVD row this tab exists for - so losing one is a loss
+        of the inventory and not a quietly shorter list (review Important 2). A key that
+        is no driver at all is not a loss and is not counted.
+
+        A driver service without an `ImagePath` is left out too, and not counted either:
+        Windows defaults it to System32\\drivers\\<name>.sys, nothing here guesses that,
+        and the file itself is found by `driver_files` anyway - only without its service
+        name.
         """
         import winreg
-        out = []
+        out, skipped = [], []
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SERVICES_KEY) as services:
             for index in range(winreg.QueryInfoKey(services)[0]):
                 try:
                     name = winreg.EnumKey(services, index)
-                except OSError:
+                except OSError as exc:
+                    skipped.append(f"the service key at index {index}: {exc}")
                     continue
-                service = _driver_service(services, name)
+                try:
+                    service = _driver_service(services, name)
+                except OSError as exc:
+                    skipped.append(f"{name}: {exc}")
+                    continue
                 if service:
                     out.append(service)
+        self._skip("kernel_services", len(skipped), skipped[0] if skipped else None)
         return out
 
     def driver_files(self):
-        """The `.sys` files in System32\\drivers."""
+        """The `.sys` files in System32\\drivers. Nothing here can lose a row: the whole
+        directory is one listing, and a listing that fails fails as a source."""
         folder = ntpath.join(_driver_system_root(), "System32", "drivers")
         with os.scandir(folder) as entries:
             return [entry.path for entry in entries
@@ -17256,9 +17294,9 @@ def _driver_resolve_path(value, system_root):
 
 class _DriverSources(driver_inventory.SystemReader):
     """The `SystemReader` of one inventory run: a fetcher's three sources, each enumerated
-    once, caught on its own, and every path it names resolved.
+    once, caught on its own, counted, and every path it names resolved.
 
-    Both of those live here rather than in the fetcher, so that they hold for any fetcher
+    All of that lives here rather than in the fetcher, so that it holds for any fetcher
     and can be held to one off Windows:
 
       * A source that cannot be enumerated is a source with a state. `collect` calls the
@@ -17266,6 +17304,9 @@ class _DriverSources(driver_inventory.SystemReader):
         list without the privilege for it, a registry key that is refused - would take the
         whole inventory with it. Here it costs its own source, names itself in `report`,
         and the run answers with the two it has.
+      * A source that answered but had to leave rows out says so: `partial`, with how many
+        in `skipped` and the first reason in `detail`. A short count with nothing beside
+        it is not readable as short (review Important 2).
       * A path is resolved before anything opens it (`_driver_resolve_path`).
 
     `read_file` and `stat` are passed through untouched: driver_inventory catches those
@@ -17275,8 +17316,7 @@ class _DriverSources(driver_inventory.SystemReader):
     def __init__(self, fetcher, system_root=None):
         self._fetcher = fetcher
         self._root = system_root or _driver_system_root()
-        self.report = {source: {"state": "ok", "count": 0, "detail": None}
-                       for source in DRIVER_ENUMERATIONS}
+        self.report = {source: dict(_DRIVER_SOURCE_OK) for source in DRIVER_ENUMERATIONS}
 
     def kernel_modules(self):
         return [dict(module, path=self._resolve(module.get("path")))
@@ -17300,37 +17340,69 @@ class _DriverSources(driver_inventory.SystemReader):
         try:
             rows = list(read() or ())
         except Exception as exc:
-            self.report[source] = {"state": "failed", "count": 0,
+            self.report[source] = {"state": "failed", "count": 0, "skipped": 0,
                                    "detail": f"{type(exc).__name__}: {exc}"}
             return []
-        self.report[source] = {"state": "ok", "count": len(rows), "detail": None}
+        self.report[source] = self._answered(source, len(rows))
         return rows
+
+    def _answered(self, source, count):
+        """What a source that answered says: `ok`, or `partial` with what it left out.
+
+        A fetcher that can lose a row names it in `skipped` - the registry can refuse a
+        service key, and the kernel can list a module without a path - and a fetcher that
+        cannot lose one has nothing there. A key that is simply no driver is not a loss and
+        does not degrade the state: only a refusal does.
+        """
+        left = dict(getattr(self._fetcher, "skipped", None) or {}).get(source) or {}
+        skipped = int(left.get("count") or 0)
+        if skipped <= 0:
+            return {"state": "ok", "count": count, "skipped": 0, "detail": None}
+        detail = "%d of %d could not be read" % (skipped, count + skipped)
+        if left.get("detail"):
+            detail += ": %s" % left["detail"]
+        return {"state": "partial", "count": count, "skipped": skipped, "detail": detail}
 
     def _resolve(self, value):
         return _driver_resolve_path(value, self._root)
 
 
 def _driver_service(services, name):
-    """One driver service as driver_inventory reads one, None where the key is not a
-    driver or cannot be opened."""
+    """One driver service as driver_inventory reads one, None where this key is no driver.
+
+    The two answers are kept apart, because they are not the same thing: a key whose
+    `Type` is not a driver is a row that is not there, while a key that cannot be opened
+    or read **raises** - a row that may be gone, which only the caller can count. They
+    used to be one `None` (review Important 2), and a refused key then read as "not a
+    driver" and left the source saying `ok`.
+    """
     import winreg
-    try:
-        with winreg.OpenKey(services, name) as key:
-            if _driver_registry(key, "Type") not in (SERVICE_KERNEL_DRIVER,
-                                                     SERVICE_FILE_SYSTEM_DRIVER):
-                return None
-            return {"service": name, "image_path": _driver_registry(key, "ImagePath"),
-                    "start": _driver_registry(key, "Start")}
-    except OSError:
+    with winreg.OpenKey(services, name) as key:
+        return _driver_service_row(name, _driver_registry(key, "Type"),
+                                   _driver_registry(key, "ImagePath"),
+                                   _driver_registry(key, "Start"))
+
+
+def _driver_service_row(name, kind, image_path, start):
+    """A service key's values as driver_inventory reads a service, None for every `Type`
+    that is not a kernel (1) or file-system (2) driver - a key with no `Type` included.
+    Takes the values, so what counts as a driver is decided without a registry."""
+    if kind not in (SERVICE_KERNEL_DRIVER, SERVICE_FILE_SYSTEM_DRIVER):
         return None
+    return {"service": name, "image_path": image_path, "start": start}
 
 
 def _driver_registry(key, name):
-    """One registry value, None where it is not there."""
+    """One registry value, None where this key does not carry it.
+
+    Only "there is no such value" is None; anything else raises, so that a value which
+    could not be read is not read as a value that is not there - which for `Type` would
+    turn a refused driver service into "not a driver".
+    """
     import winreg
     try:
         return winreg.QueryValueEx(key, name)[0]
-    except OSError:
+    except FileNotFoundError:
         return None
 
 
@@ -17600,28 +17672,72 @@ def _driver_counters(rows):
             "flag_count": sum(row["flag_count"] for row in rows)}
 
 
+def _driver_run(state, **what):
+    """What a run says about itself: `state` (`running`, `done`, `failed`) and every field
+    a finished run reports - None where it has not been read yet. One shape for all three
+    states, so nothing has to guess whether a missing key means "nothing came up short" or
+    "not known yet"."""
+    run = {key: None for key in _DRIVER_RUN_FIELDS}
+    run.update(state=state, **what)
+    return run
+
+
+def _driver_run_publish(run):
+    """The run state the next request will read. Written by the thread, because the thread
+    is what knows: a request that gave up after DRIVER_INVENTORY_TIMEOUT has stopped
+    listening, and its per-source report would otherwise be thrown away on exactly the
+    path that was designed to survive (review Important 1)."""
+    global _driver_last_run
+    with _driver_run_lock:
+        _driver_last_run = run
+
+
+def _driver_run_state():
+    """What the last run of this process said, None where none has run. In this process
+    only: a restart keeps the records, which carry their own `analyzed_at`, and not the
+    report of the run that built them."""
+    with _driver_run_lock:
+        return copy.deepcopy(_driver_last_run)
+
+
 def _driver_inventory_job(reader, store):
     """One inventory run, on a thread of its own: the rows of the three sources, read,
     hashed, identified, verified and matched into records, and the records stored.
 
-    Nothing is decided here - every step of it belongs to one of the four modules. The
-    records are stored before the answer is returned, so that a request which gave up on
-    the run does not throw its work away.
+    Nothing is decided here - every step of it belongs to one of the four modules. Two
+    things are published as they happen, because the request may already be gone: the
+    records are stored before the answer is returned, so that a request which gave up does
+    not throw the work away, and the run's own state (what each source answered above all)
+    is published at its start and at its end.
     """
+    started, analyzed_at = time.monotonic(), _driver_stamp()
     sources = _DriverSources(reader)
-    catalog, catalog_state = _driver_catalog_state()
-    policy, policy_state = _driver_policy_state()
-    posture = _posture()
-    found = driver_inventory.collect(sources)
-    verify = _driver_verifier([row.path for row in found if row.state == "ok"])
-    records = driver_record.build(found, read=sources.read_file, verify=verify, catalog=catalog,
-                                  policy=policy, posture=posture, now=_driver_stamp())
-    for record in records:
-        _driver_store(record, store)
-    rows = _driver_rows(records)
-    return {"ok": True, "count": len(rows), "drivers": rows, "found": len(found),
-            "sources": sources.report, "catalog": catalog_state, "policy": policy_state,
-            "posture": posture, **_driver_counters(rows)}
+    _driver_run_publish(_driver_run("running", analyzed_at=analyzed_at, sources=sources.report))
+    try:
+        catalog, catalog_state = _driver_catalog_state()
+        policy, policy_state = _driver_policy_state()
+        posture = _posture()
+        found = driver_inventory.collect(sources)
+        verify = _driver_verifier([row.path for row in found if row.state == "ok"])
+        records = driver_record.build(found, read=sources.read_file, verify=verify,
+                                      catalog=catalog, policy=policy, posture=posture,
+                                      now=analyzed_at)
+        for record in records:
+            _driver_store(record, store)
+        rows = _driver_rows(records)
+    except BaseException as exc:
+        _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
+                                        sources=sources.report,
+                                        took=round(time.monotonic() - started, 2),
+                                        detail=f"{type(exc).__name__}: {exc}"))
+        raise
+    answer = {"ok": True, "count": len(rows), "drivers": rows, "found": len(found),
+              "sources": sources.report, "catalog": catalog_state, "policy": policy_state,
+              "posture": posture, "analyzed_at": analyzed_at,
+              "took": round(time.monotonic() - started, 2), **_driver_counters(rows)}
+    _driver_run_publish(_driver_run(
+        "done", **{key: value for key, value in answer.items() if key in _DRIVER_RUN_FIELDS}))
+    return answer
 
 
 def _driver_summary(answer):
@@ -17672,12 +17788,19 @@ def api_posture():
 
 @app.route("/api/drivers")
 def api_drivers():
-    """The driver records this box has, the loudest first.
+    """The driver records this box has, the loudest first, and what the last run said.
 
     Every record the store holds, from this run and from the ones before it - each with
-    its own `analyzed_at` and the posture it was taken in. Filters: `source` (one of
-    driver_inventory.SOURCES, held against every source of a record, not only the one it
-    is shown under) and `blocklist` (blocked, allowed, unknown).
+    its own `analyzed_at` and the posture it was taken in. `run` is the provenance of the
+    last run of this process (`state` `running`, `done` or `failed`, with `sources`,
+    `analyzed_at`, the counters and the state the catalog and the policy were read in), or
+    null where none has run: a run that overran its request still publishes it from its
+    thread, so a client that polls after a 504 can see which source came up short instead
+    of reading a short inventory as a complete one.
+
+    Filters: `source` (one of driver_inventory.SOURCES, held against every source of a
+    record, not only the one it is shown under) and `blocklist` (blocked, allowed,
+    unknown).
     """
     source = (request.args.get("source") or "").strip()
     state = (request.args.get("blocklist") or "").strip()
@@ -17690,7 +17813,7 @@ def api_drivers():
         rows = [row for row in rows if source in row["sources"]]
     if state:
         rows = [row for row in rows if (row.get("blocklist") or {}).get("state") == state]
-    return jsonify({"drivers": rows, "count": len(rows)})
+    return jsonify({"drivers": rows, "count": len(rows), "run": _driver_run_state()})
 
 
 @app.route("/api/drivers/catalog")
@@ -17726,7 +17849,7 @@ def api_drivers_inventory():
     except OSError as exc:
         _driver_inventory_release()
         return jsonify({"error": str(exc)}), 501
-    box, store, started = {}, _driver_records, time.monotonic()
+    box, store = {}, _driver_records
 
     def job():
         global _driver_inventory_running
@@ -17747,14 +17870,21 @@ def api_drivers_inventory():
     error = box.get("error")
     if error is not None:
         message = f"the driver inventory failed: {type(error).__name__}: {error}"
-        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message}, status="error")
-        return jsonify({"error": message}), 500
+        run = _driver_run_state()
+        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message, "run": run},
+                     status="error")
+        return jsonify({"error": message, "run": run}), 500
     answer = box.get("answer")
     if answer is None:
         message = f"the driver inventory timed out ({DRIVER_INVENTORY_TIMEOUT}s)"
-        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message}, status="timeout")
-        return jsonify({"error": message}), 504
-    answer["took"] = round(time.monotonic() - started, 2)
+        # The run goes on, and what it found is reachable afterwards: the records in the
+        # store, and what each source answered in the `run` of GET /api/drivers. The
+        # history entry keeps the run as it stood when the request gave up, so a timeout
+        # in the shared timeline is not a measurement without provenance either.
+        run = _driver_run_state()
+        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message, "run": run},
+                     status="timeout")
+        return jsonify({"error": message, "run": run}), 504
     # one history entry per run and not one per record: a run is one measurement of this
     # box, and 400 entries would bury the shared timeline
     answer["scan_id"] = _record_scan("Drivers", _driver_run_name(answer["count"]),
