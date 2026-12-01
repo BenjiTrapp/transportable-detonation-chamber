@@ -491,7 +491,7 @@ transportable-detonation-chamber/
 │   ├── net_ca.py                  # Fake internet: a CA for one session and a certificate per faked name
 │   ├── net_system.py              # Fake internet: addresses, firewall rule, CA and TCP table behind one seam
 │   ├── net_cut.py                 # Packet capture: one time window of a recording cut into a pcap of its own
-│   ├── net_record.py              # Packet capture: one recording of the adapter, its submissions' windows and its files
+│   ├── net_record.py              # Packet capture: one recording of every network card, its submissions' windows and its files
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload

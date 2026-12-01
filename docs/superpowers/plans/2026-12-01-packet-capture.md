@@ -19,9 +19,15 @@ Exact values from the spec. Every task's requirements implicitly include this se
 - **One capture at a time.** `pktmon` has one `start`, one `stop`, one `status`. A second start is refused with 409, after the pattern of `/api/network/session`.
 - **The capture command:** `pktmon start --capture --comp nics --pkt-size 0 --file-name <path> --file-size <MB>`, never `--log-mode circular`.
 - **`--pkt-size 0`** logs the whole packet (the default is 128 bytes).
-- **The adapter is the one with the default route**, read through `SystemOps.default_routes`.
+- **The capture chooses no adapter.** `--comp nics` records every network card and takes none;
+  the design's decision 3 ("the adapter is the one with the default route") is **withdrawn** —
+  naming one claimed a choice the capture never makes. On this VM that is interface 7 and
+  nothing else, but that is a property of the machine.
 - **Every system call goes through `net_system.SystemOps`**, with `FakeSystemOps` in the tests and `WindowsSystemOps` on the machine.
-- **A submission's window** runs from its `submitted_at` minus 2 s to the next submission's `submitted_at` or the stop of the recording, whichever comes first. The lead is named in the report.
+- **A submission's window** runs from its `submitted_at` minus 2 s of lead to the **next window's
+  start** (that is, the next submission's `submitted_at` minus the same lead) or to the stop of the
+  recording, whichever comes first — so adjacent windows meet exactly and no packet is in two
+  files. The lead is named in the report, so a window never looks more precise than it is.
 - **TDC's own traffic is set aside**: the analysis is called with `own_hosts`, `attribute` and `classify`, as a session calls it — never as a bare import.
 - **A recording's report never displaces a session's** in `_net_report_for_sample`.
 - **Artifacts** live under `C:\dumps\network\rec-<time>\`: `adapter.etl`, `adapter.pcapng`, `submission-<id>-<sha8>.pcap`, `recording.json`.

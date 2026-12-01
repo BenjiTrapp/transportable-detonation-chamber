@@ -66,7 +66,9 @@ IOC-Gewinn, um den es geht:
    anlegt — aber das ist eine Eigenschaft der Maschine, keine Wahl der Aufnahme. Siehe
    die zurückgezogene Entscheidung 3.
 3. **Die Detonation als eigene Datei**: fiel eine in das Fenster, entsteht beim
-   Stoppen eine zweite pcapng, die nur deren Zeitraum enthält.
+   Stoppen eine zweite Datei, die nur deren Zeitraum enthält — ein klassisches
+   pcap, weil ein Schnitt eines Adapters einen Link-Typ hat und jeder Leser pcap
+   nimmt. Die Aufnahme selbst bleibt pcapng, denn das schreibt `etl2pcap`.
 4. **Das Fenster im Bericht markiert**: der Bericht der ganzen Aufnahme sagt,
    welcher Abschnitt die Detonation war.
 5. **Beide Dateien gehen durch dieselbe Analyse** wie ein Import — kein zweiter
