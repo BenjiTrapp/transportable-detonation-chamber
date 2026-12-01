@@ -740,6 +740,13 @@ das Phase 1 produziert.
 **In die README gehört trotzdem ein Satz**, dass NetLens die Idee geliefert
 hat. Rechtlich nicht gefordert, wenn nichts übernommen wird, aber richtig.
 
+> **Nachtrag (01.12.):** Der Betreiber hat diesen Satz zurückgenommen. Die
+> README nennt NetLens nicht mehr, und der Test, der die Zeile festhielt
+> (`test_readme_credits_netlens_with_the_idea_and_nothing_else`), ist entfernt.
+> An der Entscheidung oben ändert das nichts — aus NetLens wird weiterhin
+> **nichts** übernommen, und dieser Abschnitt bleibt die Aufzeichnung davon.
+> Weg ist nur die öffentliche Nennung, die rechtlich nicht gefordert war.
+
 Nicht nachgebaut wird ohnehin: Qt-GUI, WinDivert und alles darauf, ein eigener
 ETW-Tracer, eine eigene Memory-Inspektion — Prozessbaum und Memory hat TDC
 schon, und doppelt wäre schlechter als einmal.
