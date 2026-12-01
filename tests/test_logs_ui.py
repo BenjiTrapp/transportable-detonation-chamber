@@ -2159,6 +2159,9 @@ def test_both_themes_style_the_tab():
 
 
 SIX_SOURCES = ["powershell", "access", "mcp", "netflow", "dns", "firewall"]
+# Six, not `log_store.SOURCES`: it stands for the `source=…` rows of the COMMANDS
+# card, which is the LOGS tab's own text (`drivers` has no row there). The CSS
+# guards read log_store.SOURCES, so a new source's rule is covered by them.
 
 
 def test_every_log_source_has_a_colour_of_its_own():
@@ -2184,7 +2187,13 @@ def test_every_log_source_has_a_colour_of_its_own():
 
 def test_a_generic_rule_never_overrides_the_colour_of_a_source():
     """.logs-source and .logs-src used to reset --logs-src after the rules of
-    the sources, which have the same specificity: every chip and badge was grey."""
+    the sources, which have the same specificity: every chip and badge was grey.
+
+    Read against `log_store.SOURCES`, not against SIX_SOURCES: the guard has to
+    cover the rule of every source there is, and `drivers` came with the DRIVERS
+    tab after SIX_SOURCES was written (which still holds the COMMANDS card, the
+    LOGS tab's own text)."""
+    import log_store                       # noqa: WPS433 - after conftest set sys.path
     for path in (STYLE_CSS, THEME_CSS):
         order = []     # (selector, sets the colour) in the order of the sheet
         for prelude, body in _css_blocks(_strip_comments(_read(path))):
@@ -2193,9 +2202,10 @@ def test_a_generic_rule_never_overrides_the_colour_of_a_source():
             sets = bool(re.search(r"--logs-src(?:-rgb)?\s*:", body))
             order += [(selector.strip(), sets) for selector in _selectors(prelude)]
         for kind in ("src", "source"):
-            per = [i for i, (sel, sets) in enumerate(order) if sets and re.search(r"\.logs-%s-(%s)$" % (kind, "|".join(SIX_SOURCES)), sel)]
+            per = [i for i, (sel, sets) in enumerate(order)
+                   if sets and re.search(r"\.logs-%s-(%s)$" % (kind, "|".join(log_store.SOURCES)), sel)]
             if path == STYLE_CSS:
-                assert len(per) == 6, (kind, [order[i][0] for i in per])
+                assert len(per) == len(log_store.SOURCES), (kind, [order[i][0] for i in per])
             generic = [i for i, (sel, sets) in enumerate(order)
                        if sets and re.search(r"\.logs-%s$" % kind, sel)]
             late = [order[i][0] for i in generic if per and i > min(per)]

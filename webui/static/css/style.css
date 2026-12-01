@@ -224,6 +224,19 @@
     --syscall-diverged-rgb: 61, 189, 255;
     --syscall-unreadable: #8089b8;
     --syscall-unreadable-rgb: 128, 137, 184;
+    /* The DRIVERS tab: the three states of the BYOVD comparison. blocked is a
+       quiet blue (a deny rule matched: the state a reader may pass over),
+       allowed amber (a comparison was made and nothing matched, which about a
+       known-vulnerable driver is the BYOVD case itself), unknown a dim grey -
+       it is the normal state of almost every driver and says nothing at all, so
+       it is never a green and never louder than a finding. Red belongs to the
+       posture banner alone. */
+    --drivers-state-blocked: #5b8fd6;
+    --drivers-state-blocked-rgb: 91, 143, 214;
+    --drivers-state-allowed: #ffbf26;
+    --drivers-state-allowed-rgb: 255, 191, 38;
+    --drivers-state-unknown: #6f78a3;
+    --drivers-state-unknown-rgb: 111, 120, 163;
     --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
     --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --radius: 4px;
@@ -14221,4 +14234,472 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .syscall-draft-result-error {
     border-left-color: var(--severity-critical);
     color: var(--severity-critical);
+}
+
+/* ===== DRIVERS tab =====================================================================
+   The posture banner over the work area, the list on the left, the dossier on the right and
+   the findings and the catalog under them. Below 1400px the dossier goes under the list.
+   The three state colours are the palette's --drivers-state-*; red is the banner's alone,
+   because the box standing in the workbench posture is the loudest thing this tab can say. */
+.drivers-state-blocked {
+    color: var(--drivers-state-blocked);
+    border-color: var(--drivers-state-blocked);
+    background: rgba(var(--drivers-state-blocked-rgb), 0.12);
+}
+.drivers-state-allowed {
+    color: var(--drivers-state-allowed);
+    border-color: var(--drivers-state-allowed);
+    background: rgba(var(--drivers-state-allowed-rgb), 0.14);
+}
+/* Not a green and not a tone of its own loudness: `unknown` is the normal state of almost
+   every driver of a Windows box and makes no statement at all. */
+.drivers-state-unknown {
+    color: var(--drivers-state-unknown);
+    border-color: var(--drivers-state-unknown);
+    background: rgba(var(--drivers-state-unknown-rgb), 0.1);
+}
+.drivers-posture {
+    padding: 8px 14px 0;
+}
+.drivers-posture-box {
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-card);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--text-dim);
+    border-radius: var(--radius);
+}
+.drivers-posture-box[data-stance="detonation"] {
+    border-left-color: var(--drivers-state-blocked);
+}
+.drivers-posture-box[data-stance="unread"] {
+    border-left-color: var(--severity-medium);
+}
+/* The one red of this tab: the box answers differently in this posture, and so does a
+   sample detonated in it. */
+.drivers-posture-box[data-stance="workbench"] {
+    color: var(--severity-critical);
+    border-left-color: var(--severity-critical);
+    background: rgba(var(--severity-critical-rgb), 0.08);
+}
+.drivers-posture-said {
+    font-weight: 600;
+}
+.drivers-posture-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+.drivers-posture-chip {
+    display: inline-flex;
+    gap: 5px;
+    align-items: baseline;
+    padding: 2px 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-primary);
+    border-radius: 999px;
+}
+.drivers-posture-chip[data-stance="workbench"] {
+    color: var(--severity-critical);
+    border-color: var(--severity-critical);
+}
+.drivers-posture-chip[data-stance="unread"] {
+    color: var(--severity-medium);
+    border-color: var(--severity-medium);
+}
+.drivers-posture-name {
+    color: inherit;
+}
+.drivers-posture-word {
+    color: var(--text-muted);
+}
+.drivers-posture-chip[data-stance="workbench"] .drivers-posture-word,
+.drivers-posture-chip[data-stance="unread"] .drivers-posture-word {
+    color: inherit;
+}
+.drivers-run,
+.drivers-notice {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    align-items: baseline;
+    padding: 6px 14px 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.drivers-notice {
+    color: var(--text-secondary);
+}
+.drivers-run[hidden],
+.drivers-notice[hidden],
+.drivers-lower.drivers-lower-folded > .drivers-lower-body {
+    display: none;
+}
+.drivers-run-head {
+    color: var(--text-secondary);
+}
+.drivers-run-counts,
+.drivers-run-sources {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    align-items: baseline;
+    min-width: 0;
+}
+.drivers-run-detail {
+    color: var(--severity-medium);
+    overflow-wrap: anywhere;
+}
+.drivers-run-source {
+    padding: 1px 6px;
+    border: 1px solid var(--border-primary);
+    border-radius: 999px;
+}
+.drivers-run-source[data-state="failed"] {
+    border-color: var(--severity-medium);
+    color: var(--severity-medium);
+}
+.drivers-run-source[data-state="partial"] {
+    border-color: var(--severity-medium);
+}
+.drivers-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 14px 0;
+}
+.drivers-toolbar .filter-input {
+    flex: 1 1 260px;
+    min-width: 0;
+}
+.drivers-work {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 34%);
+    grid-template-rows: minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 8px 14px 12px;
+}
+.drivers-list-panel {
+    grid-column: 1;
+    grid-row: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-card);
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius);
+}
+.drivers-dossier {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+}
+.drivers-lower {
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.drivers-lower-bar {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+.drivers-lower-fold {
+    flex: 0 0 auto;
+    padding: 0 6px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.3;
+    color: var(--accent-cyan);
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    cursor: pointer;
+}
+.drivers-lower-fold:hover {
+    border-color: var(--border-accent);
+}
+.drivers-lower-folded .drivers-lower-fold {
+    transform: rotate(-90deg);
+}
+.drivers-lower-note {
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+.drivers-lower-body {
+    flex: 1 1 auto;
+    height: clamp(180px, 32vh, 340px);
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 8px;
+}
+@media (max-width: 1399px) {
+    .drivers-work {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(260px, 1fr) auto auto;
+    }
+    .drivers-list-panel {
+        grid-column: 1;
+        grid-row: 1;
+    }
+    .drivers-dossier {
+        grid-column: 1;
+        grid-row: 2 / span 1;
+    }
+    .drivers-lower {
+        grid-column: 1;
+        grid-row: 3;
+    }
+    .drivers-lower-body {
+        grid-template-columns: minmax(0, 1fr);
+        height: auto;
+    }
+}
+.drivers-list-head {
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-primary);
+}
+.drivers-rows {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+}
+.drivers-row {
+    display: grid;
+    grid-template-columns: 9.5rem minmax(0, 1.3fr) minmax(0, 1fr) 3rem 4.5rem;
+    gap: 8px;
+    align-items: baseline;
+    width: 100%;
+    padding: 5px 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    text-align: left;
+    color: var(--text-secondary);
+    background: none;
+    border: 0;
+    border-bottom: 1px solid rgba(var(--border-primary-rgb), 0.6);
+    cursor: pointer;
+}
+.drivers-row:hover {
+    background: var(--bg-card-hover);
+}
+.drivers-row.selected {
+    background: var(--bg-tertiary);
+}
+/* The filter dims a row and never removes it: a list that drops rows moves the rest under
+   the hand of a reader who is walking down it. */
+.drivers-row-dim {
+    opacity: 0.32;
+}
+.drivers-row-state {
+    padding: 1px 6px;
+    border: 1px solid;
+    border-radius: 3px;
+    text-align: center;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.drivers-row-partial {
+    margin-left: 3px;
+}
+.drivers-row-name,
+.drivers-row-signer {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.drivers-row-name {
+    color: var(--text-primary);
+}
+.drivers-row-known {
+    margin-left: 6px;
+    padding: 0 4px;
+    font-size: 10px;
+    color: var(--severity-medium);
+    border: 1px solid var(--severity-medium);
+    border-radius: 3px;
+}
+.drivers-row-flags,
+.drivers-row-loaded {
+    color: var(--text-muted);
+}
+.drivers-empty {
+    padding: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.drivers-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-card);
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius);
+}
+.drivers-panel-head {
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-primary);
+}
+.drivers-panel-title {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+}
+.drivers-panel-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 8px 10px;
+    overflow-y: auto;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+/* The three sections of the dossier a later plan fills: there, named, and quiet. */
+.drivers-panel-later {
+    flex: 0 0 auto;
+    opacity: 0.72;
+}
+.drivers-dossier-name {
+    margin: 0 0 6px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.drivers-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-bottom: 8px;
+}
+.drivers-field {
+    display: grid;
+    grid-template-columns: 8.5rem minmax(0, 1fr);
+    gap: 8px;
+    align-items: baseline;
+}
+.drivers-field-name {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.drivers-field-value {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.drivers-field-value code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+}
+.drivers-note,
+.drivers-muted {
+    margin: 4px 0 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+.drivers-finding {
+    margin-bottom: 8px;
+}
+.drivers-finding-state {
+    display: inline-block;
+    padding: 1px 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    border: 1px solid;
+    border-radius: 3px;
+}
+.drivers-finding-text {
+    margin: 5px 0 0;
+}
+.drivers-finding-basis {
+    margin: 4px 0 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+/* What the answer could not reach, in the colour of a warning and not of an error: it is a
+   limit of the comparison, and the comparison was still made. */
+.drivers-finding-partial {
+    margin: 5px 0 0;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    color: var(--severity-medium);
+    border-left: 3px solid var(--severity-medium);
+}
+.drivers-limits {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+.drivers-limits li + li,
+.drivers-flags li + li {
+    margin-top: 4px;
+}
+.drivers-flags {
+    margin: 6px 0 0;
+    padding-left: 18px;
+}
+.drivers-artifact {
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(var(--border-primary-rgb), 0.6);
+}
+.drivers-artifact-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-primary);
+}
+.drivers-artifact-state {
+    margin-left: 6px;
+    padding: 0 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    border: 1px solid var(--border-primary);
+    border-radius: 3px;
+}
+.drivers-artifact-state[data-state="missing"],
+.drivers-artifact-state[data-state="unreadable"] {
+    color: var(--severity-medium);
+    border-color: var(--severity-medium);
+}
+.drivers-artifact-path {
+    display: block;
+    margin-top: 3px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
 }

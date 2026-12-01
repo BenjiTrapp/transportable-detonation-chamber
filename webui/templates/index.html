@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=103">
-    <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=41">
+    <link rel="stylesheet" href="/static/css/style.css?v=104">
+    <link rel="stylesheet" href="/static/css/theme-layout.css?v=15">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=42">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -95,6 +95,7 @@
                     <button class="tab" data-tab="filemap">FileMap</button>
                     <button class="tab" data-tab="rizin">Rizin</button>
                     <button class="tab" data-tab="syscalls">SYSCALLS</button>
+                    <button class="tab" data-tab="drivers">DRIVERS</button>
                     <button class="tab" data-tab="litterbox">LitterBox</button>
                     <button class="tab" data-tab="submit">Submit</button>
                 </nav>
@@ -1503,6 +1504,95 @@
                 </div>
             </div>
 
+            <!-- DRIVERS Tab -->
+            <div class="tab-content" id="tab-drivers">
+                <div class="content-header">
+                    <h2 data-info="Every driver of this box as one row, matched against the LOLDrivers catalog and the deny rules of the policy. The banner under this line says which posture the box stands in, and no finding here is readable without it.">Drivers</h2>
+                    <span class="content-subtitle" id="drivers-subtitle">Driver inventory and BYOVD comparison</span>
+                    <div class="header-actions">
+                        <button type="button" class="btn btn-sm" id="drivers-refresh" onclick="driversRefresh()" title="Read the records, the posture and the catalog again">Refresh</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="drivers-inventory" onclick="driversRunInventory()" title="Read the loaded kernel modules, the driver services and the .sys files of System32\drivers again and match them">INVENTORY</button>
+                    </div>
+                </div>
+                <div class="drivers-posture" id="drivers-posture" role="status"></div>
+                <div class="drivers-run" id="drivers-run" role="status" hidden></div>
+                <div class="drivers-notice" id="drivers-notice" role="status" hidden></div>
+                <div class="drivers-toolbar" id="drivers-toolbar">
+                    <input type="text" id="drivers-filter" class="filter-input" placeholder="Filter by name, path, signer or hash" aria-label="Filter drivers" autocomplete="off" spellcheck="false" oninput="driversOnFilter()">
+                    <select id="drivers-filter-state" class="filter-select" aria-label="BYOVD state" onchange="driversOnFilter()">
+                        <option value="">every state</option>
+                        <option value="blocked">blocked</option>
+                        <option value="allowed">no rule matched</option>
+                        <option value="unknown">nothing is known</option>
+                    </select>
+                    <select id="drivers-filter-source" class="filter-select" aria-label="Where the driver was found" onchange="driversOnFilter()">
+                        <option value="">every source</option>
+                        <option value="dropped">dropped by a sample</option>
+                        <option value="uploaded">uploaded</option>
+                        <option value="loaded">loaded in the kernel</option>
+                        <option value="disk">on disk</option>
+                    </select>
+                </div>
+                <div class="drivers-work" id="drivers-work">
+                    <div class="drivers-list-panel">
+                        <div class="drivers-list-head" id="drivers-list-head"></div>
+                        <div class="drivers-rows" id="drivers-rows"></div>
+                    </div>
+                    <div class="drivers-dossier" id="drivers-dossier">
+                        <section class="drivers-panel" id="drivers-identity" aria-label="Identity">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The chosen driver whole: its paths, every digest a deny rule could be held against, the signature, the catalog entry and the posture the record was taken under.">IDENTITY</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="drivers-identity-body"></div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-static" data-plan="B" aria-label="Static findings">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">STATIC</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">The static findings of a <code>.sys</code> &mdash; the primitives it offers, each with its address and Open in Rizin &mdash; are filled by plan B, the static driver analysis. Until then a driver's <code>flags</code> are empty, and that is not the same as a driver without findings.</p>
+                            </div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-dynamic" data-plan="C" aria-label="Dynamic findings">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">DYNAMIC</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">The effect diff of a load &mdash; what changed on the box while the driver was in the kernel &mdash; is filled by plan C, which brings the posture change and the loading itself. Nothing in this tab loads or unloads a driver.</p>
+                            </div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-kernel" data-plan="D" aria-label="Kernel view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">KERNEL</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">What a local kernel debugger says about this driver is filled by plan D, the kd session. This tab asks the kernel nothing beyond the module list the posture is read from.</p>
+                            </div>
+                        </section>
+                    </div>
+                    <div class="drivers-lower" id="drivers-lower">
+                        <div class="drivers-lower-bar">
+                            <button type="button" class="drivers-lower-fold" id="drivers-lower-fold" aria-expanded="true" aria-controls="drivers-lower-body" title="Fold the findings and the catalog away" aria-label="Fold the findings and the catalog away" onclick="driversToggleLower()">▾</button>
+                            <span class="drivers-lower-note" id="drivers-lower-note"></span>
+                        </div>
+                        <div class="drivers-lower-body" id="drivers-lower-body">
+                            <section class="drivers-panel" aria-label="Findings">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="Every finding about the chosen driver, the loudest first: what the BYOVD answer rests on, what could not be compared, and the two blind spots the comparison has by construction.">FINDINGS</h3>
+                                </div>
+                                <div class="drivers-panel-body" id="drivers-findings"></div>
+                            </section>
+                            <section class="drivers-panel" aria-label="Catalog and policy">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="What this box has to recognise a driver with: the LOLDrivers catalog and the deny rules of the policy, each with the state of its file. Without either file nothing is known about any driver below.">CATALOG</h3>
+                                </div>
+                                <div class="drivers-panel-body" id="drivers-catalog"></div>
+                            </section>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <!-- ETW Browser Tab -->
             <div class="tab-content" id="tab-etw">
                 <div class="content-header">
@@ -1803,6 +1893,13 @@
                             <p><strong>GRAPH</strong>, beside MAP, draws the import graph of <code>C:\Windows\System32</code> in the map's place: what each of the binaries there (3,999 on the build this was measured on) imports and exports, with every forwarder followed to the module that defines it. It is made on this VM from the files themselves, offline, by <code>scripts/build-binary-graph.ps1</code> at provisioning; when it is missing the web UI builds it in the background and the tab says so. <em>PATH</em> asks one question, <em>path to syscall</em>, <em>importers</em>, <em>imports</em>, <em>syscall callers</em>, <em>forwarders</em> or <em>shared dependencies</em>, and draws the answer from left to right, one layer per hop: from an import such as <code>kernel32.dll</code> and <code>WriteProcessMemory</code> down to the syscall number of this build's baseline. <em>EXPLORE</em> starts at one binary and opens its neighbours node by node: EXPAND opens the modules it imports from and the ones that import it, as many hops as DEPTH says, and FUNCTIONS the functions it imports, always one hop; at most 400 nodes are drawn, and the line above the canvas says what was left out. <em>FIGURES</em> counts the whole stock, and a number opens the list behind it. The graph gets the room: in GRAPH the panels of the last scan (DEVIATIONS, DIRECT SYSCALL STUBS, KNOWN HOOKS) are folded away, with a bar that names them, carries each one's count as it is written, says when a stub search was not complete or the hook list could not be read, and opens them again in one click, and <strong>&#8689;</strong> folds the rows of the figures table too, which on the chamber takes the canvas from 240 to 647 px. EXPLORE, which works on the canvas, starts with those rows folded; PATH, whose answer is short, keeps them beside it. The figures' own line stays either way, the one that says how many binaries had a table cut short and how many files were not read at all, and a fold or unfold by hand is kept from then on. The canvas zooms with the wheel and the + and &minus; buttons, FIT brings every node into view, LAYOUT lays them out again, and dragging moves a node or the view. A <strong>solid edge is read from the binaries</strong>. The last hop from a Win32 function to its Nt counterpart is not in any binary: it comes from a hand-curated table, and it is a <strong>dashed edge marked curated</strong>, at most one per path and always the last. The step from a Zw name of ntdll to its Nt name is curated too, a naming convention that no binary states, in a path and in the syscall callers alike, and so are the rows of the table that FIGURES lists as curated transitions. A path that ends in an Nt name which ntdll or win32u exports is derived throughout. Where a table of a binary was cut short when it was read, the answer says so: the counts of the exploration and the figures are lower bounds, and any other answer is not certain. WinGraph is only linked to, never queried.</p>
                         </div>
                         <div class="help-guide-item">
+                            <h4>DRIVERS</h4>
+                            <p>Every driver this box has, as one row per file: the loaded kernel modules, the driver services, the <code>.sys</code> files of <code>System32\drivers</code> and what a sample dropped, merged over the SHA-256 &mdash; the same file under two paths is one row with both. Columns: name, signer, the BYOVD state, how many static findings and whether it is loaded; the loudest finding stands first. INVENTORY reads the three system sources again and matches every file against the LOLDrivers catalog and the deny rules of the policy; the line under the banner says what each source answered, so a run that came up short is not read as a complete one. The filter dims what does not match instead of removing it, so a row keeps its place while you walk down the list.</p>
+                            <p>The three words of the BYOVD state mean exactly this much: <em>blocked</em> &mdash; a deny rule of the policy matched this file, and the rule is named. <em>no rule matched</em> (the API's <code>allowed</code>) &mdash; a comparison was made and nothing matched; it is <strong>not</strong> "proven not blocked", and about a driver the catalog knows it is the BYOVD finding itself. <em>nothing is known</em> (the API's <code>unknown</code>) &mdash; three different things, and the tab keeps them apart: <em>no policy</em> (there is none on this box to check against), <em>nothing comparable</em> (the policy was read and carries rules, but nothing of this file could be held against them) and <em>not in the catalog</em> (the rules were compared, none matched, and the catalog does not know the file). None of the three is a clean bill of health, and none is ever shown in the colour of one.</p>
+                            <p>FINDINGS under the list says what the answer rests on, in words: which digests and names were compared, and which rule kinds the policy carries that nothing could be given for. Two blind spots are there by construction and are named with every state: a hash rule of a policy may be a <strong>page hash</strong>, and nothing in the policy says which one it is &mdash; a page hash is never computed here, so such a rule matches nothing; and a <strong>signer deny rule matches nothing at all</strong> yet, because the signature check does not produce the TBS hash those rules are held against. CATALOG beside it holds the state of the two files the recognition rests on: <em>missing</em> and <em>unreadable</em> are states, not an empty catalog, and a policy that denies nothing says so &mdash; without either file every driver is <em>nothing is known</em>.</p>
+                            <p>The banner at the top is the posture of the box, read as it <em>is</em>: Secure Boot, HVCI, the Microsoft vulnerable-driver blocklist, test signing, kernel debugging and whether MakeMePPL is <em>loaded</em> (a module in the kernel now, not a service that is registered). It turns red when the box stands in the <strong>workbench</strong> posture &mdash; one of those switches away from a detonation chamber &mdash; because a sample detonated in it behaves differently, and every finding below was taken in it; each record keeps its own copy of the posture, and the dossier shows it. A switch nothing could read is named as not read, never as off. The dossier on the right has four sections: <em>Identity</em> is filled here, <em>Static</em>, <em>Dynamic</em> and <em>Kernel</em> name the plan that fills them. Nothing in this tab loads, unloads or installs a driver, and nothing changes the blocklist.</p>
+                        </div>
+                        <div class="help-guide-item">
                             <h4>LitterBox</h4>
                             <p>Files in the LitterBox sandbox with static, dynamic and EDR results.</p>
                         </div>
@@ -2075,6 +2172,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=178"></script>
+    <script src="/static/js/app.js?v=179"></script>
 </body>
 </html>
