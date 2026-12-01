@@ -22,6 +22,14 @@ windows it cuts out of the converted capture when it stops. What these tests hol
     only one, so the next recording could not start), and the folders of recordings that never stopped are named
   * **the disk cannot be filled unseen**: the newest ``KEEP`` recordings are kept, and only as many as the byte
     budget holds
+  * **every file it leaves becomes a report**, one per call of the analysis, and what a recording adds to an import
+    is the marking: the report of the whole adapter names every window inside it, a window's report names its own.
+    Both are ``online``, because an adapter capture holds what really went over the wire; a session of the fake
+    internet beside the recording is a note in the report and never the mode
+  * **the analysis is called the way a session calls it**, with ``own_hosts`` and the session's own attribution and
+    classification, and never as ``POST /api/network/import`` calls it: the operator's browser talks to the guest
+    over the very adapter being recorded and the ``POST /api/submit`` carries the sample's own bytes across it, so
+    without TDC's own traffic set aside the sample would be in its own report as a file that crossed the wire
 
 Everything runs against ``net_system.FakeSystemOps``, so none of it touches Windows. The fake writes no files - the
 capture and its conversion are pktmon's - so a test that wants a capture to cut from plants it itself
@@ -35,12 +43,16 @@ import time
 import dpkt
 import pytest
 
+import net_analyze
 import net_flows
 import net_record
 import net_runner
 import net_session
 import net_system
 from test_net_cut import _pcapng
+from test_net_default_rules import Capture
+
+OWN_HOST = "updates.tdc.test"       # a name TDC itself contacts, as ``own_hosts`` names them
 
 
 class _Clock:
@@ -92,6 +104,19 @@ def _plant_etl(directory, size):
     return path
 
 
+def _own_and_sample_traffic():
+    """``(ts, frame)`` pairs of two errands on the recorded adapter, for the analysis to read.
+
+    The first is TDC's own tool-update check, whose name is in ``own_hosts``. The second is a 4000-byte upload
+    that nothing on this machine can be shown to have sent, which is the shape the sample's own bytes have when
+    ``POST /api/submit`` carries them over the very adapter that is being recorded.
+    """
+    cap = Capture()
+    cap.get(1012.0, OWN_HOST, "/releases/latest", b"{}", "application/json")
+    cap.post(1013.0, "drop.top", "/upload", os.urandom(4000), "application/octet-stream")
+    return sorted(cap.packets, key=lambda packet: packet[0])
+
+
 def _stamp(ts):
     """``ts`` as the reasons write a moment (``net_runner``'s format, UTC)."""
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
@@ -113,6 +138,23 @@ def _packets(path):
         return [(ts, frame) for ts, frame, _linktype in records]
     finally:
         records.close()
+
+
+class _PartialConversion(net_system.FakeSystemOps):
+    """A machine whose conversion writes part of a capture and then fails, as a full disk during ``etl2pcap`` does.
+
+    ``FakeSystemOps.fail`` raises before the method has any effect, so it can never leave a file behind - and a
+    conversion that leaves one is the case a finding of the recording must not call absent.
+    """
+
+    def __init__(self, packets, **kw):
+        super().__init__(**kw)
+        self.packets = list(packets)
+
+    def capture_to_pcapng(self, etl_path, out_path):
+        self.calls.append(("capture_to_pcapng", etl_path, out_path))
+        _pcapng(out_path, [(1, None)], [(0, int(round(ts * 10 ** 6)), frame) for ts, frame in self.packets])
+        raise net_system.SystemOpsError("etl2pcap: No space left on device")
 
 
 def _folder(root, name, etl_bytes=0, finished=False, mtime=None):
@@ -251,6 +293,229 @@ def test_the_finished_recording_is_on_disk_as_recording_json(tmp_path):
     assert document["lead_s"] == 2.0
     assert [(s["id"], s["at"], s["until"], s["packets"]) for s in document["submissions"]] \
         == [("aaa", 1008.0, 1030.0, 1)]
+
+
+# --- the reports of what was recorded -------------------------------------------------------------------------------
+
+def test_the_adapter_report_names_every_window_and_a_submission_report_only_its_own(tmp_path):
+    """Every file a recording leaves becomes a report, and what a recording adds to an import is the marking: the
+    report of the whole adapter names every window inside it, a window's report names its own and carries the
+    sample it belongs to."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1020.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y"), (1025.0, b"z")])
+    status = rec.stop()
+    first = status["submissions"][0]
+    assert [(r["kind"], r["submission"]) for r in status["reports"]] \
+        == [("adapter", None), ("submission", "aaa"), ("submission", "bbb")]
+
+    adapter = status["reports"][0]
+    assert adapter["file"] == os.path.join(directory, net_record.PCAPNG_NAME)
+    assert adapter["sample_sha256"] is None     # the whole adapter is no one sample's
+    marked = adapter["report"]["recording"]
+    assert (marked["id"], marked["started"], marked["stopped"]) == (status["id"], 1000.0, 1030.0)
+    assert marked["lead_s"] == 2.0              # a window is never read as the submission's own span
+    # the marking of the whole recording: both windows, each with the span its file holds
+    assert [(s["id"], s["at"], s["until"]) for s in marked["submissions"]] \
+        == [("aaa", 1008.0, 1018.0), ("bbb", 1018.0, 1030.0)]
+
+    own = status["reports"][1]
+    assert own["file"] == first["file"] and own["sample_sha256"] == "11" * 32
+    assert own["report"]["sample_sha256"] == "11" * 32
+    assert own["report"]["filename"] == os.path.basename(first["file"])
+    inside = own["report"]["recording"]
+    assert [(s["id"], s["at"], s["until"]) for s in inside["submissions"]] == [("aaa", 1008.0, 1018.0)]
+    assert (inside["id"], inside["lead_s"]) == (status["id"], 2.0)
+    assert [(s["id"], s["at"], s["until"]) for s in status["reports"][2]["report"]["recording"]["submissions"]] \
+        == [("bbb", 1018.0, 1030.0)]
+
+    # an adapter capture shows what really went over the wire, so both are online; the ids are the reports' own
+    assert [r["report"]["mode"] for r in status["reports"]] == ["online", "online", "online"]
+    assert len({r["id"] for r in status["reports"]}) == 3
+    # and the recording itself names its reports without carrying them, so a poll stays small (net_runner's way)
+    assert [(r["kind"], r["id"], r["file"], r["sample_sha256"], r["submission"])
+            for r in rec.status()["reports"]] \
+        == [(r["kind"], r["id"], r["file"], r["sample_sha256"], r["submission"]) for r in status["reports"]]
+    assert all("report" not in row for row in rec.status()["reports"])
+    with open(os.path.join(directory, net_record.STATE_NAME), encoding="utf-8") as fh:
+        assert [r["id"] for r in json.load(fh)["reports"]] == [r["id"] for r in status["reports"]]
+    # and every report is plain JSON: the web UI keeps them where it keeps an import's
+    assert json.loads(json.dumps(adapter["report"]))["recording"]["id"] == status["id"]
+
+
+def test_the_analysis_is_called_the_way_a_session_calls_it_not_as_a_bare_import(tmp_path, monkeypatch):
+    """A recording of the adapter holds TDC's own traffic: the operator's browser sits on the host and talks to the
+    guest over the very adapter being recorded, and the ``POST /api/submit`` carries the sample's own bytes across
+    it. So the analysis is called as a session calls it - with ``own_hosts`` and the session's own attribution and
+    classification - and never as ``POST /api/network/import`` calls it, which passes none of the three. Called
+    that way the sample's own upload is a file that crossed the wire, which is a false statement about the
+    sample."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, own_hosts=(OWN_HOST,))
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, _own_and_sample_traffic())
+    calls = []
+    whole = net_analyze.analyze_pcap
+
+    def watched(path, **kw):
+        calls.append(dict(kw, path=path))
+        return whole(path, **kw)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(net_analyze, "analyze_pcap", watched)
+        status = rec.stop()
+
+    window = status["submissions"][0]["file"]
+    # one call per file, each told it is a capture of the wire
+    assert [c["path"] for c in calls] == [os.path.join(directory, net_record.PCAPNG_NAME), window]
+    assert [c["mode"] for c in calls] == ["online", "online"]
+    for call in calls:
+        # the session's own two hooks, not a bare import's None, and the names TDC contacts behind the classifier
+        assert isinstance(call["attribute"].__self__, net_session.Attribution)
+        assert isinstance(call["classify"].__self__, net_session.Traffic)
+        assert call["classify"].__self__.own_hosts == (OWN_HOST,)
+        assert os.getpid() in call["classify"].__self__.own_pids
+    # the sample's own process name goes with its window's report, and nothing of it with the whole adapter's
+    assert [c["process"] for c in calls] == ["", "a.exe"]
+
+    report = status["reports"][1]["report"]
+    # TDC's own errand is set aside by its name, and the reason says which name did it: that is own_hosts biting
+    errand = [e for e in report["events"] if e.get("dest") == OWN_HOST]
+    assert errand, [e.get("dest") for e in report["events"]]
+    assert all(e["origin"] == "housekeeping" for e in errand)
+    assert all("a name TDC itself contacts" in e["origin_reason"] for e in errand)
+    # the upload no process can be named for is kept, and set aside rather than scored
+    upload = [e for e in report["events"] if e["type"] == "upload"]
+    assert len(upload) == 1 and upload[0]["origin"] == "unattributed"
+    assert [f["kind"] for f in report["evidence_findings"]] == []
+    # what the recording still says about the sample: the lookup it could not attribute to anyone else counts, so
+    # the name and the address are indicators (Ruling 166) - setting TDC's own aside blinds nothing
+    assert "drop.top" in [i["value"] for i in report["iocs"]]
+    assert OWN_HOST not in [i["value"] for i in report["iocs"]]
+
+    # and the bare import that /api/network/import makes of the same file, with none of the three
+    bare = whole(window, mode="online")
+    assert all(e.get("origin") is None for e in bare["events"])          # everything is scored
+    assert any(f["kind"] == "exfil_upload" for f in bare["evidence_findings"])
+    assert OWN_HOST in [i["value"] for i in bare["iocs"]]                # and TDC's own errand is an indicator
+
+
+def test_a_session_that_ran_during_the_recording_is_a_note_and_not_the_mode(tmp_path):
+    """Goal 6: a recording during an isolated session is allowed and is expressly the cross-check. That session's
+    own servers answered inside this machine, and that is a note in the report - never the mode, because what is in
+    an adapter capture went over the wire."""
+    clock = _Clock(1000.0)
+    session = {"phase": "running", "id": "ses-1", "mode": "isolated"}
+    rec, _ops = _running(tmp_path, clock=clock, session_status=lambda: dict(session))
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    session.update({"phase": "idle", "id": None, "mode": None})     # it ended before the recording was stopped
+    status = rec.stop()
+    assert [(s["id"], s["mode"]) for s in status["sessions"]] == [("ses-1", "isolated")]
+    assert status["reports"]
+    for row in status["reports"]:
+        assert row["report"]["mode"] == "online"
+        note = row["report"]["note"]
+        assert "ses-1" in note and "isolated" in note and "cross-check" in note
+
+
+def test_a_recording_beside_no_session_says_nothing_about_one(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, session_status=lambda: {"phase": "idle", "id": None})
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    assert status["sessions"] == []
+    assert status["reports"] and all("cross-check" not in r["report"]["note"] for r in status["reports"])
+
+
+def test_a_session_status_that_raises_is_absorbed_like_the_clock(tmp_path):
+    """The hook is the caller's, and a route's thread is on the other side of the start, the submission and the
+    stop. None of them may hand the caller back an exception of it, and the reports still come."""
+    def gone():
+        raise RuntimeError("the session runner is not there")
+
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, session_status=gone)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    assert status["phase"] == "idle" and status["sessions"] == []
+    assert [r["kind"] for r in status["reports"]] == ["adapter", "submission"]
+    assert all("cross-check" not in r["report"]["note"] for r in status["reports"])
+
+
+def test_a_note_that_cannot_name_every_session_counts_the_rest(tmp_path):
+    """A note that named some of the sessions and said nothing of the others would read as the whole list."""
+    clock = _Clock(1000.0)
+    running = {"phase": "running", "id": "ses-0", "mode": "isolated"}
+    rec, _ops = _running(tmp_path, clock=clock, session_status=lambda: dict(running))
+    for n in range(1, net_record.MAX_SESSIONS_NAMED + 3):        # one session apiece, the start's already noted
+        running["id"] = "ses-%d" % n
+        clock.at(1000.0 + 10.0 * n)
+        rec.note_submission("s%d" % n, "11" * 32, "a.exe")
+    clock.at(2000.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1500.0, b"y")])
+    status = rec.stop()
+    assert [s["id"] for s in status["sessions"]] \
+        == ["ses-%d" % n for n in range(0, net_record.MAX_SESSIONS_NAMED + 3)]
+    note = status["reports"][0]["report"]["note"]
+    assert "ses-%d" % (net_record.MAX_SESSIONS_NAMED - 1) in note        # the last one it names
+    assert "ses-%d" % net_record.MAX_SESSIONS_NAMED not in note          # and the ones it does not
+    assert "and 3 more" in note
+
+
+def test_a_file_whose_analysis_failed_gets_no_report_and_the_other_files_still_do(tmp_path, monkeypatch):
+    """A report nobody could make is not invented, and one file's failure takes no other file's report with it."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    whole = net_analyze.analyze_pcap
+
+    def refuse(path, **kw):
+        if os.path.basename(path) == net_record.PCAPNG_NAME:
+            raise MemoryError("the analysis ran out of memory")
+        return whole(path, **kw)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(net_analyze, "analyze_pcap", refuse)
+        status = rec.stop()
+    assert [r["kind"] for r in status["reports"]] == ["submission"]
+    reason = [r for r in status["incomplete"] if "could not be analyzed" in r]
+    assert len(reason) == 1, status["incomplete"]
+    assert net_record.PCAPNG_NAME in reason[0] and "ran out of memory" in reason[0]
+    assert "in no report" in reason[0]
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["report of %s" % net_record.PCAPNG_NAME]
 
 
 # --- what the recorder refuses to claim -----------------------------------------------------------------------------
@@ -461,6 +726,62 @@ def test_a_conversion_that_fails_is_said_and_the_recording_still_stops(tmp_path)
         assert any("etl2pcap: boom" in r for r in json.load(fh)["incomplete"])
 
 
+def test_a_conversion_that_fails_keeps_the_etl_and_invents_nothing(tmp_path):
+    """Nothing was converted, so there is nothing to cut a window from and nothing to analyse: the failure is named
+    with its reason, the ``.etl`` stays on disk - it is the only file that holds this recording at all - and
+    neither submission gets a file and neither gets a report."""
+    clock = _Clock(1000.0)
+    ops = net_system.FakeSystemOps(capture_is_running=True,
+                                   fail={"capture_to_pcapng": net_system.SystemOpsError("etl2pcap: boom")})
+    rec, _ops = _running(tmp_path, clock=clock, ops=ops)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1020.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    etl = _plant_etl(directory, 4096)
+    status = rec.stop()
+    assert status["reports"] == [] and rec.status()["reports"] == []
+    assert os.path.isfile(etl) and os.path.getsize(etl) == 4096      # what holds the recording is not thrown away
+    assert sorted(os.listdir(directory)) == sorted([net_record.ETL_NAME, net_record.STATE_NAME])
+    assert [s["file"] for s in status["submissions"]] == [None, None]
+    assert [s["packets"] for s in status["submissions"]] == [None, None]    # None, which is not what 0 says
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["convert"]
+    assert any("etl2pcap: boom" in r for r in status["incomplete"])
+    assert any(net_record.PCAPNG_NAME in r and "no window was cut out of it" in r for r in status["incomplete"])
+
+
+def test_a_conversion_that_broke_off_part_way_is_not_called_absent(tmp_path):
+    """``converted`` is set only once the conversion has returned, so a conversion that wrote part of a file and
+    then raised leaves the flag False beside a file that is right there - and the windows are cut out of it. The
+    reason must then not say "there is no converted capture ... so no window was cut out of it" about a file the
+    cuts came from: what is on disk decides which statement is true, as it already does for a cut that failed."""
+    clock = _Clock(1000.0)
+    ops = _PartialConversion([(1012.0, b"y"), (1025.0, b"z")], capture_is_running=True)
+    rec, _ops = _running(tmp_path, clock=clock, ops=ops)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1020.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    status = rec.stop()
+    # the file is there, the flag says the conversion did not finish, and both windows came out of it
+    assert os.path.isfile(os.path.join(directory, net_record.PCAPNG_NAME))
+    assert status["cleanup"]["converted"] is False and status["cleanup"]["cuts"] == 2
+    assert [s["packets"] for s in status["submissions"]] == [1, 1]
+    assert not any("there is no converted capture" in r for r in status["incomplete"])
+    said = [r for r in status["incomplete"] if "did not finish" in r]
+    assert len(said) == 1, status["incomplete"]
+    assert net_record.PCAPNG_NAME in said[0] and "not out of the whole recording" in said[0]
+    # and the reports of that part carry it, so none of them reads as a report of a whole recording
+    assert [r["kind"] for r in status["reports"]] == ["adapter", "submission", "submission"]
+    assert all(said[0] in r["report"]["recording"]["incomplete"] for r in status["reports"])
+    assert all(said[0] in r["report"]["incomplete"] for r in status["reports"])
+
+
 def test_a_window_with_nothing_in_it_has_no_file_of_its_own(tmp_path):
     clock = _Clock(1000.0)
     rec, _ops = _running(tmp_path, clock=clock)
@@ -476,6 +797,11 @@ def test_a_window_with_nothing_in_it_has_no_file_of_its_own(tmp_path):
     assert "no packet" in submission["note"]
     assert sorted(os.listdir(directory)) == sorted([net_record.ETL_NAME, net_record.PCAPNG_NAME,
                                                     net_record.STATE_NAME])
+    # it has no report of its own either - there is no file to make one of - and the adapter's report names its
+    # window all the same: the marking is of every window, not only of the ones that came out
+    assert [r["kind"] for r in status["reports"]] == ["adapter"]
+    assert [(s["id"], s["file"]) for s in status["reports"][0]["report"]["recording"]["submissions"]] \
+        == [("aaa", None)]
 
 
 def test_a_submission_id_that_could_leave_the_folder_is_kept_inside_it(tmp_path):
