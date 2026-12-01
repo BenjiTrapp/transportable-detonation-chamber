@@ -47,6 +47,13 @@ by the same patterns:
     recorded, and the ``POST /api/submit`` carries the sample's own bytes across the wire. Without TDC's own
     traffic set aside the sample would be in its own report as "a file that crossed the wire", which is a false
     statement about the sample. ``POST /api/network/import`` passes none of the three, and must not be the model.
+  * **A report says what it set aside** (``Traffic.summarise``, ``net_session.traffic_incomplete``), because a
+    recording gives the attribution no Sysmon reader and so can name a process for nothing: nearly every event of
+    an adapter capture is unattributed, and without the counts, the reasons and the sentence that carry it an
+    empty ``evidence_findings`` would read as "nothing was found on the wire" when what is true is that nothing
+    could be shown to be the sample's. The reasons go where every reader of a report looks for them,
+    ``report["recording"]["incomplete"]`` (``memory_evidence.network_incomplete``), because that list is
+    recomputed by its readers and not carried.
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
     ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock, which
     every public method here reads through ``_now`` and none of them passes on (``_stop_time``, ``CLOCK_UNREADABLE``,
@@ -140,12 +147,13 @@ CAPTURE_GONE = ("the packet capture was no longer running when the recording was
                 "can run 'pktmon stop' - and the recording ends where that happened, not at its stop. %s")
 NO_CAPTURE_FILE = ("the capture file %s is not there after the stop: pktmon wrote none, or something removed it, so "
                    "this recording holds no packet at all and no window was cut")
-NOT_CONVERTED = ("there is no converted capture (%s) of this recording, so no window was cut out of it: what the "
-                 "submissions of this recording say about their traffic is nothing at all, and that is the absence "
-                 "of a capture, not a quiet wire")
+NOT_CONVERTED = ("there is no converted capture (%s) of this recording: there is nothing a window of it could be "
+                 "cut out of, so what the submissions of this recording say about their traffic is nothing at all, "
+                 "and that is the absence of a capture, not a quiet wire")
 CONVERTED_IN_PART = ("the conversion of this recording did not finish (the failed step above says why) and yet %s "
                      "is there: it holds as much of the recording as had been written when the conversion broke "
-                     "off, and the windows below were cut out of that part and not out of the whole recording")
+                     "off, and it is the only capture a window of this recording could be cut out of. No window "
+                     "of this recording is a window of the whole recording; what each one came to is on its row")
 ETL_AT_LIMIT = ("the capture file reached its size limit of %d MB (%d bytes of %d): pktmon stops logging there and "
                 "never overwrites the oldest packets, so this recording is cut at its end. %s. A submission late in "
                 "the recording reads as quiet when its traffic is simply not in the file")
@@ -291,6 +299,13 @@ def _write_json(path, data):
     with open(temporary, "w", encoding="utf-8") as fh:
         json.dump(data, fh, default=str)
     os.replace(temporary, path)
+
+
+def _add_note(report, text):
+    """``text`` after what the report's note already says, as ``net_runner`` adds a session's own notes to one."""
+    if not text:
+        return
+    report["note"] = "%s; %s" % (report["note"], text) if report.get("note") else text
 
 
 class Recorder:
@@ -447,11 +462,12 @@ class Recorder:
         window's start or to the stop. Nothing when no recording runs - a submission outside a recording is one
         nobody recorded, and saying so is the route's business, not this one's. A submission the clock cannot time
         gets no window either, and the recording says that rather than inventing one."""
+        seen = self._read_session()      # before the lock, never under it (``_read_session``)
         with self._lock:
             if self._phase != RUNNING or self._state is None:
                 return
             state = self._state
-            self._note_session(state)
+            self._keep_session(state, seen)
             at, read = self._now()
             if not read:
                 # a moment nobody can name is no window: every file here is cut by time
@@ -763,6 +779,10 @@ class Recorder:
             # leaves it False beside a file that is there - and ``_cut_submissions`` does cut the windows out of
             # that file. Calling it absent then denies a file this recording's own ``cuts`` were made from. It is
             # the rule a cut that failed already follows: a file that exists is never named as missing.
+            #
+            # Both reasons are said here, in the step before the cuts, so neither says what the cuts did - that
+            # would be a statement made before the thing it describes. They say what is on disk to cut from, and
+            # point at the rows of the submissions for what each window came to.
             reasons.append((CONVERTED_IN_PART if os.path.isfile(source) else NOT_CONVERTED) % source)
         # and whether what is there can be read as a capture at all, asked of the recording and not of a cut: a
         # recording without a single submission has no cut to learn it from, and its own report must still say it
@@ -848,26 +868,41 @@ class Recorder:
     # --- what was recorded, as a report ------------------------------------------------------------------------
 
     def _note_session(self, state):
-        """A session of the fake internet that is under way now, remembered on this recording.
+        """A session of the fake internet that is under way now, remembered on this recording: the read and the
+        keep together, for the callers that hold no lock (the start and the stop).
 
         Asked wherever this module is already being asked something - the start, every submission, the stop -
         because a session that began and ended between two of those moments is one nothing here can see, and the
-        note of the reports says so rather than claiming the whole span was watched. One session is noted once:
-        its mode is settled when it starts. ``session_status`` is the caller's, so nothing it raises leaves here,
-        the rule every read of the caller's clock follows (``_now``).
+        note of the reports says so rather than claiming the whole span was watched.
+        """
+        self._keep_session(state, self._read_session())
+
+    def _read_session(self):
+        """What the session runner of the fake internet says is under way, as a row for ``state["sessions"]``, or
+        None when there is nothing to ask and when nothing is under way.
+
+        **Never read under this recorder's lock.** ``net_runner.SessionRunner.status`` takes the runner's lock and,
+        while a session runs, the session's and the network's as well; held across that, this recorder's lock would
+        make every submission, every poll of ``status()`` and the stop itself wait on three other locks. The hook
+        is the caller's besides, so nothing it raises leaves here - the whole read is inside the ``try``, the value
+        it answers included, because a value whose ``__str__`` raises is the caller's too - which is the rule every
+        read of the caller's clock follows (``_now``).
         """
         if self.session_status is None:
-            return
+            return None
         try:
             answer = self.session_status() or {}
             phase, session, mode = answer.get("phase"), answer.get("id"), answer.get("mode")
+            if phase not in (net_runner.STARTING, net_runner.RUNNING, net_runner.STOPPING) or not session:
+                return None
+            return {"id": str(session)[:64], "mode": str(mode or "")[:40], "at": self._now()[0]}
         except Exception:               # noqa: BLE001 - the caller's hook; no recording ends because of one
-            return
-        if phase not in (net_runner.STARTING, net_runner.RUNNING, net_runner.STOPPING) or not session:
-            return
-        row = {"id": str(session)[:64], "mode": str(mode or "")[:40], "at": self._now()[0]}
-        if not any(seen["id"] == row["id"] for seen in state["sessions"]):
-            state["sessions"].append(row)
+            return None
+
+    def _keep_session(self, state, seen):
+        """A session ``_read_session`` found, kept on this recording once: its mode is settled when it starts."""
+        if seen is not None and not any(row["id"] == seen["id"] for row in state["sessions"]):
+            state["sessions"].append(seen)
 
     def _reports(self, state, reports):
         """One report per capture file this recording left: the whole adapter, and every window that came out.
@@ -919,12 +954,15 @@ class Recorder:
     def _marks(self, state):
         """The recording as a report of it carries it: ``id``, ``started``, ``stopped``, the lead every window has
         in it (``lead_s``, so that a window is never read as its submission's own span) and the windows.
+        ``_report_of`` adds the two halves that are one report's and not the recording's: the windows it names
+        (its own, or all of them) and ``traffic``, what that report scored and what it set aside.
 
         ``incomplete`` is every reason this recording has as they stand here - a report of a recording with a gap
         must not read as a report of a whole one. All of them, a reason of another window included: a window is
         part of this recording, and what cut the recording short is a reason for every file that came out of it.
         Two kinds of reason cannot be in it, the two steps that come after this one and a report of another file
-        that could not be made; ``recording.json`` carries the list as it ended.
+        that could not be made; ``recording.json`` carries the list as it ended, and each report adds the reasons
+        of its own traffic to its own copy.
         """
         return {"id": state["id"], "started": state["started"], "stopped": state["stopped"], "lead_s": LEAD_S,
                 "submissions": state["submissions"], "incomplete": list(state["incomplete"])}
@@ -954,11 +992,33 @@ class Recorder:
         own bytes across the wire, so without TDC's own traffic set aside the sample would be in its own report as
         a file that crossed the wire. ``classify`` is a ``net_session.Traffic`` and not a ``net_session.Session``
         because a recording has no lifetime, no deadline and no quiet end to keep - the classification is all of a
-        session that applies here. Two of the arguments a session passes are not passed: a recording has no fake
-        servers that decrypted anything (``extra_events``) and no DNS server of its own to vouch for
-        (``resolvers``) - the answers in an adapter capture came from the machine's real resolvers, which only the
-        baseline knows. The attribution gets no log either: nothing here calls its ``ask``, the only half of it
-        that writes one, because no server of ours accepted any connection of an adapter capture.
+        session that applies here.
+
+        **And the other half of the classification comes with it**: ``Traffic.summarise`` and
+        ``net_session.traffic_incomplete``, which are what makes a report say what it *could not* attribute. This
+        matters more here than it does for a session: a recording passes no ``reader`` to the attribution, so no
+        process is named for any connection of it and nearly every event is set aside. Without the summary and
+        its reasons an empty ``evidence_findings`` would read as "nothing was found on the wire", when what
+        happened is that nothing could be shown to be the sample's. The events themselves are already
+        ``report["events"]``, so the copy ``summarise`` hands back with them is dropped, as ``net_runner`` drops
+        it.
+
+        Three of the arguments a session passes are not passed, each for a reason of this module's own:
+
+          * ``extra_events`` - no server of ours decrypted anything here; what went over the wire went over it in
+            the form it had on the wire.
+          * ``resolvers`` - a recording has no DNS server of its own to vouch for. The answers in an adapter
+            capture came from the machine's real resolvers, which only the baseline knows.
+          * ``guest_ip`` (to both hooks) - this module knows no one address of this machine to call the guest's.
+            The capture chooses no adapter (``--comp nics`` records every network card and is passed none, the
+            spec's withdrawn decision 3), so naming an address here would claim a choice that is not made. What
+            it costs is named rather than hidden: ``_connection_key``'s swap for a connection one of our servers
+            dialled never happens (none did, in an adapter capture), and this machine's own addresses stay among
+            the indicators, where they are the near end of every conversation in the file rather than a finding
+            about the sample.
+
+        The attribution gets no log either: nothing here calls its ``ask``, the only half of it that writes one,
+        because no server of ours accepted any connection of an adapter capture.
         """
         sample = submission["filename"] if submission is not None else ""
         attribution = net_session.Attribution(self.ops, own_pids=[os.getpid()])
@@ -966,18 +1026,25 @@ class Recorder:
         report = net_analyze.analyze_pcap(path, rules=self.rules, baseline=self.baseline, process=sample,
                                           mode=REPORT_MODE, attribute=attribution.apply,
                                           classify=traffic.classify_events)
+        # classify_missing False: a classification that failed inside the analysis left its events scored, and the
+        # summary counts them as scored and as ``unclassified`` rather than deciding them a second time
+        summary = traffic.summarise(report.get("events") or [], classify_missing=False)
+        summary.pop("events", None)
         marked = copy.deepcopy(marks)
         if submission is not None:
             marked["submissions"] = [copy.deepcopy(submission)]
+        marked["traffic"] = summary
+        marked["incomplete"] = marked["incomplete"] + net_session.traffic_incomplete(summary)
         report["id"] = uuid.uuid4().hex
         report["filename"] = os.path.basename(path)
         # only a window belongs to a sample; the whole adapter belongs to none of them, and a report of it must
         # never be read as one sample's (``_net_report_for_sample`` takes the newest report of a sha256)
         report["sample_sha256"] = (submission["sha256"] or None) if submission is not None else None
         report["recording"] = marked
-        if note:
-            report["note"] = "%s; %s" % (report["note"], note) if report.get("note") else note
-        # the recording's reasons beside the analysis's own: what this report could not see is both
+        _add_note(report, summary["note"])      # what was scored and what was set aside, as a session says it
+        _add_note(report, note)
+        # the recording's reasons beside the analysis's own, for the stored copy; every reader recomputes this
+        # list, and ``memory_evidence.network_incomplete`` reads ``report["recording"]["incomplete"]`` for them
         report["incomplete"] = list(report.get("incomplete") or []) + list(marked["incomplete"])
         return report
 

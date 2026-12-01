@@ -38,11 +38,13 @@ capture and its conversion are pktmon's - so a test that wants a capture to cut 
 
 import json
 import os
+import threading
 import time
 
 import dpkt
 import pytest
 
+import memory_evidence
 import net_analyze
 import net_flows
 import net_record
@@ -138,6 +140,13 @@ def _packets(path):
         return [(ts, frame) for ts, frame, _linktype in records]
     finally:
         records.close()
+
+
+class _Unspeakable:
+    """A value of the session hook that cannot be rendered: the hook is the caller's, and so is what it answers."""
+
+    def __str__(self):
+        raise RuntimeError("this session id cannot be rendered")
 
 
 class _PartialConversion(net_system.FakeSystemOps):
@@ -399,6 +408,20 @@ def test_the_analysis_is_called_the_way_a_session_calls_it_not_as_a_bare_import(
     upload = [e for e in report["events"] if e["type"] == "upload"]
     assert len(upload) == 1 and upload[0]["origin"] == "unattributed"
     assert [f["kind"] for f in report["evidence_findings"]] == []
+    # and the report SAYS what it set aside, or that empty findings list would read as "nothing was on the wire":
+    # the counts, the reason no process could be named, and the sentence a session's report carries
+    traffic = report["recording"]["traffic"]
+    assert (traffic["scored"], traffic["set_aside"]) == (1, {"own": 0, "housekeeping": 3, "unattributed": 3})
+    assert traffic["unattributed"]["without_process"] == 3
+    assert "no Sysmon reader" in traffic["unattributed"]["reasons"][0]["reason"]
+    assert "events" not in traffic             # they are report["events"]; a report holds them once
+    assert "1 event(s) are the sample's and were scored" in report["note"]
+    assert "3 unattributed (3 without a process" in report["note"]
+    reason = "3 event(s) could not be attributed to any process and were not scored"
+    assert any(reason in r for r in report["recording"]["incomplete"])
+    assert any(reason in r for r in report["incomplete"])
+    # and it survives the recompute every reader of a report makes, so it reaches the list and the verdict
+    assert any(reason in r for r in memory_evidence.network_incomplete(report))
     # what the recording still says about the sample: the lookup it could not attribute to anyone else counts, so
     # the name and the address are indicators (Ruling 166) - setting TDC's own aside blinds nothing
     assert "drop.top" in [i["value"] for i in report["iocs"]]
@@ -450,7 +473,8 @@ def test_a_recording_beside_no_session_says_nothing_about_one(tmp_path):
 
 def test_a_session_status_that_raises_is_absorbed_like_the_clock(tmp_path):
     """The hook is the caller's, and a route's thread is on the other side of the start, the submission and the
-    stop. None of them may hand the caller back an exception of it, and the reports still come."""
+    stop. None of them may hand the caller back an exception of it, and the reports still come. The value it
+    answers is the caller's too: an id that cannot even be rendered is absorbed where the hook itself is."""
     def gone():
         raise RuntimeError("the session runner is not there")
 
@@ -466,6 +490,53 @@ def test_a_session_status_that_raises_is_absorbed_like_the_clock(tmp_path):
     assert status["phase"] == "idle" and status["sessions"] == []
     assert [r["kind"] for r in status["reports"]] == ["adapter", "submission"]
     assert all("cross-check" not in r["report"]["note"] for r in status["reports"])
+
+
+def test_a_session_whose_id_cannot_be_rendered_is_absorbed_too(tmp_path):
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock,
+                         session_status=lambda: {"phase": "running", "id": _Unspeakable(), "mode": "isolated"})
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")      # the id is read here, where it raises
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()
+    assert status["phase"] == "idle" and status["sessions"] == []
+    assert [r["kind"] for r in status["reports"]] == ["adapter", "submission"]
+
+
+def test_the_session_hook_is_never_read_under_the_recorders_lock(tmp_path):
+    """``SessionRunner.status`` takes the runner's lock and, while a session runs, the session's and the network's
+    as well. Held across that, this recorder's lock would make every submission, every poll of the NETWORK tab and
+    the stop itself wait on three other locks. So the hook is read before the lock and never under it, and a poll
+    that arrives while it is being read is answered."""
+    polled = []
+
+    def hook():
+        answered = []
+        asker = threading.Thread(target=lambda: answered.append(rec.status()["phase"]), daemon=True)
+        asker.start()
+        asker.join(timeout=10.0)
+        polled.append(answered[0] if answered else "the poll blocked")
+        return {"phase": "running", "id": "ses-1", "mode": "isolated"}
+
+    clock = _Clock(1000.0)
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()                                     # the hook of the start
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")      # the hook of a submission: the one that was under the lock
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"y")])
+    status = rec.stop()                                 # the hook of the stop
+    # the three moments this recorder asks, and a poll answered during every one of them
+    assert polled == ["starting", "running", "stopping"]
+    assert [s["id"] for s in status["sessions"]] == ["ses-1"]
 
 
 def test_a_note_that_cannot_name_every_session_counts_the_rest(tmp_path):
@@ -749,7 +820,8 @@ def test_a_conversion_that_fails_keeps_the_etl_and_invents_nothing(tmp_path):
     assert [s["packets"] for s in status["submissions"]] == [None, None]    # None, which is not what 0 says
     assert [f["step"] for f in status["cleanup"]["failed"]] == ["convert"]
     assert any("etl2pcap: boom" in r for r in status["incomplete"])
-    assert any(net_record.PCAPNG_NAME in r and "no window was cut out of it" in r for r in status["incomplete"])
+    assert any(net_record.PCAPNG_NAME in r and "nothing a window of it could be cut out of" in r
+               for r in status["incomplete"])
 
 
 def test_a_conversion_that_broke_off_part_way_is_not_called_absent(tmp_path):
@@ -775,7 +847,11 @@ def test_a_conversion_that_broke_off_part_way_is_not_called_absent(tmp_path):
     assert not any("there is no converted capture" in r for r in status["incomplete"])
     said = [r for r in status["incomplete"] if "did not finish" in r]
     assert len(said) == 1, status["incomplete"]
-    assert net_record.PCAPNG_NAME in said[0] and "not out of the whole recording" in said[0]
+    assert net_record.PCAPNG_NAME in said[0]
+    # and it says it of the file, not of the cuts: the reason is written in the step before them, so a sentence
+    # about what the cuts did would be made before they were made
+    assert "the only capture a window of this recording could be cut out of" in said[0]
+    assert "what each one came to is on its row" in said[0]
     # and the reports of that part carry it, so none of them reads as a report of a whole recording
     assert [r["kind"] for r in status["reports"]] == ["adapter", "submission", "submission"]
     assert all(said[0] in r["report"]["recording"]["incomplete"] for r in status["reports"])

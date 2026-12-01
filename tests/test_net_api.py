@@ -758,6 +758,13 @@ def test_the_cut_is_read_from_the_flags_also_of_an_older_report(tdc):
         assert len(memory_evidence.network_incomplete({flag: 1})) == 1, flag
     assert memory_evidence.network_incomplete({"rule_unevaluated": [{}], "errors": ["x", "y"]}) == [
         "1 rule(s) could not be decided for some events", "2 analysis step(s) failed"]
+    # what a capture cannot say for itself is read from the section of the thing that made it, because every
+    # reader of a report recomputes this list rather than carrying it: a session's and a recording's alike
+    assert memory_evidence.network_incomplete({"session": {"incomplete": ["the isolation was lost"]}}) == [
+        "the isolation was lost"]
+    assert memory_evidence.network_incomplete({"recording": {"incomplete": ["the conversion did not finish"]}}) == [
+        "the conversion did not finish"]
+    assert memory_evidence.network_incomplete({"recording": {"incomplete": "not a list"}}) == []
     v = tdc._compute_verdict({"network": {"events_capped": True}}, [])
     assert v["incomplete"] is True and v["label"] == "CLEAN"
 

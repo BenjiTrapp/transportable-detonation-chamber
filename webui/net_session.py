@@ -935,12 +935,18 @@ class Traffic:
 
 def unattributed_incomplete(summary):
     """The reason a report is incomplete when events had no process (``Traffic.summarise``), else None: they may be
-    the sample's, and they were not scored."""
+    the sample's, and they were not scored.
+
+    The path it points at is relative to the section the summary sits in, because two things write one there: a
+    session (``report["session"]["traffic"]``, ``net_runner``) and a recording of the adapter
+    (``report["recording"]["traffic"]``, ``net_record``). A reason that named one of the two would send the reader
+    of the other to a path its report does not have.
+    """
     without = summary["unattributed"]["without_process"]
     if not without:
         return None
     return ("%d event(s) could not be attributed to any process and were not scored: they may be the sample's "
-            "(see session.traffic.unattributed.reasons)" % without)
+            "(see traffic.unattributed.reasons)" % without)
 
 
 def traffic_incomplete(summary):
