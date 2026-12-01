@@ -9,16 +9,24 @@ hold the knife to:
   * two windows that meet at one instant divide the packets between them, so
     one submission's cut never claims a packet of the next one
   * a window with nothing in it writes no file at all, instead of a 24-byte
-    pcap header that every reader shows as "nothing happened on the wire"
+    pcap header that every reader shows as "nothing happened on the wire" -
+    and a cut that fails after it opened its file removes it again, so that
+    header never survives a failure either
+  * a note never says the window was empty when the cut merely failed: the two
+    statements this module exists to keep apart stay apart
+  * a record timed outside the range a pcap can name - a corrupt record header,
+    a pcapng interface whose resolution does not match its ticks - is dropped
+    and counted, because neither record reader vets the numbers it reads
   * a source with more than one link type keeps the first and names the rest:
     a pcap states its link type once, and a raw IP frame read as Ethernet is
     not a corrupt packet but a plausible wrong one
   * a source that is not a capture, is not there, or ends mid-record is a
     ``CutResult`` that says so, never an exception, and neither is an output
-    that cannot be written
+    that cannot be written or a path the operating system refuses
   * an output that is the source itself - the same path, a hard link to it or
     another spelling of it - is refused with the source untouched, because a
-    cut writes while it reads and would destroy the one recording
+    cut writes while it reads and would destroy the one recording; a pair that
+    cannot be compared at all is refused as that, not as the same file
 
 ``net_flows.read_packets``, the raw reader the cut is built on, is tested here
 too: that it says which format it read before a packet is read, that each
@@ -57,26 +65,39 @@ def _ng_block(btype, body):
     return struct.pack("<II", btype, total) + body + struct.pack("<I", total)
 
 
-def _pcapng_two_links(path):
-    """A pcapng with two interfaces of different link types, a packet on each.
+def _pcapng(path, interfaces, packets):
+    """A hand-built pcapng at ``path``, little-endian.
 
-    Interface 0 is Ethernet (link type 1) with a packet at 1.0s, interface 1 is
-    raw IPv4 (101) with one at 2.0s, both at the default microsecond clock.
-    Hand-built because dpkt's pcapng writer emits a single interface
-    description block, which is the case this fixture is not about.
+    ``interfaces`` is ``[(linktype, if_tsresol or None)]``, ``packets`` is
+    ``[(interface, ts_ticks, frame)]``. Hand-built because dpkt's pcapng writer
+    emits one interface description block at one resolution, which is the case
+    these fixtures are about.
     """
     blob = _ng_block(0x0A0D0D0A,                    # section header
                      struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
-    for linktype in (1, 101):
-        blob += _ng_block(1, struct.pack("<HHI", linktype, 0, 65535))
-    for interface, seconds, frame in ((0, 1.0, ETH_FRAME), (1, 2.0, RAW_FRAME)):
-        ticks = int(seconds * 10 ** 6)
+    for linktype, tsresol in interfaces:
+        options = b""
+        if tsresol is not None:
+            options = (struct.pack("<HH", 9, 1) + bytes([tsresol]) + b"\0\0\0"
+                       + struct.pack("<HH", 0, 0))
+        blob += _ng_block(1, struct.pack("<HHI", linktype, 0, 65535) + options)
+    for interface, ticks, frame in packets:
         body = struct.pack("<IIIII", interface, ticks >> 32, ticks & 0xFFFFFFFF,
                            len(frame), len(frame))
         blob += _ng_block(6, body + frame + b"\0" * (-len(frame) % 4))
     with open(str(path), "wb") as fh:
         fh.write(blob)
     return path
+
+
+def _pcapng_two_links(path):
+    """A pcapng with two interfaces of different link types, a packet on each.
+
+    Interface 0 is Ethernet (link type 1) with a packet at 1.0s, interface 1 is
+    raw IPv4 (101) with one at 2.0s, both at the default microsecond clock.
+    """
+    return _pcapng(path, [(1, None), (101, None)],
+                   [(0, 10 ** 6, ETH_FRAME), (1, 2 * 10 ** 6, RAW_FRAME)])
 
 
 # --- the brief's behaviours -------------------------------------------------
@@ -151,6 +172,61 @@ def test_a_cut_that_cannot_be_written_is_a_result_not_an_exception(tmp_path):
     result = net_cut.cut(str(source), str(out), 0.0, 1e12)
     assert result.written == 0 and not out.exists()
     assert "could not write" in result.note
+    # the window held that packet, so it did not hold none
+    assert "no packet" not in result.note
+
+
+def test_an_output_path_the_system_refuses_is_a_result_not_an_exception(tmp_path):
+    source = _pcap(tmp_path / "all.pcap", [(100.0, b"a")])
+    out = str(tmp_path / "window.pcap") + "\0truncated here"
+    result = net_cut.cut(str(source), out, 0.0, 1e12)    # open() raises ValueError
+    assert result.written == 0 and not (tmp_path / "window.pcap").exists()
+    assert "could not write" in result.note and "no packet" not in result.note
+
+
+def test_a_timestamp_no_pcap_can_hold_is_dropped_and_leaves_no_file(tmp_path):
+    """Neither record reader vets the numbers in a capture's record headers.
+
+    A corrupt classic record and a pcapng interface whose claimed resolution
+    does not match its ticks both name a moment outside the unsigned 32-bit
+    seconds field of a pcap record. Writing one raises out of dpkt in the
+    middle of the file, which would leave a bare header behind.
+    """
+    broken = _pcap(tmp_path / "all.pcap", [(100.0, b"a")])
+    bytes_of_it = bytearray(broken.read_bytes())
+    bytes_of_it[24:32] = b"\xff" * 8            # the first record's seconds and usec
+    broken.write_bytes(bytes(bytes_of_it))
+    out = tmp_path / "classic.pcap"
+    result = net_cut.cut(str(broken), str(out), 0.0, 1e12)
+    assert result.written == 0 and result.read == 1 and not out.exists()
+    assert "outside what a pcap can hold" in result.note
+
+    # if_tsresol 0 says one tick is one second; the ticks are microseconds
+    ng = _pcapng(tmp_path / "ticks.pcapng", [(1, 0)],
+                 [(0, 1796000000000000, ETH_FRAME)])
+    out = tmp_path / "ng.pcap"
+    result = net_cut.cut(str(ng), str(out), 0.0, 1e18)
+    assert result.written == 0 and result.read == 1 and not out.exists()
+    assert "outside what a pcap can hold" in result.note
+
+
+def test_a_cut_that_fails_after_it_opened_its_file_removes_it(tmp_path, monkeypatch):
+    """A failure between the open and the first packet leaves no 24-byte header.
+
+    The timestamp check above makes a capture's own bytes unable to reach this
+    path, so the writer is made to fail the way it did before that check: what
+    is under test is what ``cut`` does with the file afterwards.
+    """
+    source = _pcap(tmp_path / "all.pcap", [(100.0, b"a")])
+    out = tmp_path / "window.pcap"
+
+    def refusing_writepkt(self, frame, ts=None):
+        raise struct.error("'I' format requires 0 <= number <= 4294967295")
+
+    monkeypatch.setattr(dpkt.pcap.Writer, "writepkt", refusing_writepkt)
+    result = net_cut.cut(str(source), str(out), 0.0, 1e12)
+    assert result.written == 0 and not out.exists()
+    assert "could not write" in result.note and "no packet" not in result.note
 
 
 def test_a_cut_asked_to_write_over_its_source_refuses_and_keeps_it(tmp_path):
@@ -164,6 +240,31 @@ def test_a_cut_asked_to_write_over_its_source_refuses_and_keeps_it(tmp_path):
         assert result.written == 0 and result.read == 0, out
         assert "over its own source" in result.note, out
     assert source.read_bytes() == before                 # the recording, byte for byte
+
+
+def test_a_pair_of_paths_that_cannot_be_compared_is_refused_as_such(tmp_path, monkeypatch):
+    """The refusal says which of the two cases it is: they are two mistakes.
+
+    A caller told "the cut would be written over its own source" about a pair
+    that could not be compared at all would go looking for the wrong one. The
+    comparison itself can only fail if a file goes away between the two calls
+    that look at it, so that race is what is arranged here.
+    """
+    source = _pcap(tmp_path / "all.pcap", [(100.0, b"a")])
+    out = tmp_path / "window.pcap"
+    out.write_bytes(b"")            # it exists, so the two files are compared
+    assert net_cut._refusal(str(source), str(source)) == \
+        "the cut would be written over its own source"
+    assert net_cut._refusal(str(source), str(out)) == ""
+
+    def vanished(one, other):
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(os.path, "samefile", vanished)
+    result = net_cut.cut(str(source), str(out), 0.0, 1e12)
+    assert result.written == 0 and "could not be told apart" in result.note
+    assert "over its own source" not in result.note
+    assert out.read_bytes() == b""          # and the output was left alone
 
 
 # --- the raw reader the cut is built on ------------------------------------
