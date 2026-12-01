@@ -480,6 +480,83 @@ def test_the_adapter_report_counts_what_it_set_aside_without_claiming_a_sample(t
         assert net_record.NO_TREE_HERE in said["tree"]["note"]
 
 
+def test_two_submissions_timed_out_of_order_keep_the_order_of_the_clock(tmp_path):
+    """A submission's moment is read before the lock is taken, so the later of two can reach the list first: the
+    session hook of the earlier one is the caller's and may take as long as it likes. Appended in that order, the
+    earlier window would close before it began, its traffic would be in the later one's file, and the later one
+    would read as quiet with a gap of minus ten seconds for a reason.
+
+    The hook does the interleaving here, which is also a second proof that the lock is not held while it runs: a
+    ``threading.Lock`` is not reentrant, so this call could not come back in at all if it were.
+    """
+    clock = _Clock(1000.0)
+    asked = []
+
+    def hook():
+        asked.append(1)
+        if len(asked) == 2:             # the start asked once; this is the first submission's own read
+            clock.at(1020.0)
+            rec.note_submission("bbb", "22" * 32, "b.exe")      # noted whole, with the later moment, first
+        return None
+
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")              # timed at 1010, filed after bbb was
+    assert [s["id"] for s in rec.status()["submissions"]] == ["aaa", "bbb"]
+
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"of aaa"), (1025.0, b"of bbb")])
+    status = rec.stop()
+    first, second = status["submissions"]
+    assert [(s["id"], s["submitted_at"]) for s in status["submissions"]] == [("aaa", 1010.0), ("bbb", 1020.0)]
+    # the windows are in order, adjacent and disjoint, and neither of them is empty
+    assert (first["at"], first["until"]) == (1008.0, 1018.0)
+    assert (second["at"], second["until"]) == (1018.0, 1030.0)
+    assert _packets(first["file"]) == [(1012.0, b"of aaa")]
+    assert _packets(second["file"]) == [(1025.0, b"of bbb")]
+    # and nothing reads as quiet and no reason names a window that ended before its own submission
+    assert status["incomplete"] == []
+    assert [s["note"] for s in status["submissions"]] == ["", ""]
+
+
+def test_a_submission_timed_in_one_recording_is_no_submission_of_the_next(tmp_path):
+    """Between the phase check and the lock a recording can stop and the next one start. A moment taken while one
+    recording ran is no submission of another - its window would begin in a recording that was not running when it
+    was sent - and the recording it was taken in has closed its windows by then. So it is filed in neither, which
+    is the answer a submission outside a recording already gets."""
+    clock = _Clock(1000.0)
+    asked, swapped, ended = [], [], []
+
+    def hook():
+        asked.append(1)
+        if len(asked) == 2 and not swapped:     # inside the first submission's own read
+            swapped.append(1)
+            ended.append(rec.stop())            # the recording it was timed in ends here
+            rec.claim_start()
+            rec.run_start()                     # and another one begins before it can be filed
+        return None
+
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    running = rec.status()
+    assert ended[0]["id"] != running["id"] and running["phase"] == "running"
+    assert ended[0]["submissions"] == []        # the recording it was timed in closed without it
+    assert running["submissions"] == []         # and the one that followed claims nothing of it
+    # and the recording that runs now takes the submissions that are its own
+    clock.at(1020.0)
+    rec.note_submission("bbb", "22" * 32, "b.exe")
+    assert [s["id"] for s in rec.status()["submissions"]] == ["bbb"]
+
+
 def test_a_submission_outside_a_recording_asks_nothing_of_the_session_hook(tmp_path):
     """Every submission of this machine comes through ``note_submission``, recording or no recording: a hook on
     the submission path that is read when there is nothing to note it in is a cost nobody asked for."""

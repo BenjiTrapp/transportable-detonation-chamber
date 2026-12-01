@@ -19,7 +19,9 @@ by the same patterns:
     not "the detonation", which the server has no way to know the end of. The price of that boundary is paid out
     loud: two submissions closer together than the lead leave the earlier window ending before its own submission
     was sent, and that window says so in its own ``note`` and in ``incomplete``, naming the submission that took
-    the seconds and where the traffic went instead (``_windows``).
+    the seconds and where the traffic went instead (``_windows``). The windows are kept in the order of the clock
+    and not of the order the notes arrived (``_insert_by_moment``), because the next row is what closes each one,
+    and a row out of order would close a window before it began and hand its traffic to a later one's file.
   * **It never reads as complete when it is not** (the spec's first anti-goal, the rule under which a session keeps
     its own ``incomplete``). Each of these is its own reason in ``incomplete``: a capture that is no longer running
     at the stop, a capture file that reached its size limit, a capture file that is not there, a capture file that
@@ -340,6 +342,28 @@ def _add_note(report, text):
     report["note"] = "%s; %s" % (report["note"], text) if report.get("note") else text
 
 
+def _insert_by_moment(submissions, row):
+    """``row`` into ``submissions`` in the order of ``submitted_at``, and the place it took.
+
+    The list is in the order of the clock and not of the order the notes arrived, because every reader of it
+    depends on that: ``_windows`` closes each window at the next row's start, ``_cut_submissions`` names and
+    numbers the files in that order, and the reports name the windows in it. A submission's moment is read before
+    the lock is taken, so two submissions can reach the lock in the other order - the later one first, while the
+    earlier one is still inside the caller's session hook - and appending would then close the earlier window
+    before it began, hand its traffic to the later one's file, and leave the later one reading as quiet with a
+    gap of minus some seconds for a reason.
+
+    The scan is from the end, where a submission belongs when nothing was out of order, so the ordinary case
+    walks nothing. Equal moments keep the order they were noted in (``>``, not ``>=``): two submissions of one
+    instant are not reordered against each other.
+    """
+    position = len(submissions)
+    while position and submissions[position - 1]["submitted_at"] > row["submitted_at"]:
+        position -= 1
+    submissions.insert(position, row)
+    return position
+
+
 class Recorder:
     """Runs one recording of the adapter at a time (see the module).
 
@@ -462,15 +486,16 @@ class Recorder:
     def status(self):
         """``phase`` (``idle``, ``starting``, ``running``, ``stopping``, and ``recovering`` while a recovery runs),
         and the recording that runs or the last one that ran: ``id``, ``dir``, ``started``, ``stopped``, ``elapsed``,
-        ``remaining`` (of ``cap_s``), ``reason`` (why it stopped), ``submissions`` (``id``, ``sha256``, ``filename``,
-        ``submitted_at``, ``at`` and ``until`` - the window, with ``lead_s`` of lead in it - ``file``, ``packets``
-        and the cut's own ``note``; ``until``, ``file`` and ``packets`` are None until the recording stops, which is
-        when the window's end is known), ``sessions`` (the sessions of the fake internet seen beside this recording:
-        ``id``, ``mode``, ``at``), ``reports`` (one row per report the stop made: ``kind`` (``adapter`` or
-        ``submission``), ``id``, ``file``, ``sample_sha256`` and ``submission``, the report itself carried by the
-        answer of ``stop()`` and not by this), ``incomplete`` (every reason this recording is not to be read as a
-        complete one) and ``cleanup`` (what the stop did). ``last_start_error`` says why the last start failed,
-        ``recovery`` what ``recover()`` took back when the web UI started."""
+        ``remaining`` (of ``cap_s``), ``reason`` (why it stopped), ``submissions`` (in the order of the clock, each
+        with ``id``, ``sha256``, ``filename``, ``submitted_at``, ``at`` and ``until`` - the window, with ``lead_s``
+        of lead in it - ``file``, ``packets`` and the cut's own ``note``; ``until``, ``file`` and ``packets`` are
+        None until the recording stops, which is when the window's end is known), ``sessions`` (the sessions of
+        the fake internet seen beside this recording: ``id``, ``mode``, ``at``), ``reports`` (one row per report
+        the stop made: ``kind`` (``adapter`` or ``submission``), ``id``, ``file``, ``sample_sha256`` and
+        ``submission``, the report itself carried by the answer of ``stop()`` and not by this), ``incomplete``
+        (every reason this recording is not to be read as a complete one) and ``cleanup`` (what the stop did).
+        ``last_start_error`` says why the last start failed, ``recovery`` what ``recover()`` took back when the
+        web UI started."""
         with self._lock:
             phase, error = self._phase, self._last_start_error
             state = copy.deepcopy(self._state)
@@ -498,32 +523,42 @@ class Recorder:
             if self._phase != RUNNING or self._state is None:
                 return                  # and nothing is asked of the caller's hook: every submission of this
                                         # machine comes through here, recording or no recording
-        # the submission's own moment first, before anything that can be slow: its window is cut from it. Then the
-        # session, outside the lock (``_read_session``). The phase is asked again below because both of these are
-        # read with the lock given up, and the recording may have stopped in between.
+            noted = self._state["id"]   # the recording this submission's moment is taken in
+        # The submission's own moment first, before anything that can be slow: its window is cut from it. Then the
+        # session, outside the lock (``_read_session``). The lock is given up for both, so below the recording is
+        # asked for again - and by its id, not by the phase alone: a moment taken while one recording ran is no
+        # submission of the next one, whatever the clock says of its value, and the recording it was taken in has
+        # closed its windows by then. The row goes in by its moment (``_insert_by_moment``), because two
+        # submissions can reach the lock in the other order while the first is inside the hook.
         at, read = self._now()
         seen = self._read_session()
         with self._lock:
-            if self._phase != RUNNING or self._state is None:
-                return
-            state = self._state
-            self._keep_session(state, seen)
-            if not read:
-                # a moment nobody can name is no window: every file here is cut by time
-                state["incomplete"].append(SUBMISSION_NOT_TIMED % _part(submission_id, "unknown"))
-                line = ("submission %s came in, but the clock could not be read: it has no window here"
+            state = self._state if self._phase == RUNNING else None
+            if state is None or state["id"] != noted:
+                line = ("submission %s was timed while this recording ran and reached it after it had stopped: it "
+                        "has no window here, and none in any recording that followed"
                         % _part(submission_id, "unknown"))
             else:
-                state["submissions"].append(
-                    {"id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
-                     "filename": str(filename or "")[:260], "submitted_at": at,
-                     # never before the recording itself: there is no traffic of this recording before it started
-                     "at": max(state["started"], at - LEAD_S), "until": None, "file": None, "packets": None,
-                     "note": ""})
-                line = ("submission %s noted, the %d. of this recording"
-                        % (_part(submission_id, "unknown"), len(state["submissions"])))
-            recording = state["id"]
-        net_runner._say("[network] recording %s: %s" % (recording, line))
+                self._keep_session(state, seen)
+                if not read:
+                    # a moment nobody can name is no window: every file here is cut by time
+                    state["incomplete"].append(SUBMISSION_NOT_TIMED % _part(submission_id, "unknown"))
+                    line = ("submission %s came in, but the clock could not be read: it has no window here"
+                            % _part(submission_id, "unknown"))
+                else:
+                    position = _insert_by_moment(state["submissions"], {
+                        "id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
+                        "filename": str(filename or "")[:260], "submitted_at": at,
+                        # never before the recording: there is no traffic of this recording before it started
+                        "at": max(state["started"], at - LEAD_S), "until": None, "file": None, "packets": None,
+                        "note": ""})
+                    total = len(state["submissions"])
+                    line = ("submission %s noted, the %d. of this recording"
+                            % (_part(submission_id, "unknown"), total))
+                    if position + 1 != total:
+                        line += (" - and the %d. by its moment: it was sent before one that was noted before it, "
+                                 "and the windows keep the order of the clock" % (position + 1))
+        net_runner._say("[network] recording %s: %s" % (noted, line))
 
     def should_stop(self, now=None):
         """Whether the recording has run past ``cap_s``, and the reason to stop it with: for the caller that polls,
@@ -729,6 +764,10 @@ class Recorder:
         """Each submission's window closed: at the next window's start, or at the stop for the last one. The
         windows are adjacent and half-open (``net_cut`` keeps ``[start, end)``), so they are disjoint and no packet
         is in two files; a window that would end before it starts holds nothing instead.
+
+        What this depends on is that ``state["submissions"]`` is in the order of the clock, which is the one
+        invariant ``_insert_by_moment`` keeps: "the next window" here is the next row, and out of order that row
+        would be one that was sent *earlier*, whose start would close this window before it began.
 
         A window that ends before its own submission was sent is said so, for the file (``note``) and for the
         recording (``incomplete``): two submissions closer together than ``LEAD_S`` collapse the earlier window
