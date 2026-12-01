@@ -24,9 +24,14 @@
 #   C:\tools\loldrivers\tdc-release.txt   the marker: stand and source per file
 #
 # A copy the host brought is preferred: `make loldrivers` on the host writes
-# prebuilt/loldrivers, which provisioning copies to C:\vagrant\prebuilt. Where
-# there is none, this script downloads both itself - the fake-internet isolation
-# of the chamber is per detonation session, not for provisioning.
+# prebuilt/loldrivers. Which path carries that folder into the VM differs, and
+# only two of them do: Vagrant's file provisioner (both Vagrantfiles, behind
+# `if Dir.exist?("prebuilt")`) and `scripts/deploy-utm.py --install
+# install-loldrivers.ps1`, which pushes prebuilt/ before it runs this script.
+# The guided UTM setup (scripts/setup-macos-utm.sh) packages config, webui,
+# rules and scripts and not prebuilt, so on that path there is no host copy and
+# this script downloads both itself - the fake-internet isolation of the
+# chamber is per detonation session, not for provisioning.
 #
 # Nothing here is required. A file that did not arrive is a named state, not a
 # failure: the script ends in 0 and says what the tab will show. Only -Force -

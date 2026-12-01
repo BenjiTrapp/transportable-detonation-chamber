@@ -13448,7 +13448,7 @@ function initSysmonTab() {
 }
 
 // =============================================
-// LOGS (search the log store: PowerShell, access, MCP, NetFlow, DNS, firewall)
+// LOGS (search the log store: PowerShell, access, MCP, NetFlow, DNS, firewall, drivers)
 // =============================================
 // One search box in a Splunk-like language (free words, "phrases", field=value,
 // AND / OR / NOT, pipes such as | stats count by tool; the whole language sits

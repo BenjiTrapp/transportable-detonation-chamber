@@ -1618,7 +1618,9 @@ def tdc_logs_search(query: str = "*", earliest: str = "-24h", limit: int = 100) 
     """Search the logs the web UI keeps (the LOGS tab) with an SPL-like query.
 
     Sources: powershell (script blocks, module logging), access (every request to the web UI),
-    mcp (the requests made by these tools), netflow and dns (from Sysmon), firewall (Windows Firewall log).
+    mcp (the requests made by these tools), netflow and dns (from Sysmon), firewall (Windows Firewall log),
+    drivers (the findings of the DRIVERS tab - `finding=driver_found`, `finding=known_vulnerable_driver` -
+    and the driver loads Sysmon reports as EID 6, `finding=driver_load`).
     Examples: `source=dns evil.example`, `source=mcp | stats count by tool`,
     `source=firewall action=DROP | top 10 dst_ip`. Pipes: head, tail, sort, dedup, table, fields,
     stats, top, rare, timechart.
@@ -1791,6 +1793,282 @@ def tdc_firewall_captures(limit: int = 50) -> str:
                      f"| {_fw_base(c.get('image'))} (PID {c.get('pid', '?')}) | {c.get('path') or '-'}")
     if not caps:
         lines.append("No samples secured yet.")
+    return "\n".join(lines)
+
+
+# --- Drivers (read-only: nothing here loads, unloads or installs a driver, and no kd) ---
+
+# The word each state of the blocklist is shown under, as the DRIVERS tab spells them
+# (DRIVER_STATE_LABEL of app.js): the API's `allowed` reads as "proven not blocked" and
+# means "no rule matched", and `unknown` gets no word of its own - a row carries the word
+# of its cause instead, so the three causes are not one word in a list.
+_DRIVER_WORDS = {"blocked": "blocked", "allowed": "no rule matched", "unknown": "nothing is known"}
+# What a comparison was made over, as the findings panel says it
+_DRIVER_BASIS_WORDS = {"sha256": "the file's SHA-256", "sha1": "the file's SHA-1", "md5": "the file's MD5",
+                       "authenticode_sha256": "the image's Authenticode SHA-256",
+                       "authenticode_sha1": "the image's Authenticode SHA-1",
+                       "signer_tbs": "the signer's TBS hash", "filename": "the file name"}
+# Both limits are structural and neither is visible in a policy, so they are named with
+# every state, as the tab names them.
+_DRIVER_BLIND_SPOTS = ("a hash rule of a policy may be a page hash, which is never computed here, so such a rule "
+                       "is compared with nothing and matches nothing",
+                       "a signer deny rule matches nothing at all yet: the signature check produces no TBS hash "
+                       "for those rules to be held against")
+# The posture, in the order the banner reads it: the switch, its name, the words of its two
+# positions, and the value that puts the box in the workbench posture.
+_DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
+                   ("hvci", "HVCI", ("on", "off"), False),
+                   ("blocklist", "MS driver blocklist", ("on", "off"), False),
+                   ("testsigning", "Test signing", ("on", "off"), True),
+                   ("kernel_debug", "Kernel debugging", ("on", "off"), True),
+                   ("makemeppl", "MakeMePPL", ("loaded", "not loaded"), True))
+_DRIVER_LIST_MAX = 20            # a box carries some 400 drivers; what an answer is for is the loudest of them
+_DRIVER_PATHS_MAX = 6
+
+
+def _driver_word(blocklist) -> str:
+    """The word a state is shown under, and for an `unknown` the word of its cause.
+
+    The three causes are told apart the only way the answer allows: no `policy_source` is
+    no policy at all, an empty `basis` under a policy that was read is "nothing could be
+    compared", and a basis compared without a match is a file the catalog does not know.
+    """
+    state = blocklist if isinstance(blocklist, dict) else {}
+    if state.get("state") != "unknown":
+        return _DRIVER_WORDS.get(state.get("state"), "nothing is known")
+    if state.get("policy_source") is None:
+        return "no policy"
+    return "not in the catalog" if (state.get("basis") or []) else "nothing comparable"
+
+
+def _driver_said(blocklist, entry) -> str:
+    """The same answer as a sentence: what it says, and what it does not say."""
+    state = blocklist if isinstance(blocklist, dict) else {}
+    word = state.get("state")
+    if word == "blocked":
+        rule = " ".join(str(v) for v in (state.get("rule_kind"), state.get("rule_id")) if v)
+        return ("a deny rule of the policy matches this file" + (f" ({rule})" if rule else "")
+                + ", so Code Integrity refuses to load it while the policy is in force")
+    if word == "allowed":
+        return ('a comparison was made and no deny rule matched - that is all it says, never "proven not blocked"'
+                + (". The catalog knows this driver and the policy of this box does not stop it: that is the "
+                   "BYOVD case, and the loudest finding this tab has" if entry else ""))
+    if state.get("policy_source") is None:
+        return ("there is no policy on this box to check it against: nothing was compared and nothing was said, "
+                "which is not the same as a deny rule looked for and not found")
+    if not (state.get("basis") or []):
+        return ("the policy was read and carries deny rules, but nothing of this file could be held against them, "
+                "so no comparison was made at all")
+    return ("the deny rules were compared and none matched, and the LOLDrivers catalog does not know this file: "
+            "no rule matching says nothing about a file nobody published as vulnerable")
+
+
+def _driver_posture(posture) -> str:
+    """The posture a record was taken under, switch by switch, and which one it is.
+
+    A switch nothing could read is "not read" and never "off": the default of a value
+    Windows does not write is not ours to know, and "off" would be an answer.
+    """
+    read = posture if isinstance(posture, dict) else {}
+    if not read:
+        return "not kept with this record, so what it says cannot be put in one"
+    words, away, unread = [], [], []
+    for key, label, (on, off), workbench in _DRIVER_POSTURE:
+        value = read.get(key)
+        if value is None:
+            words.append(f"{label} not read")
+            unread.append(label)
+            continue
+        words.append(f"{label} {on if value else off}")
+        if bool(value) is workbench:
+            away.append(label)
+    said = ", ".join(words)
+    if away:
+        return (f"{said} - the workbench posture: a sample detonated in it behaves differently, and this record "
+                "was taken in it")
+    if unread:
+        return f'{said} - not fully known: a switch nothing read is not "off"'
+    return f"{said} - the detonation posture"
+
+
+def _driver_source_report(run: dict) -> str:
+    """What each of the three enumerations answered: `ok`, `partial` with how many it left
+    out, or `failed`. A run that came up short must not read as a complete inventory."""
+    parts = []
+    for name, info in (run.get("sources") or {}).items():
+        said = info if isinstance(info, dict) else {}
+        count = said.get("count")
+        part = f"{name} {said.get('state', '?')}" + (f" {count}" if count is not None else "")
+        if said.get("skipped"):
+            part += f" ({said['skipped']} skipped: {_one_line(said.get('detail') or 'no reason given', 120)})"
+        elif said.get("detail"):
+            part += f" ({_one_line(said['detail'], 120)})"
+        parts.append(part)
+    return ", ".join(parts)
+
+
+@mcp.tool()
+def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, limit: int = 20) -> str:
+    """List the drivers of this box with the BYOVD answer about each, the loudest first (read-only).
+
+    One line per file (they are merged over the SHA-256, so the same driver under two paths is one row):
+    severity, the state of the deny rules, the name, the signer, where it was found, the SHA-256 that
+    tdc_driver_report takes, and whether the LOLDrivers catalog knows it. Records of this run and of the
+    ones before it; the line under the head says what the last inventory run of the web UI answered, so a
+    run that came up short is not read as a complete inventory. Nothing here loads, unloads or installs a
+    driver, and nothing starts an inventory run: that is a press in the DRIVERS tab.
+
+    The states, which are not what their names suggest: `blocked` - a deny rule matched, and it is named.
+    "no rule matched" (the API's `allowed`) - a comparison was made and nothing matched; it is not "proven
+    not blocked", and about a driver the catalog knows it is the BYOVD finding itself. The API's `unknown`
+    has three causes and they stay apart: "no policy", "nothing comparable" and "not in the catalog" - none
+    of them is a clean bill of health. Two blind spots hold for every state: a page-hash rule of a policy is
+    never compared here, and a signer deny rule matches nothing yet.
+
+    Args:
+        state: Only records in this blocklist state: blocked, allowed, unknown (default: all)
+        source: Only records found there: dropped, uploaded, loaded, disk (default: all; held against every
+            source of a record, not only the one it is shown under)
+        limit: Most records to list, 1-20 (default 20); the rest are counted in the head
+    """
+    params = {}
+    if state:
+        params["blocklist"] = state
+    if source:
+        params["source"] = source
+    r = _call("GET", "/api/drivers", params=params or None)
+    if not isinstance(r, dict):
+        return "Unexpected answer from /api/drivers"
+    if r.get("error"):
+        return f"Error: {r['error']}"
+    rows = r.get("drivers") or []
+    count = r.get("count", len(rows))
+    known = sum(1 for row in rows if row.get("catalog"))
+    tally = {key: sum(1 for row in rows if (row.get("blocklist") or {}).get("state") == key)
+             for key in ("blocked", "allowed", "unknown")}
+    shown = rows[:max(1, min(int(limit), _DRIVER_LIST_MAX))]
+    asked = ", ".join(p for p in (f"blocklist={state}" if state else "", f"source={source}" if source else "") if p)
+    head = f"Drivers: {count} records" + (f" ({asked})" if asked else "")
+    head += (f" | {known} known-vulnerable | blocked {tally['blocked']}, no rule matched {tally['allowed']}, "
+             f"nothing is known {tally['unknown']}")
+    if len(shown) < len(rows):
+        head += f" | the {len(shown)} loudest shown"
+    lines = [head,
+             'Reading it: "no rule matched" is the API\'s `allowed` and means a comparison found nothing, not '
+             '"proven not blocked"; "no policy", "nothing comparable" and "not in the catalog" are the three '
+             'causes of the API\'s `unknown`, and none of them is clean. Blind spots: '
+             + "; ".join(_DRIVER_BLIND_SPOTS) + "."]
+    run = r.get("run")
+    if isinstance(run, dict):
+        took = f", took {run['took']}s" if isinstance(run.get("took"), (int, float)) else ""
+        sources = _driver_source_report(run)
+        lines.append(f"Last inventory run: {run.get('state', '?')} at {run.get('analyzed_at') or '?'}{took}"
+                     + (f" | {sources}" if sources else "")
+                     + (f" | {_one_line(run['detail'], 200)}" if run.get("detail") else ""))
+    else:
+        lines.append("No inventory run in this web UI process: these are the stored records, each with its own "
+                     "analyzed_at. INVENTORY in the DRIVERS tab builds them anew.")
+    for row in shown:
+        entry = row.get("catalog") or {}
+        marks = []
+        if entry:
+            marks.append(f"known-vulnerable {entry.get('id') or '?'}")
+        if row.get("loaded"):
+            marks.append("loaded")
+        if row.get("flag_count"):
+            marks.append(f"{row['flag_count']} static findings")
+        if (row.get("state") or "ok") != "ok":
+            marks.append(_one_line(f"{row['state']}: {row.get('detail') or 'no reason given'}", 120))
+        status = row.get("signature_status")
+        lines.append(f"{row.get('severity') or '?':<7}{_driver_word(row.get('blocklist')):<18} | "
+                     f"{row.get('name') or '?'} | {_one_line(row.get('signer') or 'no signer', 60)}"
+                     + (f" ({status})" if status else "") + " | "
+                     f"{','.join(row.get('sources') or []) or '?'} | "
+                     + (row.get("sha256") or "no digest, so no dossier: " + str(row.get("id") or "?"))
+                     + (" | " + ", ".join(marks) if marks else ""))
+    if not rows:
+        lines.append("No driver records" + (" for this filter." if asked else
+                                            ": press INVENTORY in the DRIVERS tab to build them."))
+    elif len(shown) < len(rows):
+        lines.append(f"... {len(rows) - len(shown)} more records, not listed: narrow them with state or source.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def tdc_driver_report(sha256: str) -> str:
+    """One driver record whole: what the file is, and what the deny rules of this box say about it (read-only).
+
+    The dossier of the DRIVERS tab in text: the paths it was found under and the sources it was found in,
+    every digest a deny rule could be held against, what the PE says it is, the signature, the LOLDrivers
+    entry where there is one, the blocklist state with what the comparison rested on and what it could not
+    compare, the loaded image, and the posture of the box the record was taken under - a BYOVD finding is
+    only readable in the posture it was taken in. Nothing here loads, unloads or installs a driver.
+
+    The state is reported in the API's own word and in the words that say what it means: `allowed` is "no
+    rule matched" and never "proven not blocked", and the three causes of `unknown` (no policy, nothing
+    comparable, not in the catalog) stay apart, because none of them is a clean bill of health. Two blind
+    spots are named with every state: a page-hash rule is never compared here, and a signer deny rule
+    matches nothing yet, so a driver blocked by its signer reads as "no rule matched".
+
+    Args:
+        sha256: The SHA-256 of the file, as tdc_drivers_list lists it (64 hex digits; a record whose bytes
+            could not be read has no digest and is only in the list)
+    """
+    digest = (sha256 or "").strip().lower()
+    r = _call("GET", f"/api/drivers/{digest}")
+    if not isinstance(r, dict):
+        return "Unexpected answer from /api/drivers/<sha256>"
+    if r.get("error"):
+        return f"Error: {r['error']}"
+    record = r.get("driver")
+    if not isinstance(record, dict):
+        return f"No driver record for {digest}"
+    blocklist = record.get("blocklist") or {}
+    entry = record.get("catalog") or {}
+    signature = record.get("signature") or {}
+    loaded = record.get("loaded") or {}
+    paths = record.get("paths") or []
+    digests = [f"{_DRIVER_BASIS_WORDS.get(key, key)} {record[key]}"
+               for key in ("sha1", "md5", "authenticode_sha256", "authenticode_sha1") if record.get(key)]
+    basis = ", ".join(_DRIVER_BASIS_WORDS.get(key, str(key)) for key in (blocklist.get("basis") or []))
+    lines = [f"{record.get('name') or '?'}: {_driver_word(blocklist)} (the API's `{blocklist.get('state') or '?'}`)"
+             f" - {_driver_said(blocklist, entry)}"]
+    if entry:
+        tags = ", ".join(str(t) for t in (entry.get("tags") or [])[:8])
+        lines.append(f"Known-vulnerable: LOLDrivers {entry.get('id') or '?'}"
+                     + (f" ({entry.get('category')})" if entry.get("category") else "")
+                     + (f" | tags: {tags}" if tags else "") + (f" | {entry['link']}" if entry.get("link") else ""))
+    lines.append(f"SHA-256: {record.get('sha256') or 'none - the bytes could not be read'}")
+    if digests:
+        lines.append("Other digests: " + ", ".join(digests))
+    lines.append(f"Paths: {', '.join(str(p) for p in paths[:_DRIVER_PATHS_MAX]) or '?'}"
+                 + (f" (+{len(paths) - _DRIVER_PATHS_MAX} more)" if len(paths) > _DRIVER_PATHS_MAX else ""))
+    lines.append(f"Found in: {','.join(record.get('sources') or []) or '?'} (shown under {record.get('source') or '?'})")
+    lines.append("What it is: " + ", ".join(str(v) for v in (record.get("kind"), record.get("arch"),
+                                                             record.get("subsystem")) if v)
+                 + (f" | {_one_line(record['kind_detail'], 200)}" if record.get("kind_detail") else ""))
+    lines.append(f"Signature: {_one_line(signature.get('signer') or 'no signer', 120)} "
+                 f"({signature.get('status') or 'not verified'})"
+                 + (f" | {_one_line(signature['detail'], 200)}" if signature.get("detail") else ""))
+    lines.append(f"Compared: {basis or 'nothing'}"
+                 f" | policy: {blocklist.get('policy_source') or 'none on this box'}"
+                 + ("" if blocklist.get("complete") else
+                    " | not complete: the policy carries a rule kind nothing of this file could be given for"))
+    lines.append("Blind spots: " + "; ".join(_DRIVER_BLIND_SPOTS) + ".")
+    if loaded:
+        lines.append("Loaded image: " + ", ".join(
+            str(v) for v in (f"service {loaded['service']}" if loaded.get("service") else None,
+                             f"base {loaded['base']}" if loaded.get("base") else None,
+                             f"{loaded['size']} B" if loaded.get("size") else None,
+                             f"device {loaded['device']}" if loaded.get("device") else None) if v))
+    flags = record.get("flags") or []
+    lines.append(f"Static findings: {len(flags)}" if flags else
+                 "Static findings: none are computed yet - the static analysis of a .sys is not in this "
+                 'release, so an empty list is not "nothing found"')
+    lines.append(f"Posture when taken: {_driver_posture(record.get('posture'))}")
+    lines.append(f"Record: state {record.get('state') or '?'}"
+                 + (f" ({_one_line(record['detail'], 200)})" if record.get("detail") else "")
+                 + f", analyzed at {record.get('analyzed_at') or '?'}")
     return "\n".join(lines)
 
 

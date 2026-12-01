@@ -14764,7 +14764,7 @@ def api_logs_event(event_id):
 
 @app.route("/api/logs/sources")
 def api_logs_sources():
-    """The six log sources with event count, last event time, status and hint."""
+    """The seven log sources with event count, last event time, status and hint."""
     return _json_response(_logs.sources())
 
 

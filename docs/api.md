@@ -152,11 +152,13 @@ Read-only measurement of the syscall stubs of a process against a baseline NTSle
 
 The BYOVD question about a `.sys`: is this a known-vulnerable driver, and is it blocked on this machine? The catalog (LOLDrivers) and the deny rules (a Code Integrity policy XML) are two files under `C:\tools\loldrivers`, and `missing` or `unreadable` is a state of them and never an empty catalog: without either, every driver is `unknown`, which says nothing about it. `blocklist` is reported as the matcher made it, whole - its `unknown` has three causes (no policy, nothing that could be compared, a file the catalog does not know) and only `policy_source` with an empty `basis` tells them apart.
 
+What each field of a record holds, what `allowed` and `unknown` do *not* say, and the two blind spots every verdict has by construction are on the page of this tab's API: [API Reference — Drivers](api-drivers.md). The tab itself is [Drivers](drivers.md).
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/posture` | The posture of the box, as it is and not as it was meant to be: `secure_boot`, `hvci`, `blocklist`, `testsigning`, `kernel_debug`, `makemeppl`, each `true`, `false` or `null`, with `detail` naming per field what it was read from or why it could not be read, and `read_at`. Read from the kernel (`NtQuerySystemInformation`: the code integrity options carry test signing and HVCI, and the module list says whether MakeMePPL is loaded) and from the registry (Secure Boot, the vulnerable driver blocklist), never from `bcdedit`, which says what the next boot was asked for and says it in the system's language. A field is in the answer even when nothing could be read: a missing key would read as "off". Every record of this tab carries its own copy, because a BYOVD finding is only readable in the posture it was taken in. Kept for 15 s |
 | GET | `/api/drivers` | The driver records this box has, the loudest first (a known-vulnerable driver no rule denies, then one whose block state could not be determined, then the rest), from this inventory run and from the ones before it - each row with `sha256` (`null` where the bytes could not be read, and then `id` names it), `name`, `paths`, `source` and `sources`, `signer`, `signature_status`, `blocklist`, `catalog`, `kind`, `arch`, `state` and `detail`, `loaded`, `flag_count`, `severity` and `analyzed_at`. `run` is what the last run of this process said about itself - `state` (`running`, `done`, `failed`), `analyzed_at`, `took`, `detail`, `sources`, the counters and the state the catalog and the policy were read in, each a key in every state - or `null` where none has run: a run publishes it from its own thread, so after a `504` a client can still see which source came up short instead of reading a short inventory as a complete one. In this process only; a restart keeps the records, which carry their own `analyzed_at`, and not the report of the run that built them. Params: `source` (`dropped`, `uploaded`, `loaded`, `disk`; held against every source of a record, not only the one it is shown under), `blocklist` (`blocked`, `allowed`, `unknown`); `400` for a value that is neither |
-| GET | `/api/drivers/<sha256>` | One record whole, the dossier of the tab: its digests (the file's three and the Authenticode ones of the image), paths and sources, what it is (`kind`, `arch`, `subsystem`), its signature, the catalog entry, the blocklist verdict with what it rests on, what the machine says about the loaded image, the static `flags`, the posture it was built under and `analyzed_at`. `400` for an id that is not 64 hexadecimal characters (a record whose bytes could not be read has no digest and is reachable only in the list), `404` when no record is stored under it |
+| GET | `/api/drivers/<sha256>` | One record whole, as `driver`, the dossier of the tab: its digests (the file's three and the Authenticode ones of the image), paths and sources, what it is (`kind`, `arch`, `subsystem`), its signature, the catalog entry, the blocklist verdict with what it rests on, what the machine says about the loaded image, the static `flags`, the posture it was built under and `analyzed_at`. `400` for an id that is not 64 hexadecimal characters (a record whose bytes could not be read has no digest and is reachable only in the list), `404` when no record is stored under it |
 | POST | `/api/drivers/inventory` | Build the inventory anew: the loaded kernel modules, the driver services of the registry and the `.sys` files of `System32\drivers`, merged per file, hashed, identified, verified and matched. Answers the `drivers` of this run with `count`, `found` (rows before they were merged over their digests), `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count`, the `catalog`, `policy` and `posture` it was read against, `analyzed_at`, `took` and the `scan_id` of its one entry in the scan history (one per run, never one per record; its verdict is `analyzed`, because a driver inspection is not a file verdict). `sources` names each of the three enumerations with `state`, `count`, `skipped` and `detail`: `failed` where it could not be read at all - it then costs only itself, and the run answers with the two it has rather than losing the loaded modules in silence - and `partial` where it answered but had to leave rows out, with how many in `skipped` and the first reason in `detail` (a refused service key is the one way a driver outside `System32\drivers` goes missing). `409` while a run is going on, `501` where this is not Windows, `504` after 240 s - the run then goes on and stores what it built, because the next one would take just as long; the `504` and the `500` carry the `run` as `GET /api/drivers` does, and the thread keeps it up to date afterwards |
 | GET | `/api/drivers/catalog` | What the box has to recognise a driver with: `catalog` (`state`, `path`, `source`, `entries`, `skipped`, `fetched_at` - the file's own mtime, since the catalog cannot know when it was downloaded) and `policy` (`state`, `path`, `version`, `rules`, `counts` per rule kind, `note` for a policy that denies nothing), each `ok`, `missing` or `unreadable` with the reason in `detail` |
 
@@ -184,7 +186,7 @@ Proxied responses are only relayed as data (JSON, text, binary); HTML is served 
 |--------|----------|-------------|
 | GET | `/api/logs/search` | Search the log store with an SPL-like query. Params: `q` (default `*`), `earliest` (default `-24h`; `-15m`, `-2h`, `now` or ISO-8601), `latest`, `limit` (1-1000, default 200). 200 with `type` (`events`, `table` or `timechart`), `events`, `columns`, `rows`, `count`, `matched`, `truncated`, `histogram`, `fields` and `took_ms`; 400 with `error` and `pos` (index in the query) for a query or time that cannot be read; 500 with a general `error` for anything else. Every request is itself logged (`access`; `mcp` too when the MCP server made it), polling paths with `poll=true` |
 | GET | `/api/logs/event/<id>` | One event of the log store in full (`id`, `time`, `source`, `message`, `fields`). A search response cuts every string at 64 KB and marks the event with `truncated_fields: true`; this route has the whole text. 404 with `error` when the event has left the store |
-| GET | `/api/logs/sources` | The six sources (`powershell`, `access`, `mcp`, `netflow`, `dns`, `firewall`): `count`, `last_time`, `status` (`ok` or `unavailable`) and `hint` (why a source is unavailable) |
+| GET | `/api/logs/sources` | The seven sources (`powershell`, `access`, `mcp`, `netflow`, `dns`, `firewall`, `drivers`): `count`, `last_time`, `status` (`ok` or `unavailable`) and `hint` (why a source is unavailable) |
 
 ## Dashboards
 
@@ -232,7 +234,7 @@ ISOLATED blocks the default way out and switches off Windows' own outbound Allow
 ## MCP Server
 
 `mcp/server.py` exposes the lab to MCP clients (Claude Code, Claude Desktop, ...)
-over stdio (49 tools). It talks to the web UI API, so the VM must be reachable.
+over stdio (51 tools). It talks to the web UI API, so the VM must be reachable.
 
 ```bash
 make mcp-setup        # creates mcp/.venv (Python >= 3.10) from mcp/requirements.txt
@@ -254,6 +256,7 @@ there if the VM is not at `http://192.168.64.4:9000`.
 | Named pipes (read-only) | `tdc_pipes`, `tdc_pipe_sessions` |
 | Logs | `tdc_logs_search` |
 | Firewall (read-only) | `tdc_firewall_connections`, `tdc_firewall_captures` |
+| Drivers (read-only) | `tdc_drivers_list`, `tdc_driver_report` |
 | Live memory | `tdc_memory_scan`, `tdc_memory_dump`, `tdc_memory_evidence`, `tdc_memory_baseline`, `tdc_memory_sweep`, `tdc_memory_sweep_status`, `tdc_processdump_baseline`, `tdc_scan_beacons`, `tdc_scan_beaconeye` |
 
 Every request of the MCP server carries `X-TDC-Client: mcp` and
@@ -266,5 +269,13 @@ edit), the raw service proxies, and everything of the FIREWALL tab that acts
 (block, unblock, ISOLATED, the ASK switch, answering a decision, KILL, turning
 the firewall on): a model must not take the chamber off the network or lift a
 block on its own.
+
+The DRIVERS tab is read-only here for a reason of its own: the two tools answer
+the BYOVD question about a file that is already on the box, and nothing starts
+an inventory run (240 s, and an entry in the shared scan timeline — that is a
+press in the tab). There is deliberately **no** tool for loading or unloading a
+driver and none for a kernel debugger: an agent does not put code in a kernel.
+The states the two tools report are the API's own, with what each of them does
+*not* say written beside it — see [API Reference — Drivers](api-drivers.md).
 
 **Next:** [API Reference — Rizin](api-rizin.md)

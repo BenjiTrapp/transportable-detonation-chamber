@@ -253,6 +253,11 @@ header "Step 4: Uploading Project Files"
 
 info "Packaging project files..."
 PROVISION_ZIP="/tmp/tdc-provision-$$.zip"
+# config webui rules scripts - and not prebuilt: the host-built artifacts under
+# prebuilt/ (Aether, the DRIVERS tab's loldrivers catalog and blocklist) are not
+# carried on this path, so each installer that prefers a host copy builds or
+# downloads its own inside the VM. `scripts/deploy-utm.py --install <script>`
+# pushes prebuilt/ and runs one installer when a host copy is wanted.
 (cd "$PROJECT_DIR" && zip -qr "$PROVISION_ZIP" config webui rules scripts)
 ok "Package created ($(du -h "$PROVISION_ZIP" | cut -f1))"
 

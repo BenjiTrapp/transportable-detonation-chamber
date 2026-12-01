@@ -164,9 +164,12 @@ switch ($Target) {
 
     'loldrivers' {
         # The two data files of the DRIVERS tab, fetched on the host into
-        # prebuilt\loldrivers: provisioning copies that folder into the VM, and
-        # install-loldrivers.ps1 prefers it over downloading them again. Neither
-        # file is committed - the catalog is tens of MB, the blocklist is
+        # prebuilt\loldrivers: '.\make.ps1 provision' (Vagrant's file
+        # provisioner) carries that folder into the VM, as does
+        # 'scripts\deploy-utm.py --install install-loldrivers.ps1'; the guided
+        # UTM setup does not, and install-loldrivers.ps1 downloads them in the
+        # VM instead. The script prefers the host's copy wherever it arrives.
+        # Neither file is committed - the catalog is tens of MB, the blocklist is
         # Microsoft's to publish.
         Write-Host "[loldrivers] into prebuilt\loldrivers; run '.\make.ps1 provision' afterwards to carry it up" -ForegroundColor Cyan
         $LolPy = "webui\.venv\Scripts\python.exe"

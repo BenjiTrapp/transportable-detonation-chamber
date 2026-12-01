@@ -540,7 +540,10 @@ geoip:  ## Refresh the offline IP-to-country/ASN index (needs internet)
 	python3 scripts/fetch-geoip.py
 
 # The two data files of the DRIVERS tab. They land in prebuilt/loldrivers, which
-# provisioning copies into the VM; install-loldrivers.ps1 prefers that copy and
+# `make provision` (Vagrant's file provisioner) and
+# `scripts/deploy-utm.py --install install-loldrivers.ps1` carry into the VM -
+# the guided UTM setup does not, and install-loldrivers.ps1 then downloads them
+# inside the VM. The script prefers the host's copy wherever it arrives and
 # downloads the same two sources itself where there is none. Not committed: the
 # catalog is tens of MB, and the blocklist is Microsoft's to publish.
 .PHONY: loldrivers

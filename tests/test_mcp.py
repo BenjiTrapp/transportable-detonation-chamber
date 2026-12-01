@@ -399,3 +399,111 @@ def test_no_firewall_tool_changes_state():
         assert route not in source, route
     names = sorted(n for n in dir(server) if n.startswith("tdc_firewall"))
     assert names == ["tdc_firewall_captures", "tdc_firewall_connections"]
+
+
+# --- Drivers (read-only: the BYOVD question, never a load) ---------------------------
+
+
+def _driver_row(name, state, **kw):
+    """One row of `/api/drivers`, as `_driver_row` of webui/app.py builds it."""
+    row = {"sha256": "aa" * 32, "name": name, "paths": ["C:\\Windows\\System32\\drivers\\" + name],
+           "source": "disk", "sources": ["disk"], "signer": "Contoso Ltd", "signature_status": "valid",
+           "catalog": None, "kind": "driver", "arch": "x64", "state": "ok", "detail": None,
+           "loaded": None, "flag_count": 0, "severity": "low", "analyzed_at": "2026-11-30T10:00:00+00:00",
+           "blocklist": {"state": state, "rule_kind": None, "rule_id": None,
+                         "policy_source": "C:\\tools\\loldrivers\\policy.xml",
+                         "basis": ["sha256", "filename"], "complete": True}}
+    row.update(kw)
+    row.setdefault("id", row["sha256"])
+    return row
+
+
+_CATALOG_ENTRY = {"id": "e1c2b0de", "tags": ["byovd", "process-kill"], "category": "vulnerable driver",
+                  "link": "https://www.loldrivers.io/drivers/e1c2b0de/", "commands": None}
+
+
+def test_tdc_drivers_list_formats_text_and_caps_the_list(api):
+    """Formatted text, and the list is capped: a box carries some 400 drivers and an MCP answer that printed
+    every one of them would bury the loudest finding it put first."""
+    rows = [_driver_row("d%02d.sys" % i, "unknown", sha256="%064x" % i,
+                        blocklist={"state": "unknown", "rule_kind": None, "rule_id": None,
+                                   "policy_source": None, "basis": [], "complete": False})
+            for i in range(40)]
+    fake = api({"/api/drivers": {"drivers": rows, "count": len(rows), "run": None}})
+    out = server.tdc_drivers_list()
+    assert out.splitlines()[0].startswith("Drivers:") and len(out.splitlines()) <= 25
+    assert fake.calls[0][0] == "/api/drivers" and fake.calls[0][1] is None
+    assert "40 records" in out and "d00.sys" in out and "d39.sys" not in out
+    assert "{" not in out
+    # an `unknown` carries the word of its cause, never the bare state
+    assert "no policy" in out
+    # a run has not happened in this process: the records are the stored ones
+    assert "no inventory run" in out.lower()
+
+
+def test_tdc_driver_report_surfaces_the_blocklist_state(api):
+    """The dossier of one record, and the state in the API's word and in the words that say what it means:
+    `allowed` is "no rule matched", never "proven not blocked", and the two structural blind spots travel
+    with every state."""
+    record = dict(_driver_row("vulndrv.sys", "allowed", catalog=_CATALOG_ENTRY,
+                              source="dropped", sources=["dropped", "disk"], severity="high",
+                              paths=["C:\\Users\\a\\AppData\\vulndrv.sys",
+                                     "C:\\Windows\\System32\\drivers\\vulndrv.sys"]),
+                  sha1="bb" * 20, md5="cc" * 16, authenticode_sha256="dd" * 32,
+                  subsystem="native", signature={"status": "valid", "signer": "Contoso Ltd", "tbs": None},
+                  flags=[], loaded={"service": "vulndrv", "base": "0xfffff80012340000", "size": 40960},
+                  posture={"secure_boot": False, "hvci": False, "blocklist": False,
+                           "testsigning": True, "kernel_debug": False, "makemeppl": False})
+    fake = api({"/api/drivers/" + "aa" * 32: {"driver": record}})
+    out = server.tdc_driver_report("aa" * 32)
+    assert "allowed" in out
+    assert fake.calls[0][0] == "/api/drivers/" + "aa" * 32
+    assert "no rule matched" in out and "proven not blocked" in out
+    assert "Known-vulnerable" in out and "e1c2b0de" in out and "BYOVD case" in out
+    # what the answer rests on, in the words the tab uses
+    assert "the file's SHA-256" in out and "the file name" in out
+    # the two blind spots, with every state
+    assert "page hash" in out and "TBS hash" in out
+    # the posture the record was taken under, and that it is the workbench one
+    assert "Test signing on" in out and "workbench" in out
+    assert "dropped" in out and "vulndrv" in out and "{" not in out
+
+
+def test_tdc_drivers_list_filters_by_state(api):
+    """The route's own filter, not one of this tool's making, and a known-vulnerable driver that no rule
+    stops is the BYOVD finding the list puts first."""
+    fake = api({"/api/drivers": {"drivers": [_driver_row("vulndrv.sys", "allowed", catalog=_CATALOG_ENTRY,
+                                                         severity="high")],
+                                 "count": 1,
+                                 "run": {"state": "done", "analyzed_at": "2026-11-30T10:00:00+00:00",
+                                         "took": 12.4, "detail": None, "count": 1, "found": 2,
+                                         "sources": {"kernel_modules": {"state": "ok", "count": 310,
+                                                                        "skipped": 0, "detail": None},
+                                                     "kernel_services": {"state": "partial", "count": 12,
+                                                                         "skipped": 3,
+                                                                         "detail": "a service key refused access"},
+                                                     "driver_files": {"state": "ok", "count": 400,
+                                                                      "skipped": 0, "detail": None}}}}})
+    out = server.tdc_drivers_list(state="allowed")
+    assert "vulndrv.sys" in out
+    assert fake.calls[0][1] == {"blocklist": "allowed"}
+    assert "no rule matched" in out and "known-vulnerable" in out
+    # what the run said about itself: a source that came up short is not read as a complete inventory
+    assert "partial" in out and "kernel_services" in out and "3 skipped" in out
+    assert server.tdc_drivers_list(source="dropped") and fake.calls[1][1] == {"source": "dropped"}
+
+
+def test_there_is_no_mcp_tool_for_loading_a_driver():
+    """A design decision, not an omission: an agent does not load a driver into a kernel and does not drive a
+    kernel debugger. The two tools of this tab read what it has; loading, unloading, a kd command and the
+    inventory run (240 s, and an entry in the shared scan history) are the user's press, so the routes of
+    them are in no tool here - the later plans' ones included."""
+    import inspect
+    names = {n for n in dir(server) if n.startswith("tdc_")}
+    assert not {"tdc_driver_load", "tdc_driver_unload", "tdc_kd_command"} & names
+    assert {"tdc_drivers_list", "tdc_driver_report"} <= names
+    source = inspect.getsource(server)
+    for route in ("/api/drivers/load", "/api/drivers/unload", "/api/drivers/inventory",
+                  "/api/kd/", "/api/ppl/"):
+        assert route not in source, route
+    assert sorted(n for n in names if "driver" in n) == ["tdc_driver_report", "tdc_drivers_list"]

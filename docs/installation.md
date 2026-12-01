@@ -69,6 +69,7 @@ The project includes a cross-platform build system:
 | `submit FILE=x` | Submit a file for detonation |
 | `logs` | Tail Web UI logs from VM |
 | `docs` | Build the offline wiki from `docs/` into `webui/static/wiki.html` |
+| `loldrivers` | Fetch the DRIVERS tab's two data files on the host into `prebuilt/loldrivers`: the LOLDrivers catalog and Microsoft's recommended driver block rules (needs internet). The Vagrant paths and `scripts/deploy-utm.py --install install-loldrivers.ps1` carry that folder into the VM; the guided UTM setup does not, and the installer downloads both inside the VM instead (see [Drivers](drivers.md#the-two-files-and-where-they-come-from)) |
 | `ssh` / `rdp` | Connect to VM |
 | `clean` | Destroy VM + remove .vagrant |
 | `clean-all` | Also remove cached Vagrant boxes |
