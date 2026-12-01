@@ -414,7 +414,6 @@ incomplete). What a session changes on the VM, and how to undo it, is in
 | [glmcdona/Process-Dump](https://github.com/glmcdona/Process-Dump) | Memory component dumper (MIT) |
 | [xaitax/NTSleuth](https://github.com/xaitax/NTSleuth) | Extracts the syscall baseline of the SYSCALLS tab from `ntdll.dll` and `win32u.dll` (BSD-3-Clause; downloaded by `scripts/install-ntsleuth.ps1`, run as a separate binary) |
 | [WinGraph](https://wingraph.m0n1x90.dev/) | Dependency graph of the System32 binaries by m0n1x90, linked from the SYSCALLS detail panel; only a link: the chamber never queries it and fetches nothing from it, takes no code or data from it, and the site states no licence |
-| [FzRsLLaSheR/NetLens](https://github.com/FzRsLLaSheR/NetLens) | Where the idea for the network analysis (the NETWORK tab and `webui/net_*.py`) comes from; only the idea: no code, rule, fixture or translation of it is in TDC |
 | [ytisf/theZoo](https://github.com/ytisf/theZoo) | Malware sample repository |
 | [kawaiipantsu/theZoo-WebUI](https://github.com/kawaiipantsu/theZoo-WebUI) | theZoo web frontend |
 | [horsicq/DIE-engine](https://github.com/horsicq/DIE-engine) | Detect It Easy |
