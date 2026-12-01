@@ -14,6 +14,13 @@ windows it cuts out of the converted capture when it stops. What these tests hol
     short file, a window that ends before its own submission and a submission the clock could not time each put
     their own reason in ``incomplete``, and the readings that need a time name the last moment the recording holds
     rather than the stop
+  * **a submission it was told of is named somewhere**: one timed while a recording ran that reaches the recorder
+    only after that recording had stopped is a window of neither recording, so the recorder keeps the row itself
+    and ``status()`` shows it, with the recording that holds its traffic named - dropped, it would be named
+    nowhere at all while the phase read ``running`` and named a recording that will never mention it
+  * **a clock is read or it is not**: one that raises and one that answers NaN or an infinity are the same
+    unreadable clock, because a moment every comparison is false against would have the recorder dating, ordering
+    and ending things by it
   * **a step that fails does not stop the ones after it** and never raises into a route: the recording stops, the
     failure is in ``cleanup["failed"]`` and in ``incomplete``, and the phase is idle again
   * **nothing is invented**: without a converted capture no window is cut and no file is claimed, and a window with
@@ -37,6 +44,7 @@ capture and its conversion are pktmon's - so a test that wants a capture to cut 
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -527,8 +535,10 @@ def test_two_submissions_timed_out_of_order_keep_the_order_of_the_clock(tmp_path
 def test_a_submission_timed_in_one_recording_is_no_submission_of_the_next(tmp_path):
     """Between the phase check and the lock a recording can stop and the next one start. A moment taken while one
     recording ran is no submission of another - its window would begin in a recording that was not running when it
-    was sent - and the recording it was taken in has closed its windows by then. So it is filed in neither, which
-    is the answer a submission outside a recording already gets."""
+    was sent - and the recording it was taken in has closed its windows by then. So it is in neither recording's
+    list, and the recorder keeps the row itself: dropped, the submission would be named nowhere at all, while its
+    traffic sits in the stopped recording's own capture of the whole adapter and the phase reads ``running`` and
+    names the recording that will never mention it."""
     clock = _Clock(1000.0)
     asked, swapped, ended = [], [], []
 
@@ -545,16 +555,125 @@ def test_a_submission_timed_in_one_recording_is_no_submission_of_the_next(tmp_pa
     rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
     rec.claim_start()
     rec.run_start()
+    stopped_dir = rec.status()["dir"]
     clock.at(1010.0)
     rec.note_submission("aaa", "11" * 32, "a.exe")
     running = rec.status()
     assert ended[0]["id"] != running["id"] and running["phase"] == "running"
     assert ended[0]["submissions"] == []        # the recording it was timed in closed without it
     assert running["submissions"] == []         # and the one that followed claims nothing of it
-    # and the recording that runs now takes the submissions that are its own
+    # and it is named all the same, on the recorder and in neither recording
+    orphan, = running["orphans"]
+    assert (orphan["id"], orphan["sha256"], orphan["filename"]) == ("aaa", "11" * 32, "a.exe")
+    assert (orphan["submitted_at"], orphan["recording"], orphan["dir"]) == (1010.0, ended[0]["id"], stopped_dir)
+    assert running["orphans_total"] == 1
+    assert orphan["reason"] == net_record.SUBMISSION_ORPHANED % ("aaa", ended[0]["id"], net_record.STATE_NAME,
+                                                                stopped_dir)
+    # the reason says the two things the operator has no other way of learning: which recording holds that
+    # traffic, and that no file anywhere is this submission's own
+    assert ended[0]["id"] in orphan["reason"] and stopped_dir in orphan["reason"]
+    assert "no file of its own anywhere" in orphan["reason"]
+    assert net_record.ORPHAN_NOT_TIMED not in orphan["reason"]       # the clock was readable for this one
+    # the row is the recorder's and not a recording's, so no recording.json carries it
+    with open(os.path.join(stopped_dir, net_record.STATE_NAME), encoding="utf-8") as fh:
+        document = json.load(fh)
+    assert document["submissions"] == [] and "orphans" not in document
+    # and the recording that runs now takes the submissions that are its own, and keeps the row beside them
     clock.at(1020.0)
     rec.note_submission("bbb", "22" * 32, "b.exe")
     assert [s["id"] for s in rec.status()["submissions"]] == ["bbb"]
+    assert [o["id"] for o in rec.status()["orphans"]] == ["aaa"] and rec.status()["orphans_total"] == 1
+
+
+def test_an_orphaned_submission_is_named_when_no_recording_followed_either(tmp_path):
+    """The same row when the recording simply stopped and nothing took its place. There is then no recording at
+    all to ask about it - the phase reads ``idle`` - so the row on the recorder is the only thing in this web UI
+    that names the submission, and the only thing that says where its traffic is."""
+    clock = _Clock(1000.0)
+    stop_next, ended = [False], []
+
+    def hook():
+        if stop_next[0] and rec.status()["phase"] == net_record.RUNNING:
+            stop_next[0] = False                # only the submission's own read stops it
+            ended.append(rec.stop())
+        return None
+
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()
+    stopped_dir = rec.status()["dir"]
+    clock.at(1010.0)
+    stop_next[0] = True
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    idle = rec.status()
+    assert idle["phase"] == "idle" and idle["submissions"] == [] and ended[0]["submissions"] == []
+    orphan, = idle["orphans"]
+    assert (orphan["id"], orphan["submitted_at"]) == ("aaa", 1010.0)
+    assert (orphan["recording"], orphan["dir"]) == (ended[0]["id"], stopped_dir)
+    assert idle["orphans_total"] == 1
+
+
+def test_an_orphaned_submission_the_clock_could_not_time_is_still_a_row_that_says_so(tmp_path):
+    """The two ways a submission loses its window at once: the clock could not be read at its moment *and* the
+    recording it came in during had stopped before the row could be filed. ``SUBMISSION_NOT_TIMED``, the reason
+    that would have been written, cannot go into a recording that has already closed - so the row carries it, with
+    no moment of its own and saying that it has none."""
+    clock = _BreakingClock(1000.0)
+    stop_next, ended = [False], []
+
+    def hook():
+        if stop_next[0] and rec.status()["phase"] == net_record.RUNNING:
+            stop_next[0] = False
+            ended.append(rec.stop())
+        return None
+
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()
+    clock.at(1010.0)
+    clock.break_it()                            # the submission's own moment cannot be read either
+    stop_next[0] = True
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    status = rec.status()
+    assert status["submissions"] == [] and ended[0]["submissions"] == []
+    orphan, = status["orphans"]
+    assert orphan["id"] == "aaa" and orphan["submitted_at"] is None      # no moment, and None says so
+    assert orphan["recording"] == ended[0]["id"]
+    assert net_record.ORPHAN_NOT_TIMED in orphan["reason"]
+    assert "no file of its own anywhere" in orphan["reason"]
+    # and the recording it was timed in says nothing of it: it had stopped before the row existed
+    assert not any("aaa" in reason for reason in ended[0]["incomplete"])
+
+
+def test_the_orphan_rows_are_capped_and_say_how_many_there_were(tmp_path):
+    """``orphans`` is the recorder's for its whole lifetime and not one recording's, so it is capped - and a
+    capped list that said nothing of what it dropped would read as the whole count."""
+    clock = _Clock(1000.0)
+    stop_next = [False]
+
+    def hook():
+        if stop_next[0] and rec.status()["phase"] == net_record.RUNNING:
+            stop_next[0] = False
+            rec.stop()
+            rec.claim_start()
+            rec.run_start()
+        return None
+
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock, session_status=hook)
+    rec.claim_start()
+    rec.run_start()
+    total = net_record.MAX_ORPHANS + 2
+    for n in range(total):
+        clock.at(1010.0 + n)
+        stop_next[0] = True                     # every one of them races the stop of its own recording
+        rec.note_submission("sub-%d" % n, "%02x" % n * 32, "s%d.exe" % n)
+    status = rec.status()
+    assert status["orphans_total"] == total                              # every one there has been
+    assert len(status["orphans"]) == net_record.MAX_ORPHANS              # of which the newest are kept
+    assert [o["id"] for o in status["orphans"]] == ["sub-%d" % n for n in range(2, total)]
 
 
 def test_a_submission_outside_a_recording_asks_nothing_of_the_session_hook(tmp_path):
@@ -1156,6 +1275,63 @@ def test_a_clock_that_raises_escapes_none_of_the_public_methods(tmp_path):
     assert any("the machine's own clock timed the start" in r for r in status["incomplete"])
     assert any("submission aaa" in r and "no window" in r for r in status["incomplete"])
     assert ("capture_stop",) in ops.calls
+
+
+def test_a_clock_that_answers_nan_is_a_clock_that_could_not_be_read(tmp_path):
+    """A clock that answers NaN raises nothing and ``float()`` keeps it, so every reading of it would otherwise be
+    a reading that was made - and NaN is the worst value to have believed, because every comparison against it is
+    false. The start would be dated NaN, a submission's window would clamp to the recording's own start and
+    collapse the window before it with "came nan s after it" for a reason, ``should_stop`` would read it as past
+    every cap, and the stop would be dated NaN with nothing saying so. A moment that is not a real finite number
+    is no moment, and this module already has a stand-in and a reason for every clock it cannot read."""
+    clock = _Clock(float("nan"))
+    ops = net_system.FakeSystemOps(capture_is_running=True)
+    rec = net_record.Recorder(ops, root=str(tmp_path), clock=clock)
+    status = rec.claim_start()
+    assert math.isfinite(status["started"])                  # the machine's own clock timed the start instead
+    assert rec.run_start()["dir"] is not None
+    rec.note_submission("aaa", "11" * 32, "a.exe")           # a submission nobody can time gets no window
+    assert rec.status()["submissions"] == []
+    assert rec.should_stop() == (False, None)                # and the recording is not ended on one either
+    assert rec.should_stop(float("nan")) == (False, None)    # nor on one a caller hands in
+    assert rec.should_stop(float("inf")) == (False, None)
+    running = rec.status()
+    assert running["elapsed"] is None and running["remaining"] is None       # unknown says None, not a number
+    status = rec.stop()
+    assert status["phase"] == "idle"
+    assert math.isfinite(status["stopped"])                  # the last moment the recording knows of
+    assert any("the machine's own clock timed the start" in r for r in status["incomplete"])
+    assert any("submission aaa" in r and "no window" in r for r in status["incomplete"])
+    assert any("no time of its own" in r for r in status["incomplete"])
+    # and the stop is a failed step, because the reason for it points its reader at one
+    assert [f["step"] for f in status["cleanup"]["failed"]] == ["stopped"]
+    assert "no moment of any clock" in status["cleanup"]["failed"][0]["error"]
+    assert ("capture_stop",) in ops.calls                    # and the capture is still given back
+
+
+def test_a_submission_the_clock_timed_as_nan_takes_no_other_windows_seconds(tmp_path):
+    """What a believed NaN would do to the recording around it, which is why it is no moment. The row would stay
+    where it was put whatever its value (every comparison against it is false), its ``at`` would clamp to the
+    recording's own start, and the window before it would be closed there - before its own submission was sent -
+    and say "submission bbb came nan s after it" for a reason, while the submission that was timed read as quiet
+    and its traffic went into a file named for one nobody could time."""
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock)
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(float("nan"))
+    rec.note_submission("bbb", "22" * 32, "b.exe")           # a moment nobody can name is no window
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, [(1012.0, b"of aaa"), (1025.0, b"of aaa too")])
+    status = rec.stop()
+    row, = status["submissions"]                             # the one that was timed, and only it
+    assert row["id"] == "aaa" and (row["at"], row["until"]) == (1008.0, 1030.0)
+    assert _packets(row["file"]) == [(1012.0, b"of aaa"), (1025.0, b"of aaa too")]
+    assert row["note"] == ""                                 # its window did not collapse
+    assert status["incomplete"] == [net_record.SUBMISSION_NOT_TIMED % "bbb"]
+    assert not any("nan" in reason for reason in status["incomplete"])
 
 
 def test_a_recording_can_hold_a_whole_session_and_says_when_it_is_over_its_time(tmp_path):

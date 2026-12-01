@@ -21,7 +21,11 @@ by the same patterns:
     was sent, and that window says so in its own ``note`` and in ``incomplete``, naming the submission that took
     the seconds and where the traffic went instead (``_windows``). The windows are kept in the order of the clock
     and not of the order the notes arrived (``_insert_by_moment``), because the next row is what closes each one,
-    and a row out of order would close a window before it began and hand its traffic to a later one's file.
+    and a row out of order would close a window before it began and hand its traffic to a later one's file. A
+    submission timed while one recording ran that reaches the recorder only after it had stopped is a window of
+    neither recording - not of the one that followed, which was not running when it was sent - so the recorder
+    keeps that row itself and ``status()`` shows it (``_orphan``), because its traffic is in the stopped
+    recording's own capture and nothing else can name it.
   * **It never reads as complete when it is not** (the spec's first anti-goal, the rule under which a session keeps
     its own ``incomplete``). Each of these is its own reason in ``incomplete``: a capture that is no longer running
     at the stop, a capture file that reached its size limit, a capture file that is not there, a capture file that
@@ -61,7 +65,9 @@ by the same patterns:
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
     ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock, which
     every public method here reads through ``_now`` and none of them passes on (``_stop_time``, ``CLOCK_UNREADABLE``,
-    ``SUBMISSION_NOT_TIMED``).
+    ``SUBMISSION_NOT_TIMED``). A clock that answers NaN or an infinity is read as one that could not be read
+    (``_moment``), because a moment every comparison is false against is no moment and would have this module
+    stating what it cannot know.
   * **What a web UI that died left is taken back when the next one starts** (``recover``): a stop has a ``finally``,
     a killed process has none. A capture still running is stopped - nothing owns it any more, and until it is
     stopped no recording can start at all - and the folders of recordings that never stopped are named, never
@@ -93,6 +99,7 @@ does not take the windows with it; ``recording.json`` is written when the record
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -184,12 +191,28 @@ ETL_UNMEASURED = ("whether the capture file %s is there, and how large it is, co
 STOP_NOT_TIMED = ("the clock of this recording could not be read when it was stopped (the failed step above says "
                   "why), so the stop has no time of its own: the last moment this recording knows of (%s) stands in "
                   "for it, and the window of the last submission ends there rather than at the stop")
+NOT_A_MOMENT = ("the clock answered %s, which is no moment of any clock: every comparison against it is false, so "
+                "nothing of this recording could be dated or ordered by it")
 CLOCK_UNREADABLE = ("the clock this recording was given could not be read when it started (it is the caller's), so "
                     "the machine's own clock timed the start instead (%s); a submission whose moment that clock "
                     "cannot name gets no window in this recording")
 SUBMISSION_NOT_TIMED = ("submission %s came in while this recording ran, but the clock could not be read at that "
                         "moment (it is the caller's), so it has no window and no file of its own here: what it did "
                         "is in the recording of the whole adapter and nowhere else")
+# The same sentence for the other way a submission inside a recording ends up with no window: it was timed while one
+# recording ran and reached this recorder only after that recording had stopped (``_orphan``). It cannot be said in
+# the recording it belongs to - that one had closed its windows and written its ``recording.json`` before the row
+# existed - and it must not be said in the recording that followed, which was not running when the submission was
+# sent. So the recorder itself keeps the row and ``status()`` shows it; without that the submission is named nowhere
+# at all, while its traffic sits in the stopped recording's own capture of the whole adapter.
+SUBMISSION_ORPHANED = ("submission %s came in while recording %s ran and reached this recorder only after that "
+                       "recording had stopped, so it has no window and no file of its own in it - that recording "
+                       "had closed its windows and written its %s before this row existed - and none in any "
+                       "recording that followed, because a moment of one recording is no submission of another. "
+                       "What it did is in the recording of the whole adapter in %s, whose own report says what is "
+                       "there, and in no file of its own anywhere")
+ORPHAN_NOT_TIMED = ("and the clock could not be read at that moment either (it is the caller's), so this row "
+                    "carries no moment of its own to say where in that recording its traffic is")
 LAST_MOMENT = "Nothing in the recording is later than %s"
 LAST_MOMENT_UNKNOWN = "How far the recording got cannot be told: it holds no packet that could be read and dated"
 STEP_FAILED = "the step %s of the stop failed: %s"
@@ -244,6 +267,10 @@ _FOLDER = re.compile(r"rec-\d{8}T\d{6}Z(?:-\d+)?")
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 MAX_NAME_PART = 32          # of the id and the hash in a file name: a name of this folder, not a path and not long
 MAX_SESSIONS_NAMED = 8      # sessions a report's note names one by one; the rest are counted (``_session_note``)
+MAX_ORPHANS = 16            # submissions kept in ``status()["orphans"]`` (``_orphan``): the recorder keeps that list
+                            # for its whole lifetime and not for one recording's, so it is capped - the oldest row
+                            # goes and ``orphans_total`` counts every one there has been, so a capped list is never
+                            # read as the whole count
 
 # Every moment a classic pcap can name (its record header holds the seconds in an unsigned 32-bit field), which is
 # what ``net_cut`` writes and what it drops a record for. A capture's own numbers are vetted by no reader, so the
@@ -273,6 +300,23 @@ def _error_text(exc):
 
 def _stamp(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _moment(value):
+    """``value`` as a moment of the clock, or None when it is not one. What ``float(value)`` raises is the caller's.
+
+    ``float()`` keeps NaN and the two infinities and raises on neither, so without this a clock that answered one of
+    them would be read as a clock that *was* read, and NaN is the worse of the two: every comparison against it is
+    False, so the row would stay where it was put in ``_insert_by_moment`` whatever its value, ``at`` would clamp to
+    the recording's own start (``max`` keeps the first of the two), the window before it would collapse and say
+    "came nan s after it" for a reason, and ``should_stop`` would read it as past the cap and end the recording.
+    Each of those is the recorder stating something it cannot know, which is the one thing this module must not do.
+
+    A moment that is not a real finite number is no moment at all, which is what None says, and every reader of the
+    clock here already has a stand-in and a reason for a clock it could not read (``_now``, ``_stop_time``).
+    """
+    moment = float(value)
+    return moment if math.isfinite(moment) else None
 
 
 def _part(value, fallback):
@@ -378,9 +422,16 @@ class Recorder:
     empty sets aside nothing by name, so the caller that knows those names passes them, as ``app.py`` does for a
     session. ``session_status`` answers what the fake internet's session runner is doing
     (``net_runner.SessionRunner.status``) and is read wherever this recorder is asked anything, so that its reports
-    can say a session ran beside the recording; None when there is nothing to ask. It is read while this recorder's
-    own lock is held, so it must only read what is already there and must never build a session runner of its own:
-    building one reads the machine.
+    can say a session ran beside the recording; None when there is nothing to ask.
+
+    **The hook is read with no lock of this recorder held, and only while a recording runs** - that is
+    ``_read_session``'s own contract, and the two tests that keep it are
+    ``test_the_session_hook_is_never_read_under_the_recorders_lock`` and
+    ``test_a_submission_outside_a_recording_asks_nothing_of_the_session_hook``. So nothing the hook does can block
+    a submission, a poll of ``status()`` or the stop, and a hook that reaches the machine is not a correctness trap
+    here. Reading what is already there is still what it should do rather than building a session runner of its
+    own: building one reads the machine (PowerShell), and the first submission inside a recording would pay for
+    it.
     """
 
     def __init__(self, ops, root=ARTIFACT_ROOT, clock=time.time, keep=KEEP, size_mb=SIZE_MB, cap_s=CAP_S,
@@ -402,6 +453,11 @@ class Recorder:
         self._claim_running = False     # the second half of a claim is under way
         self._last_start_error = None
         self._recovery = {"ran": False, "at": None, "taken_back": [], "failed": []}
+        # the submissions timed inside a recording that had stopped before their row could be filed (``_orphan``).
+        # This recorder's and not one recording's, as ``_recovery`` and ``_last_start_error`` are: the recording
+        # they belong to has written its ``recording.json``, and the one that followed must claim nothing of them.
+        self._orphans = []
+        self._orphans_total = 0
 
     # --- the phases ---------------------------------------------------------------------------------------------
 
@@ -413,12 +469,14 @@ class Recorder:
         does the absorbing and keeps the error's own words. Outside a stop there is no step machinery, so the read
         comes through here, and every caller of it picks a stand-in it can defend and says where it matters that
         the stand-in was used (``CLOCK_UNREADABLE``, ``SUBMISSION_NOT_TIMED``). ``read`` is False when the clock
-        could not be read, so a caller never has to tell a stand-in from a real moment by its value.
+        could not be read, so a caller never has to tell a stand-in from a real moment by its value - and a clock
+        that answers NaN or an infinity is one that could not be read, which is ``_moment``'s whole reason.
         """
         try:
-            return float(self.clock()), True
+            moment = _moment(self.clock())
         except Exception:               # noqa: BLE001 - the caller's clock; nothing of it may reach the caller back
             return fallback, False
+        return (moment, True) if moment is not None else (fallback, False)
 
     def _busy(self, what):
         if self._phase == RECOVERING:
@@ -495,15 +553,21 @@ class Recorder:
         ``submission``, the report itself carried by the answer of ``stop()`` and not by this), ``incomplete``
         (every reason this recording is not to be read as a complete one) and ``cleanup`` (what the stop did).
         ``last_start_error`` says why the last start failed, ``recovery`` what ``recover()`` took back when the
-        web UI started."""
+        web UI started, and ``orphans`` the submissions this recorder was told of inside a recording that had
+        stopped before their row could be filed (``id``, ``sha256``, ``filename``, ``submitted_at``, ``recording``
+        and ``dir`` - the recording they were timed in and its folder - and ``reason``). Those three are this
+        recorder's own and no recording's: they outlive one recording, so they are in no ``recording.json``, and
+        ``orphans`` is the newest ``MAX_ORPHANS`` of them with ``orphans_total`` counting every one there has
+        been."""
         with self._lock:
             phase, error = self._phase, self._last_start_error
             state = copy.deepcopy(self._state)
             recovery = copy.deepcopy(self._recovery)
+            orphans, orphans_total = copy.deepcopy(self._orphans), self._orphans_total
         out = {"phase": phase, "id": None, "dir": None, "started": None, "stopped": None, "elapsed": None,
                "remaining": None, "lead_s": LEAD_S, "cap_s": self.cap_s, "reason": None, "submissions": [],
                "sessions": [], "reports": [], "incomplete": [], "cleanup": None, "last_start_error": error,
-               "recovery": recovery}
+               "recovery": recovery, "orphans": orphans, "orphans_total": orphans_total}
         if state is not None:
             for key in ("id", "dir", "started", "stopped", "reason", "submissions", "sessions", "reports",
                         "incomplete", "cleanup"):
@@ -518,12 +582,19 @@ class Recorder:
         """A submission came in now: it owns the window of this recording from now less ``LEAD_S`` to the next
         window's start or to the stop. Nothing when no recording runs - a submission outside a recording is one
         nobody recorded, and saying so is the route's business, not this one's. A submission the clock cannot time
-        gets no window either, and the recording says that rather than inventing one."""
+        gets no window either, and the recording says that rather than inventing one.
+
+        A submission timed while one recording ran that reaches this recorder only after that recording had stopped
+        is in neither recording's list, and the recorder keeps the row itself (``_orphan``, ``status()["orphans"]``)
+        rather than dropping it: nothing else can name it, and its traffic is in the stopped recording's own
+        capture of the whole adapter.
+        """
         with self._lock:
             if self._phase != RUNNING or self._state is None:
                 return                  # and nothing is asked of the caller's hook: every submission of this
                                         # machine comes through here, recording or no recording
-            noted = self._state["id"]   # the recording this submission's moment is taken in
+            # the recording this submission's moment is taken in, and the folder its traffic ends up in
+            noted, noted_dir = self._state["id"], self._state["dir"]
         # The submission's own moment first, before anything that can be slow: its window is cut from it. Then the
         # session, outside the lock (``_read_session``). The lock is given up for both, so below the recording is
         # asked for again - and by its id, not by the phase alone: a moment taken while one recording ran is no
@@ -535,9 +606,7 @@ class Recorder:
         with self._lock:
             state = self._state if self._phase == RUNNING else None
             if state is None or state["id"] != noted:
-                line = ("submission %s was timed while this recording ran and reached it after it had stopped: it "
-                        "has no window here, and none in any recording that followed"
-                        % _part(submission_id, "unknown"))
+                line = self._orphan(submission_id, sha256, filename, at, read, noted, noted_dir)
             else:
                 self._keep_session(state, seen)
                 if not read:
@@ -560,16 +629,48 @@ class Recorder:
                                  "and the windows keep the order of the clock" % (position + 1))
         net_runner._say("[network] recording %s: %s" % (noted, line))
 
+    def _orphan(self, submission_id, sha256, filename, at, read, noted, directory):
+        """A submission timed inside recording ``noted``, which had stopped before the row could be filed: kept on
+        this recorder, shown by ``status()``, and the reason returned for the log. Under this recorder's lock.
+
+        It can go in no recording's own list, which is the whole reason this one exists. Not in the recording it
+        belongs to: that one had closed its windows, made its reports and written its ``recording.json`` before
+        this row existed. Not in the recording that followed either: that recording was not running when the
+        submission was sent, so a window of it would be a window of the wrong span - which is what the id check in
+        ``note_submission`` refuses. So nothing but this recorder can name it, and ``SUBMISSION_NOT_TIMED``'s own
+        sentence is word for word true of it: it has no window and no file of its own, and what it did is in the
+        recording of the whole adapter and nowhere else.
+
+        Dropping the row instead is the one answer that cannot be defended. It is not the answer a submission
+        outside a recording gets, because this one *was* inside a recording: its traffic is in that recording's
+        ``PCAPNG_NAME``, that recording's report carries ``incomplete: []`` and names no window for it, and the
+        route cannot work it out from ``status()`` either - the phase reads ``running`` and names the recording
+        that followed, so the operator would be told their submission is being recorded by a recording that will
+        never name it.
+        """
+        reason = SUBMISSION_ORPHANED % (_part(submission_id, "unknown"), noted, STATE_NAME, directory)
+        if not read:
+            # the clock failed too, so there is not even a moment to place it by inside that recording
+            reason = "%s; %s" % (reason, ORPHAN_NOT_TIMED)
+        self._orphans.append({"id": str(submission_id or "")[:64], "sha256": str(sha256 or "")[:64],
+                              "filename": str(filename or "")[:260], "submitted_at": at, "recording": noted,
+                              "dir": directory, "reason": reason})
+        self._orphans_total += 1
+        if len(self._orphans) > MAX_ORPHANS:
+            del self._orphans[0]        # the oldest goes; ``orphans_total`` still counts it
+        return reason
+
     def should_stop(self, now=None):
         """Whether the recording has run past ``cap_s``, and the reason to stop it with: for the caller that polls,
         as a session's own end is ``net_listen``'s loop to notice. ``(False, None)`` when none runs, and the same
-        when the clock cannot be read - a recording is never ended on a moment nobody could name."""
+        when the clock cannot be read - a recording is never ended on a moment nobody could name, NaN included
+        (``_moment``), which would otherwise read as past every cap because ``nan < cap_s`` is False."""
         with self._lock:
             state = self._state
             if self._phase != RUNNING or state is None:
                 return False, None
-            moment, read = (float(now), True) if now is not None else self._now()
-            if not read:
+            moment = _moment(now) if now is not None else self._now()[0]
+            if moment is None:
                 return False, None
             elapsed = moment - state["started"]
         if elapsed < self.cap_s:
@@ -752,9 +853,18 @@ class Recorder:
     def _stop_time(self, state):
         """The moment the recording stopped. A clock that raises is the caller's, so the recording's last known
         moment stands in for the stop: every step after this one needs a number, and reaching for the same clock
-        again would only raise again. That the stop has no time of its own is said in ``incomplete``."""
+        again would only raise again. That the stop has no time of its own is said in ``incomplete``.
+
+        A clock that answers NaN or an infinity is read as one that could not be read (``_moment``), and this is
+        the one read of the clock that makes it a *failed step* rather than only a reason: ``STOP_NOT_TIMED`` sends
+        its reader to "the failed step above" for the why, so a non-moment is raised here (``NOT_A_MOMENT``) for
+        ``attempt`` to name there, exactly as a clock that raised would be.
+        """
         try:
-            state["stopped"] = float(self.clock())
+            value = self.clock()
+            state["stopped"] = _moment(value)
+            if state["stopped"] is None:
+                raise ValueError(NOT_A_MOMENT % value)
         finally:
             if state["stopped"] is None:
                 state["stopped"] = max([state["started"]] + [s["submitted_at"] for s in state["submissions"]])
