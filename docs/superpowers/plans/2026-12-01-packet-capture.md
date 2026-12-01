@@ -104,7 +104,7 @@ def test_a_capture_call_that_fails_raises_after_it_was_recorded():
 - Consumes: `net_flows._ng_records`, `net_flows._records`, `net_flows.PcapResult` (the magic-byte dispatch of `read_pcap`).
 - Produces:
   - `net_flows.read_packets(path) -> (PcapResult, iterator of (ts, frame, linktype))` — the raw records `read_pcap` consumes, for a caller that wants the packets and not the flows. `read_pcap` is refactored onto it, so one dispatch decides the format.
-  - `net_cut.cut(source, out, start, end) -> CutResult` — writes every packet of `source` whose timestamp is in `[start, end)` to `out` as a classic pcap of the link type the packets carry. `CutResult` has `written` (int), `read` (int), `linktypes` (a sorted tuple of what was seen), `format` (the source's), `truncated` (bool), `note` (str).
+  - `net_cut.cut(source, out, start, end) -> CutResult` — writes every packet of `source` whose timestamp is in `[start, end)` to `out` as a classic pcap of the link type the packets carry. `CutResult` has `written` (int), `read` (int), `linktypes` (a sorted tuple of what was seen), `format` (the source's), `truncated` (bool), `failed` (bool: the cut itself failed, which may leave a short file when the failure came after the first packets), `note` (str).
   - A cut that would write nothing writes **no file** and answers `written == 0`.
   - A source holding more than one link type writes the first and names the others in `note`: a pcap file has one link type, and silently mixing them would produce frames the reader decodes as the wrong protocol.
 
@@ -375,6 +375,6 @@ def test_the_button_says_its_stage_and_what_was_recorded():
 
 **Gap found and closed:** the spec's *"Was offen bleibt"* leaves the time limit to the builder but constrains it (`>= HARD_CAP_S`); that is now a named constant in Task 3's Interfaces rather than a line in prose.
 
-**Type consistency.** `status()`'s keys are used under the same names in Tasks 3, 4, 5 and 6. `CutResult.written` / `.read` / `.note` are used as defined in Task 2 by Task 3. `note_submission(submission_id, sha256, filename)` is called with those three in Task 5.
+**Type consistency.** `status()`'s keys are used under the same names in Tasks 3, 4, 5 and 6. `CutResult.written` / `.read` / `.failed` / `.format` / `.note` are used as defined in Task 2 by Task 3; `failed` was added in Task 3's fix round, additively, because a module's contract may not be carried by prose another module parses. `note_submission(submission_id, sha256, filename)` is called with those three in Task 5.
 
 **Proportion.** 374 lines of plan against 302 of spec — longer, not shorter, which my first reading of it claimed wrongly. The excess is the test code of eight tasks, and the only bodies are the ones the spec pins (the `pktmon` arguments, the window arithmetic). No step carries a function body its signature and tests already determine; where a test is sketched with `...`, the sketch names the condition and the expected reading, which is what the implementer needs and all they need.
