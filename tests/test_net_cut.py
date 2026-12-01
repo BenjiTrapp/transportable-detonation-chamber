@@ -16,6 +16,9 @@ hold the knife to:
   * a source that is not a capture, is not there, or ends mid-record is a
     ``CutResult`` that says so, never an exception, and neither is an output
     that cannot be written
+  * an output that is the source itself - the same path, a hard link to it or
+    another spelling of it - is refused with the source untouched, because a
+    cut writes while it reads and would destroy the one recording
 
 ``net_flows.read_packets``, the raw reader the cut is built on, is tested here
 too: that it says which format it read before a packet is read, that each
@@ -28,6 +31,7 @@ captures through it.
 """
 
 import gc
+import os
 import struct
 
 import dpkt
@@ -147,6 +151,19 @@ def test_a_cut_that_cannot_be_written_is_a_result_not_an_exception(tmp_path):
     result = net_cut.cut(str(source), str(out), 0.0, 1e12)
     assert result.written == 0 and not out.exists()
     assert "could not write" in result.note
+
+
+def test_a_cut_asked_to_write_over_its_source_refuses_and_keeps_it(tmp_path):
+    source = _pcap(tmp_path / "all.pcap", [(100.0, b"a"), (101.0, b"b")])
+    before = source.read_bytes()
+    link = tmp_path / "same.pcap"
+    os.link(str(source), str(link))                      # one file, two names
+    spelt_round_about = tmp_path / "sub" / ".." / "all.pcap"
+    for out in (source, spelt_round_about, link):
+        result = net_cut.cut(str(source), str(out), 0.0, 1e12)
+        assert result.written == 0 and result.read == 0, out
+        assert "over its own source" in result.note, out
+    assert source.read_bytes() == before                 # the recording, byte for byte
 
 
 # --- the raw reader the cut is built on ------------------------------------

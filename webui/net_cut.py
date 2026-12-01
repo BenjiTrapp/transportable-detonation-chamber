@@ -20,6 +20,14 @@ and this is the knife: ``cut`` reads the source once through
     more than one keeps the first link type the window showed; frames of the
     others are skipped and named in ``note``, because a raw IP frame decoded
     as Ethernet is not a corrupt packet, it is a plausible wrong one.
+  * **Write over the recording.** An output that is the recording itself, by
+    any spelling or a hard link to it, is refused before anything is opened: a
+    window is cut from the recording while it is read, so writing over it would
+    destroy the one copy of a detonation's traffic and leave a fragment of it
+    behind. That cannot be undone, and the only way to be sure is not to do it,
+    so a path that cannot even be resolved is refused as well - the cost of
+    refusing is one window that can be cut again, the cost of proceeding is the
+    recording.
   * **Raise on a bad source.** A capture is untrusted data. A source that is
     not a capture, cannot be read or ends mid-record comes back as a
     ``CutResult`` that says so, exactly as ``net_flows.read_pcap`` promises.
@@ -37,6 +45,8 @@ microsecond, so nanosecond fields would record digits the number does not have.
 And a classic pcap is what every reader takes, from tcpdump and Wireshark
 through Zeek and Suricata to the analysis in this web UI.
 """
+
+import os
 
 import dpkt
 
@@ -68,16 +78,38 @@ class CutResult:
         self.note = ""
 
 
+def _would_overwrite(source, out):
+    """Would writing ``out`` write over ``source``?
+
+    The names are compared resolved, and the files themselves when both are
+    there, because a hard link and a differently spelled path are the same
+    file. A path that cannot be resolved at all answers True: the answer then
+    is not known, and of the two ways to be wrong only this one is reversible.
+    """
+    try:
+        if os.path.realpath(source) == os.path.realpath(out):
+            return True
+        if os.path.exists(source) and os.path.exists(out):
+            return os.path.samefile(source, out)
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def cut(source, out, start, end):
     """Write the packets of ``source`` timed in ``[start, end)`` to ``out``.
 
     ``start`` and ``end`` are seconds since the epoch, as
     ``net_flows.read_packets`` reports a packet's time. ``out`` becomes a
     classic pcap of the link type of the first packet kept, and is not created
-    at all when no packet is kept. Never raises: what went wrong with either
-    file is in ``CutResult.note``.
+    at all when no packet is kept or when it would be the source itself. Never
+    raises: what went wrong with either file is in ``CutResult.note``.
     """
     result = CutResult()
+    if _would_overwrite(source, out):
+        result.note = ("the cut would be written over its own source, so "
+                       "nothing was read and nothing was written")
+        return result
     source_result, packets = net_flows.read_packets(source)
     problems = []
     links = set()
