@@ -788,6 +788,30 @@ die Phase, in der es steht. Zu klären, bevor Plan C etwas dazulegt:
   als `failed` publiziert und das Schloss freigibt.
 - Ob der Batch stückeln muss, statt ~500 Pfade in einem Aufruf zu prüfen.
 
+**3. Das Haltungs-Banner schlägt falschen Alarm.** Auf der echten Box steht es
+rot und behauptet „A sample detonated now behaves differently" — bei *Secure
+Boot on, HVCI off, Blocklist on, Test signing off, Kernel debugging off,
+MakeMePPL not loaded*. Nichts daran ändert, was ein Sample sieht. Ursache:
+`driverPostureStance` (`webui/static/js/app.js:33008-33012`) liefert
+`workbench`, sobald **ein** Schalter diesen Zustand hat, und HVCI-aus ist auf
+dieser VM der Normalzustand — Abschnitt 2 dieses Designs führt HVCI-aus selbst
+als *Voraussetzung zum Laden eines Treibers*, nicht als etwas, das
+Sample-Verhalten verändert.
+
+Die fehlende Unterscheidung, und sie gehört in Plan C:
+
+- Schalter, die ändern, **was ein Sample sieht**: Test-Signing an
+  (Wasserzeichen, veränderte CI-Posture) und Kernel-Debugging an
+  (`KdDebuggerEnabled` ist für jeden Prozess lesbar). Nur hier trägt der Satz
+  „behaves differently".
+- Schalter, die Werkbank-Arbeit bloß **erlauben**: HVCI aus, Secure Boot aus,
+  Blocklist aus, MakeMePPL geladen. Das ist „diese Box *kann* Werkbank", nicht
+  „Samples verhalten sich anders".
+
+Ein Banner, das auf einer Box in ihrem Normalzustand rot ist, erzieht zum
+Weghören — und damit fällt genau das Anti-Ziel, für das es existiert: dass
+niemand still in der Werkbank-Haltung detoniert.
+
 ## Rahmenbedingungen
 
 | Gegeben | Folge |
