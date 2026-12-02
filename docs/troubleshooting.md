@@ -494,6 +494,7 @@ transportable-detonation-chamber/
 │   ├── driver_catalog.py          # DRIVERS tab: the LOLDrivers catalog, and the blocked/allowed/unknown verdict against the deny rules
 │   ├── driver_inventory.py        # DRIVERS tab: the drivers on the box from four sources, and whether a file is a driver at all
 │   ├── driver_record.py           # DRIVERS tab: the driver record keyed by SHA-256 - digests, signer, catalog hit and blocklist verdict in one row
+│   ├── driver_static.py           # DRIVERS tab: a driver's imports and strings read into findings, and its signature chain
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload
