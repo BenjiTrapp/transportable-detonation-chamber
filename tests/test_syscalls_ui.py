@@ -2429,9 +2429,13 @@ def test_the_detail_links_to_wingraph_at_its_root_and_says_so():
 # --- The page: markup, styles and themes ------------------------------------------
 
 def _block():
-    """The source of the SYSCALLS block of app.js."""
-    start = SOURCE.index("// =============================================\n// SYSCALLS\n")
-    return SOURCE[start:]
+    """The source of the SYSCALLS block of app.js, up to the banner of the next one (the
+    DRIVERS block sits behind it)."""
+    banner = "// =============================================\n"
+    head = banner + "// SYSCALLS\n" + banner
+    start = SOURCE.index(head)
+    end = SOURCE.find(banner, start + len(head))
+    return SOURCE[start:end if end != -1 else len(SOURCE)]
 
 
 def test_the_tab_sits_after_rizin_and_has_its_head_and_the_toggle():

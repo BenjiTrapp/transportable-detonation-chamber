@@ -39,6 +39,8 @@ webui/syscall_hook_allowlist.json.tmp
 webui/syscall_hook_allowlist.json.corrupt
 webui/memory_results/
 webui/net_results/
+# One JSON per driver record of the DRIVERS tab, written by the web UI
+webui/driver_results/
 webui/rizin_projects/
 # A write of submissions.json that did not finish (the file itself is in the repository)
 webui/submissions.json.tmp

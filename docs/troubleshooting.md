@@ -492,6 +492,10 @@ transportable-detonation-chamber/
 │   ├── net_system.py              # Fake internet: addresses, firewall rule, CA and TCP table behind one seam
 │   ├── net_cut.py                 # Packet capture: one time window of a recording cut into a pcap of its own
 │   ├── net_record.py              # Packet capture: one recording of every network card, its submissions' windows and its files
+│   ├── driver_policy.py           # DRIVERS tab: Microsoft's Code Integrity policy XML read into deny rules (the vulnerable-driver blocklist)
+│   ├── driver_catalog.py          # DRIVERS tab: the LOLDrivers catalog, and the blocked/allowed/unknown verdict against the deny rules
+│   ├── driver_inventory.py        # DRIVERS tab: the drivers on the box from four sources, and whether a file is a driver at all
+│   ├── driver_record.py           # DRIVERS tab: the driver record keyed by SHA-256 - digests, signer, catalog hit and blocklist verdict in one row
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload

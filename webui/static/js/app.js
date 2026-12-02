@@ -497,6 +497,7 @@ function switchTab(tabName) {
         rizinTabShown();
     }
     if (tabName === 'syscalls') syscallsTabShown();
+    if (tabName === 'drivers') driversTabShown();
 }
 
 // Fetch scanner/EMBER tool availability and update badges + dashboard state.
@@ -13448,7 +13449,7 @@ function initSysmonTab() {
 }
 
 // =============================================
-// LOGS (search the log store: PowerShell, access, MCP, NetFlow, DNS, firewall)
+// LOGS (search the log store: PowerShell, access, MCP, NetFlow, DNS, firewall, drivers)
 // =============================================
 // One search box in a Splunk-like language (free words, "phrases", field=value,
 // AND / OR / NOT, pipes such as | stats count by tool; the whole language sits
@@ -13487,6 +13488,7 @@ const LOGS_EXAMPLES = [
 const LOGS_SOURCE_COLORS = {
     powershell: 'var(--accent-cyan)', access: 'var(--accent-green)', mcp: 'var(--accent-pink)',
     netflow: 'var(--c-purple-500)', dns: 'var(--c-blue-400)', firewall: 'var(--c-amber-400)',
+    drivers: 'var(--accent-red)',
 };
 const LOGS_COMMANDS_KEY = 'tdc.logs.commands';
 const LOGS_COMMANDS_GROUP_KEY = 'tdc.logs.commands.group';
@@ -13532,6 +13534,7 @@ const LOGS_COMMANDS = [
         { text: 'source=netflow', hint: 'connections of the VM', kind: 'source' },
         { text: 'source=dns', hint: 'names the VM looked up', kind: 'source' },
         { text: 'source=firewall', hint: 'what it let through or dropped', kind: 'source' },
+        { text: 'source=drivers', hint: 'drivers found and the BYOVD verdicts', kind: 'source' },
     ] },
 ];
 // --- The result area: the three tabs, the form of the chart ---
@@ -14090,7 +14093,7 @@ function logsBinUnit(step) {
     return step < 60000 ? 'second' : step < 3600000 ? 'minute' : step < 86400000 ? 'hour' : step < 7 * 86400000 ? 'day' : 'week';
 }
 
-// The sources of the bars, the six known ones first
+// The sources of the bars, the ones LOGS_SOURCE_COLORS has a colour for first
 function logsSourceKeys(bins) {
     const seen = new Set();
     bins.forEach(bin => Object.keys(bin.counts).forEach(k => seen.add(k)));
@@ -27788,8 +27791,18 @@ function rizinEmuPatchesHtml(patches, functions, options) {
         const size = Number.isSafeInteger(patch.size) ? patch.size : 0;
         const before = rizinEmuBytes(patch.before), after = rizinEmuBytes(patch.after);
         const over = own && patch.over_run === true;
+        // The mark is about the file's bytes, which stay what a run decrypted whoever wrote over them
+        // since; the cause names who wrote the bytes on the left. before_run false means an earlier
+        // patch of this session did, and calling those the run's was wrong (R73, measured on the VM).
+        // An answer from before that field keeps the older wording.
+        const cause = !over ? ''
+            : patch.before_run === false
+                ? ' · written over an earlier patch of yours, in a range a run wrote: the bytes on the left are that patch\'s,'
+                  + ' the file\'s are neither, and the export\'s note says what the file holds there'
+                : ' · written over bytes a run wrote: the bytes on the left are the run\'s, which need not be the file\'s,'
+                  + ' and the export\'s note says what the file holds there';
         const title = `${addr || 'an address that cannot be shown exactly'} · ${size} byte${size === 1 ? '' : 's'}${fn ? ` · ${fn}` : ''} · ${before} → ${after}`
-            + (over ? ' · written over bytes a run wrote: the bytes on the left are the run\'s, which need not be the file\'s, and the export\'s note says what the file holds there' : '');
+            + cause;
         return `<div class="rizin-row rizin-emu-row rizin-emu-patch${addr ? '' : ' rizin-row-none'}"${addr ? ` data-addr="${addr}"` : ''} title="${escapeHtml(title)}">`
             + `<span class="rz-addr">${escapeHtml(addr || '?')}</span><span class="rizin-emu-fn">${escapeHtml(fn || '—')}</span>`
             + `<span class="rizin-emu-bytes">${size} B · ${over ? '<span class="rizin-emu-over-mark">⚠</span>' : ''}${escapeHtml(before)} → ${escapeHtml(after)}</span>`
@@ -32815,4 +32828,895 @@ function binaryGraphMetricGo(id) {
     if (second) second.value = '';
     binaryGraphOnQuery();
     return binaryGraphRun();
+}
+
+// =============================================
+// DRIVERS
+// =============================================
+// The BYOVD question of this box: is a driver a known-vulnerable one, and is it
+// blocked here? One row per file out of /api/drivers (merged over its SHA-256,
+// the loudest finding first), the dossier of the chosen one beside it, and under
+// both the findings of that driver and the state of the two files the
+// recognition rests on (/api/drivers/catalog).
+//
+// The posture banner stands over all of it (/api/posture) because no finding
+// here is readable without it, and it is the one thing in this tab that may be
+// red: a box in the workbench posture answers differently, and so does a sample
+// detonated in it. `makemeppl` of the posture is read off the loaded kernel
+// modules, so it means *loaded*, never *registered*.
+//
+// Three words, and not one of them means what it looks like:
+//   * `blocked`  a deny rule of the policy matched this file. The quiet state.
+//   * `allowed`  a comparison was made and no rule matched. Never "proven not
+//     blocked": a policy hash may be a page hash, which nothing here computes,
+//     and a signer rule that narrows its root to file attributes or to an OEM id
+//     is compared with nothing, which is most of them. `basis`, `complete` and
+//     `uncompared` of the row are the honest signal - what was compared, what of
+//     *this file* could not be, and which kinds of rule *this policy* carries that
+//     nothing could answer - so the word on screen is "no rule matched" and the
+//     findings panel says all three.
+//   * `unknown`  nothing was said - the normal state of almost every Windows
+//     driver. It has three causes the API keeps apart, and collapsing them would
+//     show "nothing is known" as "nothing is wrong": no policy was read
+//     (`policy_source` null), nothing could be compared (`basis` empty), or the
+//     catalog does not know the file. It is never the success colour.
+//
+// Every name, path, signer, reason and catalog link comes off the box - a
+// dropped `.sys` names itself - so all of it goes through escapeHtml, and a
+// catalog link is only a link when it is http(s).
+const DRIVER_STATES = ['blocked', 'allowed', 'unknown'];
+// The posture, in the order the banner reads it: the switch, what it is called,
+// the words of its two positions and the value that puts the box in the
+// workbench posture (the design's table: MakeMePPL needs test signing on and
+// Secure Boot and HVCI off, the kd session needs kernel debugging on, loading a
+// driver needs the blocklist off). MakeMePPL is read off the loaded kernel
+// modules, so its words are loaded and not loaded: `sc query` would say
+// "registered", which is a weaker thing and not what the banner means.
+const DRIVER_POSTURE = [
+    { key: 'secure_boot', label: 'Secure Boot', words: ['on', 'off'], workbench: false },
+    { key: 'hvci', label: 'HVCI', words: ['on', 'off'], workbench: false },
+    { key: 'blocklist', label: 'MS driver blocklist', words: ['on', 'off'], workbench: false },
+    { key: 'testsigning', label: 'Test signing', words: ['on', 'off'], workbench: true },
+    { key: 'kernel_debug', label: 'Kernel debugging', words: ['on', 'off'], workbench: true },
+    { key: 'makemeppl', label: 'MakeMePPL', words: ['loaded', 'not loaded'], workbench: true },
+];
+// Where a driver was found, strongest claim first (driver_inventory.SOURCES)
+const DRIVER_SOURCES = {
+    dropped: 'dropped by a sample', uploaded: 'uploaded', loaded: 'loaded in the kernel', disk: 'on disk',
+};
+// The word each state is shown under. `allowed` is spelled out, because the
+// API's word reads as "proven not blocked" and means "no rule matched", and
+// `unknown` has none of its own: a row carries the word of its cause instead
+// (driverUnknownCause), so the three can be told apart in the list itself. This
+// one is for a count, where there is no single cause to name.
+const DRIVER_STATE_LABEL = { blocked: 'blocked', allowed: 'no rule matched', unknown: 'nothing is known' };
+// What a comparison was made over, as the findings panel says it
+const DRIVER_BASIS_WORDS = {
+    sha256: "the file's SHA-256", sha1: "the file's SHA-1", md5: "the file's MD5",
+    authenticode_sha256: "the image's Authenticode SHA-256",
+    authenticode_sha1: "the image's Authenticode SHA-1",
+    signer_tbs: "the signer's TBS hash", signer_publisher: "the signer's root and publisher",
+    filename: 'the file name',
+};
+// What `uncompared` of a verdict names: a kind of rule *this policy* carries that
+// nothing of any record could be held against. It is a statement about the policy,
+// the same on every row of a run, which is why it is not in `complete` - that one
+// is about the values this file could bring (Ruling 21, as corrected). Each entry
+// says what the rule is and what would be needed to answer it.
+const DRIVER_UNCOMPARED_WORDS = {
+    signer_narrowed: 'signer deny rules that narrow their certificate root to file attributes, to an '
+        + 'OEM id or to an EKU. A record carries none of those, and matching the root alone would read '
+        + '"blocked" for every other vendor under the same CA. A rule narrowed to a publisher as well '
+        + 'is one of these: only one of its two conditions can be answered.',
+    filename_narrowed: 'file-name deny rules scoped to a window of file versions. Code Integrity holds '
+        + "those against the file's own version resource, and a record carries no file version - so such "
+        + 'a rule was left out rather than answered with the base name of the path.',
+    unenforced: 'deny rules the driver\'s own signing scenario does not carry: a file rule no scenario '
+        + 'references, or a signer only the user-mode scenario denies. Code Integrity applies neither to '
+        + 'a driver load, so a file one of them names loads and reading it as a block would be a false '
+        + '"blocked".',
+};
+// The two limits every answer here carries, whatever it says, and they are named
+// with every state. The first is invisible in a policy, so no field can count it;
+// the second is most of the signer coverage of Microsoft's list, and where a
+// policy carries such rules the verdict's own `uncompared` names them too.
+const DRIVER_BLIND_SPOTS = [
+    'A hash rule of a policy may be a page hash, and nothing in the policy says which it is. A page hash is '
+    + 'never computed here, so such a rule is compared with nothing and matches nothing. No field can say '
+    + 'that it was one.',
+    'A signer deny rule that narrows its certificate root to file attributes, to an OEM id or to an EKU is '
+    + 'compared with nothing: a record carries none of those, so only the root is left - a TBS hash - and '
+    + 'matching that alone would read "blocked" for every other vendor under the same CA. 178 of the 217 '
+    + 'signer rules of Microsoft\'s published list are narrowed that way, so they match nothing here. '
+    + 'Compared are the 19 that deny a root outright and the 20 that narrow it to a publisher alone, the '
+    + 'second by its root and its publisher together, out of the subject the signature reports. A policy '
+    + 'that carries such rules has them listed with the verdict above.',
+];
+const DRIVER_ROWS_MAX = 600;        // a box carries some 400 drivers; a list this long still scrolls
+
+let driversState = {
+    rows: [], selected: '', record: null, recordError: '',
+    query: '', stateFilter: '', sourceFilter: '',
+    run: null, posture: null, postureError: '', catalog: null, catalogError: '',
+    runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false,
+};
+
+async function driversApi(url, options) {
+    try {
+        const resp = await fetch(url, options);
+        let data = null;
+        try { data = await resp.json(); } catch { data = null; }
+        return { ok: resp.ok, status: resp.status, data: data && typeof data === 'object' ? data : {} };
+    } catch (e) {
+        return { ok: false, status: 0, data: { error: e && e.message ? e.message : 'Connection lost' } };
+    }
+}
+
+function driversErrorText(result) {
+    const text = result.data && typeof result.data.error === 'string' ? result.data.error : '';
+    return text || `The server answered with status ${result.status}.`;
+}
+
+// A URL out of the catalog file, and only one a browser may follow: the file is
+// downloaded and its `link` is text like any other field, so `javascript:` and
+// `data:` are not offered as links at all.
+function driversLink(url) {
+    return typeof url === 'string' && /^https?:\/\/[^\s]+$/i.test(url.trim()) ? url.trim() : null;
+}
+
+function driversSourceWord(source) {
+    const key = String(source || '');
+    return Object.prototype.hasOwnProperty.call(DRIVER_SOURCES, key) ? DRIVER_SOURCES[key] : key || 'unknown';
+}
+
+// A number a run or a file reports, and `–` where it has none. `null` is not a
+// zero: a run that has not counted yet would otherwise read as one that counted
+// nothing, which is the whole defect the run's one-shape answer exists against.
+function driversHasNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+
+function driversNumber(value) {
+    return driversHasNumber(Number(value)) && value !== null && value !== ''
+        ? Number(value).toLocaleString('en-US') : '–';
+}
+
+// --- The posture of the box ---------------------------------------------------
+
+// One chip per switch: what it is called, the word it stands at, which posture
+// that word belongs to, and the reason the read gives for it. A switch nothing
+// could read is `unread` and never "off" - the default of a value Windows does
+// not write is not ours to know, and "off" would be an answer.
+function driverPostureChips(posture) {
+    const read = posture && typeof posture === 'object' ? posture : {};
+    const detail = read.detail && typeof read.detail === 'object' ? read.detail : {};
+    return DRIVER_POSTURE.map(switchOf => {
+        const value = read[switchOf.key];
+        const stance = value === null || value === undefined ? 'unread'
+            : value === switchOf.workbench ? 'workbench' : 'detonation';
+        return {
+            key: switchOf.key, label: switchOf.label,
+            word: stance === 'unread' ? 'not read' : switchOf.words[value ? 0 : 1],
+            stance, detail: typeof detail[switchOf.key] === 'string' ? detail[switchOf.key] : '',
+        };
+    });
+}
+
+// Which posture the box stands in: `workbench` as soon as one switch stands
+// there, `unread` while nothing does but a switch could not be read, and
+// `detonation` only when every one of the six was read and none is workbench.
+function driverPostureStance(posture) {
+    const chips = driverPostureChips(posture);
+    if (chips.some(chip => chip.stance === 'workbench')) return 'workbench';
+    return chips.some(chip => chip.stance === 'unread') ? 'unread' : 'detonation';
+}
+
+const DRIVER_POSTURE_SAID = {
+    workbench: 'This box stands in the workbench posture. A sample detonated now behaves differently, and every '
+        + 'finding below was taken in this state: each record keeps its own copy of it.',
+    detonation: 'This box stands in the detonation posture: none of the six switches is away from it.',
+    unread: 'The posture of this box is not fully known: a switch below could not be read, and a switch nothing '
+        + 'read is not "off".',
+};
+
+function driversPostureHtml(posture, error) {
+    if (error) {
+        return '<div class="drivers-posture-box" data-stance="unread">'
+            + '<span class="drivers-posture-said">The posture of this box could not be read, so no finding below '
+            + `can be put in one: ${escapeHtml(error)}</span></div>`;
+    }
+    if (!posture || typeof posture !== 'object') {
+        return '<div class="drivers-posture-box" data-stance="unread">'
+            + '<span class="drivers-posture-said">The posture of this box has not been read yet.</span></div>';
+    }
+    const stance = driverPostureStance(posture);
+    const chips = driverPostureChips(posture).map(chip =>
+        `<span class="drivers-posture-chip" data-stance="${cssToken(chip.stance)}" title="${escapeHtml(chip.detail)}">`
+        + `<span class="drivers-posture-name">${escapeHtml(chip.label)}</span>`
+        + `<span class="drivers-posture-word">${escapeHtml(chip.word)}</span></span>`).join('');
+    const when = posture.read_at ? ` <span class="drivers-muted">read ${escapeHtml(formatAlertTime(posture.read_at))}</span>` : '';
+    return `<div class="drivers-posture-box" data-stance="${cssToken(stance)}">`
+        + `<span class="drivers-posture-said">${escapeHtml(DRIVER_POSTURE_SAID[stance])}</span>${when}`
+        + `<div class="drivers-posture-chips">${chips}</div></div>`;
+}
+
+// --- The three words, and what each of them rests on --------------------------
+
+// Which of the three causes an `unknown` has, told apart the only way the answer
+// allows: `policy_source` null is no deny rule at all - either there is no policy
+// or the one there is denies nothing, and the API cannot tell those apart - an
+// empty `basis` under a policy that was read is "nothing could be compared", and a
+// basis that was compared without a match is a file the catalog does not know. Not
+// an `unknown` at all: null.
+function driverUnknownCause(blocklist) {
+    const state = blocklist && typeof blocklist === 'object' ? blocklist : {};
+    if (state.state !== 'unknown') return null;
+    if (state.policy_source === null || state.policy_source === undefined) {
+        return {
+            cause: 'no-policy', word: 'no deny rule',
+            text: 'There is no deny rule on this box to check this driver against - either there is no policy, '
+                + 'or the policy was read and denies nothing. Nothing was compared, and nothing was said about '
+                + 'it. That is not the same as a deny rule having been looked for and not found.',
+        };
+    }
+    if (!(Array.isArray(state.basis) ? state.basis : []).length) {
+        return {
+            cause: 'nothing-comparable', word: 'nothing comparable',
+            text: 'The policy was read and does carry deny rules, but nothing of this file could be held against '
+                + 'them, so no comparison was made at all. What the catalog says about the file is a separate '
+                + 'question from this one.',
+        };
+    }
+    return {
+        cause: 'not-in-catalog', word: 'not in the catalog',
+        text: 'The deny rules of the policy were compared with this file and none matched, and the LOLDrivers '
+            + 'catalog does not know it. No rule matching says nothing about a file nobody published as '
+            + 'vulnerable - almost every driver of a Windows box is in this state.',
+    };
+}
+
+// The word a row and a badge carry: the state's own, and for an `unknown` the
+// word of its cause, so that the three are not one word in the list.
+function driverStateWord(blocklist) {
+    const state = blocklist && typeof blocklist === 'object' ? blocklist : {};
+    const cause = driverUnknownCause(state);
+    if (cause) return cause.word;
+    return DRIVER_STATE_LABEL[state.state] || DRIVER_STATE_LABEL.unknown;
+}
+
+// The same answer as a sentence, with the catalog entry where there is one: it
+// is what turns "no rule matched" into the BYOVD finding this tab exists for.
+function driverStateText(blocklist, entry) {
+    const state = blocklist && typeof blocklist === 'object' ? blocklist : {};
+    const known = entry && typeof entry === 'object' ? entry : null;
+    if (state.state === 'blocked') {
+        const rule = [state.rule_kind, state.rule_id].filter(Boolean).map(String).join(' rule ');
+        return `A deny rule of the policy matches this file${rule ? ` (${rule})` : ''}, so Code Integrity refuses `
+            + 'to load it while the policy is in force.';
+    }
+    if (state.state === 'allowed') {
+        return 'A comparison was made and no deny rule matched. That is all it says: the rules this box has were '
+            + 'held against what could be given of this file, and none of them hit. '
+            + (known
+                ? 'This driver is a known-vulnerable one and the policy of this box does not stop it: that is the '
+                  + 'BYOVD case, and it is the loudest finding this tab has.'
+                : 'What was compared is below.');
+    }
+    const cause = driverUnknownCause(state);
+    return cause ? cause.text : 'Nothing is known about this file.';
+}
+
+// What a comparison rested on, in words. A key the policy grew that this does
+// not know is shown as it came, escaped where it is written out.
+function driverBasisWords(basis) {
+    return (Array.isArray(basis) ? basis : []).map(key => {
+        const name = String(key);
+        return Object.prototype.hasOwnProperty.call(DRIVER_BASIS_WORDS, name) ? DRIVER_BASIS_WORDS[name] : name;
+    });
+}
+
+// The same for `uncompared`, which names rules and not values: a kind this does
+// not know comes through as it came rather than being dropped.
+function driverUncomparedWords(uncompared) {
+    return (Array.isArray(uncompared) ? uncompared : []).map(key => {
+        const name = String(key);
+        return Object.prototype.hasOwnProperty.call(DRIVER_UNCOMPARED_WORDS, name)
+            ? DRIVER_UNCOMPARED_WORDS[name] : name;
+    });
+}
+
+// The word for the signer of a record or a row, and the one thing it must never
+// do is read a signature nobody could ask about as a file without one. The
+// batch is one PowerShell run with one timeout for all ~400 paths: when it
+// fails, every record carries `signer: null`, `status: "unknown"` and a
+// `detail` saying why - which is a different statement from `NotSigned`, and the
+// data keeps them apart even where this used to print "no signer" for both.
+function driverSignerWord(record) {
+    const row = record && typeof record === 'object' ? record : {};
+    const signature = row.signature && typeof row.signature === 'object' ? row.signature : {};
+    const signer = row.signer || signature.signer;
+    if (signer) return String(signer);
+    const status = signature.status || row.signature_status;
+    return signature.detail || status === 'unknown' || !status ? 'not asked' : 'no signer';
+}
+
+// --- The list -----------------------------------------------------------------
+
+// Whether a row passes the filter. The text is held against everything a reader
+// would type: the name, the paths, the signer and the digest.
+function driversMatches(row, query, state, source) {
+    const wantedState = String(state || '').trim();
+    if (wantedState && (row.blocklist || {}).state !== wantedState) return false;
+    const wantedSource = String(source || '').trim();
+    if (wantedSource && !(Array.isArray(row.sources) ? row.sources : []).includes(wantedSource)) return false;
+    const text = String(query || '').trim().toLowerCase();
+    if (!text) return true;
+    const haystack = [row.name, row.signer, row.sha256, row.id, ...(Array.isArray(row.paths) ? row.paths : [])];
+    return haystack.some(value => String(value || '').toLowerCase().includes(text));
+}
+
+// One row of the list: the state with the word of its cause, the name, the
+// signer, how many static findings it has and whether it is in the kernel now.
+// `dim` is what the filter does: a row that does not match keeps its place and
+// loses its tone, because a list that removes rows moves the rest under the
+// reader's hand (the syscall map's decision).
+//
+// The `aria-label` of a button replaces everything inside it, so whatever is
+// not in the label is not announced at all. It therefore carries what makes the
+// state a finding rather than the state alone: a row read out as "rtcore64.sys,
+// no rule matched" would hand a screen reader the benign reading of exactly the
+// state this tab exists to qualify.
+function driverRowHtml(row, selected, dim) {
+    const blocklist = row.blocklist || {};
+    const state = DRIVER_STATES.includes(blocklist.state) ? blocklist.state : 'unknown';
+    const word = driverStateWord(blocklist);
+    // `flag_count` is len(record["flags"]) and driver_record writes [] on every
+    // record, because the static findings are plan B's: a 0 in this column would
+    // be a measured zero where nothing was measured. Until a driver can carry a
+    // finding, the cell says nothing was counted - and once plan B lands, a real
+    // zero and this one are two different things that need two different fields.
+    const flags = driversHasNumber(row.flag_count) && row.flag_count > 0 ? row.flag_count : null;
+    const loaded = row.loaded && typeof row.loaded === 'object';
+    const known = row.catalog && typeof row.catalog === 'object';
+    const signer = driverSignerWord(row);
+    // The cell's tooltip says which of the three the word is, and says it only of the
+    // one it is: a cell reading "no signer" with prose about "not asked" beside it would
+    // put both statements on the same row again.
+    const signerTitle = row.signer ? String(row.signer)
+        : signer === 'not asked'
+            ? 'The signature of this path could not be asked about: the check is one PowerShell run for the '
+              + 'whole inventory, and the dossier says what it answered. That is not the same as a file '
+              + 'without a signature.'
+            : 'The signature check ran for this path and found no signature on the file.';
+    // `complete` only, and never `uncompared`: the first is about this file and the
+    // second about the policy, so marking every row with the second would put an
+    // asterisk on all of them and say nothing about any one of them.
+    const title = [driverStateText(blocklist, row.catalog), blocklist.complete === false
+        ? 'The comparison is not complete: a rule kind of the policy had nothing of this file to be held against.' : '']
+        .filter(Boolean).join(' ');
+    const label = [row.name || row.id, word,
+                   blocklist.complete === false ? 'the comparison is not complete' : '',
+                   known ? 'known to the LOLDrivers catalog' : '',
+                   row.signer ? `signed by ${row.signer}` : signer,
+                   loaded ? 'loaded in the kernel' : 'not loaded',
+                   flags === null ? '' : `${flags} static findings`].filter(Boolean).join(', ');
+    return `<button type="button" class="drivers-row${selected ? ' selected' : ''}${dim ? ' drivers-row-dim' : ''}"`
+        + `${selected ? ' aria-current="true"' : ''} data-id="${escapeHtml(row.id)}" `
+        + `aria-label="${escapeHtml(label)}" onclick="driverOpenDetail(${jsArg(row.id)})">`
+        + `<span class="drivers-row-state drivers-state-${cssToken(state)}" title="${escapeHtml(title)}">${escapeHtml(word)}`
+        + `${blocklist.complete === false ? '<span class="drivers-row-partial" aria-hidden="true">*</span>' : ''}</span>`
+        + `<span class="drivers-row-name">${escapeHtml(row.name)}${known ? '<span class="drivers-row-known" title="The LOLDrivers catalog knows this file">known</span>' : ''}</span>`
+        + `<span class="drivers-row-signer" title="${escapeHtml(signerTitle)}">${escapeHtml(signer)}</span>`
+        + `<span class="drivers-row-flags" title="${escapeHtml(flags === null
+            ? 'Static findings are not counted yet: the analysis that reads a .sys itself is plan B, and a 0 here '
+              + 'would be a measured zero.'
+            : 'Static findings of this driver')}">${escapeHtml(flags === null ? '–' : String(flags))}</span>`
+        + `<span class="drivers-row-loaded" title="${escapeHtml(driversSourceWord(row.source))}">${loaded ? 'loaded' : '—'}</span>`
+        + '</button>';
+}
+
+function driversRenderList() {
+    const host = document.getElementById('drivers-rows');
+    const head = document.getElementById('drivers-list-head');
+    const rows = Array.isArray(driversState.rows) ? driversState.rows : [];
+    const shown = rows.slice(0, DRIVER_ROWS_MAX);
+    const matching = new Set(rows.filter(row =>
+        driversMatches(row, driversState.query, driversState.stateFilter, driversState.sourceFilter)));
+    if (head) {
+        // A list longer than the cap is cut, and says so: the filter dims and never
+        // removes, so narrowing it cannot reach past the cap the way the syscall
+        // catalog's does. The count above the cut is of every row there is.
+        head.textContent = `${matching.size.toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} drivers`
+            + (rows.length > shown.length ? ` · the first ${shown.length.toLocaleString('en-US')} listed` : '');
+    }
+    if (!host) return;
+    const top = host.scrollTop;
+    host.innerHTML = shown.length
+        ? shown.map(row => driverRowHtml(row, row.id === driversState.selected, !matching.has(row))).join('')
+        : `<div class="drivers-empty">${escapeHtml(driversState.loaded
+            ? 'No driver record on this box yet. INVENTORY reads the three system sources and matches what it finds.'
+            : 'Reading the driver records…')}</div>`;
+    host.scrollTop = top;
+}
+
+function driversOnFilter() {
+    const text = document.getElementById('drivers-filter');
+    const state = document.getElementById('drivers-filter-state');
+    const source = document.getElementById('drivers-filter-source');
+    driversState.query = text ? text.value : '';
+    driversState.stateFilter = state ? state.value : '';
+    driversState.sourceFilter = source ? source.value : '';
+    driversRenderList();
+}
+
+// --- The dossier: Identity ----------------------------------------------------
+
+// A row of the list is a record cut down to the columns of the list; the whole
+// one comes from /api/drivers/<sha256> and carries the signature, the rest of
+// the digests and the posture. Only the whole one may say that a digest could
+// not be computed: a field a row does not carry is not a digest that failed.
+// `signature` is the mark, because driver_record writes it on every record and
+// the row never has it.
+function driversWholeRecord(record) {
+    return !!(record && typeof record === 'object' && record.signature
+        && typeof record.signature === 'object');
+}
+
+function driversFieldHtml(name, value, title) {
+    return '<div class="drivers-field">'
+        + `<span class="drivers-field-name">${escapeHtml(name)}</span>`
+        + `<span class="drivers-field-value"${title ? ` title="${escapeHtml(title)}"` : ''}>${value}</span></div>`;
+}
+
+function driversTextField(name, value, title) {
+    return driversFieldHtml(name, escapeHtml(value), title);
+}
+
+// The digests of a file, and only the ones there are. A key that is absent from
+// a whole record is "nothing to compare with a rule of that algorithm"
+// (driver_record._digests), which is why it says so rather than showing an empty
+// line - but a row that carries only the SHA-256 says nothing about the rest.
+function driversDigestsHtml(record) {
+    const named = [['SHA-256', 'sha256'], ['SHA-1', 'sha1'], ['MD5', 'md5'],
+                   ['Authenticode SHA-256', 'authenticode_sha256'], ['Authenticode SHA-1', 'authenticode_sha1']];
+    if (!record.sha256) {
+        return '<p class="drivers-note">This record has no digest: its bytes were never read, so there are no '
+            + 'bytes to hash and nothing a deny rule or the catalog could be looked up by. It is reachable in '
+            + 'this list and not over the API, which addresses a record by its SHA-256.</p>';
+    }
+    const rows = named.filter(([, key]) => record[key]).map(([label, key]) =>
+        driversFieldHtml(label, `<code>${escapeHtml(record[key])}</code>`));
+    const absent = driversWholeRecord(record)
+        ? named.filter(([, key]) => !record[key]).map(([label]) => label) : [];
+    return rows.join('') + (absent.length
+        ? `<p class="drivers-note">${escapeHtml(absent.join(' and '))} could not be computed over this file, so a `
+          + 'deny rule that carries one was compared with nothing.</p>'
+        : '');
+}
+
+function driversSignatureHtml(record) {
+    const signature = record.signature && typeof record.signature === 'object' ? record.signature : {};
+    const status = signature.status || record.signature_status || 'unknown';
+    const signer = driverSignerWord(record);
+    // "not asked" and never "no signer was found": the signature batch is one
+    // PowerShell run with one timeout for the whole inventory, so a run that did
+    // not answer leaves every record without a signer - and a file nobody could
+    // ask about is not a file without a signature. `detail` says which it was.
+    let html = driversTextField('Signer', signer, signer === 'not asked'
+        ? 'The signature of this path could not be asked about: the check is one run for the whole inventory, '
+          + 'and what it said is below. That is not the same as a file without a signature.'
+        : '');
+    html += driversTextField('Status', String(status));
+    if (signature.publisher) html += driversTextField('Publisher', String(signature.publisher));
+    if (signature.signed_at) html += driversTextField('Signed', formatAlertTime(signature.signed_at));
+    if (signature.detail) html += driversTextField('Signature', String(signature.detail));
+    if (signature.tbs) html += driversFieldHtml('Signer TBS hash', `<code>${escapeHtml(signature.tbs)}</code>`,
+        'The TBS hash of the topmost certificate the embedded signature carries - which is the CA under the '
+        + 'root on the machine, not the root itself. Every certificate of the signature was held against the '
+        + 'signer rules that deny a root outright, and is the root half of the rules that deny a root for one '
+        + 'publisher - those match only where the publisher below matches as well.');
+    return html;
+}
+
+function driversCatalogEntryHtml(entry) {
+    if (!entry || typeof entry !== 'object') {
+        return '<p class="drivers-note">The LOLDrivers catalog does not know this file. That is the state of '
+            + 'almost every driver on a Windows box and says nothing about it.</p>';
+    }
+    const tags = (Array.isArray(entry.tags) ? entry.tags : []).map(String).filter(Boolean);
+    const link = driversLink(entry.link);
+    let html = driversTextField('Catalog entry', String(entry.id || ''));
+    if (entry.category) html += driversTextField('Category', String(entry.category));
+    if (tags.length) html += driversTextField('Tags', tags.join(', '));
+    if (link) {
+        html += driversFieldHtml('Published at', `<a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" `
+            + `title="loldrivers.io (opens in a new tab, needs a network)">${escapeHtml(link)}</a>`);
+    } else if (entry.link) {
+        html += driversTextField('Published at', String(entry.link));
+    }
+    return html;
+}
+
+// The posture a record was taken under. It is kept per record, not read fresh:
+// the same driver on a box with the blocklist off and on a hardened one are two
+// findings, and only the record can tell them apart afterwards. A row does not
+// carry it, and that is a row without the field - not a record without a
+// posture; a record with no digest has no way to the whole one at all, because
+// the route addresses a record by its SHA-256.
+function driversRecordPostureHtml(record) {
+    const posture = record && typeof record === 'object' ? record.posture : null;
+    if (!posture || typeof posture !== 'object') {
+        if (driversWholeRecord(record)) {
+            return '<p class="drivers-note">This record carries no posture, so what it says cannot be put in one.</p>';
+        }
+        return '<p class="drivers-note">The posture this record was taken under is in the whole record and not in '
+            + 'a row of the list' + (record && record.sha256 ? '.' : ', which a record without a digest has no way to.')
+            + '</p>';
+    }
+    const chips = driverPostureChips(posture);
+    const away = chips.filter(chip => chip.stance === 'workbench');
+    const unread = chips.filter(chip => chip.stance === 'unread');
+    const said = away.length
+        ? `Taken in the workbench posture: ${away.map(chip => `${chip.label} ${chip.word}`).join(', ')}.`
+        : 'Taken in the detonation posture.';
+    const missed = unread.length
+        ? ` ${unread.map(chip => chip.label).join(', ')} could not be read when the record was made.`
+        : '';
+    return `<p class="drivers-note">${escapeHtml(said + missed)}</p>`;
+}
+
+// Identity, the one of the dossier's four sections this plan fills: where the
+// file is, what it is, every digest a rule could be held against, who signed
+// it, what the catalog says and the posture the record was taken under.
+function driversIdentityHtml(record) {
+    if (!record || typeof record !== 'object') {
+        return '<p class="drivers-muted">Choose a driver in the list to see its dossier.</p>';
+    }
+    const paths = (Array.isArray(record.paths) ? record.paths : []).map(String);
+    const sources = (Array.isArray(record.sources) ? record.sources : []).map(driversSourceWord);
+    const loaded = record.loaded && typeof record.loaded === 'object' ? record.loaded : null;
+    const kind = [record.kind, record.arch, record.subsystem].filter(Boolean).map(String).join(' · ');
+    let html = `<h4 class="drivers-dossier-name">${escapeHtml(record.name)}</h4>`;
+    html += '<div class="drivers-fields">';
+    html += driversFieldHtml(paths.length > 1 ? 'Paths' : 'Path',
+        paths.length ? paths.map(path => `<code>${escapeHtml(path)}</code>`).join('<br>') : 'no path');
+    html += driversTextField('Found as', sources.length ? sources.join(', ') : driversSourceWord(record.source));
+    html += driversTextField('Kind', kind || 'unknown');
+    if (record.kind_detail) html += driversTextField('Identified', String(record.kind_detail));
+    if (record.state && record.state !== 'ok') {
+        html += driversTextField('File state', String(record.state));
+    }
+    if (record.detail) html += driversTextField('Why', String(record.detail));
+    if (loaded) {
+        html += driversTextField('In the kernel', [loaded.service ? `service ${loaded.service}` : '',
+            loaded.base ? `base 0x${(Number(loaded.base) || 0).toString(16)}` : '',
+            loaded.size ? `${driversNumber(loaded.size)} bytes` : ''].filter(Boolean).join(' · ') || 'loaded');
+    }
+    if (record.analyzed_at) html += driversTextField('Analysed', formatAlertTime(record.analyzed_at));
+    html += driversSignatureHtml(record);
+    html += '</div>';
+    html += '<div class="drivers-fields">' + driversDigestsHtml(record) + '</div>';
+    html += '<div class="drivers-fields">' + driversCatalogEntryHtml(record.catalog) + '</div>';
+    html += driversRecordPostureHtml(record);
+    return html;
+}
+
+// --- FINDINGS: the answer, what it rests on, and what it cannot see -----------
+
+// The findings of the chosen driver, loudest first: the BYOVD answer in words,
+// then what the comparison rested on and what it could not reach, then the two
+// blind spots it has by construction. Static findings (`flags`) are plan B's and
+// are empty here, which is not the same as a driver without findings.
+function driversFindingsHtml(record) {
+    if (!record || typeof record !== 'object') {
+        return '<p class="drivers-muted">Choose a driver in the list to see its findings.</p>';
+    }
+    const blocklist = record.blocklist && typeof record.blocklist === 'object' ? record.blocklist : {};
+    const state = DRIVER_STATES.includes(blocklist.state) ? blocklist.state : 'unknown';
+    const basis = driverBasisWords(blocklist.basis);
+    const uncompared = driverUncomparedWords(blocklist.uncompared);
+    let html = '<div class="drivers-finding">'
+        + `<span class="drivers-finding-state drivers-state-${cssToken(state)}">${escapeHtml(driverStateWord(blocklist))}</span>`
+        + `<p class="drivers-finding-text">${escapeHtml(driverStateText(blocklist, record.catalog))}</p>`;
+    html += '<p class="drivers-finding-basis">' + (basis.length
+        ? `Compared: ${escapeHtml(basis.join(', '))}.`
+        : 'Nothing was compared.')
+        + (blocklist.policy_source ? ` The rules come from the ${escapeHtml(String(blocklist.policy_source))} policy of this box.` : '')
+        + '</p>';
+    if (blocklist.complete === false) {
+        html += '<p class="drivers-finding-partial">This comparison is not complete: the policy carries a kind of '
+            + 'rule that nothing of <em>this file</em> could be held against, so that kind matched nothing here for '
+            + 'want of a value, not for want of a rule.</p>';
+    }
+    // `uncompared` is about the policy and the same on every row of a run, so it is
+    // said here, where there is room to say what it costs, and never as a mark on a
+    // row: an asterisk on all ~450 rows would say nothing about any one of them.
+    if (uncompared.length) {
+        html += '<p class="drivers-finding-partial">Not compared, whatever this file brought - the policy of this '
+            + 'box carries rules nothing here can be held against, so they matched nothing and the coverage of '
+            + 'every row is that much narrower:</p>'
+            + `<ul class="drivers-limits">${uncompared.map(said => `<li>${escapeHtml(said)}</li>`).join('')}</ul>`;
+    }
+    html += '</div>';
+    html += '<ul class="drivers-limits">' + DRIVER_BLIND_SPOTS.map(spot =>
+        `<li>${escapeHtml(spot)}</li>`).join('') + '</ul>';
+    const flags = Array.isArray(record.flags) ? record.flags : [];
+    html += flags.length
+        ? '<ul class="drivers-flags">' + flags.map(flag => `<li>${escapeHtml(typeof flag === 'string' ? flag : JSON.stringify(flag))}</li>`).join('') + '</ul>'
+        : '<p class="drivers-muted">No static finding: the analysis that reads a <code>.sys</code> itself is plan B, '
+          + 'so this driver has none yet rather than none at all.</p>';
+    return html;
+}
+
+// --- CATALOG: what this box has to recognise a driver with --------------------
+
+function driversArtifactHtml(title, artifact, lines) {
+    const state = artifact && typeof artifact === 'object' ? artifact : { state: 'unknown' };
+    return `<div class="drivers-artifact"><span class="drivers-artifact-name">${escapeHtml(title)}</span>`
+        + `<span class="drivers-artifact-state" data-state="${cssToken(state.state)}">${escapeHtml(String(state.state || 'unknown'))}</span>`
+        + (state.path ? `<code class="drivers-artifact-path">${escapeHtml(state.path)}</code>` : '')
+        + lines.filter(Boolean).map(line => `<p class="drivers-note">${escapeHtml(line)}</p>`).join('')
+        + '</div>';
+}
+
+function driversCatalogHtml(answer) {
+    if (!answer || typeof answer !== 'object') {
+        return '<p class="drivers-muted">The state of the catalog and the policy has not been read yet.</p>';
+    }
+    const catalog = answer.catalog && typeof answer.catalog === 'object' ? answer.catalog : {};
+    const policy = answer.policy && typeof answer.policy === 'object' ? answer.policy : {};
+    const counts = policy.counts && typeof policy.counts === 'object' ? policy.counts : {};
+    const kinds = Object.keys(counts).map(kind => `${kind} ${driversNumber(counts[kind])}`).join(', ');
+    let html = driversArtifactHtml('LOLDrivers catalog', catalog, [
+        catalog.state === 'ok'
+            ? `${driversNumber(catalog.entries)} entries${Number(catalog.skipped) ? `, ${driversNumber(catalog.skipped)} skipped as unreadable` : ''}`
+              + `${catalog.fetched_at ? `, this copy arrived ${formatAlertTime(catalog.fetched_at)}` : ''}.`
+            : '',
+        catalog.detail || '',
+    ]);
+    html += driversArtifactHtml('Code Integrity policy', policy, [
+        policy.state === 'ok'
+            ? `${driversNumber(policy.rules)} deny rules${kinds ? ` (${kinds})` : ''}`
+              + `${policy.version ? `, policy version ${policy.version}` : ''}.`
+            : '',
+        policy.note || '',
+        policy.detail || '',
+    ]);
+    if (catalog.state !== 'ok' || policy.state !== 'ok') {
+        html += '<p class="drivers-finding-partial">A file that is missing or unreadable is a state, not an empty '
+            + 'catalog: without it every driver below is "nothing is known", and that is not an answer about any '
+            + 'of them.</p>';
+    }
+    if (answer.directory) {
+        html += `<p class="drivers-note">Both files are expected in ${escapeHtml(String(answer.directory))}.</p>`;
+    }
+    return html;
+}
+
+// --- The run: what each source answered ---------------------------------------
+
+// The line under the banner. A run of this process says what each of its three
+// sources answered and what the signature batch answered, and it says it while it
+// still runs and after it overran its request: a short inventory read as a
+// complete one is the defect this line exists against. The batch is one
+// PowerShell run with one timeout for all ~400 paths, so a batch that failed
+// takes the signer half of every record with it - which is why it stands in this
+// line beside the three enumerations. No run of this process: no line - the
+// records carry their own `analyzed_at` and a restart does not keep the report of
+// the run that built them.
+function driversRunHtml(run) {
+    if (!run || typeof run !== 'object' || !run.state) return '';
+    const sources = run.sources && typeof run.sources === 'object' ? run.sources : {};
+    const said = Object.keys(sources).map(name => {
+        const source = sources[name] && typeof sources[name] === 'object' ? sources[name] : {};
+        const counted = `${driversNumber(source.count)}${Number(source.skipped) ? `, ${driversNumber(source.skipped)} left out` : ''}`;
+        return `<span class="drivers-run-source" data-state="${cssToken(source.state)}" title="${escapeHtml(source.detail || '')}">`
+            + `${escapeHtml(name)} <span class="drivers-muted">${escapeHtml(String(source.state || ''))} · ${escapeHtml(counted)}</span></span>`;
+    }).join('') + driversRunSignaturesHtml(run.signatures);
+    const counts = DRIVER_STATES.filter(state => driversHasNumber(run[state]))
+        .map(state => `${escapeHtml(DRIVER_STATE_LABEL[state])} ${driversNumber(run[state])}`)
+        .join(' · ');
+    const head = [`The last run of this process: ${run.state}`,
+                  run.analyzed_at ? formatAlertTime(run.analyzed_at) : '',
+                  driversHasNumber(run.count) ? `${driversNumber(run.count)} records` : '',
+                  driversHasNumber(run.known_vulnerable) ? `${driversNumber(run.known_vulnerable)} known-vulnerable` : '',
+                  driversHasNumber(run.took) ? `${driversNumber(run.took)} s` : ''].filter(Boolean).join(' · ');
+    return `<span class="drivers-run-head">${escapeHtml(head)}</span>`
+        + (counts ? `<span class="drivers-run-counts">${counts}</span>` : '')
+        + (run.detail ? `<span class="drivers-run-detail">${escapeHtml(String(run.detail))}</span>` : '')
+        + `<span class="drivers-run-sources">${said}</span>`;
+}
+
+// The signature batch as one more source of the run: `asked`, `answered` and the
+// reason where one is missing. A run that has not got there yet has no key at all,
+// and then nothing is claimed about it - as for every other field of the run.
+function driversRunSignaturesHtml(signatures) {
+    const said = signatures && typeof signatures === 'object' ? signatures : null;
+    if (!said) return '';
+    const counted = `${driversNumber(said.answered)} of ${driversNumber(said.asked)} answered`;
+    return `<span class="drivers-run-source" data-state="${cssToken(said.state)}" title="${escapeHtml(said.detail
+        || 'Get-AuthenticodeSignature answered for every path of this run.')}">`
+        + `signatures <span class="drivers-muted">${escapeHtml(String(said.state || ''))} · ${escapeHtml(counted)}</span></span>`;
+}
+
+// --- Rendering and loading ----------------------------------------------------
+
+function driversRenderRun() {
+    const host = document.getElementById('drivers-run');
+    if (!host) return;
+    const html = driversRunHtml(driversState.run);
+    host.innerHTML = html;
+    host.hidden = !html;
+}
+
+function driversRenderPosture() {
+    const host = document.getElementById('drivers-posture');
+    if (host) host.innerHTML = driversPostureHtml(driversState.posture, driversState.postureError);
+}
+
+function driversRenderNotice() {
+    const host = document.getElementById('drivers-notice');
+    if (!host) return;
+    const text = [driversState.runNotice, driversState.error, driversState.recordError, driversState.catalogError]
+        .filter(Boolean).join(' ');
+    host.textContent = text;
+    host.hidden = !text;
+}
+
+function driversRenderDossier() {
+    const host = document.getElementById('drivers-identity-body');
+    if (host) host.innerHTML = driversIdentityHtml(driversState.record);
+    const findings = document.getElementById('drivers-findings');
+    if (findings) findings.innerHTML = driversFindingsHtml(driversState.record);
+}
+
+function driversRenderCatalog() {
+    const host = document.getElementById('drivers-catalog');
+    if (host) host.innerHTML = driversCatalogHtml(driversState.catalog);
+}
+
+function driversApplyLower() {
+    const row = document.getElementById('drivers-lower');
+    if (!row) return false;
+    const folded = !!driversState.lowerFolded;
+    row.classList.toggle('drivers-lower-folded', folded);
+    const button = document.getElementById('drivers-lower-fold');
+    if (button) {
+        button.setAttribute('aria-expanded', String(!folded));
+        button.title = folded ? 'Show the findings and the catalog' : 'Fold the findings and the catalog away';
+        button.setAttribute('aria-label', button.title);
+    }
+    const note = document.getElementById('drivers-lower-note');
+    // Folded is not silent: the bar names what is behind it, because the state of
+    // the catalog is what every `unknown` of the list above hangs on.
+    if (note) {
+        const catalog = (driversState.catalog || {}).catalog || {};
+        const policy = (driversState.catalog || {}).policy || {};
+        note.textContent = `FINDINGS · CATALOG (catalog ${catalog.state || 'not read'}, policy ${policy.state || 'not read'})`;
+    }
+    return true;
+}
+
+function driversToggleLower() {
+    driversState.lowerFolded = !driversState.lowerFolded;
+    return driversApplyLower();
+}
+
+function renderDrivers() {
+    const subtitle = document.getElementById('drivers-subtitle');
+    if (subtitle) {
+        subtitle.textContent = driversState.rows.length
+            ? `${driversState.rows.length.toLocaleString('en-US')} driver records, the loudest finding first`
+            : 'Driver inventory and BYOVD comparison';
+    }
+    driversRenderPosture();
+    driversRenderRun();
+    driversRenderNotice();
+    driversRenderList();
+    driversRenderDossier();
+    driversRenderCatalog();
+    driversApplyLower();
+}
+
+async function driversLoadPosture() {
+    const r = await driversApi('/api/posture');
+    driversState.postureError = r.ok ? '' : driversErrorText(r);
+    if (r.ok) driversState.posture = r.data;
+    return r.ok;
+}
+
+async function driversLoadRecords() {
+    const r = await driversApi('/api/drivers');
+    if (r.ok) {
+        driversState.rows = Array.isArray(r.data.drivers) ? r.data.drivers : [];
+        driversState.run = r.data.run && typeof r.data.run === 'object' ? r.data.run : null;
+        driversState.error = '';
+        driversState.loaded = true;
+    } else {
+        driversState.error = driversErrorText(r);
+    }
+    return r.ok;
+}
+
+async function driversLoadCatalog() {
+    const r = await driversApi('/api/drivers/catalog');
+    driversState.catalogError = r.ok ? '' : driversErrorText(r);
+    if (r.ok) driversState.catalog = r.data;
+    return r.ok;
+}
+
+// A row was clicked: its dossier. The record of a row whose bytes could not be
+// read is not asked for over the API - it has no digest, `GET /api/drivers/<id>`
+// answers 400 for anything that is not 64 hexadecimal characters, and the row
+// already carries everything the record knows about it. Those are the rows a
+// reader most wants to open, so they open.
+async function driverOpenDetail(id) {
+    const key = String(id === null || id === undefined ? '' : id);
+    const row = driversState.rows.find(item => item.id === key) || null;
+    driversState.selected = key;
+    driversState.recordError = '';
+    driversState.record = row;
+    renderDrivers();
+    if (!row || !/^[0-9a-f]{64}$/.test(String(row.sha256 || ''))) return !!row;
+    const r = await driversApi(`/api/drivers/${encodeURIComponent(row.sha256)}`);
+    if (driversState.selected !== key) return false;      // another row was opened meanwhile
+    if (r.ok && r.data.driver && typeof r.data.driver === 'object') {
+        driversState.record = r.data.driver;
+    } else if (!r.ok) {
+        driversState.recordError = `The whole record could not be read, so this is the row: ${driversErrorText(r)}`;
+    }
+    renderDrivers();
+    return r.ok;
+}
+
+// Read everything again: the records with what the last run said, the posture
+// and the state of the two files the recognition rests on.
+async function driversRefresh() {
+    const answers = await Promise.all([driversLoadRecords(), driversLoadPosture(), driversLoadCatalog()]);
+    const selected = driversState.selected;
+    const row = driversState.rows.find(item => item.id === selected) || null;
+    if (selected && !row) {
+        // the chosen row is gone after a run that did not find the file again; it is let go
+        driversState.selected = '';
+        driversState.record = null;
+        driversState.recordError = '';
+    }
+    renderDrivers();
+    if (row) await driverOpenDetail(selected);
+    return answers.every(Boolean);
+}
+
+// Build the inventory anew. The run is on a thread of the server's and takes
+// minutes on a box with 400 drivers; a request that gives up gets a 504 and the
+// run goes on, so what it built is read again either way.
+//
+// What the press said lives in `runNotice`, a slot of its own, and never in
+// `error`: the re-read below asks /api/drivers, which answers perfectly well
+// while this route is answering 504, 409 or 501, and clearing `error` there
+// would wipe the only reason the reader is given. A 504 is the normal outcome
+// here, so that sentence is the one that has to survive.
+async function driversRunInventory() {
+    if (driversState.busy) return false;
+    driversState.busy = true;
+    const button = document.getElementById('drivers-inventory');
+    if (button) button.disabled = true;
+    driversState.runNotice = 'The inventory is running: the three system sources, then a digest and a signature per file.';
+    driversRenderNotice();
+    const r = await driversApi('/api/drivers/inventory', { method: 'POST' });
+    driversState.busy = false;
+    if (button) button.disabled = false;
+    driversState.runNotice = r.ok ? '' : driversErrorText(r);
+    if (!r.ok && r.status === 504) {
+        driversState.runNotice += ' The run goes on and stores what it builds; the line below says what each '
+            + 'source answered so far.';
+    }
+    const said = driversState.runNotice;
+    await driversRefresh();
+    if (!r.ok) showToast('error', 'The driver inventory did not finish', said);
+    return r.ok;
+}
+
+function driversTabShown() {
+    renderDrivers();
+    driversRefresh();
 }

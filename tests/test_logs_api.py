@@ -4,16 +4,20 @@ Regressions covered:
   * a failure while logging must never change the response
   * a long search must not block other requests
   * Sysmon EID 3 / 22 events carry the fields the netflow and DNS parsers need
+  * Sysmon EID 6 (DriverLoad) and the findings of the DRIVERS tab are searchable
 """
 
 import json
 import re
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 
 import log_store
+# the fake Windows box of the DRIVERS tests, rather than a second copy of it here
+from test_drivers_api import TINY_SHA256, artifacts, inventory, machine
 
 
 @pytest.fixture
@@ -266,11 +270,12 @@ def test_the_response_is_strict_json(client, logs):
     json.loads(r.get_data(as_text=True), parse_constant=lambda c: pytest.fail(f"non-JSON constant {c}"))
 
 
-def test_sources_lists_all_six(client, logs):
+def test_sources_lists_every_source(client, logs):
     logs.set_status("firewall", "unavailable", "Firewall is off; no packets are logged.")
     body = client.get("/api/logs/sources").get_json()
-    assert [s["source"] for s in body] == ["powershell", "access", "mcp", "netflow", "dns", "firewall"]
-    fw = body[-1]
+    assert [s["source"] for s in body] == ["powershell", "access", "mcp", "netflow", "dns", "firewall",
+                                           "drivers"]
+    fw = body[-2]
     assert fw["status"] == "unavailable" and fw["hint"].startswith("Firewall is off")
 
 
@@ -323,6 +328,109 @@ def test_sysmon_network_and_dns_events_carry_source_and_status(tdc, monkeypatch)
     assert net["src_ip"] == "10.0.0.5" and net["src_port"] == "49152"
     assert net["dst_ip"] == "1.2.3.4" and net["dst_port"] == "443"
     assert dns["status"] == "0" and dns["query"] == "evil.example"
+
+
+def test_a_sysmon_driver_load_carries_the_fields_the_drivers_parser_reads(tdc, monkeypatch):
+    """EID 6 is an event type the reader does not promote, so its fields arrive under
+    ``raw`` - and ``drivers_from_sysmon`` has to find them there. The reader and the
+    parser are each tested on their own; this is the seam between them."""
+    xml = _sysmon_xml(6, ImageLoaded="C:\\Windows\\System32\\drivers\\vuln.sys",
+                      Hashes="SHA1=AB,MD5=CD,SHA256=" + "AA" * 32, Signed="true",
+                      Signature="Example Driver Publisher", SignatureStatus="Valid")
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **k: (xml, _Proc()))
+    (raw,) = tdc._read_sysmon_events(event_ids=[6], max_events=10)
+    assert raw["pid"] is None                      # EID 6 has no ProcessId at all
+    (event,) = log_store.drivers_from_sysmon([raw])
+    assert event["source"] == "drivers" and event["time"] == "2026-11-14T10:00:00Z"
+    assert event["fields"]["image_loaded"] == "C:\\Windows\\System32\\drivers\\vuln.sys"
+    assert event["fields"]["name"] == "vuln.sys" and event["fields"]["sha256"] == "aa" * 32
+    assert event["fields"]["signer"] == "Example Driver Publisher"
+    assert event["fields"]["signature_status"] == "Valid" and event["fields"]["signed"] is True
+    assert event["fields"]["finding"] == "driver_load" and "pid" not in event["fields"]
+
+
+# ---- the findings of the DRIVERS tab ---------------------------------------------------------
+# The records are built and stored by the DRIVERS routes (test_drivers_api.py); what is
+# tested here is the other half of them reaching the LOGS search.
+
+
+def _byovd_run(tdc, client, monkeypatch, tmp_path):
+    """One inventory run of a box whose tiny.sys the catalog knows and no rule denies -
+    the BYOVD case the tab is for."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_OTHER" FileName="other.sys" />',))
+    inventory(tdc, monkeypatch, machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
+
+
+def test_a_driver_event_is_searchable_by_its_fields(tdc, client, logs, monkeypatch, tmp_path):
+    """The record is the durable copy; this is the finding in the timeline beside the
+    events it was found in. `blocklist=allowed` is what a BYOVD row is typed as."""
+    _byovd_run(tdc, client, monkeypatch, tmp_path)
+    body = client.get("/api/logs/search?q=blocklist%3Dallowed%20finding%3Ddriver_found").get_json()
+    assert body["count"] == 1
+    (event,) = body["events"]
+    fields = event["fields"]
+    assert event["source"] == "drivers" and event["time"].endswith("Z")
+    assert fields["sha256"] == TINY_SHA256 and fields["name"] == "tiny.sys"
+    assert fields["signer"] is None and fields["severity"] == "high"
+    assert fields["blocklist"] == "allowed" and "posture" in fields
+    assert "tiny.sys" in event["message"]
+    # one record, two findings: the find and the answer to the BYOVD question
+    both = client.get("/api/logs/search?q=blocklist%3Dallowed").get_json()
+    assert sorted(e["fields"]["finding"] for e in both["events"]) == ["driver_found",
+                                                                      "known_vulnerable_driver"]
+    verdict = next(e for e in both["events"] if e["fields"]["finding"] == "known_vulnerable_driver")
+    assert verdict["fields"]["catalog_id"] == "entry-tiny"
+    # and the chip counts them
+    sources = {s["source"]: s for s in client.get("/api/logs/sources").get_json()}
+    assert sources["drivers"]["count"] == 2 and sources["drivers"]["status"] == "ok"
+
+
+def test_the_provenance_of_a_finding_is_reachable_by_a_query(tdc, client, logs, monkeypatch,
+                                                             tmp_path):
+    """Ruling 18: the field is `driver_source`, because `source` is a name the search
+    resolves off the event itself - a field of that name would be in every row of this
+    source and `source=loaded` would answer "no results" like an answer."""
+    _byovd_run(tdc, client, monkeypatch, tmp_path)
+    body = client.get("/api/logs/search?q=driver_source%3Dloaded").get_json()
+    assert body["count"] == 2            # the find and the verdict, both of one record
+    assert {e["fields"]["driver_source"] for e in body["events"]} == {"loaded"}
+    assert "source" not in body["events"][0]["fields"]
+    # and the event's own source is still the one the chips count
+    assert {e["source"] for e in body["events"]} == {"drivers"}
+
+
+def test_a_driver_is_searchable_by_the_digest_a_sysmon_load_names_it_by(tdc, client, logs,
+                                                                        monkeypatch, tmp_path):
+    """The finding and the load of one file answer to the same `sha256=<hex>`: Sysmon
+    writes the digest in upper case, a record's is a hexdigest, and both are stored
+    lower case."""
+    _byovd_run(tdc, client, monkeypatch, tmp_path)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    logs.extend(log_store.drivers_from_sysmon([
+        {"event_id": 6, "timestamp": now, "ImageLoaded": r"C:\Windows\System32\drivers\tiny.sys",
+         "Hashes": "SHA256=" + TINY_SHA256.upper()}]))
+    body = client.get("/api/logs/search?q=sha256%3D" + TINY_SHA256).get_json()
+    assert sorted(e["fields"]["finding"] for e in body["events"]) == [
+        "driver_found", "driver_load", "known_vulnerable_driver"]
+
+
+def test_a_failing_log_store_does_not_cost_a_run_its_records(tdc, client, monkeypatch, tmp_path):
+    """The findings age out of the ring anyway; the records are the run's answer. A store
+    that cannot take them must not make a run fail."""
+    class Broken:
+        def add(self, *a, **k):
+            raise RuntimeError("disk on fire")
+
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,))
+    inventory(tdc, monkeypatch, machine())
+    tdc.set_log_store(Broken())
+    try:
+        assert client.post("/api/drivers/inventory").status_code == 200
+    finally:
+        tdc.set_log_store(None)
+    assert client.get("/api/drivers").get_json()["drivers"][0]["sha256"] == TINY_SHA256
 
 
 # ---- real readers ----------------------------------------------------------------------------

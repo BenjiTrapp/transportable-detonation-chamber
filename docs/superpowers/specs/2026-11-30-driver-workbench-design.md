@@ -220,6 +220,12 @@ Datenquellen:
   `MD5`/`SHA1`/`SHA256`, `Signature`, `Publisher`, `Date`, `Imports`,
   `ExportedFunctions`. Die Importliste des Katalogs ist bereits eine
   Vorab-Antwort auf „welche Primitive bietet der Treiber".
+
+  **Nachtrag, gemessen nach Plan A:** diese Annahme ist falsch. Im
+  ausgelieferten Katalog tragen **0 von 2430** bekannten Samples ein
+  `Imports`-Feld, und `driver_record._catalog` verwirft es ohnehin. Die
+  Importliste muss also aus der Datei selbst kommen — was Plan B billig macht,
+  weil `/api/file/pe` die Importnamen je Modul schon liefert.
 - **Blocklist.** Zwei Wege, beide unterstützt: die von Microsoft veröffentlichte
   XML (gepflegte Fassung, host-zentriert nutzbar) und die lokale
   `C:\Windows\System32\CodeIntegrity\driversipolicy.p7b`. Die `.p7b` ist eine

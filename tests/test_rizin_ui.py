@@ -6428,6 +6428,42 @@ def test_rizin_emulation_pane_edits_a_register_and_takes_a_patch_back():
 
 
 @needs_node
+def test_rizin_emulation_pane_names_an_earlier_patch_of_yours_as_the_cause():
+    """R73, measured on the VM (docs/superpowers/plans/2026-11-26-rizin-vm-walkthrough.md): a run wrote
+    four bytes at 0x14002f054, a hand patch put 90 there, and a second hand patch put cc over that 90.
+    Both rows are ``over_run`` -- the file's bytes there stay what the run decrypted, which is what
+    decides the holding back -- but the second row's ``before`` is the first patch's byte, so the title
+    must not call those bytes the run's. ``before_run`` is what says which it is; the server works it
+    out (tests/test_rizin_emulation.py), the pane only has to read it.
+
+    The two hand rows sit at different addresses here because the pane finds a row by its address; what
+    is under test is the wording per flag, not the flags."""
+    r = _scripted(EMU_PANE_SETUP + r"""
+        await fill(); await showPane();
+        S.patches = [
+            { addr: 0x14002f050, size: 4, before: '00000000', after: '41424344', mine: false, over_run: false, before_run: false },
+            { addr: 0x14002f050, size: 1, before: '41', after: '90', mine: true, over_run: true, before_run: true },
+            { addr: 0x14002f055, size: 1, before: '90', after: 'cc', mine: true, over_run: true, before_run: false },
+        ];
+        await rizinLoadEmuPane(true);
+        const row = at => pane.querySelector(`.rizin-emu-patch[data-addr="${at}"]`);
+        const mark = at => !!row(at).querySelector('.rizin-emu-over-mark');
+        r.run = { title: attr(row('0x14002f050'), 'title'), mark: mark('0x14002f050') };
+        r.hand = { title: attr(row('0x14002f055'), 'title'), mark: mark('0x14002f055') };
+        // a row from an older answer, with no before_run at all, keeps the wording it had
+        S.patches = [{ addr: 0x14002f055, size: 1, before: '41', after: '90', mine: true, over_run: true }];
+        await rizinLoadEmuPane(true);
+        r.old = { title: attr(row('0x14002f055'), 'title'), mark: mark('0x14002f055') };
+    """)
+    assert "error" not in r, r.get("error")
+    assert r["run"]["mark"] and "bytes a run wrote" in r["run"]["title"], r["run"]["title"]
+    assert r["hand"]["mark"], "the row is still over a range a run wrote, so the mark stays"
+    assert "an earlier patch of yours" in r["hand"]["title"], r["hand"]["title"]
+    assert "the bytes on the left are the run's" not in r["hand"]["title"], r["hand"]["title"]
+    assert "export" in r["hand"]["title"], "the title still sends the reader to the export's note: " + r["hand"]["title"]
+    assert r["old"]["mark"] and "bytes a run wrote" in r["old"]["title"], r["old"]["title"]
+
+
 def test_rizin_emulation_pane_marks_a_patch_set_over_bytes_a_run_wrote():
     # R72: for such a row rizin's `before` is the run's byte, which need not be the file's, so the row by itself reads as if the
     # file held those bytes. The row carries a mark, the group says what follows for an export, and a ✕ that takes a

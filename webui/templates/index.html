@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=109">
+    <link rel="stylesheet" href="/static/css/style.css?v=110">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=41">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=42">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -95,6 +95,7 @@
                     <button class="tab" data-tab="filemap">FileMap</button>
                     <button class="tab" data-tab="rizin">Rizin</button>
                     <button class="tab" data-tab="syscalls">SYSCALLS</button>
+                    <button class="tab" data-tab="drivers">DRIVERS</button>
                     <button class="tab" data-tab="litterbox">LitterBox</button>
                     <button class="tab" data-tab="submit">Submit</button>
                 </nav>
@@ -761,7 +762,7 @@
                  matches on the left, the result on the right -->
             <div class="tab-content" id="tab-logs">
                 <div class="content-header">
-                    <h2 data-info="Search the PowerShell, access, MCP, NetFlow, DNS and firewall logs in one place with a Splunk-like query. A click on a source, a bar or a field value narrows the search.">Logs</h2>
+                    <h2 data-info="Search the PowerShell, access, MCP, NetFlow, DNS, firewall and driver logs in one place with a Splunk-like query. A click on a source, a bar or a field value narrows the search.">Logs</h2>
                     <div class="header-actions">
                         <span class="logs-summary" id="logs-summary" aria-live="polite"></span>
                         <button type="button" class="btn btn-sm logs-live" id="logs-live" aria-pressed="false" title="Search again every 10 seconds while this tab is open" onclick="toggleLogsLive()"><span class="logs-live-dot" aria-hidden="true"></span>LIVE</button>
@@ -1514,6 +1515,95 @@
                 </div>
             </div>
 
+            <!-- DRIVERS Tab -->
+            <div class="tab-content" id="tab-drivers">
+                <div class="content-header">
+                    <h2 data-info="Every driver of this box as one row, matched against the LOLDrivers catalog and the deny rules of the policy. The banner under this line says which posture the box stands in, and no finding here is readable without it.">Drivers</h2>
+                    <span class="content-subtitle" id="drivers-subtitle">Driver inventory and BYOVD comparison</span>
+                    <div class="header-actions">
+                        <button type="button" class="btn btn-sm" id="drivers-refresh" onclick="driversRefresh()" title="Read the records, the posture and the catalog again">Refresh</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="drivers-inventory" onclick="driversRunInventory()" title="Read the loaded kernel modules, the driver services and the .sys files of System32\drivers again and match them">INVENTORY</button>
+                    </div>
+                </div>
+                <div class="drivers-posture" id="drivers-posture" role="status"></div>
+                <div class="drivers-run" id="drivers-run" role="status" hidden></div>
+                <div class="drivers-notice" id="drivers-notice" role="status" hidden></div>
+                <div class="drivers-toolbar" id="drivers-toolbar">
+                    <input type="text" id="drivers-filter" class="filter-input" placeholder="Filter by name, path, signer or hash" aria-label="Filter drivers" autocomplete="off" spellcheck="false" oninput="driversOnFilter()">
+                    <select id="drivers-filter-state" class="filter-select" aria-label="BYOVD state" onchange="driversOnFilter()">
+                        <option value="">every state</option>
+                        <option value="blocked">blocked</option>
+                        <option value="allowed">no rule matched</option>
+                        <option value="unknown">nothing is known</option>
+                    </select>
+                    <select id="drivers-filter-source" class="filter-select" aria-label="Where the driver was found" onchange="driversOnFilter()">
+                        <option value="">every source</option>
+                        <option value="dropped">dropped by a sample</option>
+                        <option value="uploaded">uploaded</option>
+                        <option value="loaded">loaded in the kernel</option>
+                        <option value="disk">on disk</option>
+                    </select>
+                </div>
+                <div class="drivers-work" id="drivers-work">
+                    <div class="drivers-list-panel">
+                        <div class="drivers-list-head" id="drivers-list-head"></div>
+                        <div class="drivers-rows" id="drivers-rows"></div>
+                    </div>
+                    <div class="drivers-dossier" id="drivers-dossier">
+                        <section class="drivers-panel" id="drivers-identity" aria-label="Identity">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The chosen driver whole: its paths, every digest a deny rule could be held against, the signature, the catalog entry and the posture the record was taken under.">IDENTITY</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="drivers-identity-body"></div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-static" data-plan="B" aria-label="Static findings">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">STATIC</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">The static findings of a <code>.sys</code> &mdash; the primitives it offers, each with its address and Open in Rizin &mdash; are filled by plan B, the static driver analysis. Until then a driver's <code>flags</code> are empty, and that is not the same as a driver without findings.</p>
+                            </div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-dynamic" data-plan="C" aria-label="Dynamic findings">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">DYNAMIC</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">The effect diff of a load &mdash; what changed on the box while the driver was in the kernel &mdash; is filled by plan C, which brings the posture change and the loading itself. Nothing in this tab loads or unloads a driver.</p>
+                            </div>
+                        </section>
+                        <section class="drivers-panel drivers-panel-later" id="drivers-kernel" data-plan="D" aria-label="Kernel view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title">KERNEL</h3>
+                            </div>
+                            <div class="drivers-panel-body">
+                                <p class="drivers-muted">What a local kernel debugger says about this driver is filled by plan D, the kd session. This tab asks the kernel nothing beyond the module list the posture is read from.</p>
+                            </div>
+                        </section>
+                    </div>
+                    <div class="drivers-lower" id="drivers-lower">
+                        <div class="drivers-lower-bar">
+                            <button type="button" class="drivers-lower-fold" id="drivers-lower-fold" aria-expanded="true" aria-controls="drivers-lower-body" title="Fold the findings and the catalog away" aria-label="Fold the findings and the catalog away" onclick="driversToggleLower()">▾</button>
+                            <span class="drivers-lower-note" id="drivers-lower-note"></span>
+                        </div>
+                        <div class="drivers-lower-body" id="drivers-lower-body">
+                            <section class="drivers-panel" aria-label="Findings">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="Every finding about the chosen driver, the loudest first: what the BYOVD answer rests on, what of this file could not be compared, which kinds of rule this policy carries that nothing here can answer, and the two blind spots the comparison has by construction.">FINDINGS</h3>
+                                </div>
+                                <div class="drivers-panel-body" id="drivers-findings"></div>
+                            </section>
+                            <section class="drivers-panel" aria-label="Catalog and policy">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="What this box has to recognise a driver with: the LOLDrivers catalog and the deny rules of the policy, each with the state of its file. Without either file nothing is known about any driver below.">CATALOG</h3>
+                                </div>
+                                <div class="drivers-panel-body" id="drivers-catalog"></div>
+                            </section>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <!-- ETW Browser Tab -->
             <div class="tab-content" id="tab-etw">
                 <div class="content-header">
@@ -1781,7 +1871,7 @@
                         </div>
                         <div class="help-guide-item">
                             <h4>LOGS</h4>
-                            <p>Search the PowerShell, access, MCP, NetFlow, DNS and firewall logs with a Splunk-like query: words, "phrases", <code>field=value</code>, AND / OR / NOT and pipes such as <code>| stats count by tool</code>, <code>| top</code> or <code>| timechart span=5m count by source</code>. The range buttons (15M to ALL) set the time; EVENTS OVER TIME zooms by a range drawn across its bars. A source chip searches one source (a grey one says why it has no data), a field value on the left adds <code>field="value"</code>, and a click on an event unfolds its fields and raw text. LIVE searches again every 10 s. EXAMPLES lists searches to start from and your last ten.</p>
+                            <p>Search the PowerShell, access, MCP, NetFlow, DNS, firewall and driver logs with a Splunk-like query: words, "phrases", <code>field=value</code>, AND / OR / NOT and pipes such as <code>| stats count by tool</code>, <code>| top</code> or <code>| timechart span=5m count by source</code>. The range buttons (15M to ALL) set the time; EVENTS OVER TIME zooms by a range drawn across its bars. A source chip searches one source (a grey one says why it has no data), a field value on the left adds <code>field="value"</code>, and a click on an event unfolds its fields and raw text. LIVE searches again every 10 s. EXAMPLES lists searches to start from and your last ten.</p>
                             <p>The <strong>?</strong> beside EXAMPLES opens the COMMANDS card: the whole search language in four groups, one open at a time. A click on a row adds that command to the search box instead of replacing what is there and does not search &mdash; a pipe behind the query, a term before the first pipe &mdash; so you can finish the field name and press Enter; only a source row replaces the source and searches, as a chip does. A click on the head of the card folds it away.</p>
                             <p>Over the result EVENTS, STATISTICS and VISUALIZATION switch between the matches, the table of the pipes and one chart: PIE, BARS, LINE or SANKEY, whichever the columns of the result can carry &mdash; column 0 is the name, the first column after it whose values are all numbers is the value, so a pie or bars need one of each, a Sankey two name columns, and a timechart draws as a line or as bars. What a result cannot carry stays in the row, grey, with the reason in its tooltip. A chart shows the twelve largest groups plus <em>other</em> (a line the series of the server) out of at most 1000 rows, and says under itself when that is less than the whole result; a click on that line adds <code>| sort -count | head 20</code> and searches again (on a timechart, whose periods must not be cut, the line is only a note). SAVE at the end of the row puts the result on one of your own dashboards as a tile, with its query, its form and either the range of the tab or the window on screen.</p>
                         </div>
@@ -1815,6 +1905,13 @@
                             <p><strong>GRAPH</strong>, beside MAP, draws the import graph of <code>C:\Windows\System32</code> in the map's place: what each of the binaries there (3,999 on the build this was measured on) imports and exports, with every forwarder followed to the module that defines it. It is made on this VM from the files themselves, offline, by <code>scripts/build-binary-graph.ps1</code> at provisioning; when it is missing the web UI builds it in the background and the tab says so. <em>PATH</em> asks one question, <em>path to syscall</em>, <em>importers</em>, <em>imports</em>, <em>syscall callers</em>, <em>forwarders</em> or <em>shared dependencies</em>, and draws the answer from left to right, one layer per hop: from an import such as <code>kernel32.dll</code> and <code>WriteProcessMemory</code> down to the syscall number of this build's baseline. <em>EXPLORE</em> starts at one binary and opens its neighbours node by node: EXPAND opens the modules it imports from and the ones that import it, as many hops as DEPTH says, and FUNCTIONS the functions it imports, always one hop; at most 400 nodes are drawn, and the line above the canvas says what was left out. <em>FIGURES</em> counts the whole stock, and a number opens the list behind it. The graph gets the room: in GRAPH the panels of the last scan (DEVIATIONS, DIRECT SYSCALL STUBS, KNOWN HOOKS) are folded away, with a bar that names them, carries each one's count as it is written, says when a stub search was not complete or the hook list could not be read, and opens them again in one click, and <strong>&#8689;</strong> folds the rows of the figures table too, which on the chamber takes the canvas from 240 to 647 px. EXPLORE, which works on the canvas, starts with those rows folded; PATH, whose answer is short, keeps them beside it. The figures' own line stays either way, the one that says how many binaries had a table cut short and how many files were not read at all, and a fold or unfold by hand is kept from then on. The canvas zooms with the wheel and the + and &minus; buttons, FIT brings every node into view, LAYOUT lays them out again, and dragging moves a node or the view. A <strong>solid edge is read from the binaries</strong>. The last hop from a Win32 function to its Nt counterpart is not in any binary: it comes from a hand-curated table, and it is a <strong>dashed edge marked curated</strong>, at most one per path and always the last. The step from a Zw name of ntdll to its Nt name is curated too, a naming convention that no binary states, in a path and in the syscall callers alike, and so are the rows of the table that FIGURES lists as curated transitions. A path that ends in an Nt name which ntdll or win32u exports is derived throughout. Where a table of a binary was cut short when it was read, the answer says so: the counts of the exploration and the figures are lower bounds, and any other answer is not certain. WinGraph is only linked to, never queried.</p>
                         </div>
                         <div class="help-guide-item">
+                            <h4>DRIVERS</h4>
+                            <p>Every driver this box has, as one row per file: the loaded kernel modules, the driver services and the <code>.sys</code> files of <code>System32\drivers</code>, merged over the SHA-256 &mdash; the same file under two paths is one row with both. (<em>dropped by a sample</em> and <em>uploaded</em> are the two stronger claims a record can carry, and the filter offers them; nothing fills them in this release, so they find nothing yet.) Columns: name, signer, the BYOVD state, how many static findings and whether it is loaded; the loudest finding stands first. INVENTORY reads the three system sources again and matches every file against the LOLDrivers catalog and the deny rules of the policy; the line under the banner says what each source answered, so a run that came up short is not read as a complete one. The filter dims what does not match instead of removing it, so a row keeps its place while you walk down the list.</p>
+                            <p>The three words of the BYOVD state mean exactly this much: <em>blocked</em> &mdash; a deny rule of the policy matched this file, and the rule is named. <em>no rule matched</em> (the API's <code>allowed</code>) &mdash; a comparison was made and nothing matched; it is <strong>not</strong> "proven not blocked", and about a driver the catalog knows it is the BYOVD finding itself. <em>nothing is known</em> (the API's <code>unknown</code>) &mdash; three different things, and the tab keeps them apart: <em>no deny rule</em> (there is no policy on this box, or the one there is denies nothing &mdash; the two cannot be told apart from the answer), <em>nothing comparable</em> (the policy was read and carries rules, but nothing of this file could be held against them) and <em>not in the catalog</em> (the rules were compared, none matched, and the catalog does not know the file). None of the three is a clean bill of health, and none is ever shown in the colour of one.</p>
+                            <p>FINDINGS under the list says what the answer rests on, in words, and in two parts that must not be read as one: what of <strong>this file</strong> could not be compared (the API's <code>complete</code> &mdash; a digest that could not be computed, a signature nobody could ask about, a signature that was read and whose subject names no publisher this could take out of it), and which kinds of rule <strong>this policy</strong> carries that nothing here can answer at all (the API's <code>uncompared</code>, the same on every row). Three of those: a <strong>signer deny rule narrowed to file attributes</strong> (or to an OEM id, or to an EKU) &mdash; only the root of such a rule is a TBS hash a driver can be held against, and matching that alone would read <em>blocked</em> for every other vendor under the same CA; 178 of the 217 signer rules of Microsoft's list are narrowed that way, a rule narrowed to a publisher <em>and</em> to file attributes among them, because only one of its two conditions can be answered. The 20 rules that narrow a root to a publisher alone <em>are</em> compared &mdash; by root and publisher together, the publisher being the common name of the subject the signature reports &mdash; and they block only where both halves match. A <strong>file-name rule scoped to part of the version range</strong> &mdash; Code Integrity holds that against the file's own version resource, which a record does not carry (3 of the 11 file-name rules of the list), and which end of the range a bound names depends on which bounds the rule carries. And a <strong>rule the driver's own signing scenario does not carry</strong>, which Code Integrity never applies &mdash; a file rule no scenario references (50 of the 1713 deny rules of the list) or a signer only the user-mode scenario denies, and reading either as a block would be a false <em>blocked</em>. One blind spot is in neither field, because nothing in a policy marks it: a hash rule may be a <strong>page hash</strong>, which is never computed here, so such a rule matches nothing and no count can say how many there were. CATALOG beside it holds the state of the two files the recognition rests on: <em>missing</em> and <em>unreadable</em> are states, not an empty catalog, and a policy that denies nothing says so &mdash; without either file every driver is <em>nothing is known</em>.</p>
+                            <p>The banner at the top is the posture of the box, read as it <em>is</em>: Secure Boot, HVCI, the Microsoft vulnerable-driver blocklist, test signing, kernel debugging and whether MakeMePPL is <em>loaded</em> (a module in the kernel now, not a service that is registered). It turns red when the box stands in the <strong>workbench</strong> posture &mdash; one of those switches away from a detonation chamber &mdash; because a sample detonated in it behaves differently, and every finding below was taken in it; each record keeps its own copy of the posture, and the dossier shows it. A switch nothing could read is named as not read, never as off. The dossier on the right has four sections: <em>Identity</em> is filled here, <em>Static</em>, <em>Dynamic</em> and <em>Kernel</em> name the plan that fills them. Nothing in this tab loads, unloads or installs a driver, and nothing changes the blocklist.</p>
+                        </div>
+                        <div class="help-guide-item">
                             <h4>LitterBox</h4>
                             <p>Files in the LitterBox sandbox with static, dynamic and EDR results.</p>
                         </div>
@@ -1828,7 +1925,7 @@
                 <!-- API Reference -->
                 <div class="help-section" id="help-api">
                     <h3>API</h3>
-                    <p class="help-muted">Served on port <code>9000</code>, JSON. No login (keep the VM on an isolated network); state-changing requests from other web sites are refused. The full reference with all endpoints is the API page of the offline wiki (<a href="/static/wiki.html#api" target="_blank" rel="noopener">open it here</a> &mdash; Overview says whether that file is on this machine), and <code>docs/api.md</code> in the repository, with the RIZIN tab's routes in <code>docs/api-rizin.md</code>; the MCP server (<code>mcp/server.py</code>, 49 tools) wraps the same API.</p>
+                    <p class="help-muted">Served on port <code>9000</code>, JSON. No login (keep the VM on an isolated network); state-changing requests from other web sites are refused. The full reference with all endpoints is the API page of the offline wiki (<a href="/static/wiki.html#api" target="_blank" rel="noopener">open it here</a> &mdash; Overview says whether that file is on this machine), and <code>docs/api.md</code> in the repository, with the RIZIN tab's routes in <code>docs/api-rizin.md</code>; the MCP server (<code>mcp/server.py</code>, 51 tools) wraps the same API.</p>
 
                     <h4>Core</h4>
                     <table class="help-api-table">
@@ -1954,7 +2051,7 @@
                         <tbody>
                             <tr><td class="api-get">GET</td><td><code>/api/logs/search</code></td><td>Search the logs with an SPL-like query. Params: <code>q</code> (default <code>*</code>), <code>earliest</code> (default <code>-24h</code>), <code>latest</code>, <code>limit</code> (1-1000, default 200). 400 with <code>error</code> and <code>pos</code> for a query that cannot be read</td></tr>
                             <tr><td class="api-get">GET</td><td><code>/api/logs/event/&lt;id&gt;</code></td><td>One log event in full (a search cuts values at 64 KB). 404 when it has left the store</td></tr>
-                            <tr><td class="api-get">GET</td><td><code>/api/logs/sources</code></td><td>The six log sources with event count, last event, status and hint</td></tr>
+                            <tr><td class="api-get">GET</td><td><code>/api/logs/sources</code></td><td>The seven log sources with event count, last event, status and hint</td></tr>
                         </tbody>
                     </table>
 
@@ -2091,6 +2188,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=185"></script>
+    <script src="/static/js/app.js?v=186"></script>
 </body>
 </html>

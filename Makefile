@@ -125,6 +125,7 @@ help:
 	@echo "    make open            Open Web UI in browser"
 	@echo "    make logs            Show recent Web UI logs"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
+	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
 	@echo ""
 	@echo "  Interaction:"
 	@echo "    make ssh             SSH into the VM"
@@ -374,6 +375,10 @@ deploy:
 		vagrant upload webui/firewall_rules.ps1 C:\\DetonationChamberUI\\firewall_rules.ps1; \
 		vagrant upload webui/firewall_store.py C:\\DetonationChamberUI\\firewall_store.py; \
 		vagrant upload webui/geoip.py C:\\DetonationChamberUI\\geoip.py; \
+		vagrant upload webui/driver_policy.py C:\\DetonationChamberUI\\driver_policy.py; \
+		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
+		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
+		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -451,6 +456,10 @@ deploy-app:
 		vagrant upload webui/firewall_rules.ps1 C:\\DetonationChamberUI\\firewall_rules.ps1; \
 		vagrant upload webui/firewall_store.py C:\\DetonationChamberUI\\firewall_store.py; \
 		vagrant upload webui/geoip.py C:\\DetonationChamberUI\\geoip.py; \
+		vagrant upload webui/driver_policy.py C:\\DetonationChamberUI\\driver_policy.py; \
+		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
+		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
+		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -533,6 +542,18 @@ alerts:
 geoip:  ## Refresh the offline IP-to-country/ASN index (needs internet)
 	@echo "[geoip] each refresh adds a new few-MB blob to git history: refresh rarely"
 	python3 scripts/fetch-geoip.py
+
+# The two data files of the DRIVERS tab. They land in prebuilt/loldrivers, which
+# `make provision` (Vagrant's file provisioner) and
+# `scripts/deploy-utm.py --install install-loldrivers.ps1` carry into the VM -
+# the guided UTM setup does not, and install-loldrivers.ps1 then downloads them
+# inside the VM. The script prefers the host's copy wherever it arrives and
+# downloads the same two sources itself where there is none. Not committed: the
+# catalog is tens of MB, and the blocklist is Microsoft's to publish.
+.PHONY: loldrivers
+loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (needs internet)
+	@echo "[loldrivers] into prebuilt/loldrivers; run 'make provision' afterwards to carry it up"
+	python3 scripts/fetch-loldrivers.py
 
 .PHONY: unit-test
 unit-test: $(VENV_DIR)/bin/activate

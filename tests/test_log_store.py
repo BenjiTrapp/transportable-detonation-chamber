@@ -32,7 +32,8 @@ def test_add_assigns_monotonic_ids_and_counts():
     c = s.add("access", "2026-11-14T10:00:02Z", "GET /y", {})
     assert [a["id"], b["id"], c["id"]] == ["access-1", "dns-2", "access-3"]
     assert a["source"] == "access" and a["fields"] == {"status": 200}
-    assert s.counts() == {"powershell": 0, "access": 2, "mcp": 0, "netflow": 0, "dns": 1, "firewall": 0}
+    assert s.counts() == {"powershell": 0, "access": 2, "mcp": 0, "netflow": 0, "dns": 1, "firewall": 0,
+                          "drivers": 0}
     assert s.last_time("access") == "2026-11-14T10:00:02Z"
     assert s.last_time("mcp") is None
 
@@ -65,9 +66,18 @@ def test_each_source_has_its_own_ring():
     assert s.counts()["dns"] == 2 and s.last_time("dns") == "2026-11-14T10:00:07Z"
 
 
+def test_drivers_is_a_known_source_with_a_cap():
+    """``_insert`` refuses a source that is not in ``SOURCES``, and ``caps`` and the
+    character budget are built from it: a source is both or it is nothing."""
+    assert "drivers" in ls.SOURCES and ls.SOURCE_CAPS["drivers"] > 0
+    s = ls.LogStore()
+    assert s.add("drivers", "2026-11-14T10:00:00Z", "driver loaded: a.sys", {})["id"] == "drivers-1"
+    assert s.counts()["drivers"] == 1 and s.budgets["drivers"] > 0
+
+
 def test_source_caps_are_the_documented_ones_and_can_be_overridden():
     assert ls.SOURCE_CAPS == {"powershell": 15000, "firewall": 10000, "dns": 10000, "access": 10000,
-                              "netflow": 5000, "mcp": 5000}
+                              "netflow": 5000, "mcp": 5000, "drivers": 5000}
     assert ls.MAX_CHARS == 50_000_000
     s = ls.LogStore(caps={"dns": 2})
     for i in range(5):
@@ -416,6 +426,79 @@ def test_dns_events_from_sysmon():
     assert dns[1]["message"] == "evil.example -> type: 5 c.evil.example;1.2.3.4;"
 
 
+# ---- Sysmon driver loads (EID 6) ---------------------------------------------------------
+
+VULN = r"C:\Windows\System32\drivers\vuln.sys"
+HASHES = "SHA1=AB,MD5=CD,SHA256=" + "AA" * 32 + ",IMPHASH=EF"
+
+
+def load(ts="2026-11-14T11:00:01+01:00", path=VULN, **data):
+    """One EID 6 as ``_read_sysmon_events`` answers it: no ``ProcessId``, and the fields
+    of an event type the reader does not promote under ``raw``."""
+    raw = {"RuleName": "-", "ImageLoaded": path, "Hashes": HASHES, "Signed": "true",
+           "Signature": "Example Driver Publisher", "SignatureStatus": "Valid"}
+    raw.update(data)
+    return {"timestamp": ts, "event_id": 6, "pid": None, "image": "", "user": "",
+            "type": "Event_6", "raw": raw}
+
+
+def test_driver_loads_from_sysmon_carry_the_image_the_hash_and_the_signature():
+    (event,) = ls.drivers_from_sysmon([load(), conn("2026-11-14T11:00:02+01:00"),
+                                       {"error": "Sysmon not found"}])
+    assert event["source"] == "drivers" and event["time"] == "2026-11-14T10:00:01Z"
+    assert event["fields"] == {"finding": "driver_load", "image_loaded": VULN, "name": "vuln.sys",
+                               "sha256": "aa" * 32, "signer": "Example Driver Publisher",
+                               "signed": True, "signature_status": "Valid"}
+    assert event["message"] == ("driver loaded: " + VULN
+                                + ", signed by Example Driver Publisher (Valid)")
+
+
+def test_the_sha256_of_a_driver_load_is_lower_case_as_a_records_is():
+    """Sysmon writes the digest in upper case and a record's is a hexdigest: one search
+    for `sha256=<hex>` has to find the load and the finding about the same file."""
+    assert ls.drivers_from_sysmon([load()])[0]["fields"]["sha256"] == "aa" * 32
+
+
+def test_an_event_6_without_a_process_id_is_still_stored():
+    """EID 6 carries no ProcessId - that must not discard the event. A driver load
+    nobody can attribute to a process is still the strongest thing in this log."""
+    ev = ls.drivers_from_sysmon([{"event_id": 6, "timestamp": "2026-11-14T11:00:01+01:00",
+                                  "ImageLoaded": r"C:\x.sys", "Hashes": "SHA256=AA"}])
+    assert len(ev) == 1 and "pid" not in ev[0]["fields"]
+    assert ev[0]["fields"]["image_loaded"] == r"C:\x.sys" and ev[0]["message"].endswith("x.sys")
+
+
+def test_a_driver_load_that_names_a_process_carries_its_pid():
+    """Nothing attributes a load to a sample here; where Sysmon itself named a process,
+    the event says which."""
+    assert ls.drivers_from_sysmon([dict(load(), pid="4242")])[0]["fields"]["pid"] == 4242
+
+
+def test_an_unsigned_driver_load_says_so_and_sysmon_placeholders_are_not_values():
+    (event,) = ls.drivers_from_sysmon([load(Signed="false", Signature="-", SignatureStatus="-",
+                                           Hashes="-")])
+    assert event["fields"]["signed"] is False
+    assert event["fields"]["signer"] is None and event["fields"]["signature_status"] is None
+    assert event["fields"]["sha256"] is None
+    assert event["message"] == "driver loaded: " + VULN + ", not signed"
+
+
+def test_a_driver_load_whose_time_cannot_be_read_is_skipped():
+    """As a connection and a query without a time are: the search filters by time, so an
+    event with none would sit in the ring where no search can find it."""
+    assert ls.drivers_from_sysmon([load(ts=""), load(ts="not a time")]) == []
+
+
+def test_no_field_of_a_driver_load_is_one_the_search_resolves_itself():   # Ruling 18
+    """log_search reads `id`, `time`, `source` and `message` (and `sourcetype`, `index`,
+    `_time`, `_raw`) off the event before it looks in `fields`: a field of one of those
+    names is in every row and reachable by no query."""
+    import log_search                      # noqa: WPS433 - after conftest set sys.path
+    (event,) = ls.drivers_from_sysmon([dict(load(), pid="4242")])
+    shadowed = set(event["fields"]) & set(log_search._TOP_LEVEL)
+    assert not shadowed, shadowed
+
+
 # ---- collector ---------------------------------------------------------------------------
 
 
@@ -462,9 +545,9 @@ def test_collector_reads_every_source_incrementally():
                  "query": "evil.example", "result": "1.2.3.4"}]
     store, c = make_collector(r)
     added = c.tick()
-    assert added == {"powershell": 3, "netflow": 1, "dns": 1, "firewall": 3}
+    assert added == {"powershell": 3, "netflow": 1, "dns": 1, "drivers": 0, "firewall": 3}
     assert r.ps_calls == [None] and r.fw_calls == [None]
-    assert r.sysmon_calls[0][0] == (3, 22) and r.sysmon_calls[0][1] == "2026-11-13T12:00:00Z"
+    assert r.sysmon_calls[0][0] == (3, 6, 22) and r.sysmon_calls[0][1] == "2026-11-13T12:00:00Z"
     counts = store.counts()
     assert counts["powershell"] == 3 and counts["netflow"] == 1 and counts["dns"] == 1 and counts["firewall"] == 3
     assert all(s["status"] == "ok" for s in store.sources())
@@ -553,6 +636,49 @@ def test_dns_events_are_not_added_twice():
     assert store.counts()["dns"] == 1
 
 
+def test_the_collector_asks_sysmon_for_event_6():
+    """The behavioural event of the DRIVERS tab: without 6 in the read, a sample that
+    loaded a driver leaves no trace in the LOGS tab at all."""
+    r = Readers()
+    r.ps_xml = ""
+    store, c = make_collector(r)
+    c.tick()
+    assert 6 in r.sysmon_calls[0][0]
+
+
+def test_driver_load_events_come_from_sysmon_event_6():
+    r = Readers()
+    r.ps_xml = ""
+    r.sysmon = [load()]
+    store, c = make_collector(r)
+    assert c.tick()["drivers"] == 1
+    (event,) = [e for e in store.snapshot() if e["source"] == "drivers"]
+    assert event["fields"]["image_loaded"].endswith(".sys")
+    assert event["time"] == "2026-11-14T10:00:01Z"
+
+
+def test_driver_loads_are_not_added_twice():
+    """The read overlaps by SYSMON_OVERLAP_S, so the same load comes back next tick."""
+    r = Readers()
+    r.ps_xml = ""
+    r.sysmon = [load()]
+    store, c = make_collector(r)
+    c.tick()
+    c.tick()
+    assert store.counts()["drivers"] == 1
+
+
+def test_the_driver_loads_seen_cache_is_capped(monkeypatch):
+    monkeypatch.setattr(ls, "DRIVERS_SEEN_LIMIT", 3)
+    r = Readers()
+    r.ps_xml = ""
+    r.sysmon = [load(ts="2026-11-14T11:00:%02d+01:00" % i, path=r"C:\d%d.sys" % i) for i in range(10)]
+    store, c = make_collector(r)
+    c.tick()
+    assert len(c._loads_seen) == 3
+    assert store.counts()["drivers"] == 10
+
+
 def test_start_read_is_limited_to_24_hours():
     r = Readers()
     r.ps_xml = ""
@@ -592,11 +718,14 @@ def test_collector_remembers_the_firewall_header_for_the_next_read():
 
 
 @pytest.mark.parametrize("broken,unavailable,still_ok", [
-    ("ps", ["powershell"], ["netflow", "dns", "firewall"]),
-    ("sysmon", ["netflow", "dns"], ["powershell", "firewall"]),
-    ("fw", ["firewall"], ["powershell", "netflow", "dns"]),
+    ("ps", ["powershell"], ["netflow", "dns", "firewall", "drivers"]),
+    ("sysmon", ["netflow", "dns"], ["powershell", "firewall", "drivers"]),
+    ("fw", ["firewall"], ["powershell", "netflow", "dns", "drivers"]),
 ])
 def test_a_throwing_reader_marks_only_its_sources_unavailable(broken, unavailable, still_ok):
+    """``drivers`` is not among the sources a broken Sysmon takes with it: it also holds
+    the findings of the DRIVERS tab, which are there whether Sysmon runs or not, and
+    ``unavailable`` over a source full of findings would read as "do not trust these"."""
     r = Readers()
     r.fail = {broken}
     store, c = make_collector(r)
@@ -673,21 +802,22 @@ def test_any_persist_error_is_swallowed_once(tmp_path, caplog):
 
 def test_store_has_a_character_budget_per_source_that_evicts_whole_oldest_events():
     assert ls.MAX_CHARS == 50_000_000
-    s = ls.LogStore(max_chars=60, caps={"access": 1000, "dns": 1000, "mcp": 1000, "powershell": 1000,
-                                         "firewall": 1000, "netflow": 1000})
-    budget = 10                                      # 60 characters / six sources of the same cap
+    s = ls.LogStore(max_chars=70, caps={"access": 1000, "dns": 1000, "mcp": 1000, "powershell": 1000,
+                                         "firewall": 1000, "netflow": 1000, "drivers": 1000})
+    budget = 10                                      # 70 characters / seven sources of the same cap
     s.add("access", "2026-11-14T10:00:01Z", "a" * 6, {})
     s.add("access", "2026-11-14T10:00:02Z", "b" * 3, {"q": "q"})
     s.add("dns", "2026-11-14T10:00:03Z", "d" * budget, {})
     assert [e["source"] for e in s.snapshot()] == ["access", "access", "dns"]
     s.add("access", "2026-11-14T10:00:04Z", "c" * 5, {})                  # access would hold 4 + 6 + 5: the oldest goes
     assert [e["message"] for e in s.snapshot() if e["source"] == "access"] == ["bbb", "c" * 5]
-    assert s.counts() == {"powershell": 0, "access": 2, "mcp": 0, "netflow": 0, "dns": 1, "firewall": 0}
+    assert s.counts() == {"powershell": 0, "access": 2, "mcp": 0, "netflow": 0, "dns": 1, "firewall": 0,
+                          "drivers": 0}
 
 
 def test_the_character_budget_is_split_in_proportion_to_the_caps():
-    s = ls.LogStore(max_chars=1104, caps={"powershell": 1000, "access": 100, "mcp": 1, "netflow": 1, "dns": 1,
-                                          "firewall": 1})
+    s = ls.LogStore(max_chars=1105, caps={"powershell": 1000, "access": 100, "mcp": 1, "netflow": 1, "dns": 1,
+                                          "firewall": 1, "drivers": 1})
     s.add("powershell", "2026-11-14T10:00:01Z", "p" * 900, {})
     s.add("access", "2026-11-14T10:00:01Z", "a" * 90, {})
     s.add("access", "2026-11-14T10:00:02Z", "b" * 90, {})                  # access budget is 100

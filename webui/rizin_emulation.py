@@ -378,18 +378,25 @@ def patch_rows(rows, mine, ordered=False):
     Two writes of the same bytes to the same address cannot be told apart; either of them exports and
     persists the same byte, which is why that case is left as it is.
 
-    ``over_run`` marks a ``mine`` row that lies over bytes a **foreign** row written before it changed --
-    a patch set by hand into code an emulation run decrypted, which is what this tab invites. It matters
-    because rizin's ``before`` for such a row is what the run wrote, which need not be what the file
+    ``over_run`` marks a ``mine`` row that lies over a range a **foreign** row wrote before it -- a patch
+    set by hand into code an emulation run decrypted, which is what this tab invites. It matters because
+    rizin's ``before`` for such a row is what the run wrote, which need not be what the file
     holds -- a run may have written the file's own byte back (measured: a run's ``wx 41 @ a`` and then a
     patch ``wx 90 @ a`` give a second row with ``before: "41"`` while the file still has ``31``), so the
     export has to read the file itself and name the row, and the pane has to mark it. It is false on
-    every foreign row.
+    every foreign row. It is what decides whether the project holds the patch back on the next open
+    (``_replay_patches``): the file's bytes there are the encrypted ones, whoever wrote over them since.
+
+    ``before_run`` is the narrower question of who wrote the bytes **this** row overwrote: false where an
+    earlier ``mine`` row wrote them, even though a run wrote the same range before that (measured on the
+    VM, R73: a run at 0x14002f054, a patch of 90 over it, a patch of cc over the 90 -- the second row's
+    ``before`` is the hand's 90). The pane names the cause by it; nothing is decided by it, because the
+    file's bytes stay the run's business.
     """
     places = {}
     for index, entry in enumerate(mine):
         places.setdefault(entry, []).append(index)
-    marked, kept, foreign, at = [], [], [], 0
+    marked, kept, foreign, run_bytes, at = [], [], [], set(), 0
     for row in rows:
         spots = places.get((row["addr"], row["size"], row["after"]), ())
         where = bisect.bisect_left(spots, at)  # the first of those writes at or after the last match
@@ -397,10 +404,13 @@ def patch_rows(rows, mine, ordered=False):
         end = row["addr"] + row["size"]
         if index is None:
             foreign.append((row["addr"], end))
-            marked.append(dict(row, mine=False, over_run=False))
+            run_bytes.update(range(row["addr"], end))
+            marked.append(dict(row, mine=False, over_run=False, before_run=False))
             continue
         marked.append(dict(row, mine=True,
-                           over_run=any(start < end and row["addr"] < stop for start, stop in foreign)))
+                           over_run=any(start < end and row["addr"] < stop for start, stop in foreign),
+                           before_run=any(byte in run_bytes for byte in range(row["addr"], end))))
+        run_bytes.difference_update(range(row["addr"], end))   # these bytes are the hand's now
         kept.append(mine[index])
         at = index + 1
     return (marked if ordered else sorted(marked, key=lambda row: row["addr"])), kept

@@ -32,17 +32,19 @@ tools, in the order you meet them:
    findings become a verdict.
 3. **[Named pipes](pipes.md)** — watching pipe events, and intercepting a pipe.
 4. **[Rizin](rizin.md)** — reverse engineering in the browser.
-5. **[Logs](logs.md)** — the six log sources, the search language and the
+5. **[Logs](logs.md)** — the seven log sources, the search language and the
    dashboards of your own.
 6. **[Firewall](firewall.md)** — every connection of the sample on a map, blocking
    per process or endpoint, download decisions and the panic cut.
-7. **[Tool updates](updates.md)** — checking, installing and pinning the VM's tools.
-8. **[Web UI](web-ui.md)** — the two themes, the charts of every tab, the
+7. **[Drivers](drivers.md)** — every driver of the box, the BYOVD comparison against
+   the LOLDrivers catalog and the deny rules, and the posture a finding was taken in.
+8. **[Tool updates](updates.md)** — checking, installing and pinning the VM's tools.
+9. **[Web UI](web-ui.md)** — the two themes, the charts of every tab, the
    [network analysis](web-ui.md#network-analysis), the
    [fake internet](web-ui.md#fake-internet-the-isolated-session) and the
    screenshots.
-9. **[API](api.md)** — every REST route and every MCP tool; the RIZIN tab's
-   routes have a page of their own.
+10. **[API](api.md)** — every REST route and every MCP tool; the RIZIN tab's
+    routes and the driver routes have pages of their own.
 
 ## All pages
 
@@ -57,10 +59,12 @@ tools, in the order you meet them:
 | [rizin.md](rizin.md) | How do I take a sample apart in the browser? |
 | [logs.md](logs.md) | How do I search the logs of the VM, and save a search? |
 | [firewall.md](firewall.md) | Whom does the sample talk to, and how do I cut it off? |
+| [drivers.md](drivers.md) | Is this driver a known-vulnerable one, and is it blocked on this box? |
 | [updates.md](updates.md) | How do the tools on the VM stay current? |
 | [web-ui.md](web-ui.md) | What do the themes, the charts and every tab look like? |
 | [api.md](api.md) | Which routes and MCP tools can I call? |
 | [api-rizin.md](api-rizin.md) | Which routes does the RIZIN tab serve? |
+| [api-drivers.md](api-drivers.md) | What does a driver record hold, and what does its verdict not say? |
 | [development.md](development.md) | How do I run the tests and change the code? |
 | [troubleshooting.md](troubleshooting.md) | Nothing works — where do I look? |
 

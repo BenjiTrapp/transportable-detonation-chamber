@@ -91,6 +91,10 @@ FILES = {
     "webui/firewall_rules.ps1": r"C:\DetonationChamberUI\firewall_rules.ps1",
     "webui/firewall_store.py": r"C:\DetonationChamberUI\firewall_store.py",
     "webui/geoip.py": r"C:\DetonationChamberUI\geoip.py",
+    "webui/driver_policy.py": r"C:\DetonationChamberUI\driver_policy.py",
+    "webui/driver_catalog.py": r"C:\DetonationChamberUI\driver_catalog.py",
+    "webui/driver_inventory.py": r"C:\DetonationChamberUI\driver_inventory.py",
+    "webui/driver_record.py": r"C:\DetonationChamberUI\driver_record.py",
     "webui/static/js/app.js": r"C:\DetonationChamberUI\static\js\app.js",
     "webui/static/css/style.css": r"C:\DetonationChamberUI\static\css\style.css",
     "webui/static/css/theme-layout.css": r"C:\DetonationChamberUI\static\css\theme-layout.css",
@@ -265,8 +269,14 @@ def do_install(sess, args):
         prebuilt_dir = os.path.join(REPO, "prebuilt")
         if os.path.isdir(prebuilt_dir):
             print("[*] Pushing prebuilt/ ...")
+            # Every folder under prebuilt/, not only rules/: the DRIVERS tab's
+            # catalog and blocklist sit in prebuilt/loldrivers, and
+            # Invoke-WebRequest cannot write into a folder that is not there.
+            dirs = {"C:\\vagrant\\prebuilt", "C:\\vagrant\\prebuilt\\rules"}
+            for root, _dirs, _files in os.walk(prebuilt_dir):
+                dirs.add("C:\\vagrant\\" + os.path.relpath(root, REPO).replace("/", "\\"))
             run_ps(sess, 'New-Item -ItemType Directory -Force -Path '
-                         'C:\\vagrant\\prebuilt,C:\\vagrant\\prebuilt\\rules | Out-Null')
+                         + ",".join('"%s"' % d for d in sorted(dirs)) + ' | Out-Null')
             for root, _dirs, files in os.walk(prebuilt_dir):
                 for name in files:
                     full = os.path.join(root, name)
