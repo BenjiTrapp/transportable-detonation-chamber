@@ -47,9 +47,13 @@ import re
 import struct
 
 import pefile
-from cryptography import x509
-from cryptography.hazmat.primitives.serialization import pkcs7
-from cryptography.x509.oid import ExtendedKeyUsageOID
+
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+except ImportError:            # not installed: the import pass does not need it, the signature facts say so
+    x509 = pkcs7 = ExtendedKeyUsageOID = None
 
 import driver_inventory
 
@@ -520,6 +524,9 @@ def signature_facts(data: bytes, *, signed_at: str | None, now: str) -> dict:
     """
     facts = {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
              "revocation": "not_checked", "facts_detail": None}
+    if x509 is None:
+        facts["facts_detail"] = "The cryptography package is not installed, so no certificate was read."
+        return facts
     blobs, detail = _certificate_table(data)
     if detail:
         facts["facts_detail"] = detail

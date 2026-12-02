@@ -107,6 +107,7 @@ import driver_catalog
 import driver_inventory
 import driver_policy
 import driver_record
+import driver_static
 
 app = Flask(__name__)
 
@@ -17900,6 +17901,20 @@ def _driver_severity(record):
         return None
 
 
+def _driver_static_level(record):
+    """What was measured of a record's file: `code` where the code pass is done, `imports`
+    where the import pass is, `none` otherwise. A record stored before the import pass has no
+    `static` key, and its empty `flags` are no measurement - the row reads `none` for it, and
+    the list shows a dash where it would otherwise show a zero nobody counted."""
+    static = record.get("static")
+    static = static if isinstance(static, dict) else {}
+
+    def done(name):
+        state = static.get(name)
+        return isinstance(state, dict) and state.get("state") == "done"
+    return "code" if done("code") else "imports" if done("imports") else "none"
+
+
 def _driver_row(record):
     """One record as the row the list shows: the columns of the tab (name, signer, the
     BYOVD state, how many static findings, whether it is loaded) and what names it.
@@ -17918,6 +17933,9 @@ def _driver_row(record):
             "kind": record.get("kind"), "arch": record.get("arch"),
             "state": record.get("state"), "detail": record.get("detail"),
             "loaded": record.get("loaded"), "flag_count": len(record.get("flags") or []),
+            "flag_severity": driver_static.flag_severity(
+                [flag for flag in record.get("flags") or [] if isinstance(flag, dict)]),
+            "static": _driver_static_level(record),
             "severity": _driver_severity(record), "analyzed_at": record.get("analyzed_at")}
 
 

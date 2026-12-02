@@ -24,7 +24,8 @@ import struct
 from driver_catalog import load_catalog
 from driver_inventory import Found
 from driver_policy import parse_policy_xml
-from driver_record import build, log_events, merge
+import driver_static
+from driver_record import NOT_RUN, build, flag_events, log_events, merge
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
 NOW = "2026-11-30T12:00:00Z"
@@ -387,7 +388,7 @@ def test_the_record_names_the_driver_the_catalog_knows():
                               "commands": "sc.exe create entry-tiny"}
     assert rec["loaded"] == {"service": "tiny", "base": 0xFFFFF80012340000, "size": 0x8000,
                              "device": None, "started_at": None}
-    assert rec["analyzed_at"] == NOW and rec["flags"] == []
+    assert rec["analyzed_at"] == NOW and [f["type"] for f in rec["flags"]] == ["permissive_device"]
 
 
 def test_a_renamed_dll_is_a_record_that_says_it_is_no_driver():
@@ -537,7 +538,7 @@ def test_a_known_vulnerable_driver_no_rule_blocks_is_the_high_event():
     severity, and the catalog hit is its own event."""
     record = built([found()], catalog=catalog_of(TINY_SHA256),
                    policy=policy_of('<Deny ID="ID_DENY_H" Hash="%s" />' % ("ab" * 32)))[0]
-    events = log_events(record)
+    events = [e for e in log_events(record) if e["fields"]["finding"] != "permissive_device"]
     assert [e["fields"]["finding"] for e in events] == ["driver_found", "known_vulnerable_driver"]
     assert {e["fields"]["severity"] for e in events} == {"high"}
     assert events[1]["fields"]["catalog_id"] == "entry-tiny"
@@ -547,7 +548,7 @@ def test_a_known_vulnerable_driver_no_rule_blocks_is_the_high_event():
 def test_a_blocked_driver_is_not_the_byovd_finding():
     record = built([found()], catalog=catalog_of(TINY_SHA256),
                    policy=policy_of(f'<Deny ID="ID_DENY_AUTH" Hash="{AUTHENTICODE_SHA256}" />'))[0]
-    events = log_events(record)
+    events = [e for e in log_events(record) if e["fields"]["finding"] != "permissive_device"]
     assert {e["fields"]["severity"] for e in events} == {"low"}
     assert events[1]["fields"]["rule_id"] == "ID_DENY_AUTH"
     assert "blocked" in events[1]["message"]
@@ -570,7 +571,7 @@ def test_an_unknown_state_is_never_logged_as_clean_and_names_its_cause():
 
 def test_a_driver_the_catalog_does_not_know_is_one_event():
     record = built([found()])[0]
-    events = log_events(record)
+    events = [e for e in log_events(record) if e["fields"]["finding"] != "permissive_device"]
     assert [e["fields"]["finding"] for e in events] == ["driver_found"]
     assert events[0]["fields"]["severity"] == "low"
 
@@ -616,3 +617,209 @@ def test_a_record_without_bytes_is_still_an_event_that_says_so():
     events = log_events(record)
     assert len(events) == 1 and events[0]["fields"]["state"] == "missing"
     assert "gone.sys" in events[0]["message"] and "missing" in events[0]["message"]
+
+
+# --- the import pass in the record (Plan B, Task 3) -----------------------------------------
+
+def with_flags(record, *flags):
+    """`record` with findings made by hand: the one finding tiny.sys has is not the loudest."""
+    return dict(record, flags=list(flags))
+
+
+MEMORY = driver_static.make_flag("memory_primitive", "high", "MmMapIoSpace is imported.", 0x140001010,
+                                 why="it maps physical memory", basis="import", api="MmMapIoSpace")
+
+
+def test_the_record_carries_the_import_findings():
+    rec = built([found()])[0]
+    assert [f["type"] for f in rec["flags"]] == ["permissive_device"]
+    imports = rec["static"]["imports"]
+    assert imports["state"] == "done" and rec["static"]["code"]["state"] == "not_run"
+    assert set(imports) == {"state", "detail", "limits", "analyzed_at", "posture"}
+    assert imports["limits"] and (imports["analyzed_at"], imports["posture"]) == (NOW, POSTURE)
+    imports["posture"]["hvci"] = "changed"                   # a copy: the record's own posture is not it
+    assert rec["posture"]["hvci"] is False
+
+
+def test_a_missing_file_has_no_import_pass():
+    rec = built([found(r"C:\gone.sys", state="missing", detail="no file at this path")])[0]
+    assert rec["static"]["imports"]["state"] == "not_run" and rec["flags"] == []
+    assert rec["static"]["imports"]["detail"] == "no file at this path"
+    assert rec["static"]["code"] == NOT_RUN
+
+
+def test_a_read_that_fails_has_no_import_pass_and_names_the_failure():
+    rec = built([found()], read=reads(unreadable=(r"C:\a.sys",)))[0]
+    assert rec["static"]["imports"]["state"] == "not_run"
+    assert "access is denied" in rec["static"]["imports"]["detail"]
+
+
+def test_a_file_that_is_no_driver_is_a_skipped_import_pass_with_the_reason():
+    rec = built([found(r"C:\x.sys")], read=reads({r"C:\x.sys": RENAMED}))[0]
+    assert rec["flags"] == [] and rec["static"]["imports"]["state"] == "skipped"
+    assert rec["static"]["imports"]["detail"] == rec["kind_detail"]
+    assert rec["static"]["imports"]["analyzed_at"] == NOW
+
+
+def test_not_run_is_the_pass_state_and_no_record_shares_it():
+    assert NOT_RUN == {"state": "not_run", "detail": None, "limits": [], "analyzed_at": None, "posture": None}
+    first, second = built([found(r"C:\g1.sys", state="missing", detail="gone"),
+                           found(r"C:\g2.sys", state="missing", detail="gone")])
+    assert first["static"]["code"] == NOT_RUN and first["static"]["code"] is not NOT_RUN
+    assert first["static"]["code"] is not second["static"]["code"]
+    first["static"]["code"]["limits"].append("changed")
+    assert NOT_RUN["limits"] == [] and second["static"]["code"]["limits"] == []
+
+
+def test_the_signature_carries_its_facts():
+    sig = built([found()])[0]["signature"]
+    assert sig["revocation"] == "not_checked"
+    assert sig["certificates"] == [] and sig["facts_detail"]
+    assert (sig["valid_at_signing"], sig["expired_now"], sig["sha1_only"]) == (None, None, None)
+    assert sig["status"] == "NotSigned"                       # the verifier's keys are still there
+    assert {"signer", "publisher", "tbs", "tbs_candidates", "signed_at", "detail"} <= set(sig)
+
+
+def test_the_signature_facts_are_read_with_the_signing_time_of_the_verifier(monkeypatch):
+    seen = []
+
+    def facts(data, *, signed_at, now):
+        seen.append((data, signed_at, now))
+        return {"certificates": [], "valid_at_signing": True, "expired_now": False, "sha1_only": False,
+                "revocation": "not_checked", "facts_detail": None}
+    monkeypatch.setattr(driver_static, "signature_facts", facts)
+    sig = built([found()], verify=verifier(signer="Acme", signed_at="2013-04-01T00:00:00Z"))[0]["signature"]
+    assert seen == [(TINY, "2013-04-01T00:00:00Z", NOW)]
+    assert sig["valid_at_signing"] is True and sig["signer"] == "Acme"
+
+
+def test_a_file_with_no_bytes_still_has_the_signature_keys_and_says_why():
+    sig = built([found(r"C:\gone.sys", state="missing", detail="no file at this path")])[0]["signature"]
+    assert sig["certificates"] == [] and sig["revocation"] == "not_checked"
+    assert (sig["valid_at_signing"], sig["expired_now"], sig["sha1_only"]) == (None, None, None)
+    assert "no bytes" in sig["facts_detail"]
+
+
+def test_a_signature_fact_that_raises_is_a_detail_and_not_the_run(monkeypatch):
+    def facts(data, *, signed_at, now):
+        raise ValueError("boom")
+    monkeypatch.setattr(driver_static, "signature_facts", facts)
+    sig = built([found()])[0]["signature"]
+    assert sig["certificates"] == [] and "boom" in sig["facts_detail"]
+
+
+def test_an_import_pass_that_raises_is_a_failed_pass_and_not_the_run(monkeypatch):
+    def broken(data):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(driver_static, "import_pass", broken)
+    rec = built([found()])[0]
+    assert rec["flags"] == [] and rec["static"]["imports"]["state"] == "failed"
+    assert "boom" in rec["static"]["imports"]["detail"]
+
+
+def test_the_record_with_its_static_state_survives_json():
+    rec = built([found()])[0]
+    assert json.loads(json.dumps(rec)) == rec
+
+
+def test_merge_keeps_the_static_state_of_the_record_that_names_the_merge():
+    dropped = built([found(r"C:\temp\x.sys", "dropped")], read=reads({r"C:\temp\x.sys": TINY}),
+                    now="2026-11-29T08:00:00Z", posture={"hvci": True})[0]
+    loaded = built([found(r"C:\x.sys", "loaded", base=0x1000, size=0x2000)],
+                   read=reads({r"C:\x.sys": TINY}))[0]
+    merged = merge([loaded, dropped])[0]
+    assert merged["source"] == "dropped"
+    assert merged["static"] == dropped["static"] and merged["flags"] == dropped["flags"]
+    assert merged["static"]["imports"]["analyzed_at"] == "2026-11-29T08:00:00Z"
+    assert merged["static"]["imports"]["posture"] == {"hvci": True}
+
+
+def test_merge_does_not_let_a_weaker_row_overwrite_or_union_the_static_state():
+    strong = built([found(r"C:\temp\x.sys", "dropped")], read=reads({r"C:\temp\x.sys": TINY}))[0]
+    weak = json.loads(json.dumps(built([found(r"C:\x.sys", "disk")], read=reads({r"C:\x.sys": TINY}))[0]))
+    weak["flags"] = [MEMORY]
+    weak["static"]["code"] = {"state": "done", "detail": None, "limits": [], "analyzed_at": NOW, "posture": None}
+    merged = merge([weak, strong])[0]
+    assert [f["type"] for f in merged["flags"]] == ["permissive_device"]
+    assert merged["static"]["code"]["state"] == "not_run"
+
+
+def test_a_stored_record_from_before_the_import_pass_takes_the_pair_of_the_fresh_one():
+    old = json.loads(json.dumps(built([found(r"C:\temp\x.sys", "dropped")],
+                                      read=reads({r"C:\temp\x.sys": TINY}))[0]))
+    del old["static"]
+    old["flags"] = []
+    fresh = built([found(r"C:\x.sys", "disk")], read=reads({r"C:\x.sys": TINY}))[0]
+    merged = merge([old, fresh])[0]
+    assert merged["source"] == "dropped"
+    assert merged["static"] == fresh["static"] and merged["flags"] == fresh["flags"]
+    assert "static" not in merge([old])[0]
+
+
+def test_the_first_log_event_is_still_the_find():                       # Entscheidung 8
+    record = with_flags(built([found()])[0], MEMORY)
+    events = log_events(record)
+    assert events[0]["fields"]["finding"] == "driver_found"
+    assert events[0]["fields"]["severity"] == "low"      # the BYOVD ladder, whatever the flags say
+
+
+def test_every_flag_is_a_searchable_event_with_its_own_severity():
+    record = with_flags(built([found()])[0], MEMORY)
+    ev = [e for e in log_events(record) if e["fields"]["finding"] == "memory_primitive"]
+    assert len(ev) == 1
+    fields = ev[0]["fields"]
+    assert fields["severity"] == "high" and fields["address"] == "0x140001010"
+    assert fields["api"] == "MmMapIoSpace" and fields["sha256"] == TINY_SHA256
+    assert "needs_corroboration" not in fields
+    assert ev[0]["time"] == NOW and "MmMapIoSpace" in ev[0]["message"]
+
+
+def test_the_events_of_tiny_are_the_find_and_its_one_lead():
+    events = log_events(built([found()])[0])
+    assert [e["fields"]["finding"] for e in events] == ["driver_found", "permissive_device"]
+    lead = events[1]["fields"]
+    assert lead["severity"] == "medium" and lead["needs_corroboration"] is True
+    assert lead["api"] == "IoCreateDevice" and lead["address"].startswith("0x")
+
+
+def test_the_flag_events_come_after_the_catalog_event():
+    record = built([found()], catalog=catalog_of(TINY_SHA256))[0]
+    assert [e["fields"]["finding"] for e in log_events(record)] == \
+        ["driver_found", "known_vulnerable_driver", "permissive_device"]
+
+
+def test_flag_events_fields_are_scalars_and_none_is_a_reserved_name():
+    import log_search
+    record = with_flags(built([found()], catalog=catalog_of(TINY_SHA256))[0], MEMORY,
+                        driver_static.make_flag("no_access_check", "medium", "d", 0x140001020, why="w",
+                                                basis="import", needs_corroboration=True,
+                                                primitive="MmMapIoSpace", checks_looked_for=["SeAccessCheck"]))
+    for event in flag_events(record, record["flags"], NOW):
+        assert not set(event["fields"]) & set(log_search._TOP_LEVEL)
+        for name, value in event["fields"].items():
+            assert value is None or isinstance(value, (str, int, bool)), name
+
+
+def test_a_flag_event_without_an_api_has_no_api_field():
+    flag = driver_static.make_flag("permissive_device", "high", "d", 0x140002000, why="w", basis="string",
+                                   sddl="D:(A;;GA;;;WD)")
+    event = flag_events(built([found()])[0], [flag], NOW)[0]
+    assert "api" not in event["fields"] and event["fields"]["finding"] == "permissive_device"
+
+
+def test_flag_events_take_the_time_they_are_given():
+    event = flag_events(built([found()])[0], [MEMORY], "2027-01-01T00:00:00Z")[0]
+    assert event["time"] == "2027-01-01T00:00:00Z"
+
+
+def test_a_stored_record_without_flags_has_no_flag_events():
+    record = dict(built([found()])[0])
+    del record["flags"]
+    assert [e["fields"]["finding"] for e in log_events(record)] == ["driver_found"]
+
+
+def test_without_cryptography_the_signature_facts_say_so_and_the_import_pass_still_runs(monkeypatch):
+    monkeypatch.setattr(driver_static, "x509", None)
+    rec = built([found()])[0]
+    assert rec["signature"]["certificates"] == [] and "cryptography" in rec["signature"]["facts_detail"]
+    assert rec["static"]["imports"]["state"] == "done" and rec["flags"]

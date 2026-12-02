@@ -414,7 +414,7 @@ def test_the_dossier_is_the_whole_record_and_the_row_is_what_the_list_shows(
     client.post("/api/drivers/inventory")
     row = client.get("/api/drivers").get_json()["drivers"][0]
     # the columns of the list: name, signer, BYOVD state, how many findings, loaded or not
-    assert row["name"] == "tiny.sys" and row["source"] == "loaded" and row["flag_count"] == 0
+    assert row["name"] == "tiny.sys" and row["source"] == "loaded" and row["flag_count"] == 1
     assert row["loaded"]["service"] == "tiny" and row["signer"] is None
     assert row["catalog"]["id"] == "entry-tiny" and row["blocklist"]["state"] == "allowed"
     assert row["severity"] == "high"               # in the catalog and no rule denies it: BYOVD
@@ -1215,6 +1215,66 @@ def test_a_reader_that_raises_anything_else_still_frees_the_box_for_the_next_run
     assert client.post("/api/drivers/inventory").status_code == 200
 
 
+def old_record(**changed):
+    """A record as an older release stored it: every key of it but `static`."""
+    record = {"sha256": "ab" * 32, "paths": [LOADED], "name": "old.sys", "source": "disk",
+              "sources": ["disk"], "signer": None, "signature": {"status": "unknown"},
+              "blocklist": {"state": "unknown", "basis": [], "policy_source": None, "rule_kind": None,
+                            "rule_id": None},
+              "catalog": None, "kind": "wdm", "arch": "x64", "state": "ok", "detail": None,
+              "loaded": None, "flags": [], "posture": {}, "analyzed_at": "2026-11-30T10:00:00+00:00"}
+    record.update(changed)
+    return record
+
+
+def stored_record(tdc, **changed):
+    record = old_record(**changed)
+    tdc._driver_store(record, tdc._driver_records)
+    return record
+
+
+def test_a_row_says_what_was_measured(tdc, client, monkeypatch):
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["static"] == "imports" and row["flag_count"] == 1
+    assert row["flag_severity"] == {"high": 0, "medium": 1, "low": 0}
+    record = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]
+    assert [f["type"] for f in record["flags"]] == ["permissive_device"]
+    assert record["static"]["imports"]["state"] == "done" and record["static"]["code"]["state"] == "not_run"
+    assert record["signature"]["revocation"] == "not_checked"
+
+
+def test_a_record_from_before_plan_b_reads_as_unmeasured(tdc, client):      # Review Focus 3
+    stored_record(tdc)
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["static"] == "none" and row["flag_count"] == 0
+    assert row["flag_severity"] == {"high": 0, "medium": 0, "low": 0}
+
+
+def test_a_row_reads_its_static_state_from_the_record_defensively(tdc):
+    for static, expected in [(None, "none"), ({}, "none"), ("done", "none"), ({"imports": None}, "none"),
+                             ({"imports": {"state": "failed"}}, "none"),
+                             ({"imports": {"state": "done"}}, "imports"),
+                             ({"imports": {"state": "done"}, "code": {"state": "done"}}, "code"),
+                             ({"imports": {"state": "not_run"}, "code": {"state": "done"}}, "code")]:
+        assert tdc._driver_row({"sha256": "ab" * 32, "static": static})["static"] == expected, static
+    assert tdc._driver_row({"sha256": "ab" * 32, "flags": None})["flag_severity"] == \
+        {"high": 0, "medium": 0, "low": 0}
+
+
+def test_a_high_flag_does_not_reorder_the_list(tdc):                       # Entscheidung 8
+    high = {"type": "memory_primitive", "severity": "high", "detail": "d", "address": "0x1400",
+            "evidence": {"why": "w", "basis": "import"}}
+    byovd = old_record(sha256="aa" * 32, paths=[r"C:\\byovd.sys"], name="byovd.sys",
+                       catalog={"id": "x"}, blocklist={"state": "allowed", "rule_kind": None, "rule_id": None})
+    plain = old_record(sha256="bb" * 32, paths=[r"C:\\plain.sys"], name="plain.sys", flags=[high])
+    rows = tdc._driver_rows([plain, byovd])
+    assert [r["name"] for r in rows] == ["byovd.sys", "plain.sys"]
+    assert [r["severity"] for r in rows] == ["high", "low"]
+    assert rows[1]["flag_severity"] == {"high": 1, "medium": 0, "low": 0} and rows[1]["flag_count"] == 1
+
+
 def test_one_scan_history_entry_per_run_and_not_one_per_record(tdc, client, monkeypatch, tmp_path):
     recorded = []
     monkeypatch.setattr(tdc, "_record_scan",
@@ -1226,7 +1286,7 @@ def test_one_scan_history_entry_per_run_and_not_one_per_record(tdc, client, monk
     assert answer["count"] == 2 and len(recorded) == 1
     tool, filename, status, result = recorded[0]
     assert (tool, filename, status) == ("Drivers", "2 drivers", "ok")
-    assert result["count"] == 2 and result["known_vulnerable"] == 1 and result["flag_count"] == 0
+    assert result["count"] == 2 and result["known_vulnerable"] == 1 and result["flag_count"] == 1
     assert answer["scan_id"] == "id-1"
 
 

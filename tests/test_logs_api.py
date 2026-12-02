@@ -378,13 +378,15 @@ def test_a_driver_event_is_searchable_by_its_fields(tdc, client, logs, monkeypat
     assert "tiny.sys" in event["message"]
     # one record, two findings: the find and the answer to the BYOVD question
     both = client.get("/api/logs/search?q=blocklist%3Dallowed").get_json()
+    # ... and tiny.sys's one import finding, which the record's fields reach as well
     assert sorted(e["fields"]["finding"] for e in both["events"]) == ["driver_found",
-                                                                      "known_vulnerable_driver"]
+                                                                      "known_vulnerable_driver",
+                                                                      "permissive_device"]
     verdict = next(e for e in both["events"] if e["fields"]["finding"] == "known_vulnerable_driver")
     assert verdict["fields"]["catalog_id"] == "entry-tiny"
     # and the chip counts them
     sources = {s["source"]: s for s in client.get("/api/logs/sources").get_json()}
-    assert sources["drivers"]["count"] == 2 and sources["drivers"]["status"] == "ok"
+    assert sources["drivers"]["count"] == 3 and sources["drivers"]["status"] == "ok"
 
 
 def test_the_provenance_of_a_finding_is_reachable_by_a_query(tdc, client, logs, monkeypatch,
@@ -394,11 +396,24 @@ def test_the_provenance_of_a_finding_is_reachable_by_a_query(tdc, client, logs, 
     source and `source=loaded` would answer "no results" like an answer."""
     _byovd_run(tdc, client, monkeypatch, tmp_path)
     body = client.get("/api/logs/search?q=driver_source%3Dloaded").get_json()
-    assert body["count"] == 2            # the find and the verdict, both of one record
+    assert body["count"] == 3            # the find, the verdict and the one import finding of one record
     assert {e["fields"]["driver_source"] for e in body["events"]} == {"loaded"}
     assert "source" not in body["events"][0]["fields"]
     # and the event's own source is still the one the chips count
     assert {e["source"] for e in body["events"]} == {"drivers"}
+
+
+def test_an_import_finding_is_searchable_by_what_it_found(tdc, client, logs, monkeypatch, tmp_path):
+    """The finding is its own event, searchable by its type, its severity and its address, and
+    it carries the severity of its flag - the find of the same record keeps the BYOVD ladder's."""
+    _byovd_run(tdc, client, monkeypatch, tmp_path)
+    body = client.get("/api/logs/search?q=finding%3Dpermissive_device%20severity%3Dmedium").get_json()
+    assert body["count"] == 1
+    fields = body["events"][0]["fields"]
+    assert fields["api"] == "IoCreateDevice" and fields["address"].startswith("0x")
+    assert fields["needs_corroboration"] is True and fields["sha256"] == TINY_SHA256
+    assert client.get("/api/logs/search?q=needs_corroboration%3Dtrue").get_json()["count"] == 1
+    assert client.get("/api/logs/search?q=finding%3Ddriver_found%20severity%3Dhigh").get_json()["count"] == 1
 
 
 def test_a_driver_is_searchable_by_the_digest_a_sysmon_load_names_it_by(tdc, client, logs,
@@ -413,7 +428,7 @@ def test_a_driver_is_searchable_by_the_digest_a_sysmon_load_names_it_by(tdc, cli
          "Hashes": "SHA256=" + TINY_SHA256.upper()}]))
     body = client.get("/api/logs/search?q=sha256%3D" + TINY_SHA256).get_json()
     assert sorted(e["fields"]["finding"] for e in body["events"]) == [
-        "driver_found", "driver_load", "known_vulnerable_driver"]
+        "driver_found", "driver_load", "known_vulnerable_driver", "permissive_device"]
 
 
 def test_a_failing_log_store_does_not_cost_a_run_its_records(tdc, client, monkeypatch, tmp_path):

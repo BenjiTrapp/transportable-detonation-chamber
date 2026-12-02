@@ -76,8 +76,15 @@ Three limits of this model:
     the sections in file-offset order, so for an image whose sections are not
     contiguous or not in that order - which no signing tool produces and no loader
     accepts - the digest here can differ from the one Windows would compute.
-  * `flags` is empty. The static findings of a `.sys` are the Rizin analysis's and
-    arrive with it; the key is in the record because its shape is the design's.
+  * `flags` are what the import pass read, and nothing more. `driver_static.import_pass`
+    reads the import table and the strings of the image - no code is decoded, so an import
+    shows that a driver can call a routine and not that it does, with what, or for whom -
+    and its limits are in `static["imports"]["limits"]`, one sentence each. The code pass
+    (`static["code"]`) is not run here: it is asked for, one driver at a time, and a record
+    says `not_run` until then. An empty `flags` is therefore a measured nothing only where
+    `static["imports"]["state"]` is `done`; where it is `skipped`, `failed` or `not_run`, no
+    finding was possible, and a record stored before the import pass has no `static` at all.
+    A flag is not a verdict: it never reaches the blocklist state or a row's severity.
 """
 
 from __future__ import annotations
@@ -89,6 +96,7 @@ from collections.abc import Callable, Mapping
 import driver_catalog
 import driver_inventory
 import driver_policy
+import driver_static
 
 CERTIFICATE_TABLE = 4            # IMAGE_DIRECTORY_ENTRY_SECURITY, the attribute certificate table
 # what the record carries, and what the matcher is given under the same names
@@ -96,6 +104,8 @@ _DIGESTS = ("sha256", "sha1", "md5", "authenticode_sha256", "authenticode_sha1")
 _STATEMENTS = ("blocked", "allowed", "unknown")     # the strongest statement about a file first
 _UNVERIFIED = {"signer": None, "publisher": None, "tbs": None, "tbs_candidates": [],
                "status": "unknown", "signed_at": None, "detail": None}
+# A pass nobody has run. A record never holds this dict itself but a copy of it (`_not_run`).
+NOT_RUN = {"state": "not_run", "detail": None, "limits": [], "analyzed_at": None, "posture": None}
 
 
 def build(found: list[driver_inventory.Found], *, read: Callable[[str], bytes],
@@ -136,7 +146,10 @@ def log_events(record: dict) -> list[dict]:
     """The record as events of the LOGS source `drivers`: `{"time", "message", "fields"}`.
 
     One event for the find, and one more where the catalog knows the file - the
-    BYOVD question, whose answer is the whole point of the tab. The fields are
+    BYOVD question, whose answer is the whole point of the tab - and then one for every
+    static finding of the record (`flag_events`), each with the severity of its own flag.
+    The find stays the first, because `_driver_severity` reads a record's severity off
+    event 0, and that severity is the BYOVD ladder's alone. The fields are
     scalars, because the search makes a `field=value` of a scalar and text of
     anything else: `blocklist` is the state and `posture` the switches that are on,
     while the record the `sha256` names keeps the whole of both.
@@ -149,17 +162,45 @@ def log_events(record: dict) -> list[dict]:
     reachable only through its service key is the BYOVD row it exists for.
     """
     entry = record["catalog"]
-    fields = {"sha256": record["sha256"], "name": record["name"], "signer": record["signer"],
-              "blocklist": record["blocklist"]["state"], "severity": _severity(record),
-              "posture": _switches(record["posture"]), "driver_source": record["source"],
-              "kind": record["kind"], "state": record["state"]}
+    fields = _fields(record)
     events = [_event(record, "driver_found", _found_message(record), fields)]
     if entry:
         events.append(_event(record, "known_vulnerable_driver", _verdict_message(record, entry),
                              dict(fields, catalog_id=entry["id"],
                                   rule_kind=record["blocklist"]["rule_kind"],
                                   rule_id=record["blocklist"]["rule_id"])))
+    return events + flag_events(record, record.get("flags") or [], record["analyzed_at"])
+
+
+def flag_events(record: dict, flags: list[dict], time: str) -> list[dict]:
+    """One LOGS event for each of `flags`, which are findings of `record`.
+
+    The fields are the record's own - the ones the find carries, so `sha256=<hex>` and
+    `blocklist=allowed` reach a finding too - with `finding` the flag's `type`, `severity`
+    the flag's and not the BYOVD ladder's, and `address` as the flag gives it. `api` is
+    there where the evidence names one and `needs_corroboration` only where it is true,
+    as a bool: a field the search finds is a scalar, and a flag that is no lead has no such
+    field to be asked about. The evidence itself (`why`, `basis`, `sddl`...) is the
+    record's to show.
+    """
+    base = _fields(record)
+    events = []
+    for flag in flags:
+        fields = dict(base, finding=flag["type"], severity=flag["severity"], address=flag["address"])
+        api = (flag.get("evidence") or {}).get("api")
+        if isinstance(api, str):
+            fields["api"] = api
+        if flag.get("needs_corroboration") is True:
+            fields["needs_corroboration"] = True
+        events.append({"time": time, "message": f"{record['name']}: {flag['detail']}", "fields": fields})
     return events
+
+
+def _fields(record: dict) -> dict:
+    return {"sha256": record["sha256"], "name": record["name"], "signer": record["signer"],
+            "blocklist": record["blocklist"]["state"], "severity": _severity(record),
+            "posture": _switches(record["posture"]), "driver_source": record["source"],
+            "kind": record["kind"], "state": record["state"]}
 
 
 def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, posture, now) -> dict:
@@ -168,6 +209,8 @@ def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, postu
     digests = _digests(data) if data is not None else {}
     identity = driver_inventory.identify(data) if data is not None else _unidentified()
     signature = _signature(verify, row.path) if data is not None else _unverified()
+    signature.update(_signature_facts(data, signature["signed_at"], now))
+    static, flags = _static(data, state, detail, posture, now)
     entry = driver_catalog.match(catalog, digests=digests) if catalog is not None else None
     name = ntpath.basename(row.path)
     record = {key: digests.get(key) for key in _DIGESTS}
@@ -176,13 +219,58 @@ def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, postu
                   kind=identity["kind"], arch=identity["arch"], subsystem=identity["subsystem"],
                   kind_detail=identity["detail"],
                   signer=signature["signer"], signature=signature,
-                  catalog=_catalog(entry), loaded=_loaded(row), flags=[],
+                  catalog=_catalog(entry), loaded=_loaded(row), flags=flags, static=static,
                   blocklist=driver_catalog.blocklist_state(entry, policy, digests=digests,
                                                            name=name,
                                                            tbs=signature["tbs_candidates"],
                                                            publisher=signature["publisher"]),
                   posture=dict(posture or {}), analyzed_at=now)
     return record
+
+
+def _static(data: bytes | None, state: str, detail: str | None, posture: dict,
+            now: str) -> tuple[dict, list[dict]]:
+    """`(the record's `static`, its `flags`)`: the import pass over the bytes, and no code pass.
+
+    A record with no bytes has no pass to show, so its imports are `not_run` and say why in
+    the words of its own state. A pass that raises is a `failed` pass and not the inventory's
+    fate, as a signature check is not: a file off a machine under analysis is anything.
+    """
+    static = {"imports": _not_run(), "code": _not_run()}
+    if data is None:
+        static["imports"]["detail"] = detail or state
+        return static, []
+    try:
+        result = driver_static.import_pass(data)
+    except Exception as exc:
+        result = {"state": "failed", "detail": f"the import pass raised: {type(exc).__name__}: {exc}",
+                  "limits": [], "flags": []}
+    flags = driver_static.sorted_flags(result.pop("flags", None) or [])
+    static["imports"] = dict(result, analyzed_at=now, posture=dict(posture or {}))
+    return static, flags
+
+
+def _not_run() -> dict:
+    """A fresh `not_run` pass: its `limits` is a list, and one list shared by every record
+    would be changed by the first one that wrote to it."""
+    return dict(NOT_RUN, limits=[])
+
+
+def _signature_facts(data: bytes | None, signed_at: str | None, now: str) -> dict:
+    """The certificates of the file and what they say, for `record["signature"]`.
+
+    The same keys with or without bytes: a record that has none says so in `facts_detail`
+    and leaves every fact None, because "valid at signing" asked of nothing is not an answer.
+    """
+    if data is None:
+        return {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
+                "revocation": "not_checked", "facts_detail": "there are no bytes to read a certificate from"}
+    try:
+        return driver_static.signature_facts(data, signed_at=signed_at, now=now)
+    except Exception as exc:
+        return {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
+                "revocation": "not_checked",
+                "facts_detail": f"the certificates could not be read: {type(exc).__name__}: {exc}"}
 
 
 def _contents(read, row: driver_inventory.Found) -> tuple[bytes | None, str, str | None]:
@@ -394,6 +482,7 @@ def _merged(group: list[dict]) -> dict:
     merged["source"] = merged["sources"][0]
     merged["name"] = ntpath.basename(merged["paths"][0])
     merged["signature"] = _signed(order)
+    merged.update(_measured(order))
     merged["signer"] = merged["signature"]["signer"]
     merged["blocklist"] = _blocklist(order)
     merged["analyzed_at"] = max((record["analyzed_at"] for record in order
@@ -431,6 +520,22 @@ def _signed(records: list[dict]) -> dict:
     """
     return next((record["signature"] for record in records if record["signature"]["signer"]),
                 records[0]["signature"])
+
+
+def _measured(records: list[dict]) -> dict:
+    """`static` and `flags` of the record that names the merge, as one pair.
+
+    Two rows of one SHA-256 are the same bytes, so the import pass of either is the pass of
+    both, and what a weaker row knows is not filled in field by field: a `static` taken from
+    one row and `flags` from another could say `done` beside the findings of a pass that was
+    never made. A record stored before the import pass has no `static`, and its `flags` are
+    not a measurement; the pair then comes from the first record that has one, and where
+    none has, the merge has none either.
+    """
+    for record in records:
+        if isinstance(record.get("static"), dict):
+            return {"static": record["static"], "flags": record.get("flags") or []}
+    return {}
 
 
 def _blocklist(records: list[dict]) -> dict:
