@@ -12927,8 +12927,12 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 /* --- The red record button of the NETWORK tab and what the recording leaves (networkRecordDraw) ---
    The button is the UPDATE ALL / NETWORK CUT skull in shape (.btn-skull), with a record dot for its art: a
    recording destroys nothing, so it wears no skull. Its stage is in its own label, the band beside it says what
-   it cannot do, and the panel below holds the recording. The band sits in a row that wraps, so a long sentence
-   never pushes the button out of it; the lists scroll rather than push the SESSION section below off the screen. */
+   it cannot do, and the panel below holds the recording.
+   Two rules below are written for outcomes nobody has looked at in a browser yet, and they are intentions, not
+   observations: the band sits in a row that wraps and breaks its words, so that a long sentence should not push
+   the button out of its row at a narrow width; and every list of the panel has a height and scrolls, so that the
+   recording should not push the SESSION section below it off the first screen. Both are to be checked by looking
+   (1920 px and 1280 px, both themes). */
 .net-record {
     padding: 4px 14px 8px;
     border-bottom: 1px solid var(--border-primary);
@@ -12999,7 +13003,8 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .net-record-press {
     color: var(--text-muted);
 }
-.net-record-stale {
+.net-record-stale,
+.net-record-refused {
     color: var(--net-session-capped);
 }
 .net-record-head {
@@ -13116,9 +13121,13 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .net-record-note.net-record-note-error {
     border-left-color: var(--net-session-capped);
 }
+/* The rows the recorder itself keeps - up to net_record's MAX_ORPHANS of them, each a whole sentence, and drawn
+   while a recording runs: bounded like the other two lists, or they are what pushes SESSION down. */
 .net-record-note ul {
+    max-height: 120px;
     margin: 4px 0 0 18px;
     padding: 0;
+    overflow-y: auto;
 }
 .net-record-panel .net-empty {
     padding: 4px 2px;

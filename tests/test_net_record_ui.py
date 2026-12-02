@@ -42,13 +42,14 @@ RECORD_FNS = [
     "networkRecordStage", "networkRecordMetaHtml", "networkRecordSubmissionsHtml", "networkRecordWindowHtml",
     "networkRecordSubFileHtml", "networkRecordFilesHtml", "networkRecordIncompleteHtml", "networkRecordRecorderHtml",
     "networkRecordFileName", "networkRecordFileLink", "networkRecordClock", "networkRecordBusyPhase",
-    "networkRecordDraw", "networkRecordSchedule", "networkRecordApply", "networkRecordCall", "networkRecordPoll",
-    "networkRecordFollow", "networkRecordPress", "networkRecordStart", "networkRecordStop", "networkRecordPause",
-    "networkRecordShown", "networkSessionClock", "networkFetchTimed", "networkJson", "networkText", "networkTime",
-    "escapeHtml", "jsArg", "cssToken",
+    "networkRecordEnded", "networkRecordDraw", "networkRecordSchedule", "networkRecordApply",
+    "networkRecordFollowStop", "networkRecordCall",
+    "networkRecordPoll", "networkRecordFollow", "networkRecordPress", "networkRecordStart", "networkRecordStop",
+    "networkRecordPause", "networkRecordShown", "networkSessionClock", "networkFetchTimed", "networkJson",
+    "networkText", "networkTime", "escapeHtml", "jsArg", "cssToken",
 ]
 RECORD_CONSTS = ["NETWORK_RECORD_POLL_MS", "NETWORK_RECORD_READ_MS", "NETWORK_RECORD_BUSY",
-                 "NETWORK_RECORD_NOT_YET", "networkRecordState"]
+                 "NETWORK_RECORD_STOP_POLLS", "NETWORK_RECORD_NOT_YET", "networkRecordState"]
 RECORD_PRELUDE = "\n".join(_const(c) for c in RECORD_CONSTS)
 
 DIR = "C:\\dumps\\network\\rec-20261201T101500Z"
@@ -77,12 +78,21 @@ RUNNING = {
 }
 STARTING = dict(IDLE, phase="starting", id="rec-ab12", dir=None, started=1000.0, elapsed=0.0, remaining=3600.0,
                 cleanup=dict(CLEANUP), message=None)
+# The stop's first instant: nothing of it has run, so its phase is stopping and nothing is stamped yet
 STOPPING = dict(RUNNING, phase="stopping")
 RECOVERING = dict(IDLE, phase="recovering", message=None,
                   recovery={"ran": False, "at": None, "taken_back": [], "failed": []})
-
 ADAPTER_FILE = DIR + "\\adapter.pcapng"
 WINDOW_FILE = DIR + "\\submission-sub-1-abababababababab.pcap"
+# The stop in the middle of its work, which is most of the phase and what the operator polls into: net_record's
+# `_end` stamps `stopped` as its first step and closes the windows (`until`) as its second, while `file` and
+# `packets` are only filled nine steps later by the cut - and all of it on the live state a GET deep-copies, with
+# the phase pinned at stopping. So a recording can answer "stopped at, window to, no file, no packets" and none
+# of the three is a nothing: they are not known yet.
+STOPPING_LATE = dict(
+    RUNNING, phase="stopping", stopped=1300.0, elapsed=300.0, remaining=3300.0, reason="the operator stopped it",
+    submissions=[dict(RUNNING["submissions"][0], until=1098.0),
+                 dict(RUNNING["submissions"][1], until=1300.0)])
 STOPPED = dict(
     RUNNING, phase="idle", stopped=1300.0, elapsed=300.0, remaining=3300.0, reason="the operator stopped it",
     submissions=[
@@ -174,6 +184,7 @@ def _style_css():
 
 def _rule(css, selector):
     """The declarations of the first rule whose selector list names `selector`."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)       # a comment in front of a rule is no part of its selector
     for m in re.finditer(r"([^{}]+)\{([^}]*)\}", css):
         if selector in [s.strip() for s in m.group(1).split(",")]:
             return m.group(2)
@@ -312,6 +323,48 @@ def test_what_is_only_known_at_the_stop_reads_not_yet_known():
 
 
 @needs_node
+def test_a_stop_in_the_middle_of_its_work_claims_no_nothing():
+    """Fix 1 (review Important 1): net_record stamps `stopped` and the windows' ends as the first two steps of
+    the stop and cuts the files nine steps later, so for most of the stopping phase a GET answers a stopped
+    moment with no file and no packets. Those two are not known yet, and the panel must say so - "none of its
+    own" there is the project's named prohibition in its strongest form."""
+    html = _html(STOPPING_LATE)
+    button, panel = _part(html, "button"), _part(html, "panel")
+    assert _label(button) == "STOPPING\u2026"
+    assert re.search(r'data-net-record="stage"[^>]*>STOPPING<', panel), \
+        "the pill may not read STOPPED while the button reads STOPPING"
+    assert re.search(r'data-net-record="elapsed"[^>]*>5:00<', panel)
+    assert re.search(r'data-net-record="remaining"[^>]*>55:00<', panel), "the recording is not over: it has time left"
+    assert "STOPPED</b>" not in panel and "the operator stopped it" not in _tags_removed(panel)
+    for row in _rows(panel):
+        text = _tags_removed(row)
+        assert "none of its own" not in text and "not cut" not in text, text
+        assert text.count("not yet known") == 2, "the file and the packets: %s" % text
+
+
+@needs_node
+def test_a_window_the_stop_could_not_close_is_not_said_to_be_still_coming():
+    """Fix 4 (review Minor 4): the step that closes the windows can fail on its own (every later step still
+    runs), so a finished recording can carry a window with no end. "not yet known" would be false of it."""
+    status = dict(STOPPED, submissions=[dict(STOPPED["submissions"][0], until=None,
+                                             note="the step windows of the stop failed: OSError")],
+                  incomplete=["the step windows of the stop failed: OSError"])
+    row = _tags_removed(_rows(_part(_html(status), "panel"))[0])
+    assert "not yet known" not in row, "the stop is over: nothing of this window is still to come"
+    assert "not timed" in row and "the step windows of the stop failed" in row
+
+
+@needs_node
+def test_a_clock_that_could_not_be_read_says_so_and_never_a_dash():
+    """Fix 3 (review Important 3): status() answers elapsed and remaining as null when the clock could not be
+    read, and that status still names its recording - so both readings reach the panel."""
+    panel = _part(_html(dict(RUNNING, elapsed=None, remaining=None, cap_s=None)), "panel")
+    assert re.search(r'data-net-record="elapsed"[^>]*>not known<', panel)
+    assert re.search(r'data-net-record="remaining"[^>]*>not known<', panel)
+    assert "\u2014" not in panel, "an em dash reads as none, and no clock is not no time"
+
+
+@needs_node
 def test_after_the_stop_a_window_has_its_file_and_one_that_held_nothing_says_so():
     rows = _rows(_part(_html(STOPPED), "panel"))
     assert len(rows) == 2
@@ -434,7 +487,7 @@ def test_a_press_starts_the_recording_and_the_next_press_stops_it():
         answers = [say(202, %s), ok(%s)];
         await networkRecordPress();
         console.log(JSON.stringify({ calls: calls.map(c => [c.method, c.url]), idle, afterStart,
-                                     afterStop: { button: button(), panel: panel() } }));
+                                     afterStop: { button: button(), band: band(), panel: panel() } }));
     """ % tuple(json.dumps(s) for s in (IDLE, STARTING, RUNNING, stop_answer, STOPPING)))
     assert out["calls"] == [["GET", RECORDING], ["POST", RECORDING], ["GET", RECORDING],
                             ["DELETE", RECORDING], ["GET", RECORDING]]
@@ -442,34 +495,100 @@ def test_a_press_starts_the_recording_and_the_next_press_stops_it():
     assert _label(out["afterStart"]["button"]) == "RECORDING"
     assert _label(out["afterStop"]["button"]) == "STOPPING\u2026"
     assert "never-drawn" not in out["afterStop"]["panel"], "the stop's own answer is not the phase"
-    assert "being converted" in _tags_removed(out["afterStop"]["panel"])
+    assert "the capture is converted" in _tags_removed(out["afterStop"]["band"])
 
 
 @needs_node
-def test_a_note_of_a_press_does_not_outlive_what_it_said():
-    """A start that was taken on leaves no note: the band says the stage. The stop's note stands while the stop
-    runs and is gone once the panel names the files the stop left - a note nobody clears is a stale reading."""
+def test_a_stop_that_was_accepted_holds_the_button_until_the_recorder_has_it():
+    """Fix 2 (review Important 2): the route hands the stop to a thread behind its 202, so a GET can still answer
+    `running` for a poll or two. Without the intent the button falls back to a pressable RECORDING whose band
+    invites a press the recorder refuses - and that window reopens on every failed read. It does not stand for
+    ever either: a stop whose background work died must not wedge the button at STOPPING."""
+    stop_answer = dict(RUNNING, recording_id="rec-ab12", accepted="stop")
+    out = _record("""
+        answers = [ok(%s)];
+        await networkRecordPoll();
+        answers = [say(202, %s), ok(%s)];
+        await networkRecordPress();
+        const accepted = { button: button(), band: band(), calls: calls.length };
+        await networkRecordPress();
+        const pressedAgain = calls.length;
+        answers = [{ reject: 'connection refused' }];
+        await fire();
+        const unread = button();
+        answers = [ok(%s)];
+        await fire();
+        const held = button();
+        answers = [ok(%s)];
+        await fire(); await fire(); await fire(); await fire();
+        console.log(JSON.stringify({ accepted, pressedAgain, unread, held,
+                                     givenUp: { button: button(), band: band() } }));
+    """ % tuple(json.dumps(s) for s in (RUNNING, stop_answer, RUNNING, STOPPING, RUNNING)))
+    assert _label(out["accepted"]["button"]) == "STOPPING\u2026"
+    assert "disabled" in out["accepted"]["button"] and 'aria-busy="true"' in out["accepted"]["button"]
+    assert "one press stops it" not in _tags_removed(out["accepted"]["band"]).lower()
+    assert out["pressedAgain"] == out["accepted"]["calls"], "a press while the stop runs sends no second DELETE"
+    assert _label(out["unread"]) == "STOPPING\u2026", "a failed read does not reopen the window"
+    assert _label(out["held"]) == "STOPPING\u2026"
+    assert _label(out["givenUp"]["button"]) == "RECORDING", "a stop that never reached the recorder gives the " \
+        "button back rather than wedging it"
+    assert "stop was accepted" in _tags_removed(out["givenUp"]["band"]).lower()
+
+
+@needs_node
+def test_the_panel_is_no_live_region_and_a_refused_press_is_said_in_the_band():
+    """Fix 7 (review Minor 7): the panel is rewritten on every answer (its elapsed time changes), so a role of
+    status in it would be read out again every 2 s. The band is the one live host and is written only when it
+    says something new, so that is where a refused press belongs."""
+    full = dict(STOPPED, incomplete=["the capture file reached its size limit of 512 MB"],
+                last_start_error="pktmon start failed", cleanup=dict(STOPPED["cleanup"],
+                                                                     failed=[{"step": "convert", "error": "x"}]))
+    out = _record("""
+        answers = [ok(%s)];
+        await networkRecordPoll();
+        answers = [say(409, { error: 'busy: another recording is under way' }), ok(%s)];
+        await networkRecordPress();
+        const refused = { band: band(), panel: panel(), note: networkRecordState.note };
+        answers = [ok(%s)];
+        await networkRecordPoll();
+        console.log(JSON.stringify({ refused, after: { band: band(), note: networkRecordState.note },
+                                     full: networkRecordPanelHtml(%s, networkRecordState) }));
+    """ % tuple(json.dumps(s) for s in (IDLE, IDLE, RUNNING, full)))
+    assert "another recording is under way" in _tags_removed(out["refused"]["band"])
+    assert "could not be started" in _tags_removed(out["refused"]["band"])
+    assert out["refused"]["note"]["error"] is True
+    for name, html in (("refused", out["refused"]["panel"]), ("full", out["full"])):
+        assert 'role="status"' not in html and "aria-live" not in html, name
+    assert out["after"]["note"] is None, "a start that failed is moot once a recording is under way"
+    assert "another recording is under way" not in out["after"]["band"]
+
+
+@needs_node
+def test_a_reading_of_a_press_does_not_outlive_what_it_said():
+    """A start that was taken on says nothing of its own: the band says the stage. A stop that was accepted says
+    what the stop is doing while it does it, and the files the stop left stand in its place afterwards."""
     stop_answer = dict(RUNNING, recording_id="rec-ab12", accepted="stop")
     out = _record("""
         answers = [ok(%s)];
         await networkRecordPoll();
         answers = [ok(%s), ok(%s)];
         await networkRecordPress();
-        const started = { panel: panel(), note: networkRecordState.note };
+        const started = { panel: panel(), band: band(), note: networkRecordState.note };
         answers = [say(202, %s), ok(%s)];
         await networkRecordPress();
-        const stopping = { panel: panel(), id: networkRecordState.stopping };
+        const stopping = { band: band(), id: networkRecordState.stopping };
         answers = [ok(%s)];
         await fire();
-        console.log(JSON.stringify({ started, stopping,
-                                     stopped: { panel: panel(), note: networkRecordState.note } }));
+        console.log(JSON.stringify({ started, stopping, stopped: { panel: panel(), band: band(),
+                                     note: networkRecordState.note, id: networkRecordState.stopping } }));
     """ % tuple(json.dumps(s) for s in (IDLE, STARTING, RUNNING, stop_answer, STOPPING, STOPPED)))
     assert out["started"]["note"] is None
     assert "net-record-note" not in out["started"]["panel"]
+    assert "being recorded" in _tags_removed(out["started"]["band"])
     assert out["stopping"]["id"] == "rec-ab12"
-    assert "being converted" in _tags_removed(out["stopping"]["panel"])
-    assert out["stopped"]["note"] is None
-    assert "being converted" not in out["stopped"]["panel"]
+    assert "the capture is converted" in _tags_removed(out["stopping"]["band"])
+    assert out["stopped"]["note"] is None and out["stopped"]["id"] == ""
+    assert "the capture is converted" not in out["stopped"]["band"]
     assert "R-adapter" in out["stopped"]["panel"], "the files the stop left stand in its place"
 
 
@@ -481,10 +600,10 @@ def test_a_press_that_is_refused_says_why_and_the_button_comes_back():
         answers = [say(503, { error: 'the network session needs packages: pip install -r webui/requirements.txt' }),
                    ok(%s)];
         await networkRecordPress();
-        console.log(JSON.stringify({ panel: panel(), button: button(), sending: networkRecordState.sending }));
+        console.log(JSON.stringify({ band: band(), button: button(), sending: networkRecordState.sending }));
     """ % (json.dumps(IDLE), json.dumps(IDLE)))
-    assert "pip install -r webui/requirements.txt" in _tags_removed(out["panel"])
-    assert "could not be started" in _tags_removed(out["panel"])
+    assert "pip install -r webui/requirements.txt" in _tags_removed(out["band"])
+    assert "could not be started" in _tags_removed(out["band"])
     assert out["sending"] == "" and "disabled" not in _button(out["button"])
 
 
@@ -495,11 +614,12 @@ def test_a_stop_that_could_not_be_started_says_so_and_the_recording_runs_on():
         await networkRecordPoll();
         answers = [say(500, { error: 'the background work of the stop could not be started' }), ok(%s)];
         await networkRecordStop();
-        console.log(JSON.stringify({ panel: panel(), button: button(), stopping: networkRecordState.stopping }));
+        console.log(JSON.stringify({ band: band(), button: button(), stopping: networkRecordState.stopping }));
     """ % (json.dumps(RUNNING), json.dumps(RUNNING)))
-    assert "could not be stopped" in _tags_removed(out["panel"])
-    assert "the background work of the stop could not be started" in _tags_removed(out["panel"])
-    assert _label(out["button"]) == "RECORDING" and out["stopping"] == ""
+    assert "could not be stopped" in _tags_removed(out["band"])
+    assert "the background work of the stop could not be started" in _tags_removed(out["band"])
+    assert _label(out["button"]) == "RECORDING", "nothing was taken on: the recording runs on and can be stopped"
+    assert out["stopping"] == "" and "disabled" not in _button(out["button"])
 
 
 @needs_node
@@ -648,20 +768,24 @@ def test_the_tab_shows_and_hides_the_record_panel():
     assert src.index("networkRecordPause()") < src.index("state.activeTab = tabName"), "the old tab is still known"
 
 
-def test_the_band_cannot_overflow_its_row_and_the_panel_cannot_grow_without_end():
-    """What a browser check would catch and a unit test can only hold the rules for: the band beside the button
-    wraps inside its row, and the lists scroll instead of pushing the SESSION section off the first screen."""
+def test_the_rules_that_bound_the_band_and_the_lists_are_in_the_style_sheet():
+    """The declarations only. Whether the band stays inside its row at 1280 px and whether the panel leaves the
+    SESSION section on the first screen is a browser's answer, and this test has not seen one: it holds the rules
+    that were written for those two outcomes, so they cannot be dropped unnoticed."""
     css = _style_css()
     assert "flex-wrap: wrap" in _rule(css, ".net-record-row")
     band = _rule(css, ".net-record-band")
     assert "min-width: 0" in band and "overflow-wrap: anywhere" in band
-    for name in (".net-record-subs", ".net-record-reports"):
+    # every list the panel draws, the orphan rows of the recorder among them (up to MAX_ORPHANS = 16 sentences,
+    # under a running recording): the one that is not bounded is the one that pushes SESSION down
+    for name in (".net-record-subs", ".net-record-reports", ".net-record-note ul"):
         rule = _rule(css, name)
         assert "max-height" in rule and "overflow-y: auto" in rule, name
 
 
-def test_the_dot_of_a_running_recording_stops_blinking_when_motion_is_not_wanted():
-    """The house guards every animation it adds (the skull on hover, the LIVE dot of the LOGS tab)."""
+def test_the_pulse_of_the_dot_has_a_reduced_motion_rule():
+    """The house guards every animation it adds (the skull on hover, the LIVE dot of the LOGS tab). Whether the
+    pulse looks right is not this test's business and was not seen by it."""
     css = _style_css()
     guards = re.findall(r"@media \(prefers-reduced-motion: reduce\) \{(.*?)\n\}", css, re.S)
     assert any("net-record-dot" in g and "animation: none" in g for g in guards), guards

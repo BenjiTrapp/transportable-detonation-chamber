@@ -16860,19 +16860,35 @@ const NETWORK_RECORD_POLL_MS = 2000;
 // a status read that hangs is given up after this long
 const NETWORK_RECORD_READ_MS = 10000;
 const NETWORK_RECORD_BUSY = ['starting', 'running', 'stopping', 'recovering'];
+// How many answers that still say `running` a stop the route took on is held over. The route hands the work to a
+// thread behind its 202 (app.py's `_NET_ANSWER_WAIT_S`, 2 s) and the poll is 2 s, so three answers - about six
+// seconds - are past any hand-over: one that still says running by then never reached the recorder.
+const NETWORK_RECORD_STOP_POLLS = 3;
 const NETWORK_RECORD_NOT_YET = 'not yet known';
 const networkRecordState = { status: null, error: '', unavailable: '', timer: null, inFlight: false, again: false,
-                             sending: '', note: null, stopping: '', button: '', band: '' };
+                             sending: '', note: null, stopping: '', stopWaited: 0, button: '', band: '' };
 
 // Whether the recorder has anything under way: the phases that are followed by a poll
 function networkRecordBusyPhase(status) {
     return !!status && typeof status === 'object' && NETWORK_RECORD_BUSY.includes(networkText(status.phase));
 }
 
-// Seconds as the session's clock, but never an em dash: a clock that could not be read says so in words, so
-// that a missing reading is not taken for "none" (the recording's own `incomplete` says why it is missing)
+// Whether this recording is over, and not merely stamped as stopped. net_record's `_end` writes `stopped` as its
+// first step and the windows' ends as its second, and the cut fills `file` and `packets` nine steps later - all
+// of it on the live state a GET deep-copies, with the phase pinned at `stopping` throughout. So `stopped` alone
+// says the stop has begun, never that it is done, and for most of that phase what only the cut fills in is not
+// known yet rather than absent. Everything that reads differently before and after the stop asks this.
+function networkRecordEnded(status) {
+    return !!status && status.stopped !== null && status.stopped !== undefined && !networkRecordBusyPhase(status);
+}
+
+// Seconds as the session's clock. A clock the recorder could not read answers null (`elapsed`, `remaining`), and
+// that is said in words: `networkSessionClock` would draw an em dash, which reads as "no time at all".
 function networkRecordClock(seconds) {
-    return Number.isFinite(Number(seconds)) ? networkSessionClock(seconds) : 'not known';
+    if (seconds === null || seconds === undefined || seconds === '' || !Number.isFinite(Number(seconds))) {
+        return 'not known';
+    }
+    return networkSessionClock(seconds);
 }
 
 // What the button says, what a press of it does and what the band beside it says. One stage at a time, as
@@ -16886,6 +16902,14 @@ function networkRecordStage(status, view) {
     else if (!st) key = view.error ? 'unread' : 'reading';
     else if (NETWORK_RECORD_BUSY.includes(phase) || phase === 'idle') key = phase;
     else key = 'unknown';
+    // A stop the route took on is under way from that moment, whatever a status read says: the work is handed to
+    // a thread behind the 202 and that answer carries the status from *before* it by design, so a GET can still
+    // answer `running` for a poll or two - and a button that fell back to RECORDING would invite a press the
+    // recorder refuses, under a band reading "One press stops it". The intent is dropped again if the recording
+    // keeps reading running (networkRecordFollowStop), so a stop whose work died cannot wedge the button here.
+    if (view.stopping && networkText(st && st.id) === view.stopping && (key === 'running' || key === 'starting')) {
+        key = 'stopping';
+    }
     const asks = 'One press records every network card of this machine; every sample sent while it runs comes out '
         + 'as a capture of its own.';
     const [label, now, press] = {
@@ -16923,7 +16947,9 @@ function networkRecordButtonHtml(status, view) {
         + `<span class="btn-skull-label">${escapeHtml(st.label)}</span></button>`;
 }
 
-// The band beside the button: what is, and what a press would do or why there is none to make
+// The band beside the button: what is, what a press would do or why there is none to make, and the one reading
+// that is announced - it is the panel's live region as well as its own, because the panel is rewritten on every
+// answer (its elapsed time changes) and a role of status in there would be read out again every 2 s.
 function networkRecordBandHtml(status, view) {
     view = view || networkRecordState;
     const st = networkRecordStage(status, view);
@@ -16931,29 +16957,32 @@ function networkRecordBandHtml(status, view) {
     const stale = view.error && status
         ? `<span class="net-record-stale">The state could not be read just now (${escapeHtml(view.error)}): this is the last answer.</span>`
         : '';
+    const note = view.note && view.note.text
+        ? `<span class="net-record-refused">${escapeHtml(view.note.text)}</span>` : '';
     return `<span class="net-record-now">${escapeHtml(st.now)}</span>`
-        + (st.press ? `<span class="net-record-press">${escapeHtml(st.press)}</span>` : '') + stale;
+        + (st.press ? `<span class="net-record-press">${escapeHtml(st.press)}</span>` : '') + stale + note;
 }
 
 // The head of the recording that runs or the last one that ran. The stage is the recording's and not the
 // recorder's, and it is named in the words of the button.
 function networkRecordMetaHtml(status) {
-    const stopped = status.stopped !== null && status.stopped !== undefined;
+    const ended = networkRecordEnded(status);
     const phase = networkText(status.phase) || 'idle';
     // the recording's own stage, in the words of the button: a recording that has stopped reads STOPPED, where
-    // the recorder's phase would say "idle" of the whole recorder
-    const stage = stopped ? 'STOPPED'
+    // the recorder's phase would say "idle" of the whole recorder - and a stop still at work reads STOPPING,
+    // because `stopped` is stamped by its first step and says nothing about the rest (networkRecordEnded)
+    const stage = ended ? 'STOPPED'
         : ({ running: 'RECORDING', starting: 'STARTING', stopping: 'STOPPING' }[phase] || phase.toUpperCase());
     const subs = Array.isArray(status.submissions) ? status.submissions : [];
     const meta = [`<span><b>ELAPSED</b> <span class="net-record-elapsed" data-net-record="elapsed">`
         + `${escapeHtml(networkRecordClock(status.elapsed))}</span></span>`];
-    if (!stopped) {
+    if (!ended) {
         meta.push(`<span><b>REMAINING</b> <span data-net-record="remaining" title="${escapeHtml(
             `of the ${networkRecordClock(status.cap_s)} a recording may run before it stops itself`)}">`
             + `${escapeHtml(networkRecordClock(status.remaining))}</span></span>`);
     }
     meta.push(`<span><b>SUBMISSIONS</b> <span data-net-record="submissions">${subs.length}</span></span>`);
-    if (stopped) meta.push(`<span><b>STOPPED</b> ${escapeHtml(networkText(status.reason) || 'no reason given')}</span>`);
+    if (ended) meta.push(`<span><b>STOPPED</b> ${escapeHtml(networkText(status.reason) || 'no reason given')}</span>`);
     const sessions = (Array.isArray(status.sessions) ? status.sessions : [])
         .map(s => networkText(s && s.id)).filter(Boolean);
     if (sessions.length) {
@@ -16969,31 +16998,35 @@ function networkRecordMetaHtml(status) {
 }
 
 // A window as it may be read: from `at`, which is `lead_s` before the submission was sent, to its end, which
-// only the stop knows. The lead is named here and nowhere else, because this is where a window is shown.
+// only the stop knows. The lead is named here and nowhere else, because this is where a window is shown. A
+// window with no end on a recording that is over is one whose step of the stop failed (every later step still
+// runs), so it is "not timed" there and not something still to come; the row's own note says why.
 function networkRecordWindowHtml(sub, status) {
     const lead = Number(status.lead_s);
     const until = sub.until === null || sub.until === undefined ? '' : networkTime(sub.until);
+    const end = until || (networkRecordEnded(status) ? 'not timed' : NETWORK_RECORD_NOT_YET);
     const words = Number.isFinite(lead) ? `${lead} s of lead` : 'the lead is not known';
     const why = Number.isFinite(lead)
         ? `A window begins ${lead} s before its submission was sent, so the SYN of a connection that began just `
           + 'before it is in the file: it is not the submission\u2019s own span.'
         : 'How much lead a window begins with was not said, so it is not the submission\u2019s own span either.';
     return `<span class="net-record-window"><b>WINDOW (UTC)</b> ${escapeHtml(networkTime(sub.at) || 'not known')}`
-        + ` &rarr; ${escapeHtml(until || NETWORK_RECORD_NOT_YET)}</span>`
+        + ` &rarr; ${escapeHtml(end)}</span>`
         + `<span class="net-record-lead" title="${escapeHtml(why)}">${escapeHtml(words)}</span>`;
 }
 
-// The file of one window and what it holds. Three readings, and they say three different things: while the
-// recording runs neither is known yet; after the stop a file is there with its count (0 included, which is a
-// window that was cut and held nothing); and after the stop without a file there is none to have, the row's own
-// note saying why - nothing was converted, nothing was in the window, or the cut failed.
+// The file of one window and what it holds. Three readings, and they say three different things: until the
+// recording is over neither is known - the cut is the ninth step of the stop, so a stop at work answers a
+// stopped moment with no file yet; on a recording that is over a file is there with its count (0 included, which
+// is a window that was cut and held nothing); and on one that is over without a file there is none to have, the
+// row's own note saying why - nothing was converted, nothing was in the window, or the cut failed.
 function networkRecordSubFileHtml(sub, status) {
-    const stopped = status.stopped !== null && status.stopped !== undefined;
+    const ended = networkRecordEnded(status);
     const name = networkRecordFileName(sub.file);
     const packets = sub.packets === null || sub.packets === undefined ? '' : networkText(sub.packets);
     const file = name ? networkRecordFileLink(status.id, name)
-        : `<span class="net-record-missing">${stopped ? 'none of its own' : NETWORK_RECORD_NOT_YET}</span>`;
-    const held = packets === '' ? (stopped ? 'not cut' : NETWORK_RECORD_NOT_YET) : packets;
+        : `<span class="net-record-missing">${ended ? 'none of its own' : NETWORK_RECORD_NOT_YET}</span>`;
+    const held = packets === '' ? (ended ? 'not cut' : NETWORK_RECORD_NOT_YET) : packets;
     return `<span class="net-record-file"><b>FILE</b> ${file}</span>`
         + `<span class="net-record-packets"><b>PACKETS</b> ${escapeHtml(held)}</span>`;
 }
@@ -17103,14 +17136,17 @@ function networkRecordPanelHtml(status, view) {
     const st = status && typeof status === 'object' ? status : null;
     // a machine that cannot record at all: the band says it, and there is nothing of a recording to show
     if (view.unavailable) return '';
+    // Nothing here is a live region: this host is rewritten on every answer (the elapsed time changes), so a
+    // role of status in it would be read out again on every poll. What has to be announced is in the band,
+    // which is written only when it says something new - the stage, a read that failed and a refused press.
     let html = '';
     if (view.error) {
-        html += `<div class="net-record-note net-record-note-error" role="status">The state of the recording could not be read: ${escapeHtml(view.error)}</div>`;
+        html += `<div class="net-record-note net-record-note-error">The state of the recording could not be read: ${escapeHtml(view.error)}</div>`;
     }
     if (!st) {
         if (!view.error) html += '<div class="net-empty">Looking for a recording of the adapter&hellip;</div>';
     } else if (networkText(st.phase) === 'recovering') {
-        html += '<div class="net-empty net-record-recovering" role="status">Taking back what a recording of a '
+        html += '<div class="net-empty net-record-recovering">Taking back what a recording of a '
             + 'killed web UI left (the packet capture it had running, which nothing owns any more)&hellip; '
             + 'A recording can be started once this is done.</div>';
     } else if (!st.id) {
@@ -17120,14 +17156,12 @@ function networkRecordPanelHtml(status, view) {
             + networkRecordIncompleteHtml(st);
     }
     if (st) html += networkRecordRecorderHtml(st);
-    const note = view.note;
-    if (note && note.text) {
-        html += `<div class="net-record-note${note.error ? ' net-record-note-error' : ''}" role="status">${escapeHtml(note.text)}</div>`;
-    }
     return html;
 }
 
-// The whole block from one status, for a test and for a reader: the three parts networkRecordDraw writes
+// The whole block from one status, for a test and for a reader. The wrappers are this function's own
+// composition and no markup of the page: networkRecordDraw writes the three parts into the three static hosts
+// of index.html (#net-record-slot, #net-record-band, #net-record-panel), which is where their ids live.
 function networkRecordHtml(status, view) {
     view = view || networkRecordState;
     return `<span class="net-record-slot" data-net-record-part="button">${networkRecordButtonHtml(status, view)}</span>`
@@ -17170,14 +17204,40 @@ function networkRecordApply(data) {
     s.status = data;
     s.error = '';
     s.unavailable = '';
-    // the stop is over once the poll says so; the panel itself names the files, the reports and what failed
-    if (s.stopping && !networkRecordBusyPhase(data)) {
-        s.stopping = '';
-        s.note = null;
-    }
+    networkRecordFollowStop(data);
+    // a reading of a press this answer has made moot: a start that failed, once something is under way; a stop
+    // that could not be started, once nothing runs any more
+    if (s.note && s.note.about === 'start' && networkRecordBusyPhase(data)) s.note = null;
+    if (s.note && s.note.about === 'stop' && !networkRecordBusyPhase(data)) s.note = null;
     // a recording that ended kept a report of every file it left: list them in the tab's own select
     if (networkRecordBusyPhase(was) && !networkRecordBusyPhase(data)) networkRefreshReports();
     networkRecordDraw();
+}
+
+// The stop that was accepted, held against the answers that follow it (networkRecordStage reads it). The
+// recorder has it as soon as a phase says `stopping`, and from there the phase alone tells the stage. A
+// recording that still reads `running` after NETWORK_RECORD_STOP_POLLS answers is one whose stop never reached
+// the recorder - its background work died - so the intent is dropped and said: a button wedged at STOPPING for
+// ever, over a recording that is in fact running, would be worse than the truth.
+function networkRecordFollowStop(data) {
+    const s = networkRecordState;
+    if (!s.stopping) return;
+    if (!networkRecordBusyPhase(data) || networkText(data && data.id) !== s.stopping) {
+        s.stopping = '';                    // this recording is over, or another one is under way
+        s.stopWaited = 0;
+        return;
+    }
+    if (networkText(data.phase) === 'stopping') {
+        s.stopWaited = 0;                   // the recorder has it, and says so itself
+        return;
+    }
+    s.stopWaited += 1;
+    if (s.stopWaited > NETWORK_RECORD_STOP_POLLS) {
+        s.stopping = '';
+        s.stopWaited = 0;
+        s.note = { text: 'The stop was accepted, but the recording still reads as running: its background work '
+            + 'did not reach the recorder. Press again to stop it.', error: true, about: 'stop' };
+    }
 }
 
 function networkRecordSchedule() {
@@ -17233,10 +17293,10 @@ async function networkRecordStart() {
     try {
         // 202: the capture is started behind the answer (Ruling 187), and the status it carries is the phase the
         // recorder really holds in that moment (starting). The polling brings the rest, and the band says the
-        // stage, so a start that was taken on leaves no note of its own - only one that was refused does.
+        // stage, so a start that was taken on leaves no reading of its own - only one that was refused does.
         networkRecordApply(await networkRecordCall('POST', '/api/network/recording'));
     } catch (e) {
-        s.note = { text: `The recording could not be started: ${e.message}`, error: true };
+        s.note = { text: `The recording could not be started: ${e.message}`, error: true, about: 'start' };
     } finally {
         s.sending = '';
     }
@@ -17254,12 +17314,13 @@ async function networkRecordStop() {
     try {
         const data = await networkRecordCall('DELETE', '/api/network/recording');
         // The 202 carries the status as it stood **before** the work was handed to the background, so its phase
-        // still reads running: it is never drawn. A poll of GET shows stopping, and then what the stop left.
+        // still reads running: it is never drawn. The recording this stop was taken on is held instead
+        // (networkRecordStage, networkRecordFollowStop), so the button says STOPPING from here and no second
+        // DELETE can be sent; a poll of GET then shows stopping, and then what the stop left.
         s.stopping = networkText(data.recording_id) || id;
-        s.note = { text: 'Stopping: the capture is being converted, a window cut out of it per submission and a '
-            + 'report made of every file; this panel shows what it leaves.', error: false };
+        s.stopWaited = 0;
     } catch (e) {
-        s.note = { text: `The recording could not be stopped: ${e.message}`, error: true };
+        s.note = { text: `The recording could not be stopped: ${e.message}`, error: true, about: 'stop' };
     } finally {
         s.sending = '';
     }
