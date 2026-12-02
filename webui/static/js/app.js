@@ -32292,12 +32292,25 @@ const DRIVER_BLIND_SPOTS = [
     + 'that carries such rules has them listed with the verdict above.',
 ];
 const DRIVER_ROWS_MAX = 600;        // a box carries some 400 drivers; a list this long still scrolls
+// What the count of a row was made over: `static` of a row is the word of the widest pass that was read.
+// `none` is not in it - nothing was read, and a count would be a measured zero.
+const DRIVER_MEASURED_WORDS = { imports: 'imports and strings', code: 'imports, strings and code' };
+// Loudest first. A severity this does not know sorts last and reads "unrated" rather than as any of the three.
+const DRIVER_FLAG_SEVERITIES = ['high', 'medium', 'low'];
+// The keys of an `evidence` the server writes, in words. A key not listed is shown under its own name.
+const DRIVER_EVIDENCE_LABELS = {
+    why: 'Why', basis: 'Based on', basis_detail: 'Basis in detail', api: 'API', string: 'String', sddl: 'SDDL',
+    deny_ace: 'Deny ACE', also_at: 'Also at', checks_looked_for: 'Checks looked for',
+    major_functions: 'MajorFunction stores', store_at: 'Stored at', code: 'IOCTL code', device_type: 'Device type',
+    function: 'CTL function', method: 'Method', access: 'Access', function_at: 'Read in the function at',
+};
 
 let driversState = {
     rows: [], selected: '', record: null, recordError: '',
     query: '', stateFilter: '', sourceFilter: '',
     run: null, posture: null, postureError: '', catalog: null, catalogError: '',
     runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false,
+    analysis: null, analyzing: '', staticNotice: '',
 };
 
 async function driversApi(url, options) {
@@ -32529,12 +32542,9 @@ function driverRowHtml(row, selected, dim) {
     const blocklist = row.blocklist || {};
     const state = DRIVER_STATES.includes(blocklist.state) ? blocklist.state : 'unknown';
     const word = driverStateWord(blocklist);
-    // `flag_count` is len(record["flags"]) and driver_record writes [] on every
-    // record, because the static findings are plan B's: a 0 in this column would
-    // be a measured zero where nothing was measured. Until a driver can carry a
-    // finding, the cell says nothing was counted - and once plan B lands, a real
-    // zero and this one are two different things that need two different fields.
-    const flags = driversHasNumber(row.flag_count) && row.flag_count > 0 ? row.flag_count : null;
+    // `–` where nothing of the file was read (`static` "none"), and the number, a 0 included, where something
+    // was: a real zero and a column nobody filled are two different statements.
+    const flags = driversRowFlagsWord(row) === null ? null : row.flag_count;
     const loaded = row.loaded && typeof row.loaded === 'object';
     const known = row.catalog && typeof row.catalog === 'object';
     const signer = driverSignerWord(row);
@@ -32558,7 +32568,8 @@ function driverRowHtml(row, selected, dim) {
                    known ? 'known to the LOLDrivers catalog' : '',
                    row.signer ? `signed by ${row.signer}` : signer,
                    loaded ? 'loaded in the kernel' : 'not loaded',
-                   flags === null ? '' : `${flags} static findings`].filter(Boolean).join(', ');
+                   flags === null ? '' : flags === 0 ? 'no static findings in what was read' : `${flags} static findings`]
+        .filter(Boolean).join(', ');
     return `<button type="button" class="drivers-row${selected ? ' selected' : ''}${dim ? ' drivers-row-dim' : ''}"`
         + `${selected ? ' aria-current="true"' : ''} data-id="${escapeHtml(row.id)}" `
         + `aria-label="${escapeHtml(label)}" onclick="driverOpenDetail(${jsArg(row.id)})">`
@@ -32566,10 +32577,9 @@ function driverRowHtml(row, selected, dim) {
         + `${blocklist.complete === false ? '<span class="drivers-row-partial" aria-hidden="true">*</span>' : ''}</span>`
         + `<span class="drivers-row-name">${escapeHtml(row.name)}${known ? '<span class="drivers-row-known" title="The LOLDrivers catalog knows this file">known</span>' : ''}</span>`
         + `<span class="drivers-row-signer" title="${escapeHtml(signerTitle)}">${escapeHtml(signer)}</span>`
-        + `<span class="drivers-row-flags" title="${escapeHtml(flags === null
-            ? 'Static findings are not counted yet: the analysis that reads a .sys itself is plan B, and a 0 here '
-              + 'would be a measured zero.'
-            : 'Static findings of this driver')}">${escapeHtml(flags === null ? '–' : String(flags))}</span>`
+        + `<span class="drivers-row-flags" title="${escapeHtml(driversRowFlagsWord(row) || 'This driver is not analysed '
+            + 'statically: nothing of the file itself was read, so no static finding was counted and a 0 here would be a measured zero.')}">`
+        + `${escapeHtml(flags === null ? '–' : String(flags))}</span>`
         + `<span class="drivers-row-loaded" title="${escapeHtml(driversSourceWord(row.source))}">${loaded ? 'loaded' : '—'}</span>`
         + '</button>';
 }
@@ -32674,6 +32684,36 @@ function driversSignatureHtml(record) {
         + 'root on the machine, not the root itself. Every certificate of the signature was held against the '
         + 'signer rules that deny a root outright, and is the root half of the rules that deny a root for one '
         + 'publisher - those match only where the publisher below matches as well.');
+    return html + driversSignatureFactsHtml(signature);
+}
+
+// What the certificates of the file say, read from the bytes and not from the verifier: the chain with each
+// certificate's role and window, and the facts drawn from it. A fact that could not be drawn is "not known" and
+// never "no" - a driver whose signing time is unknown is not one that was invalid at signing - and revocation is
+// "not checked", because nothing here asked a revocation list.
+function driversSignatureFactsHtml(signature) {
+    const keys = ['certificates', 'valid_at_signing', 'expired_now', 'sha1_only', 'revocation', 'facts_detail'];
+    if (!signature || typeof signature !== 'object' || !keys.some(key => key in signature)) return '';
+    const certificates = Array.isArray(signature.certificates) ? signature.certificates : [];
+    let html = driversFieldHtml('Certificates', certificates.length
+        ? '<ul class="drivers-certs">' + certificates.map(cert => {
+            const one = cert && typeof cert === 'object' ? cert : {};
+            return `<li><span class="drivers-cert-role">${escapeHtml(String(one.role || 'unknown'))}</span> `
+                + `${escapeHtml(String(one.subject || 'no subject'))} `
+                + `<span class="drivers-muted">issued by ${escapeHtml(String(one.issuer || 'not known'))}, `
+                + `valid ${escapeHtml(String(one.not_before || 'not known'))} to ${escapeHtml(String(one.not_after || 'not known'))}, `
+                + `signed with ${escapeHtml(String(one.hash_algorithm || 'not known'))}</span></li>`;
+        }).join('') + '</ul>'
+        : 'none read');
+    html += driversTextField('Valid at signing', driversTriWord(signature.valid_at_signing),
+        'The signer certificate was inside its window at the time the signature says it was made.');
+    html += driversTextField('Expired now', driversTriWord(signature.expired_now),
+        'The signer certificate has ended today. A driver signed while it was valid still loads.');
+    html += driversTextField('SHA-1 only', driversTriWord(signature.sha1_only),
+        'Every certificate of the file was signed with SHA-1.');
+    html += driversTextField('Revocation', String(signature.revocation || 'not_checked').replace(/_/g, ' '),
+        'A file does not say whether a certificate was revoked, and nothing here asked a revocation list.');
+    if (signature.facts_detail) html += driversTextField('Certificates read', String(signature.facts_detail));
     return html;
 }
 
@@ -32760,12 +32800,294 @@ function driversIdentityHtml(record) {
     return html;
 }
 
+// --- STATIC: what reading the file itself found ------------------------------
+
+// What was read of a driver: `static` of a row is one word, `static` of a whole record is the two passes. Never
+// guessed from `flags` - an empty list says nothing about whether anything was read.
+function driversMeasured(record) {
+    const said = record && typeof record === 'object' ? record.static : null;
+    if (typeof said === 'string') return said === 'code' || said === 'imports' ? said : 'none';
+    if (said && typeof said === 'object') {
+        if (said.code && said.code.state === 'done') return 'code';
+        if (said.imports && said.imports.state === 'done') return 'imports';
+    }
+    return 'none';
+}
+
+// The tooltip of the findings cell, and null where the cell is a dash: the number is only a number where
+// something was read, and the title says over what.
+function driversRowFlagsWord(row) {
+    const measured = driversMeasured(row);
+    if (!Object.prototype.hasOwnProperty.call(DRIVER_MEASURED_WORDS, measured) || !driversHasNumber(row.flag_count)) {
+        return null;
+    }
+    const by = row.flag_severity && typeof row.flag_severity === 'object' ? row.flag_severity : {};
+    const split = DRIVER_FLAG_SEVERITIES.filter(key => driversHasNumber(by[key])).map(key => `${key} ${by[key]}`).join(' · ');
+    return `Static findings of this driver, over ${DRIVER_MEASURED_WORDS[measured]}${split ? `: ${split}` : ''}.`;
+}
+
+function driversFlagSeverity(flag) {
+    const word = flag && typeof flag === 'object' ? String(flag.severity || '').toLowerCase() : '';
+    return DRIVER_FLAG_SEVERITIES.includes(word) ? word : 'unrated';
+}
+
+// The findings of a record, loudest first. The server sorts them too; a list that is sent in another order is
+// not shown in it. A flag that is only a string is shown rather than dropped.
+function driversSortedFlags(record) {
+    const flags = record && typeof record === 'object' && Array.isArray(record.flags) ? record.flags : [];
+    const rank = flag => {
+        const at = DRIVER_FLAG_SEVERITIES.indexOf(driversFlagSeverity(flag));
+        return at === -1 ? DRIVER_FLAG_SEVERITIES.length : at;
+    };
+    return flags.filter(flag => flag !== null && flag !== undefined)
+        .map((flag, at) => ({ flag: typeof flag === 'object' ? flag : { type: 'finding', detail: String(flag) }, at }))
+        .sort((a, b) => rank(a.flag) - rank(b.flag) || a.at - b.at)
+        .map(item => item.flag);
+}
+
+function driversTriWord(value) {
+    return value === true ? 'yes' : value === false ? 'no' : 'not known';
+}
+
+// One value of an `evidence`, escaped: a list of words is a line, a list of records a list, and a missing value
+// reads "not known" and never as an empty line.
+function driversEvidenceValueHtml(value) {
+    if (value === null || value === undefined) return 'not known';
+    if (Array.isArray(value)) {
+        if (value.every(item => item === null || typeof item !== 'object')) {
+            return `<code>${escapeHtml(value.map(item => (item === null ? 'not known' : String(item))).join(', '))}</code>`;
+        }
+        return '<ul class="drivers-evidence-list">'
+            + value.map(item => `<li>${driversEvidenceValueHtml(item)}</li>`).join('') + '</ul>';
+    }
+    if (typeof value === 'object') {
+        return Object.keys(value).map(key => `${escapeHtml(key)} <code>${driversEvidenceValueHtml(value[key])}</code>`).join(', ');
+    }
+    if (typeof value === 'boolean') return value ? 'yes' : 'no';
+    return `<code>${escapeHtml(String(value))}</code>`;
+}
+
+// The evidence of a finding: what it rests on, `why` first and `basis` (import, string or code) next, then
+// whatever the finding's type carries. A key this does not know is shown under its own name.
+function driversFlagEvidenceHtml(flag) {
+    const evidence = flag && typeof flag === 'object' && flag.evidence && typeof flag.evidence === 'object'
+        ? flag.evidence : {};
+    const first = ['why', 'basis', 'basis_detail'];
+    const keys = first.filter(key => key in evidence).concat(Object.keys(evidence).filter(key => !first.includes(key)));
+    if (!keys.length) return '<p class="drivers-note">This finding carries no evidence.</p>';
+    return '<dl class="drivers-evidence">' + keys.map(key => {
+        const label = Object.prototype.hasOwnProperty.call(DRIVER_EVIDENCE_LABELS, key) ? DRIVER_EVIDENCE_LABELS[key] : key;
+        const value = key === 'why' || key === 'basis_detail' ? escapeHtml(String(evidence[key])) : driversEvidenceValueHtml(evidence[key]);
+        return `<dt>${escapeHtml(label)}</dt><dd>${value}</dd>`;
+    }).join('') + '</dl>';
+}
+
+// One finding of the STATIC section: its severity as a word, what it is, where it is, whether it needs a second
+// source, a button that goes to its address, and the evidence folded under it. A finding says what it rests on;
+// "needs corroboration" is the word for a lead nothing else supports yet.
+function driversFlagHtml(flag, sha256) {
+    const one = flag && typeof flag === 'object' ? flag : {};
+    const severity = driversFlagSeverity(one);
+    const address = typeof one.address === 'string' ? one.address : '';
+    const reachable = /^0x[0-9a-fA-F]+$/.test(address) && /^[0-9a-f]{64}$/.test(String(sha256 || ''));
+    return `<li class="drivers-flag drivers-flag-${cssToken(severity)}">`
+        + '<div class="drivers-flag-head">'
+        + `<span class="drivers-flag-sev">${escapeHtml(severity)}</span>`
+        + `<span class="drivers-flag-type">${escapeHtml(String(one.type || 'finding'))}</span>`
+        + `<code class="drivers-flag-address">${escapeHtml(address || 'no address')}</code>`
+        + (one.needs_corroboration ? '<span class="drivers-flag-corroborate" title="A lead: nothing else in the file '
+            + 'supports it yet, so it is a reason to look and not a finding about the driver.">needs corroboration</span>' : '')
+        + (reachable ? `<button type="button" class="btn btn-sm drivers-flag-open" onclick="driversOpenRizin(${jsArg(sha256)}, ${jsArg(address)})" `
+            + 'title="Open a copy of this driver in the RIZIN tab and go to this address">Open in Rizin</button>' : '')
+        + '</div>'
+        + `<p class="drivers-flag-detail">${escapeHtml(String(one.detail || ''))}</p>`
+        + `<details class="drivers-flag-evidence"><summary>Evidence</summary>${driversFlagEvidenceHtml(one)}</details>`
+        + '</li>';
+}
+
+// One pass of the record: its state, when it ran, what it reports of itself, and every limit as a sentence of its
+// own - what a pass did not read is part of what it says. A pass that did not run is not a pass that found nothing.
+function driversPassHtml(label, pass) {
+    const one = pass && typeof pass === 'object' ? pass : {};
+    const state = String(one.state || 'not_run');
+    const limits = (Array.isArray(one.limits) ? one.limits : []).map(String);
+    const posture = one.posture && typeof one.posture === 'object' ? one.posture : null;
+    const away = posture ? driverPostureChips(posture).filter(chip => chip.stance === 'workbench') : [];
+    let html = `<div class="drivers-pass" data-state="${cssToken(state)}">`
+        + `<span class="drivers-pass-name">${escapeHtml(label)}</span>`
+        + `<span class="drivers-pass-state">${escapeHtml(state.replace(/_/g, ' '))}</span>`;
+    if (one.analyzed_at) {
+        html += `<time class="drivers-pass-time" datetime="${escapeHtml(String(one.analyzed_at))}">${escapeHtml(formatAlertTime(one.analyzed_at))}</time>`;
+    }
+    if (one.level) html += `<span class="drivers-pass-level">level ${escapeHtml(String(one.level))}</span>`;
+    if (state === 'not_run') html += '<p class="drivers-note">This pass has not been run on this record, so it says nothing about the file.</p>';
+    if (one.detail) html += `<p class="drivers-note">${escapeHtml(String(one.detail))}</p>`;
+    if (posture) {
+        html += `<p class="drivers-note">${escapeHtml(away.length
+            ? `Taken in the workbench posture: ${away.map(chip => `${chip.label} ${chip.word}`).join(', ')}.`
+            : 'Taken in the detonation posture.')}</p>`;
+    }
+    if (limits.length) html += `<ul class="drivers-limits">${limits.map(limit => `<li>${escapeHtml(limit)}</li>`).join('')}</ul>`;
+    return html + '</div>';
+}
+
+// What the server says about the last code analysis of this process, while it runs and after it failed - a pass
+// whose request gave up with a 504 and then failed would otherwise leave no trace on this page.
+function driversAnalysisHtml(analysis, rows) {
+    if (!analysis || typeof analysis !== 'object' || (analysis.state !== 'running' && analysis.state !== 'failed')) return '';
+    const sha = String(analysis.sha256 || '');
+    const row = (Array.isArray(rows) ? rows : []).find(item => item && sha && item.sha256 === sha);
+    const who = row && row.name ? String(row.name) : sha ? sha.slice(0, 16) : 'a driver';
+    const said = analysis.state === 'running'
+        ? `An analysis of the code of ${who} is running on the server; the result is stored when it ends.`
+        : `The last code analysis, of ${who}, failed${analysis.detail ? `: ${analysis.detail}` : ''}.`;
+    return `<p class="drivers-finding-partial" role="status">${escapeHtml(said)}</p>`;
+}
+
+// The sentence for a driver with nothing to list, and it is one of two: nothing was read, or something was read and
+// nothing was in it. Only the second carries the limits - what the reading did not reach.
+function driversNoFindingsHtml(record, withLimits) {
+    if (!Array.isArray(record.flags) && driversHasNumber(record.flag_count) && record.flag_count > 0) {
+        return '<p class="drivers-muted">The findings of this driver are in its whole record, which has not been read yet.</p>';
+    }
+    const measured = driversMeasured(record);
+    if (!Object.prototype.hasOwnProperty.call(DRIVER_MEASURED_WORDS, measured)) {
+        return '<p class="drivers-muted">This driver is not analysed statically: nothing of its file has been read, so '
+            + 'there is nothing to list - which is not the same as nothing being there.</p>';
+    }
+    let html = `<p class="drivers-muted">There are no static findings in what was read (${escapeHtml(DRIVER_MEASURED_WORDS[measured])}). `
+        + 'That is a statement about what was read and not about the driver.</p>';
+    if (withLimits) {
+        const passes = record.static && typeof record.static === 'object' ? record.static : null;
+        const limits = passes ? ['imports', 'code'].flatMap(key => (passes[key] && Array.isArray(passes[key].limits) ? passes[key].limits : [])) : [];
+        html += limits.length
+            ? '<p class="drivers-note">What the reading did not reach:</p>'
+              + `<ul class="drivers-limits">${limits.map(limit => `<li>${escapeHtml(String(limit))}</li>`).join('')}</ul>`
+            : passes ? '' : '<p class="drivers-note">What each pass did not reach is in the whole record.</p>';
+    }
+    return html;
+}
+
+// The STATIC section: both passes, the button that reads the code, then every finding with its evidence.
+function driversStaticHtml(record) {
+    if (!record || typeof record !== 'object') {
+        return '<p class="drivers-muted">Choose a driver in the list to see what reading its file found.</p>';
+    }
+    const sha = String(record.sha256 || '');
+    if (!/^[0-9a-f]{64}$/.test(sha)) {
+        return '<p class="drivers-note">This record has no digest, so its bytes were never read and there is nothing '
+            + 'to analyse: the passes work on the file and address a record by its SHA-256.</p>';
+    }
+    const passes = record.static && typeof record.static === 'object' ? record.static : null;
+    const analyzing = driversState.analyzing === sha;
+    const done = driversMeasured(record) === 'code';
+    let html = '';
+    if (driversState.staticNotice) html += `<p class="drivers-finding-partial" role="status">${escapeHtml(String(driversState.staticNotice))}</p>`;
+    html += driversAnalysisHtml(driversState.analysis, driversState.rows);
+    html += passes
+        ? driversPassHtml('Imports and strings', passes.imports) + driversPassHtml('Code', passes.code)
+        : '<p class="drivers-note">The passes are in the whole record, which has not been read yet.</p>';
+    html += '<div class="drivers-static-actions">'
+        + `<button type="button" class="btn btn-sm" onclick="driversAnalyzeCode(${jsArg(sha)})"${driversState.analyzing ? ' disabled' : ''} `
+        + 'title="Read DriverEntry, the IOCTL handler and the codes it answers with rizin, on a copy of the file, in '
+        + `a session of its own. One at a time; it can take minutes.">${analyzing ? 'Analysing…' : done ? 'Analyse again' : 'Analyse code'}</button></div>`;
+    const flags = driversSortedFlags(record);
+    html += flags.length
+        ? `<ul class="drivers-flags">${flags.map(flag => driversFlagHtml(flag, sha)).join('')}</ul>`
+        : driversNoFindingsHtml(record, false);
+    return html;
+}
+
+function driversRenderStatic() {
+    const host = document.getElementById('drivers-static-body');
+    if (host) host.innerHTML = driversStaticHtml(driversState.record);
+}
+
+// Read the code of the chosen driver. The press waits for the answer for as long as the server does; a 504 is a
+// pass that goes on and stores its result, and the page says so - and says what the server answered otherwise,
+// never nothing. The good answer carries the record and the row, so neither is read again.
+async function driversAnalyzeCode(sha256) {
+    const sha = String(sha256 || '');
+    if (!/^[0-9a-f]{64}$/.test(sha) || driversState.analyzing) return false;
+    driversState.analyzing = sha;
+    driversState.staticNotice = 'The code is being analysed: rizin reads a copy of the file in a session of its own. This can take minutes.';
+    driversRenderStatic();
+    const r = await driversApi('/api/drivers/analyze', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: sha }),
+    });
+    driversState.analyzing = '';
+    if (r.ok && r.data.driver && typeof r.data.driver === 'object') {
+        const row = r.data.row && typeof r.data.row === 'object' ? r.data.row : null;
+        if (row) {
+            const at = driversState.rows.findIndex(item => item.id === row.id);
+            if (at !== -1) driversState.rows[at] = row;
+        }
+        const chosen = driversState.rows.find(item => item.id === driversState.selected);
+        if (chosen && chosen.sha256 === sha) driversState.record = r.data.driver;
+        driversState.analysis = null;
+        driversState.staticNotice = '';
+        renderDrivers();
+        return true;
+    }
+    let said;
+    if (r.status === 504) {
+        said = 'The analysis is still running, the result is stored when it ends. Refresh or open the driver again to see it.';
+    } else if (r.status === 409 && r.data.busy) {
+        const other = driversState.rows.find(item => item.sha256 && item.sha256 === r.data.sha256);
+        said = `Another driver is being analysed${other ? `: ${other.name}` : r.data.sha256 ? `: ${String(r.data.sha256).slice(0, 16)}` : ''}. `
+            + 'One code pass runs at a time; press again when it has ended.';
+    } else {
+        said = driversErrorText(r) + (r.status === 503 && typeof r.data.path === 'string' && r.data.path ? ` (${r.data.path})` : '');
+    }
+    driversState.staticNotice = said;
+    driversRenderStatic();
+    showToast(r.status === 504 ? 'info' : 'error', r.status === 504 ? 'The code analysis goes on' : 'The code was not analysed', said);
+    return false;
+}
+
+// Open in Rizin: a copy of the driver in the RIZIN tab, then the address of the finding. The same three steps as
+// syscallOpenRizin. The copy is made by the server (the tab opens files from the folders the server serves), and
+// each step that fails says so - a button that does nothing is not an answer.
+async function driversOpenRizin(sha256, address) {
+    const sha = String(sha256 || ''), at = String(address || '');
+    const fail = said => {
+        driversState.staticNotice = said;
+        driversRenderStatic();
+        showToast('error', 'The driver was not opened in Rizin', said);
+        return false;
+    };
+    if (!/^[0-9a-f]{64}$/.test(sha) || !/^0x[0-9a-fA-F]+$/.test(at)) return fail('This finding has no address to go to.');
+    const r = await driversApi(`/api/drivers/${encodeURIComponent(sha)}/rizin-copy`, { method: 'POST' });
+    if (!r.ok || typeof r.data.path !== 'string' || !r.data.path) {
+        return fail(r.ok ? 'The server made no copy of the driver.' : driversErrorText(r));
+    }
+    if (!(await openInRizin(r.data.path, { preset: false }))) {
+        return fail('The RIZIN tab did not open the copy; its own note says why.');
+    }
+    if (driversState.staticNotice) { driversState.staticNotice = ''; driversRenderStatic(); }
+    return rizinSeek(at, 'drivers');
+}
+
 // --- FINDINGS: the answer, what it rests on, and what it cannot see -----------
+
+// One static finding as a line of the findings list: severity, type, what, where.
+function driversFlagLineHtml(flag) {
+    const one = flag && typeof flag === 'object' ? flag : {};
+    const severity = driversFlagSeverity(one);
+    return `<li class="drivers-flag-line drivers-flag-${cssToken(severity)}">`
+        + `<span class="drivers-flag-sev">${escapeHtml(severity)}</span> `
+        + `<span class="drivers-flag-type">${escapeHtml(String(one.type || 'finding'))}</span> `
+        + `${escapeHtml(String(one.detail || ''))} `
+        + `<code class="drivers-flag-address">${escapeHtml(String(one.address || 'no address'))}</code>`
+        + (one.needs_corroboration ? ' <span class="drivers-flag-corroborate">needs corroboration</span>' : '')
+        + '</li>';
+}
 
 // The findings of the chosen driver, loudest first: the BYOVD answer in words,
 // then what the comparison rested on and what it could not reach, then the two
-// blind spots it has by construction. Static findings (`flags`) are plan B's and
-// are empty here, which is not the same as a driver without findings.
+// blind spots it has by construction, then the static findings, one line each.
+// A driver nothing of which was read has none - and that is not the same as a
+// driver that was read and has none.
 function driversFindingsHtml(record) {
     if (!record || typeof record !== 'object') {
         return '<p class="drivers-muted">Choose a driver in the list to see its findings.</p>';
@@ -32799,11 +33121,11 @@ function driversFindingsHtml(record) {
     html += '</div>';
     html += '<ul class="drivers-limits">' + DRIVER_BLIND_SPOTS.map(spot =>
         `<li>${escapeHtml(spot)}</li>`).join('') + '</ul>';
-    const flags = Array.isArray(record.flags) ? record.flags : [];
+    // One line per finding, the loudest first; the evidence and the button that goes to the address are in STATIC.
+    const flags = driversSortedFlags(record);
     html += flags.length
-        ? '<ul class="drivers-flags">' + flags.map(flag => `<li>${escapeHtml(typeof flag === 'string' ? flag : JSON.stringify(flag))}</li>`).join('') + '</ul>'
-        : '<p class="drivers-muted">No static finding: the analysis that reads a <code>.sys</code> itself is plan B, '
-          + 'so this driver has none yet rather than none at all.</p>';
+        ? `<ul class="drivers-flags">${flags.map(flag => driversFlagLineHtml(flag)).join('')}</ul>`
+        : driversNoFindingsHtml(record, true);
     return html;
 }
 
@@ -32925,6 +33247,7 @@ function driversRenderNotice() {
 function driversRenderDossier() {
     const host = document.getElementById('drivers-identity-body');
     if (host) host.innerHTML = driversIdentityHtml(driversState.record);
+    driversRenderStatic();
     const findings = document.getElementById('drivers-findings');
     if (findings) findings.innerHTML = driversFindingsHtml(driversState.record);
 }
@@ -32989,6 +33312,7 @@ async function driversLoadRecords() {
     if (r.ok) {
         driversState.rows = Array.isArray(r.data.drivers) ? r.data.drivers : [];
         driversState.run = r.data.run && typeof r.data.run === 'object' ? r.data.run : null;
+        driversState.analysis = r.data.analysis && typeof r.data.analysis === 'object' ? r.data.analysis : null;
         driversState.error = '';
         driversState.loaded = true;
     } else {

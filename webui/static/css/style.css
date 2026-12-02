@@ -14588,10 +14588,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     font-size: 12px;
     color: var(--text-secondary);
 }
-/* The three sections of the dossier a later plan fills: there, named, and quiet.
-   They may shrink, and Identity - the one that carries something - is what the
-   room left over goes to: three placeholders that keep their full height would
-   push the only filled section out of a narrow dossier. */
+/* The sections of the dossier a later plan fills: there, named, and quiet.
+   They may shrink, and Identity and Static - the ones that carry something - are what the
+   room left over goes to: placeholders that keep their full height would
+   push the filled sections out of a narrow dossier. */
 .drivers-panel-later {
     flex: 0 1 auto;
     opacity: 0.72;
@@ -14677,6 +14677,152 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-flags {
     margin: 6px 0 0;
     padding-left: 18px;
+}
+/* The STATIC section of the dossier: the two passes, then every finding with its address and its evidence. The
+   severity of a finding is a word first and a tone second - amber and orange for the louder two, the info blue for
+   the quiet one - and never red, which this tab keeps for the posture banner, and never green, which would read
+   as "clean". */
+.drivers-pass {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    align-items: baseline;
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(var(--border-primary-rgb), 0.6);
+}
+.drivers-pass-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-primary);
+}
+.drivers-pass-state,
+.drivers-pass-level {
+    padding: 0 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    border: 1px solid var(--border-primary);
+    border-radius: 3px;
+}
+.drivers-pass[data-state="failed"] .drivers-pass-state {
+    color: var(--severity-medium);
+    border-color: var(--severity-medium);
+}
+.drivers-pass-time {
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.drivers-pass .drivers-note,
+.drivers-pass .drivers-limits {
+    flex: 1 0 100%;
+}
+.drivers-static-actions {
+    margin: 4px 0 8px;
+}
+.drivers-flag {
+    list-style: none;
+    padding: 4px 0 4px 8px;
+    border-left: 3px solid var(--border-primary);
+}
+.drivers-flag-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    align-items: baseline;
+}
+.drivers-flag-sev {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+.drivers-flag-type {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-primary);
+}
+.drivers-flag-address {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+.drivers-flag-corroborate {
+    padding: 0 5px;
+    font-size: 10.5px;
+    color: var(--severity-medium);
+    border: 1px solid var(--severity-medium);
+    border-radius: 3px;
+}
+.drivers-flag-open {
+    margin-left: auto;
+}
+.drivers-flag-detail {
+    margin: 3px 0 0;
+    overflow-wrap: anywhere;
+}
+.drivers-flag-evidence {
+    margin-top: 3px;
+    font-size: 11.5px;
+}
+.drivers-flag-evidence summary {
+    cursor: pointer;
+    color: var(--text-muted);
+}
+.drivers-evidence {
+    display: grid;
+    grid-template-columns: 8.5rem minmax(0, 1fr);
+    gap: 2px 8px;
+    margin: 4px 0 0;
+}
+.drivers-evidence dt {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.drivers-evidence dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.drivers-evidence code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+}
+.drivers-evidence-list {
+    margin: 0;
+    padding-left: 16px;
+}
+.drivers-certs {
+    margin: 0;
+    padding-left: 16px;
+}
+.drivers-cert-role {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.drivers-flag-line {
+    overflow-wrap: anywhere;
+}
+.drivers-flag-high.drivers-flag {
+    border-left-color: var(--severity-high);
+}
+.drivers-flag-medium.drivers-flag {
+    border-left-color: var(--severity-medium);
+}
+.drivers-flag-low.drivers-flag {
+    border-left-color: var(--severity-info);
+}
+.drivers-flag-high .drivers-flag-sev {
+    color: var(--severity-high);
+}
+.drivers-flag-medium .drivers-flag-sev {
+    color: var(--severity-medium);
+}
+.drivers-flag-low .drivers-flag-sev {
+    color: var(--severity-info);
 }
 .drivers-artifact {
     margin-bottom: 8px;

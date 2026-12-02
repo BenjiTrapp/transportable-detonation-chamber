@@ -48,18 +48,23 @@ OUT = "const out = value => console.log(JSON.stringify(value));\n"
 DRIVERS_FUNCTION_NAME = re.compile(r"^(?:async )?function ((?:drivers|driver|renderDrivers)\w*)\(", re.M)
 DRIVERS_FUNCTIONS = list(dict.fromkeys(DRIVERS_FUNCTION_NAME.findall(SOURCE)))
 BLOCK_CONSTS = ["DRIVER_STATES", "DRIVER_POSTURE", "DRIVER_SOURCES", "DRIVER_STATE_LABEL", "DRIVER_BASIS_WORDS",
-                "DRIVER_UNCOMPARED_WORDS", "DRIVER_BLIND_SPOTS", "DRIVER_POSTURE_SAID", "DRIVER_ROWS_MAX"]
+                "DRIVER_UNCOMPARED_WORDS", "DRIVER_BLIND_SPOTS", "DRIVER_POSTURE_SAID", "DRIVER_ROWS_MAX",
+                "DRIVER_MEASURED_WORDS", "DRIVER_FLAG_SEVERITIES", "DRIVER_EVIDENCE_LABELS"]
 # What every function of the block may call: the helpers of the page, and the
 # block's own small ones that say a word, a number or one field
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "driversHasNumber", "driversNumber",
            "driversSourceWord", "driversLink", "driversFieldHtml", "driversTextField", "driverUnknownCause",
            "driverStateWord", "driverStateText", "driverBasisWords", "driverUncomparedWords",
-           "driverSignerWord", "driverPostureChips", "driverPostureStance"]
+           "driverSignerWord", "driverPostureChips", "driverPostureStance", "openInRizin", "rizinSeek",
+           "driversMeasured", "driversFlagSeverity", "driversSortedFlags", "driversFlagLineHtml",
+           "driversNoFindingsHtml", "driversTriWord", "driversSignatureFactsHtml", "driversRowFlagsWord",
+           "driversPassHtml", "driversFlagHtml", "driversFlagEvidenceHtml", "driversEvidenceValueHtml",
+           "driversAnalysisHtml"]
 STATES = ("blocked", "allowed", "unknown")
 # Every element of #tab-drivers the block writes into; the prelude builds them.
 ELEMENT_IDS = ["drivers-subtitle", "drivers-posture", "drivers-run", "drivers-notice", "drivers-filter",
                "drivers-filter-state", "drivers-filter-source", "drivers-list-head", "drivers-rows",
-               "drivers-identity-body", "drivers-findings", "drivers-catalog", "drivers-inventory",
+               "drivers-identity-body", "drivers-static-body", "drivers-findings", "drivers-catalog", "drivers-inventory",
                "drivers-refresh", "drivers-lower", "drivers-lower-fold", "drivers-lower-note"]
 
 
@@ -86,7 +91,8 @@ def _run_async(functions, script, prelude=""):
 PRELUDE = r"""
 let driversState = { rows: [], selected: '', query: '', stateFilter: '', sourceFilter: '', run: null,
     posture: null, postureError: '', catalog: null, catalogError: '', record: null, recordError: '',
-    runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false };
+    runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false,
+    analysis: null, analyzing: '', staticNotice: '' };
 const classes = () => {
     const set = new Set();
     return { add: c => set.add(c), remove: c => set.delete(c),
@@ -143,7 +149,8 @@ def _row(**what):
            "signature_status": "Valid", "blocklist": dict(ALLOWED), "catalog": dict(CATALOG_ENTRY),
            "kind": "driver", "arch": "x64", "state": "ok", "detail": None,
            "loaded": {"service": "RTCore64", "base": 123, "size": 4096, "device": None, "started_at": None},
-           "flag_count": 0, "severity": "high", "analyzed_at": "2026-11-30T10:00:00+00:00"}
+           "flag_count": 0, "flag_severity": {"high": 0, "medium": 0, "low": 0}, "static": "imports",
+           "severity": "high", "analyzed_at": "2026-11-30T10:00:00+00:00"}
     row.update(what)
     return row
 
@@ -196,8 +203,12 @@ def test_the_dossier_has_the_four_sections_with_the_later_ones_disabled():
     assert all(f'id="drivers-{name}"' in markup for name in names)
     sections = {name: re.search(r'<section[^>]*id="drivers-%s".*?</section>' % name, markup, re.S).group(0)
                 for name in names}
-    assert "data-plan" not in sections["identity"], "Identity is what this plan fills"
-    for name, plan in (("static", "B"), ("dynamic", "C"), ("kernel", "D")):
+    for name in ("identity", "static"):
+        assert "data-plan" not in sections[name], f"{name} is filled by this plan"
+        assert "drivers-panel-later" not in sections[name], name
+        assert 'id="drivers-%s-body"' % name in sections[name], name
+    assert not re.search(r"[Pp]lan B\b", re.sub(r"<[^>]+>", " ", sections["static"])), "the placeholder sentence is gone"
+    for name, plan in (("dynamic", "C"), ("kernel", "D")):
         assert 'data-plan="%s"' % plan in sections[name], (name, plan)
         text = re.sub(r"<[^>]+>", " ", sections[name])
         assert re.search(r"[Pp]lan %s\b" % plan, text), f"the {name} section does not name plan {plan}"
@@ -235,8 +246,9 @@ def test_the_help_guide_carries_the_tab_and_says_what_the_three_words_mean():
     names = re.findall(r"<h4>([^<]+)</h4>", guide)
     assert names.index("DRIVERS") == names.index("SYSCALLS") + 1, names
     entry = guide[guide.index("<h4>DRIVERS</h4>"):guide.index("<h4>LitterBox</h4>")]
-    for part in ("unknown", "no rule matched", "page hash", "workbench"):
+    for part in ("unknown", "no rule matched", "page hash", "workbench", "static findings", "Open in Rizin"):
         assert part in entry, part
+    assert "plan B" not in entry
 
 
 def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
@@ -256,7 +268,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 182)):
+    for asset, minimum in (("style.css", 106), ("theme-cyberpunk.css", 43), ("app.js", 186)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -764,24 +776,420 @@ def test_a_row_announces_the_catalog_hit_that_makes_its_state_a_finding():
     assert "no signer" in r["plain"] and "not loaded" in r["plain"], r["plain"]
 
 
+# --- The static panel: what reading the file itself found ---------------------------
+
+SHA = "a" * 64
+HOSTILE = '<img src=x onerror=alert(1)>'
+ARM64_LIMIT = "no MajorFunction pattern for arm64 in this release; driver_entry is the entry point only"
+X86_LIMIT = "no MajorFunction pattern for x86 in this release; driver_entry is the entry point only"
+
+
+def _flag(**what):
+    flag = {"type": "ioctl_dispatch", "severity": "medium",
+            "detail": "IRP_MJ_DEVICE_CONTROL is handled at 0x140001200", "address": "0x140001200",
+            "evidence": {"why": "the entry stores a handler into MajorFunction[14]", "basis": "code",
+                         "store_at": "0x140001040",
+                         "major_functions": [{"index": 14, "name": "IRP_MJ_DEVICE_CONTROL",
+                                              "handler": "0x140001200", "store_at": "0x140001040"}]}}
+    flag.update(what)
+    return flag
+
+
+def _pass(state="done", limits=(), **what):
+    one = {"state": state, "detail": None, "limits": list(limits), "analyzed_at": "2026-12-02T10:00:00+00:00",
+           "posture": _posture()}
+    one.update(what)
+    return one
+
+
+NOT_RUN = {"state": "not_run", "detail": None, "limits": [], "analyzed_at": None, "posture": None}
+FACTS = {"certificates": [
+             {"role": "signer", "subject": "CN=MICRO-STAR INTERNATIONAL CO., LTD.", "issuer": "CN=DigiCert CA",
+              "not_before": "2018-01-01T00:00:00Z", "not_after": "2020-01-01T00:00:00Z", "hash_algorithm": "sha1"},
+             {"role": "timestamp", "subject": "CN=Timestamp", "issuer": "CN=Root", "not_before": "2017-01-01T00:00:00Z",
+              "not_after": "2027-01-01T00:00:00Z", "hash_algorithm": "sha256"}],
+         "valid_at_signing": True, "expired_now": True, "sha1_only": False, "revocation": "not_checked",
+         "facts_detail": None}
+
+
+def _whole(*flags, imports=None, code=None, **what):
+    record = dict(_row(), sha1="b" * 40, md5="c" * 32, flags=list(flags), posture=_posture(),
+                  static={"imports": imports or _pass(), "code": code or dict(NOT_RUN, limits=[])},
+                  signature=dict({"signer": "MSI", "publisher": "MSI", "tbs": None, "status": "Valid",
+                                  "signed_at": "2019-01-01T00:00:00+00:00", "detail": None}, **FACTS))
+    record.update(what)
+    return record
+
+
+def _static(record, **state):
+    """driversStaticHtml of a record, with a bit of the tab's state."""
+    return _run_node(["driversStaticHtml"], """
+      Object.assign(driversState, %s);
+      out(driversStaticHtml(%s));
+    """ % (json.dumps(state), json.dumps(record)), PRELUDE)
+
+
+def _findings(record):
+    return _run_node(["driversFindingsHtml"], "out(driversFindingsHtml(%s));" % json.dumps(record))
+
+
+def _cell(html):
+    return re.search(r'class="drivers-row-flags"[^>]*>([^<]*)<', html).group(1)
+
+
+def _title(html):
+    return re.search(r'class="drivers-row-flags" title="([^"]*)"', html).group(1)
+
+
 @needs_node
-def test_the_findings_column_shows_no_measured_zero_before_plan_b():
-    """`flag_count` is `len(record["flags"])` and driver_record writes `flags=[]`
-    on every record, because the static findings are plan B's. A `0` in the
-    column would be a measured zero where no measurement exists - and the tab
-    says the opposite in two other places."""
+def test_the_findings_column_tells_unmeasured_from_zero():
+    rows = {"none": _row(static="none", flag_count=0), "zero": _row(static="imports", flag_count=0),
+            "some": _row(static="code", flag_count=3, flag_severity={"high": 1, "medium": 1, "low": 1})}
     r = _run_node(["driverRowHtml"], """
-      out({ none: driverRowHtml(%s, false, false), some: driverRowHtml(%s, false, false) });
-    """ % (json.dumps(_row(flag_count=0)), json.dumps(_row(flag_count=3))))
-    cell = lambda html: re.search(r'class="drivers-row-flags"[^>]*>([^<]*)<', html).group(1)
-    title = lambda html: re.search(r'class="drivers-row-flags" title="([^"]*)"', html).group(1)
-    assert cell(r["none"]) != "0", r["none"]
-    assert cell(r["none"]) == "–"
-    assert "plan B" in title(r["none"]), title(r["none"])
-    assert "0 static findings" not in r["none"]
-    # and a count that is really there is shown as the number it is
-    assert cell(r["some"]) == "3" and "plan B" not in title(r["some"])
-    assert "3 static findings" in re.search(r'aria-label="([^"]*)"', r["some"]).group(1)
+      out(Object.fromEntries(Object.entries(%s).map(([key, row]) => [key, driverRowHtml(row, false, false)])));
+    """ % json.dumps(rows))
+    assert _cell(r["none"]) == "–" and _cell(r["zero"]) == "0" and _cell(r["some"]) == "3"
+    assert "plan B" not in _title(r["none"]) and "not analysed" in _title(r["none"])
+    assert "imports and strings" in _title(r["zero"]) and "code" not in _title(r["zero"])
+    assert "imports, strings and code" in _title(r["some"])
+    # the label of the button says it for a screen reader too, and a measured zero is not "no findings"
+    label = lambda html: re.search(r'aria-label="([^"]*)"', html).group(1)
+    assert "3 static findings" in label(r["some"])
+    assert "no static findings in what was read" in label(r["zero"]) and "static findings" not in label(r["none"])
+    assert "high 1" in _title(r["some"]), _title(r["some"])
+
+
+@needs_node
+def test_a_row_without_the_static_field_counts_nothing():
+    r = _run_node(["driverRowHtml"], """
+      const row = %s; delete row.static;
+      out(driverRowHtml(row, false, false));""" % json.dumps(_row(flag_count=0)))
+    assert _cell(r) == "–"
+
+
+@needs_node
+def test_every_flag_has_an_open_in_rizin_with_its_address():
+    html = _static(_whole(_flag(address="0x140001010")))
+    assert "driversOpenRizin(" in html and "0x140001010" in html and "Open in Rizin" in html
+    assert SHA in html, "the button hands the SHA-256 of the record to the copy route"
+
+
+@needs_node
+def test_each_flag_says_severity_type_detail_address_and_needs_corroboration():
+    html = _static(_whole(_flag(type="permissive_device", severity="high", detail="a device with an open SDDL",
+                                address="0x140002000", needs_corroboration=True),
+                          _flag(type="process_primitive", severity="low", detail="imports PsLookupProcessByProcessId",
+                                address="0x140003000")))
+    one, two = re.findall(r'<li class="drivers-flag [^"]*".*?</li>', html, re.S)[:2]
+    for part in ("high", "permissive_device", "a device with an open SDDL", "0x140002000", "needs corroboration"):
+        assert part in one, part
+    assert "needs corroboration" not in two, "the word belongs to the flags that carry the key"
+    assert "drivers-flag-high" in one and "drivers-flag-low" in two
+
+
+@needs_node
+def test_the_loudest_flag_is_first_whatever_order_the_server_sent():
+    flags = [_flag(severity="low", type="a_low"), _flag(severity="high", type="a_high"),
+             _flag(severity="medium", type="a_medium")]
+    for html in (_static(_whole(*flags)), _findings(_whole(*flags))):
+        places = [html.index(t) for t in ("a_high", "a_medium", "a_low")]
+        assert places == sorted(places), html
+
+
+@needs_node
+def test_the_evidence_opens_with_why_and_names_what_it_read():
+    html = _static(_whole(_flag(type="ioctl_code", severity="high", evidence={
+        "why": "METHOD_NEITHER hands the handler raw pointers", "basis": "code", "code": "0x222003",
+        "device_type": 34, "function": 2048, "method": "METHOD_NEITHER", "access": "FILE_ANY_ACCESS",
+        "function_at": "0x140001200", "also_at": ["0x140001300", "0x140001340"]})))
+    evidence = re.search(r'<details.*?</details>', html, re.S).group(0)
+    assert evidence.index("METHOD_NEITHER hands") < evidence.index("0x222003") < evidence.index("0x140001200")
+    for part in ("code", "METHOD_NEITHER", "FILE_ANY_ACCESS", "0x140001340", "2048", "34"):
+        assert part in evidence, part
+    major = _static(_whole(_flag()))
+    assert "IRP_MJ_DEVICE_CONTROL" in major and "0x140001040" in major, "the stores of MajorFunction are shown"
+    again = _static(_whole(_flag(type="no_access_check", evidence={
+        "why": "no check imported", "basis": "import", "api": "ZwMapViewOfSection",
+        "checks_looked_for": ["SeSinglePrivilegeCheck", "SeAccessCheck"]})))
+    assert "SeSinglePrivilegeCheck" in again and "SeAccessCheck" in again, "what was looked for is said"
+
+
+@needs_node
+def test_static_shows_both_passes_with_their_state_time_and_every_limit_as_its_own_item():
+    imports = _pass(limits=["Only the import table was read.", "2 imports are by ordinal."])
+    code = _pass(limits=[ARM64_LIMIT, X86_LIMIT], level="entry")
+    html = _static(_whole(imports=imports, code=code))
+    for part in ("Only the import table was read.", "2 imports are by ordinal.", ARM64_LIMIT, X86_LIMIT,
+                 "done", "2026-12-02", "Imports and strings", "Code"):
+        assert part in html, part
+    items = re.findall(r"<li>([^<]*)</li>", html)
+    for limit in ("Only the import table was read.", "2 imports are by ordinal.", ARM64_LIMIT, X86_LIMIT):
+        assert limit in items, ("each limit is an item of its own", limit)
+    # a pass that did not run says so, and is not a pass without limits
+    assert "not run" in _static(_whole())
+    skipped = _static(_whole(code=_pass("skipped", detail="not a PE image")))
+    assert "skipped" in skipped and "not a PE image" in skipped
+
+
+@needs_node
+def test_the_code_button_reads_analyse_until_the_code_pass_is_done():
+    for state, word in (("not_run", "Analyse code"), ("failed", "Analyse code"), ("skipped", "Analyse code"),
+                        ("done", "Analyse again")):
+        code = _pass(state) if state != "not_run" else dict(NOT_RUN)
+        html = _static(_whole(code=code))
+        button = re.search(r'<button[^>]*driversAnalyzeCode\([^>]*>([^<]*)</button>', html)
+        assert button and button.group(1) == word, (state, html)
+        assert SHA in html
+    busy = _static(_whole(), analyzing=SHA)
+    assert re.search(r'<button[^>]*driversAnalyzeCode\([^>]*disabled', busy), "no second press while one runs"
+
+
+@needs_node
+def test_a_pass_that_ran_on_the_server_is_shown_while_it_runs_and_when_it_failed():
+    running = {"sha256": SHA, "state": "running", "detail": None, "started_at": "2026-12-02T10:00:00+00:00",
+               "finished_at": None}
+    failed = dict(running, state="failed", detail="rizin died: signal 11", finished_at="2026-12-02T10:01:00+00:00")
+    rows = [_row()]
+    r = _static(_whole(), analysis=running, rows=rows)
+    assert "running" in r and "rtcore64.sys" in r, r
+    r = _static(_whole(), analysis=failed, rows=rows)
+    assert "failed" in r and "rizin died: signal 11" in r, r
+    done = _static(_whole(), analysis=dict(running, state="done"), rows=rows)
+    assert "rizin died" not in done
+
+
+@needs_node
+def test_findings_no_longer_dumps_json():
+    html = _findings(_whole(_flag(detail="a finding"), _flag(type="ioctl_code", detail="IOCTL 0x222003")))
+    assert "{&quot;" not in html and "{&#" not in html and '{"' not in html
+    assert "a finding" in html and "IOCTL 0x222003" in html and "0x140001200" in html
+    assert "JSON.stringify" not in re.search(r"function driversFindingsHtml\(.*?\n}\n", SOURCE, re.S).group(0)
+    assert "JSON.stringify" not in re.search(r"function driversFlagLineHtml\(.*?\n}\n", SOURCE, re.S).group(0)
+
+
+@needs_node
+def test_unanalysed_and_measured_nothing_are_two_sentences():
+    none = _findings(dict(_whole(), static={"imports": dict(NOT_RUN), "code": dict(NOT_RUN)}))
+    zero = _findings(_whole(imports=_pass(limits=["Only the import table was read."])))
+    assert none != zero
+    assert "not analysed" in none and "no static findings" not in none
+    assert "no static findings in what was read" in zero and "not analysed" not in zero
+    assert "Only the import table was read." in zero, "the limits stand beside a measured zero"
+    # a row (static is the word) says the same two things
+    assert "not analysed" in _findings(_row(static="none"))
+    assert "no static findings in what was read" in _findings(_row(static="imports"))
+
+
+@needs_node
+def test_the_code_pass_limits_stand_with_a_measured_zero_of_the_code_too():
+    html = _findings(_whole(imports=_pass(), code=_pass(limits=[ARM64_LIMIT])))
+    assert ARM64_LIMIT in html and "no static findings in what was read" in html
+
+
+@needs_node
+def test_a_504_says_the_analysis_goes_on_and_a_later_open_shows_the_result():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s];
+      driversState.selected = %s;
+      driversState.record = %s;
+      answers['/api/drivers/analyze'] = { ok: false, status: 504, json: async () => ({ running: true }) };
+      const ok = await driversAnalyzeCode(%s);
+      out({ ok, notice: els['drivers-static-body'].innerHTML, analyzing: driversState.analyzing,
+            toasts: toasts.length });
+    """ % (json.dumps(_row()), json.dumps(SHA), json.dumps(_whole()), json.dumps(SHA)), PRELUDE)
+    assert r["ok"] is False and "still running" in r["notice"], r
+    assert "the result is stored when it ends" in r["notice"]
+    assert r["analyzing"] == "", "the press is over: the thread of the server is not this page's"
+
+
+@needs_node
+def test_every_failure_of_analyze_says_what_the_server_said():
+    cases = {"busy": (409, {"busy": True, "sha256": "b" * 64}, "another driver"),
+             "changed": (409, {"error": "the file changed or is gone"}, "the file changed or is gone"),
+             "rizin": (503, {"error": "rizin is not installed", "path": "C:\\tools\\rizin.exe"}, "rizin is not installed"),
+             "died": (502, {"error": "rizin died: signal 11"}, "rizin died: signal 11"),
+             "not_pe": (422, {"error": "not a PE image"}, "not a PE image"),
+             "windows": (501, {"error": "the drivers of this machine can only be read on Windows"},
+                         "can only be read on Windows"),
+             "gone": (404, {"error": "no driver record"}, "no driver record"),
+             "nothing": (500, {}, "500")}
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s, { ...%s, id: %s, sha256: %s, name: 'other.sys' }];
+      driversState.selected = %s; driversState.record = %s;
+      const out_ = {};
+      for (const [key, [status, data]] of Object.entries(%s)) {
+          answers['/api/drivers/analyze'] = { ok: false, status, json: async () => data };
+          toasts.length = 0;
+          const ok = await driversAnalyzeCode(%s);
+          out_[key] = { ok, html: els['drivers-static-body'].innerHTML, toasts: toasts.length };
+      }
+      out(out_);
+    """ % (json.dumps(_row()), json.dumps(_row()), json.dumps("b" * 64), json.dumps("b" * 64), json.dumps(SHA),
+           json.dumps(_whole()), json.dumps({k: v[:2] for k, v in cases.items()}), json.dumps(SHA)), PRELUDE)
+    for key, (_, data, said) in cases.items():
+        assert said.lower() in r[key]["html"].lower(), (key, r[key]["html"][-400:])
+        assert r[key]["ok"] is False and r[key]["toasts"] == 1, (key, "a failure is never silent")
+    assert "other.sys" in r["busy"]["html"], "who is running"
+    assert "C:\\tools\\rizin.exe" in r["rizin"]["html"]
+
+
+@needs_node
+def test_a_finished_analysis_updates_the_dossier_and_the_row_without_a_refresh():
+    before = _row(static="imports", flag_count=0)
+    after = _whole(_flag(), code=_pass(), flag_count=1, static="code",
+                   flag_severity={"high": 0, "medium": 1, "low": 0})
+    row_after = _row(static="code", flag_count=1, flag_severity={"high": 0, "medium": 1, "low": 0})
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s]; driversState.selected = %s; driversState.record = %s;
+      answers['/api/drivers/analyze'] = { ok: true, status: 200,
+          json: async () => ({ ok: true, driver: %s, row: %s }) };
+      const before = calls.length;
+      const ok = await driversAnalyzeCode(%s);
+      out({ ok, rows: driversState.rows.length, flags: driversState.record.flags.length,
+            cell: els['drivers-rows'].innerHTML, statics: els['drivers-static-body'].innerHTML,
+            findings: els['drivers-findings'].innerHTML, urls: calls.slice(before), analyzing: driversState.analyzing });
+    """ % (json.dumps(before), json.dumps(SHA), json.dumps(_whole()), json.dumps(after), json.dumps(row_after),
+           json.dumps(SHA)), PRELUDE)
+    assert r["ok"] is True and r["rows"] == 1 and r["flags"] == 1 and r["analyzing"] == ""
+    assert _cell(r["cell"]) == "1" and "Analyse again" in r["statics"] and "ioctl_dispatch" in r["findings"]
+    assert r["urls"] == ["/api/drivers/analyze"], ("no full refresh after a good answer", r["urls"])
+
+
+@needs_node
+def test_analyze_posts_the_sha256_the_way_the_inventory_posts():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s]; driversState.selected = %s; driversState.record = %s;
+      const seen = [];
+      globalThis.fetch = async (url, options) => {
+          seen.push({ url, method: (options || {}).method, body: (options || {}).body,
+                      type: ((options || {}).headers || {})['Content-Type'] });
+          return { ok: false, status: 504, json: async () => ({ running: true }) };
+      };
+      await driversAnalyzeCode(%s);
+      await driversOpenRizin(%s, '0x140001010');
+      out(seen);
+    """ % (json.dumps(_row()), json.dumps(SHA), json.dumps(_whole()), json.dumps(SHA), json.dumps(SHA)), PRELUDE)
+    assert r[0]["url"] == "/api/drivers/analyze" and r[0]["method"] == "POST"
+    assert json.loads(r[0]["body"]) == {"sha256": SHA} and r[0]["type"] == "application/json"
+    assert r[1]["url"] == f"/api/drivers/{SHA}/rizin-copy" and r[1]["method"] == "POST"
+    block = _block()
+    assert not re.search(r"fetch\(", re.sub(r"async function driversApi.*?\n}\n", "", block, flags=re.S)), \
+        "every request of the block goes through driversApi"
+
+
+@needs_node
+def test_open_in_rizin_copies_opens_and_seeks():
+    log = _run_async(DRIVERS_FUNCTIONS, """
+      const log = [];
+      globalThis.fetch = async (url, options) => {
+          log.push((options.method || 'GET') + ' ' + url);
+          return { ok: true, status: 200, json: async () => ({ path: 'C:\\\\up\\\\aaaa_x.sys' }) };
+      };
+      globalThis.openInRizin = async (path, options) => { log.push('openInRizin ' + path + ' ' + JSON.stringify(options)); return true; };
+      globalThis.rizinSeek = async (addr, source) => { log.push('rizinSeek ' + addr + ' ' + source); return true; };
+      const ok = await driversOpenRizin(%s, '0x140001010');
+      out({ ok, log });
+    """ % json.dumps(SHA), PRELUDE)
+    assert log["ok"] is True
+    assert log["log"] == ["POST /api/drivers/" + SHA + "/rizin-copy",
+                          'openInRizin C:\\up\\aaaa_x.sys {"preset":false}', "rizinSeek 0x140001010 drivers"]
+
+
+@needs_node
+def test_a_failed_copy_is_shown_and_nothing_is_opened():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s]; driversState.selected = %s; driversState.record = %s;
+      const log = [];
+      globalThis.openInRizin = async () => { log.push('openInRizin'); return true; };
+      globalThis.rizinSeek = async () => { log.push('rizinSeek'); return true; };
+      answers['/api/drivers/%s/rizin-copy'] = { ok: false, status: 409,
+          json: async () => ({ error: 'the file changed or is gone' }) };
+      const ok = await driversOpenRizin(%s, '0x140001010');
+      out({ ok, log, html: els['drivers-static-body'].innerHTML, toasts: toasts.length });
+    """ % (json.dumps(_row()), json.dumps(SHA), json.dumps(_whole()), SHA, json.dumps(SHA)), PRELUDE)
+    assert r["ok"] is False and r["log"] == []
+    assert "the file changed or is gone" in r["html"] and r["toasts"] == 1
+
+
+@needs_node
+def test_a_copy_that_rizin_would_not_open_is_not_followed_by_a_seek():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s]; driversState.selected = %s; driversState.record = %s;
+      const log = [];
+      answers['/api/drivers/%s/rizin-copy'] = { ok: true, status: 200, json: async () => ({ path: 'C:\\\\x.sys' }) };
+      globalThis.openInRizin = async () => false;
+      globalThis.rizinSeek = async () => { log.push('rizinSeek'); return true; };
+      const ok = await driversOpenRizin(%s, '0x140001010');
+      out({ ok, log, html: els['drivers-static-body'].innerHTML });
+    """ % (json.dumps(_row()), json.dumps(SHA), json.dumps(_whole()), SHA, json.dumps(SHA)), PRELUDE)
+    assert r["ok"] is False and r["log"] == [] and "RIZIN tab" in r["html"], r
+
+
+@needs_node
+def test_hostile_text_in_a_flag_is_escaped():
+    flag = _flag(type=HOSTILE, detail=HOSTILE, address=HOSTILE,
+                 evidence={"why": HOSTILE, "basis": HOSTILE, "api": HOSTILE, "also_at": [HOSTILE],
+                           "checks_looked_for": [HOSTILE],
+                           "major_functions": [{"index": 1, "name": HOSTILE, "handler": HOSTILE, "store_at": HOSTILE}]})
+    pass_ = _pass(limits=[HOSTILE], detail=HOSTILE)
+    html = _static(_whole(flag, imports=pass_, code=pass_), analysis={"sha256": SHA, "state": "failed",
+                                                                      "detail": HOSTILE}, staticNotice=HOSTILE)
+    assert HOSTILE not in html and "&lt;img" in html
+    assert HOSTILE not in _findings(_whole(flag, imports=pass_))
+
+
+@needs_node
+def test_identity_shows_the_chain_the_window_and_the_facts_with_not_known_for_none():
+    r = _run_node(["driversIdentityHtml", "driversWholeRecord", "driversDigestsHtml", "driversSignatureHtml",
+                   "driversCatalogEntryHtml", "driversRecordPostureHtml"], """
+      out({ known: driversIdentityHtml(%s), unknown: driversIdentityHtml(%s), plain: driversIdentityHtml(%s) });
+    """ % (json.dumps(_whole()), json.dumps(_whole(signature=dict(
+        _whole()["signature"], valid_at_signing=None, expired_now=None, sha1_only=None,
+        facts_detail="the signing time is not known"))),
+           json.dumps(dict(_whole(), signature={"signer": "MSI", "publisher": None, "tbs": None, "status": "Valid",
+                                                "signed_at": None, "detail": None}))))
+    known, unknown = r["known"], r["unknown"]
+    for part in ("signer", "timestamp", "CN=MICRO-STAR INTERNATIONAL CO., LTD.", "CN=DigiCert CA", "2018-01-01T00:00:00Z",
+                 "2020-01-01T00:00:00Z", "sha1", "not checked"):
+        assert part in known, part
+    fact = lambda html, name: re.search(
+        r'drivers-field-name">%s</span><span class="drivers-field-value"[^>]*>([^<]*)<' % re.escape(name), html).group(1)
+    assert fact(known, "Valid at signing") == "yes" and fact(known, "Expired now") == "yes"
+    assert fact(known, "SHA-1 only") == "no"
+    for name in ("Valid at signing", "Expired now", "SHA-1 only"):
+        assert fact(unknown, name) == "not known", name
+    assert fact(unknown, "Revocation") == "not checked" and "the signing time is not known" in unknown
+    assert "Revocation" not in r["plain"], "a record without the facts claims none"
+
+
+@needs_node
+def test_hostile_text_in_the_certificates_is_escaped():
+    facts = dict(FACTS, certificates=[dict(FACTS["certificates"][0], subject=HOSTILE, issuer=HOSTILE,
+                                           not_before=HOSTILE, hash_algorithm=HOSTILE)], facts_detail=HOSTILE)
+    r = _run_node(["driversIdentityHtml", "driversWholeRecord", "driversDigestsHtml", "driversSignatureHtml",
+                   "driversCatalogEntryHtml", "driversRecordPostureHtml"], """
+      out(driversIdentityHtml(%s));""" % json.dumps(_whole(signature=dict(_whole()["signature"], **facts))))
+    assert HOSTILE not in r and "&lt;img" in r
+
+
+def test_flag_severities_have_classes_in_both_sheets_and_no_success_or_red_colour():
+    for severity in ("high", "medium", "low"):
+        for sheet in (STYLE_CSS, THEME_CSS):
+            rules = {k: v for k, v in _rules(sheet).items() if f".drivers-flag-{severity}" in k}
+            assert rules, (sheet, severity)
+            body = " ".join(rules.values())
+            assert not [c for c in SUCCESS_COLOURS + RED_COLOURS if c in body], (sheet, severity, body)
+    assert "drivers-panel-later" not in _read(INDEX_HTML).split('id="drivers-static"')[1].split("</section>")[0]
+
+
+def test_the_three_severities_are_three_tones_in_each_sheet():
+    for sheet in (STYLE_CSS, THEME_CSS):
+        rules = _rules(sheet)
+        tones = {}
+        for severity in ("high", "medium", "low"):
+            body = " ".join(v for k, v in rules.items() if f".drivers-flag-{severity}" in k)
+            tones[severity] = re.sub(r"\s+", "", body)
+        assert len(set(tones.values())) == 3, (sheet, tones)
 
 
 def test_the_narrow_layout_scrolls_instead_of_clipping_the_dossier():

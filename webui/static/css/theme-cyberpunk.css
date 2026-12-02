@@ -282,3 +282,25 @@
     --fw-grat: var(--cp-line);
     --fw-chamber: var(--cp-magenta);
 }
+
+/* --- DRIVERS tab: the severity of a static finding. Orange, amber and the cyan of the palette's info tone - never
+   the red of the posture banner and never the green of a clean result. The word of the severity is on the page
+   beside the tone. --- */
+:root[data-theme="cyberpunk"] .drivers-flag-high .drivers-flag-sev {
+    color: var(--cp-orange);
+}
+:root[data-theme="cyberpunk"] .drivers-flag-high.drivers-flag {
+    border-left-color: var(--cp-orange);
+}
+:root[data-theme="cyberpunk"] .drivers-flag-medium .drivers-flag-sev {
+    color: var(--cp-amber);
+}
+:root[data-theme="cyberpunk"] .drivers-flag-medium.drivers-flag {
+    border-left-color: var(--cp-amber);
+}
+:root[data-theme="cyberpunk"] .drivers-flag-low .drivers-flag-sev {
+    color: var(--cp-cyan);
+}
+:root[data-theme="cyberpunk"] .drivers-flag-low.drivers-flag {
+    border-left-color: var(--cp-cyan);
+}
