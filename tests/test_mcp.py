@@ -605,6 +605,17 @@ def test_tdc_driver_report_tells_unanalysed_from_nothing_found(api):
     assert _IMPORT_LIMIT in out and "not read" in out
 
 
+def test_tdc_driver_report_says_skipped_with_its_reason_and_not_not_analysed(api):
+    skipped = _passes(imports="skipped")
+    skipped["imports"]["detail"] = "not a driver the pass can read: the file imports no kernel module"
+    out = _report_for(api, flags=[], static=skipped)
+    assert "skipped: not a driver the pass can read" in out and "not analysed" not in out
+    failed = _passes(imports="failed")
+    failed["imports"]["detail"] = "the imports and strings cannot be read: boom"
+    out = _report_for(api, flags=[], static=failed)
+    assert "failed: the imports and strings cannot be read: boom" in out and "not analysed" not in out
+
+
 def test_tdc_driver_report_names_a_code_pass_that_has_not_run_and_the_limits_of_one_that_has(api):
     assert "Code pass: not run" in _report_for(api)
     out = _report_for(api, static=_passes(code="done", code_limits=[_CODE_LIMIT]))

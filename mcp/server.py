@@ -1984,7 +1984,14 @@ def _driver_static_lines(record: dict) -> list[str]:
     flags.sort(key=lambda f: _DRIVER_SEVERITIES.index(f["severity"]) if f.get("severity") in _DRIVER_SEVERITIES
                else len(_DRIVER_SEVERITIES))
     lines = []
-    if measured == "none":
+    ended = next(((key, static[key]) for key, _ in _DRIVER_PASSES if isinstance(static.get(key), dict)
+                  and static[key].get("state") in ("skipped", "failed")), None)
+    if measured == "none" and ended:
+        key, one = ended
+        lines.append(f"Static findings: none - the {key} pass {one['state']}: "
+                     f"{_one_line(one.get('detail') or 'no reason given', 200)}; nothing of the file was read by it, "
+                     "so this is not \"nothing found\"")
+    elif measured == "none":
         lines.append("Static findings: not analysed - no static pass has produced a result for this record, so "
                      "nothing is said about it; that is not \"nothing found\"")
     elif not flags:

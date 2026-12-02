@@ -162,8 +162,10 @@ every source it was found in. An inventory run reads three system sources:
 
 So the three enumerations carry two of the four source words. `dropped` (a
 sample brought it) and `uploaded` (somebody handed it in) are the two stronger
-claims a record can carry, and the filter offers them; nothing fills them in
-this release, so they find nothing yet. Where they do apply they name the row,
+claims a record can carry, and the filter offers them. `uploaded` is produced
+where **Analyse code** (`POST /api/drivers/analyze` with a `path`) is given a
+file whose bytes have no record yet; nothing produces `dropped` in this
+release, so it finds nothing yet. Where they do apply they name the row,
 because "a sample dropped this file" is recorded in no other field, while
 *loaded* and *on disk* are states the machine still reports in `base`, `size`
 and `service`.

@@ -150,9 +150,11 @@ from this run and from the ones before it.
 
 Filters: `source` (one of `dropped`, `uploaded`, `loaded`, `disk`, held against
 every source of a record, not only the one it is shown under) and `blocklist`
-(`blocked`, `allowed`, `unknown`); anything else is a `400`. `dropped` and
-`uploaded` are valid values that match nothing in this release — no producer
-fills them yet.
+(`blocked`, `allowed`, `unknown`); anything else is a `400`. `uploaded` is
+produced by [`POST /api/drivers/analyze`](#post-apidriversanalyze) with a `path`
+(bytes that have no record become one with `source: "uploaded"`), so it matches
+those records; `dropped` is a valid value with no producer in this release and
+matches nothing.
 
 `analysis` is the same for the last code pass of
 [`POST /api/drivers/analyze`](#post-apidriversanalyze) - `{sha256, state, detail,
@@ -222,9 +224,9 @@ carries `limits`, one sentence for each thing it did not reach.
 and by address inside a severity). A finding is
 
 ```json
-{"type": "memory_primitive", "severity": "high", "detail": "MmMapIoSpace is imported: ...",
+{"type": "no_access_check", "severity": "medium", "detail": "MmMapIoSpace is imported and none of ... is.",
  "address": "0x140002038",
- "evidence": {"why": "...", "basis": "import", "api": "MmMapIoSpace"},
+ "evidence": {"why": "...", "basis": "import", "primitive": "MmMapIoSpace", "checks_looked_for": ["SeAccessCheck", "..."]},
  "needs_corroboration": true}
 ```
 
@@ -247,9 +249,9 @@ driver. Static findings do **not** reach the BYOVD verdict or `severity`; the
 | `ioctl_dispatch` | code | the store into `MajorFunction[IRP_MJ_DEVICE_CONTROL]` | the handler |
 | `ioctl_code` | code | the constants the handler (or a function it calls directly) compares, decoded as a `CTL_CODE`; only in the handler, never a byte scan of the image | the comparing instruction |
 
-`ioctl_code` has the severity of how its code reaches the handler: `high` for
-`METHOD_NEITHER` with `FILE_ANY_ACCESS`, `medium` for `METHOD_NEITHER` alone,
-`low` otherwise. The evidence carries the decoded fields (`code`,
+`ioctl_code` keys its severity on the decoded method and access of the code:
+`high` for `METHOD_NEITHER` with `FILE_ANY_ACCESS`, `medium` for `METHOD_NEITHER`
+alone, `low` otherwise. The evidence carries the decoded fields (`code`,
 `device_type`, `function`, `method`, `access`).
 
 **`IoCreateDeviceSecure` is never in an import table**: it comes from
@@ -272,7 +274,8 @@ are templates:
   module they are imported from, so a listed name that another module exports
   counts as the kernel's.* / *`MmGetSystemRoutineAddress` is imported: the
   driver can look up kernel routines by name at run time, so its import table is
-  not the whole list of what it calls* (and with no access check imported, that
+  not the whole list of what it calls* (and where a primitive is imported and no
+  access check is, that the absence of an access check proves nothing and
   `no_access_check` is not reported; the same for `FltGetRoutineAddress`). A
   string with no address (outside every section), an SDDL string longer than 1024
   characters and one that holds a deny ACE for Everyone each have a sentence of
@@ -343,6 +346,7 @@ sessions of the RIZIN tab, which a second "tab" of the same file would move.
 | `409` | `{error}` | no path of the record has those bytes any more ("changed or is gone"), or the copy changed before rizin opened it |
 | `422` | `{error}` | a `path` that is no PE the pass can read |
 | `501` | `{error}` | for a stored record, off Windows: its bytes cannot be read again |
+| `500` | `{error}` | a file could not be read or written (an `OSError`), or the pass failed with an unexpected exception (`the code pass failed: <type>: <message>`) |
 | `502` | `{error}` | rizin's analysis failed, did not end within its limit plus 30 s, or rizin gave up (`RizinTimeout`, `RizinDied`, `RizinTooLarge`, `RizinBusy`, `SessionEnded`, named) |
 | `503` | `{error, path}` | rizin is not installed, at `path` |
 | `504` | `{running: true}` | the request gave up after 300 s: the pass goes on and is still stored |
@@ -355,9 +359,15 @@ How the last pass ended, after a `504` too, is the `analysis` of
 `{"path"}`: a copy of the driver in the rizin upload folder for the RIZIN tab to
 open, made the way `analyze` makes its own, with the copy held against the
 record's SHA-256. A copy that is there and matches is answered as it is, and one
-that is gone (the folder is pruned) is made again, so nobody owns it. `400` and
-`404` as `GET /api/drivers/<sha256>`, `409` where no path of the record still has
-its bytes, `501` off Windows.
+that is gone (the folder is pruned) is made again, so nobody owns it.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{path}` | the copy is there and matches the record's SHA-256 |
+| `400`, `404` | `{error}` | as `GET /api/drivers/<sha256>` |
+| `409` | `{error}` | no path of the record still has its bytes |
+| `500` | `{error}` | an `OSError` reading the record's bytes or writing the copy |
+| `501` | `{error}` | off Windows, where the bytes cannot be read again |
 
 ## POST `/api/drivers/inventory`
 
