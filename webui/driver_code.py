@@ -93,9 +93,22 @@ LIMIT_KMDF = ("KMDF: the framework dispatches; EvtIoDeviceControl is registered 
 LIMIT_MINIFILTER = "minifilter: the callbacks are in the FLT_REGISTRATION and are not followed"
 LIMIT_NO_STORE = ("DriverEntry stores no MajorFunction entry this pass recognises; a loop or a helper may fill "
                   "the table")
+LIMIT_NO_DEVICE_CONTROL = ("DriverEntry stores no IRP_MJ_DEVICE_CONTROL entry this pass recognises; a loop or a "
+                           "helper may fill it")
 LIMIT_NO_CODES = "the handler compares no constant this pass reads as an IOCTL code; a jump table is not read"
 TAIL_JUMP = "followed the entry point's tail jump"
 
+# a call may overwrite every register the calling convention does not make the callee preserve
+_CALLS = ("call", "ucall", "rcall", "icall", "ircall", "ccall", "uccall")
+_CALLER_SAVED = {"x64": frozenset({"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"}),
+                 "arm64": frozenset({f"x{n}" for n in range(19)} | {"x30", "lr"})}
+_WHY_CODE = {
+    "compare": "the IOCTL handler compares this constant: a DeviceIoControl code the driver answers",
+    "subtract": "the IOCTL handler subtracts it from the control code it switches on: a DeviceIoControl code the "
+                "driver answers",
+    "chain-compare": "the IOCTL handler compares the control code it switches on, less what it subtracted before, "
+                     "with this value: a DeviceIoControl code the driver answers",
+}
 _ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="}
 _X64_REG = re.compile(r"^(?:r(?:[abcd]x|[sd]i|[bs]p|ip|\d{1,2}[dwb]?)|e(?:[abcd]x|[sd]i|[bs]p|ip)|[abcd]l)$")
 _ARM_REG = re.compile(r"^(?:[xw](?:\d{1,2}|zr)|sp|lr|fp)$")
@@ -222,6 +235,11 @@ class _Pass:
         entry_ops = [op for op in entry_ops["ops"] if isinstance(op, dict) and isinstance(op.get("offset"), int)] \
             if entry_ops else []
         driver_entry, ops, detail = self.entry_function(entry_ops)
+        if not ops:                       # the command's own limit says why; nothing was read to find no store in
+            self.flag("driver_entry", "low", f"DriverEntry at {hex(driver_entry)}: its instructions could not be "
+                      f"read", driver_entry, why="the entry point the PE header names; rizin gave none of its "
+                      "instructions, so no MajorFunction entry is read", major_functions=[])
+            return _state("done", None, self.limits, self.flags, self.asked)
         scan = _Scan(self.arch, {_DRIVER_OBJECT[self.arch]})
         scan.run(ops)
         majors = [{"index": index, "name": IRP_MJ[index], "handler": hex(handler) if handler is not None else None,
@@ -235,6 +253,8 @@ class _Pass:
                       "DRIVER_OBJECT it is called with", **evidence)
         if not majors:
             self.limits.append(LIMIT_NO_STORE)
+        elif not any(index == IRP_MJ_DEVICE_CONTROL for index, _, _ in scan.stores):
+            self.limits.append(LIMIT_NO_DEVICE_CONTROL)
         for index, handler, at in scan.stores:
             if handler is None:
                 self.limits.append(f"MajorFunction[{IRP_MJ[index]}] is stored at {hex(at)} from a register "
@@ -313,7 +333,7 @@ class _Pass:
         scan = _Scan(self.arch, set())
         scan.run(ops)
         found = 0
-        for code, at in scan.codes:
+        for code, at, how in scan.codes:
             found += 1
             if code in self.codes:
                 continue
@@ -323,14 +343,14 @@ class _Pass:
             # FILE_ANY_ACCESS alone is the default of nearly every IOCTL and stays low (the brief's test:
             # 0x222004, METHOD_BUFFERED with FILE_ANY_ACCESS, is low); METHOD_NEITHER alone is medium
             severity = "high" if neither and any_access else "medium" if neither else "low"
-            why = ["the IOCTL handler compares this constant: a DeviceIoControl code the driver answers"]
+            why = [_WHY_CODE[how]]
             if neither:
                 why.append("METHOD_NEITHER hands the handler the caller's raw user-mode pointers")
             if any_access:
                 why.append("FILE_ANY_ACCESS lets any handle to the device send it")
             self.flag("ioctl_code", severity, f"IOCTL {decoded['code']}: device {hex(decoded['device_type'])}, "
                       f"function {hex(decoded['function'])}, {decoded['method']}, {decoded['access']}", at,
-                      why="; ".join(why), **{**decoded, "function": hex(function)})
+                      why="; ".join(why), **decoded, function_at=hex(function))
         return found
 
 
@@ -347,10 +367,10 @@ class _Scan:
         for op in ops:
             self.step(op)
 
-    def emit(self, value, at):
+    def emit(self, value, at, how):
         value &= 0xFFFFFFFF
         if (value >> 16) & 0xFFFF:
-            self.codes.append((value, at))
+            self.codes.append((value, at, how))
 
     def step(self, op):
         esil, at, kind = op.get("esil"), op["offset"], op.get("type")
@@ -363,12 +383,16 @@ class _Scan:
                     (off - MAJOR_FUNCTION_OFFSET) % POINTER_SIZE == 0:
                 self.stores.append(((off - MAJOR_FUNCTION_OFFSET) // POINTER_SIZE, self.lea.get(src), at))
         if kind == "cmp":
-            value = op.get("val") if isinstance(op.get("val"), int) else None
+            compared = _compared(esil, self.arch)
+            value, source = (op["val"], None) if isinstance(op.get("val"), int) else (None, None)
             if value is None:
-                compared = _compared(esil, self.arch)
-                value = next((self.const[r] for r in compared if r in self.const), None)
-            if value is not None:
-                self.emit(value, at)
+                source = next((r for r in compared if r in self.const), None)
+                value = self.const.get(source)
+            chained = next((r for r in compared if r != source and r in self.chain), None)
+            if value is not None and chained is not None:      # sub eax, X; cmp eax, Y tests the code X + Y
+                self.emit(self.chain[chained] + value, at, "chain-compare")
+            elif value is not None:
+                self.emit(value, at, "compare")
         if effect[0] in ("sub", "add", "sub3"):
             amount, dst, width = effect[1], effect[-2], effect[-1]
             if effect[0] == "add":
@@ -376,7 +400,7 @@ class _Scan:
             if amount is not None:
                 start = self.chain.get(effect[2] if effect[0] == "sub3" else dst, 0)
                 value = (start + amount) & 0xFFFFFFFF
-                self.emit(value, at)
+                self.emit(value, at, "subtract")
                 new["chain"] = (dst, value)
         if kind == "lea" and isinstance(op.get("ptr"), int):
             written = _written(esil, self.arch)
@@ -393,7 +417,10 @@ class _Scan:
             src = new["copy"][0]
             copied = {"lea": self.lea.get(src), "const": self.const.get(src), "chain": self.chain.get(src),
                       "dobj": src in self.driver_object}
-        for reg in _written(esil, self.arch):
+        clobbered = set(_written(esil, self.arch))
+        if kind in _CALLS:
+            clobbered |= _CALLER_SAVED.get(self.arch, frozenset())
+        for reg in clobbered:
             self.lea.pop(reg, None)
             self.const.pop(reg, None)
             self.chain.pop(reg, None)

@@ -57,6 +57,7 @@ def frozen_answers(name):
 
 
 def ask_from(name, answers=None):
+    """An `ask` over the answers frozen for `name`, or over `answers`."""
     answers = frozen_answers(name) if answers is None else answers
 
     def ask(cmd):
@@ -208,9 +209,10 @@ def test_method_neither_with_any_access_is_high():
 def test_an_ioctl_code_sits_at_its_comparing_instruction_and_names_its_function():
     flags = {f["evidence"]["code"]: f for f in run("code_x64.sys")["flags"] if f["type"] == "ioctl_code"}
     assert flags["0x222004"]["address"] == "0x1400011ff"
-    assert flags["0x222004"]["evidence"]["function"] == hex(HANDLER_X64)
+    assert flags["0x222004"]["evidence"]["function_at"] == hex(HANDLER_X64)
+    assert flags["0x222004"]["evidence"]["function"] == 0x801                 # the CTL_CODE's own field
     assert flags["0x222014"]["address"] == "0x140001218"                 # sub eax, 4
-    assert flags["0x226003"]["evidence"]["function"] == hex(HELPER_X64)
+    assert flags["0x226003"]["evidence"]["function_at"] == hex(HELPER_X64)
     assert flags["0x22200f"]["evidence"]["method"] == "METHOD_NEITHER"
 
 
@@ -337,6 +339,97 @@ def test_nothing_answered_at_all_is_failed():
         raise RuntimeError("rizin died")
     out = driver_code.analyze(ask, arch="x64", kind="wdm", **image("code_x64.sys"))
     assert out["state"] == "failed" and out["flags"] == [] and out["detail"]
+
+
+def test_a_code_from_a_sub_chain_says_it_is_subtracted_not_compared():
+    flags = {f["evidence"]["code"]: f for f in run("code_x64.sys")["flags"] if f["type"] == "ioctl_code"}
+    assert "subtracts it" in flags["0x222014"]["evidence"]["why"]
+    assert "compares" not in flags["0x222014"]["evidence"]["why"]
+    assert "compares this constant" in flags["0x222004"]["evidence"]["why"]
+
+
+def test_a_cmp_after_a_sub_chain_compares_against_the_chain_plus_its_immediate():
+    answers = copy.deepcopy(frozen_answers("code_x64.sys"))
+    answers[f"pdfj @ {hex(HANDLER_X64)}"]["ops"] = [
+        op(0x1400011f0, "mov", "ecx,rax,="),                                           # mov eax, ecx
+        op(0x1400011f2, "sub", "2236416,eax,-=,$z,zf,:=", val=2236416, ptr=2236416),  # sub eax, 0x222000
+        op(0x1400011f7, "cmp", "8,eax,==,$z,zf,:=", val=8, ptr=8),                    # cmp eax, 8
+        op(0x1400011fa, "ret", "rsp,[8],rip,=,8,rsp,+="),
+    ]
+    flags = {f["evidence"]["code"]: f for f in run("code_x64.sys", ask=ask_from("code_x64.sys", answers))["flags"]
+             if f["type"] == "ioctl_code"}
+    assert flags["0x222008"]["address"] == "0x1400011f7"
+    assert "0x222000" in flags
+
+
+# --- DriverEntry, read or not ---------------------------------------------------------------------
+
+
+def test_a_driver_entry_that_stores_no_device_control_entry_says_so():
+    answers = copy.deepcopy(frozen_answers("code_x64.sys"))
+    entry = answers[f"pdfj @ {hex(ENTRY)}"]
+    entry["ops"] = [o for o in entry["ops"] if o["offset"] != STORE_X64]           # only Create is stored
+    out = run("code_x64.sys", ask=ask_from("code_x64.sys", answers))
+    assert {m["name"] for m in only(out["flags"], "driver_entry")["evidence"]["major_functions"]} == {"IRP_MJ_CREATE"}
+    assert not has(out, "ioctl_dispatch")
+    assert "DriverEntry stores no IRP_MJ_DEVICE_CONTROL entry this pass recognises; a loop or a helper may " \
+           "fill it" in out["limits"]
+
+
+def test_a_driver_entry_rizin_could_not_disassemble_is_not_read_and_not_storeless():
+    out = run("code_x64.sys", ask=ask_missing(f"pdfj @ {hex(ENTRY)}"))
+    f = only(out["flags"], "driver_entry")
+    assert f["address"] == hex(ENTRY) and "could not be read" in f["detail"]
+    assert driver_code.LIMIT_NO_STORE not in out["limits"]
+    assert any(f"pdfj @ {hex(ENTRY)}" in line for line in out["limits"])
+
+
+# --- calls ----------------------------------------------------------------------------------------
+
+
+def op(offset, type, esil, **kw):
+    return {"offset": offset, "type": type, "esil": esil, **kw}
+
+
+def entry_answers(arch, ops):
+    """Synthetic answers for a driver whose entry0 is `ops`, in the shapes rizin 0.9.1 gives."""
+    return {"iej": [{"vaddr": ENTRY, "type": "program"}],
+            "aflj": [{"offset": ENTRY, "name": "entry0", "size": 64}, {"offset": 0x140001300, "name": "fcn", "size": 4}],
+            f"pdfj @ {hex(ENTRY)}": {"addr": ENTRY, "ops": ops}}
+
+
+def synthetic(arch, ops):
+    return driver_code.analyze(ask_from(None, entry_answers(arch, ops)), arch=arch, kind="wdm",
+                               **image("code_x64.sys"))
+
+
+def test_a_call_clobbers_the_caller_saved_registers():
+    out = synthetic("x64", [
+        op(0x1400011c0, "lea", "0x19,rip,+,rax,=", ptr=CREATE_X64),          # lea rax, Create
+        op(0x1400011c7, "mov", "rax,0x70,rcx,+,=[8]"),                         # mov [rcx+0x70], rax
+        op(0x1400011cb, "call", "5368714000,rip,8,rsp,-=,rsp,=[],rip,=", jump=0x140001300),
+        op(0x1400011d0, "mov", "rax,0xe0,rcx,+,=[8]"),                         # mov [rcx+0xe0], rax
+        op(0x1400011d7, "ret", "rsp,[8],rip,=,8,rsp,+="),
+    ])
+    assert not has(out, "ioctl_dispatch")
+    assert [m["name"] for m in only(out["flags"], "driver_entry")["evidence"]["major_functions"]] == ["IRP_MJ_CREATE"]
+
+
+@pytest.mark.parametrize("arch, ops", [
+    ("x64", [op(0x1400011c0, "mov", "rcx,rbx,="),                                   # mov rbx, rcx
+             op(0x1400011c3, "lea", "0x19,rip,+,r12,=", ptr=HANDLER_X64),           # lea r12, Handler
+             op(0x1400011ca, "call", "5368714000,rip,8,rsp,-=,rsp,=[],rip,=", jump=0x140001300),
+             op(0x1400011cf, "mov", "r12,0xe0,rbx,+,=[8]"),                         # mov [rbx+0xe0], r12
+             op(0x1400011d6, "ret", "rsp,[8],rip,=,8,rsp,+=")]),
+    ("arm64", [op(0x1400011c0, "mov", "x0,x19,="),                                  # mov x19, x0
+               op(0x1400011c4, "lea", "5368713712,x20,=", ptr=HANDLER_X64),         # adr x20, Handler
+               op(0x1400011c8, "call", "pc,lr,=,5368714000,pc,=", jump=0x140001300),   # bl
+               op(0x1400011cc, "store", "x20,224,x19,+,DUP,tmp,=,=[8]"),            # str x20, [x19, 0xe0]
+               op(0x1400011d0, "ret", "lr,pc,=")]),
+])
+def test_a_callee_saved_register_survives_a_call(arch, ops):
+    out = synthetic(arch, ops)
+    assert only(out["flags"], "ioctl_dispatch")["address"] == hex(HANDLER_X64)
 
 
 @pytest.mark.skipif(not shutil.which("rizin"), reason="rizin is not installed here")
