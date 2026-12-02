@@ -286,22 +286,26 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    `incomplete`-Gründen, die nur dort stehen. Eine Aufnahme wird daher als
    eigene Art Bericht abgelegt und von dieser Auswahl ausgenommen; sichtbar ist
    sie im NETWORK-Tab und über ihre eigene Liste.
-11. **`--log-mode` ist nicht zirkulär.** Zirkulär überschreibt die *ältesten*
+11. ~~**`--log-mode` ist nicht zirkulär.**~~ **Zurückgezogen am 02.12.2026,
+   Messung 1** — die Überschrift ist falsch, nicht nur ihre Begründung. Was sie
+   wollte, steht weiter: zirkulär überschreibt die *ältesten*
    Pakete: läge eine Einreichung früh im Fenster, verlöre ihre Datei genau das,
    worum es ging, und die Aufnahme läse sich wie eine vollständige. Das ist das
-   erste Anti-Ziel wörtlich. Am Limit wird gestoppt, und dass gestoppt wurde,
-   steht im Bericht.
+   erste Anti-Ziel wörtlich. ~~Am Limit wird gestoppt, und dass gestoppt wurde,
+   steht im Bericht.~~
 
-   **Nachtrag (Aufgabe 8, auf der VM nachgemessen).** Die zweite Hälfte dieser
-   Entscheidung hält nicht: `--log-mode` *nicht* anzugeben wählt zirkulär.
-   `pktmon start` druckt „Protokollierungsmodus: Circular", `pktmon start help`
-   sagt „Standard ist kreisförmig". Am Limit wird also nicht gestoppt, sondern
-   es gehen die ältesten Pakete — und mit kleiner Grenze kam eine belastete
-   Erfassung zweimal mit **null Paketen** heraus, während mit großer Grenze
-   dieselbe Last vollständig durchkam. Was bleibt: `--log-mode circular` wird
+   **Nachtrag (Aufgabe 8, auf der VM nachgemessen).** Beide Hälften dieser
+   Entscheidung halten nicht. `--log-mode` *nicht* anzugeben **wählt** zirkulär:
+   `pktmon start` druckt „Protokollierungsmodus: Circular" bei jedem Start, auch
+   bei dem des Aufnehmers, und `pktmon start help` sagt „Standard ist
+   kreisförmig". Am Limit wird also nicht gestoppt, sondern es gehen die
+   ältesten Pakete — und mit kleiner Grenze kam eine belastete Erfassung zweimal
+   mit **null Paketen** heraus, während mit großer Grenze dieselbe Last
+   vollständig durchkam. Was bleibt: `--log-mode circular` wird
    weiter nicht geschrieben (es wäre dieselbe Wahl, nur ausgesprochen), `SIZE_MB`
    ist groß gesetzt, und die Sätze, die „stoppt am Limit" behauptet haben, sagen
-   jetzt, was gemessen wurde (`net_record.ETL_AT_LIMIT`). Den Modus zu wechseln
+   jetzt, was gemessen wurde (`net_record.ETL_AT_LIMIT`,
+   `net_system.SystemOps.capture_start`). Den Modus zu wechseln
    (`--log-mode multi-file` schreibt mehrere Dateien, die dieser Aufnehmer nicht
    kennt) ist eine Entscheidung für eine eigene Aufgabe, keine Messung.
 12. **Platz:** ein eigener, kleinerer Behalte-Zähler und ein Byte-Budget, nicht
@@ -377,24 +381,34 @@ daneben; die Rohwerte liegen in den Lauf-Ordnern unter
    | Draht | `.etl` je Minute | `adapter.pcapng` je Minute | Ordner je Minute | Verhältnis | Pakete/s |
    |---|---|---|---|---|---|
    | ruhig (41,6 s über den Knopf, 702.042 B `.etl`, Ordner 2.751.340 B) | **1,01 MB** | — | **3,97 MB** | — | — |
-   | ruhig (Task 7, zwei Proben von 12,3 und 14,0 s) | ~1,6–2,0 MB | ~5,6 MB | ~6,4 MB | ~3,1× | ~220 |
+   | ruhig (Task 7, `rec-…025657Z`: 12,25 s, 398.460 B / 1.241.328 B / Ordner 1.640.436 B, keine Einreichung) | **1,95 MB** | **6,08 MB** | **8,03 MB** | **3,12×** | ~220 |
+   | ruhig (Task 7, `rec-…025848Z`: 14,12 s, 363.748 B / 1.134.840 B / Ordner 1.973.638 B, ein Fenster von 473.772 B) | **1,55 MB** | **4,82 MB** | **8,39 MB** | **3,12×** | ~190 |
    | über den Knopf, Phase-2-Probe isoliert daneben (60,5 s: 9.032.738 B / 19.713.464 B / Ordner 28.984.727 B) | **8,96 MB** | **19,56 MB** | **28,75 MB** | **2,18×** | 267 |
-   | über den Knopf, dasselbe noch einmal, lauterer Draht (60,1 s: 44.194.493 B / 52.259.000 B / Ordner 105.447.848 B) | **44,09 MB** | **52,13 MB** | **105,19 MB** | **1,18×** | 684 |
+   | über den Knopf, dasselbe noch einmal, lauterer Draht (60,1 s: 44.194.493 B / 52.259.000 B / Ordner 105.447.848 B) | **44,12 MB** | **52,17 MB** | **105,27 MB** | **1,18×** | 684 |
    | 4 Host-Threads holen die Seite (44,1 s: 34.744.957 B / 59.725.208 B) | 47,2 MB | 81,2 MB | ~128 MB | 1,72× | 1066 |
    | das Panel des Betreibers pollt `/api/firewall/connections?max=5000` (22,9 s: 54.519.390 B / 55.300.280 B) | **142,8 MB** | **144,9 MB** | **287,7 MB** | **1,01×** | 1804 |
 
-   **Zwei Aufnahmen gleicher Länge mit derselben Detonation unterscheiden sich um
-   das 3,6-Fache.** Keine Zahl hier ist „eine Minute"; sie sind die Spanne, in
-   der eine Minute gemessen wurde. Zwei Dinge, die niemand erwartet hatte.
+   Jede Ordnerzahl ist aus den Bytes des Ordners **gelesen**, nicht aus den
+   beiden Dateien gerechnet — die beiden Task-7-Zeilen standen vorher als eine
+   mit einer gerechneten Zahl darin, und die war kleiner als die Summe ihrer
+   eigenen Dateien. Die Rechnung geht jetzt auf: 398.460 + 1.241.328 + 648 B
+   `recording.json` = 1.640.436, und 363.748 + 1.134.840 + 473.772 + 1.278 =
+   1.973.638.
+
+   **Zwei Aufnahmen gleicher Länge mit derselben Detonation unterscheiden sich im
+   Ordnerwachstum um das 3,7-Fache** (105,27 gegen 28,75 MB/min; in der `.etl`
+   allein sind es 4,9×). Keine Zahl hier ist „eine Minute"; sie sind die Spanne,
+   in der eine Minute gemessen wurde. Zwei Dinge, die niemand erwartet hatte.
    Erstens: **das Verhältnis ist keine Konstante** (die 3× aus Task 7 waren ein
    Punkt, nicht die Regel). Die `.etl`
    ist komprimiert, das pcapng nicht — je besser der Verkehr komprimiert, desto
-   größer das Verhältnis. Ein Ordner ist damit **2- bis 4-mal** so groß wie seine
-   `.etl` — gemessen 3,21× und 2,39× in den beiden Läufen über den Knopf — und
-   mehr, wenn das Fenster einer Einreichung einen großen Teil der Aufnahme
-   abdeckt, denn dieser Schnitt ist eine zweite Kopie davon (im ersten Lauf waren
-   es 582 von 16.163 Paketen und 0,8 % des Ordners, im zweiten 8.994.355 B und
-   8,5 %). Zweitens: **der stärkste gemessene
+   größer das Verhältnis. Ein Ordner ist damit **2,4- bis 5,4-mal** so groß wie
+   seine `.etl` (gemessen 2,39× / 3,21× / 3,92× / 4,12× / 5,43× über die fünf
+   Aufnahmen), und das obere Ende kommt vom Schnitt: er ist eine zweite Kopie
+   des Teils der Aufnahme, den sein Fenster abdeckt. Bei `rec-…025848Z` waren das
+   473.772 von 1.134.840 Byte, 24 % des Ordners — bei der ersten Minute über den
+   Knopf 582 von 16.163 Paketen und 0,8 %, bei der zweiten 8.994.355 B und 8,5 %.
+   Zweitens: **der stärkste gemessene
    Draht ist TDCs eigener.** Die Request-Zeilen im Mitschnitt nennen ihn: `GET
    /api/firewall/connections?max=5000&since=…` im Sekundentakt, User-Agent
    „Mozilla/5.0 (Macintosh…)" — der offene FIREWALL-Tab des Betreibers auf dem
@@ -472,8 +486,9 @@ daneben; die Rohwerte liegen in den Lauf-Ordnern unter
    | 60,1 s, 44,2 MB `.etl`, 41.115 Pakete | 3,44 s | 3,44 s | 4,21 s | 4,51 s | **24,59 s** |
 
    **Der Stopp kostet nicht „eine Zahl", er wächst mit dem Mitschnitt.** pktmon
-   selbst bleibt klein (1,8–3,4 s für den Stopp, 0,6–0,8 s für die Wandlung von
-   9 bzw. 44 MB); was den Unterschied macht, ist die Analyse der beiden Captures
+   selbst bleibt klein (1,8–3,4 s für den Stopp, **0,55 und 0,77 s** für die
+   Wandlung von 9 bzw. 44 MB — jede Differenz zweier Marken trägt ±0,25 s, eine
+   Pollperiode); was den Unterschied macht, ist die Analyse der beiden Captures
    durch dreizehn Module: 3,2 s bei 16.163 Paketen, 20,1 s bei 41.115. Wer eine
    laute Minute aufnimmt, wartet eine halbe Minute auf ihren Stopp.
 

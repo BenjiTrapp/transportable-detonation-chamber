@@ -138,19 +138,22 @@ MB = 1024 * 1024
 #   * **How large a minute is depends on what is on the wire, over two orders of magnitude.** Two recordings
 #     through this button, each with the Phase 2 probe detonating in an isolated session beside it: 60.5 s left
 #     9,032,738 bytes of ``.etl``, 19,713,464 of ``adapter.pcapng`` and a folder of 28,984,727 (**9.0, 19.6 and
-#     29.0 MB a minute**), and 60.1 s on a busier wire left 44,194,493, 52,259,000 and a folder of 105,447,848
-#     (**44.1, 52.1 and 105.2 MB a minute**). With the operator's own panel polling its connections - TDC's own
+#     28.8 MB a minute**), and 60.1 s on a busier wire left 44,194,493, 52,259,000 and a folder of 105,447,848
+#     (**44.1, 52.2 and 105.3 MB a minute**). With the operator's own panel polling its connections - TDC's own
 #     traffic, over the very adapter being recorded - 22.9 s left 54,519,390 bytes of ``.etl`` and 55,300,280 of
-#     conversion: **142.8, 144.9 and 287.7 MB a minute**. On a quiet wire a 41.6 s recording left 702,042 bytes of
-#     ``.etl`` and a folder of 2,751,340: **1.0 and 4.0 MB a minute** (Task 7's two shorter samples read ~1.6-2.0
-#     MB a minute of ``.etl``). Two recordings of the same length and the same detonation differ by 3.6x, so no
-#     number here is "a minute": they are the range a minute has been seen to cost.
+#     conversion: **142.8, 144.9 and 287.7 MB a minute**. On a quiet wire, three recordings: 41.6 s left 702,042
+#     bytes of ``.etl`` and a folder of 2,751,340 (**1.0 and 4.0 MB a minute**), and Task 7's two left folders of
+#     1,640,436 over 12.25 s and 1,973,638 over 14.12 s (**8.0 and 8.4 MB a minute**, of which 1.95 and 1.55 is
+#     the ``.etl``). **The two recordings through the button differ by 3.7x in what the folder grew by** (4.9x in
+#     the ``.etl`` alone), so no number here is "a minute": they are the range a minute has been seen to cost.
 #   * **The conversion is 1.0 to 3.1 times the ``.etl``**, not a constant: the ``.etl`` is compressed and a pcapng
 #     is not, so the ratio follows how compressible the traffic was (1.01x and 1.18x bulk HTTP, 1.72x, 2.18x
-#     through the button, 3.1x a quiet wire). A folder is therefore **2 to 4 times its ``.etl``** - measured 3.21x
-#     and 2.39x in the two runs through the button - and more when a submission's window is a large part of the
-#     recording, because that cut is a second copy of what it holds (the first run's window was 582 packets of
-#     16,163 and its cuts added 0.8%; the second run's cuts added 8,994,355 bytes, 8.5% of its folder).
+#     through the button, 3.12x both quiet recordings of Task 7). **A whole folder is 2.4 to 5.4 times its
+#     ``.etl``** - measured 2.39x, 3.21x, 3.92x, 4.12x and 5.43x over the five recordings - and the top of that
+#     range comes from the cut, which is a second copy of the part of the recording its window covers: in Task 7's
+#     second recording the window was 473,772 of 1,134,840 bytes, 24% of the folder, where the first minute
+#     through the button had a window of 582 packets of 16,163 (0.8%) and the second 8,994,355 bytes (8.5%). Every
+#     folder figure here is read from the folder's own bytes, not added up from the two files.
 #   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
 #     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
 #     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes
@@ -158,8 +161,8 @@ MB = 1024 * 1024
 #     ``--file-size 1`` left 1,837,886, about 1.8 times the limit in both. Measured with this host pulling the web
 #     UI's page to load the wire: at ``--file-size 16`` the capture came out holding **no packet at all**, twice
 #     (the ``.etl`` 3,397 and 3,409 bytes, ``pktmon stop`` reporting no lost events and ``etl2pcap`` "Pakete
-#     insgesamt: 0"); at 32 and 64, under 6.35 and 5.58 MB/s of wire, the oldest 12 s were missing although the
-#     file was far below its limit; at 512, under 0.56 MB/s, a 44 s window came out whole, and so did the 60 s
+#     insgesamt: 0"); at 32 and 64, carrying 6.35 and 5.58 MB/s of wire, the oldest 12 s were missing although the
+#     file was far below its limit; at 512, carrying 0.56 MB/s, a 44 s window came out whole, and so did the 60 s
 #     recording through the button (its first packet 0.55 s after the start). **Two things differ between those
 #     rows at once**, the limit and the load, so which of the two did it is **not** established here - the run that
 #     would have separated them (a small limit under a small load) was lost to the guest's intermittent WinRM
