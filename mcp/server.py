@@ -1807,13 +1807,16 @@ _DRIVER_WORDS = {"blocked": "blocked", "allowed": "no rule matched", "unknown": 
 _DRIVER_BASIS_WORDS = {"sha256": "the file's SHA-256", "sha1": "the file's SHA-1", "md5": "the file's MD5",
                        "authenticode_sha256": "the image's Authenticode SHA-256",
                        "authenticode_sha1": "the image's Authenticode SHA-1",
-                       "signer_tbs": "the signer's TBS hash", "filename": "the file name"}
+                       "signer_tbs": "the signer's TBS hash",
+                       "signer_publisher": "the signer's root and publisher",
+                       "filename": "the file name"}
 # What `uncompared` names: a kind of rule the *policy* carries that nothing of any record
 # could be held against. A statement about the policy, the same on every record of a run -
 # which is why it is not in `complete`, and why it is reported beside it and not as it.
 _DRIVER_UNCOMPARED_WORDS = {
-    "signer_narrowed": "signer deny rules narrowed below their certificate root (to a publisher, to file "
-                       "attributes, to an OEM id or to an EKU), which a record carries nothing to answer",
+    "signer_narrowed": "signer deny rules narrowed below their certificate root to file attributes, to an "
+                       "OEM id or to an EKU, which a record carries nothing to answer - a rule narrowed to "
+                       "a publisher as well among them, because only one of its two conditions can be",
     "filename_narrowed": "file-name deny rules scoped to a window of file versions, which Code Integrity "
                          "holds against the file's own version resource and a record carries none of",
     "unenforced": "deny rules the driver's own signing scenario does not carry - a file rule no "
@@ -1824,10 +1827,12 @@ _DRIVER_UNCOMPARED_WORDS = {
 # every state, as the tab names them.
 _DRIVER_BLIND_SPOTS = ("a hash rule of a policy may be a page hash, which is never computed here, so such a rule "
                        "is compared with nothing and matches nothing, and no count can say how many there were",
-                       "a signer deny rule that narrows its certificate root to a publisher, to file attributes "
-                       "or to an OEM id is compared with nothing: only a root denied outright is a TBS hash a "
-                       "driver can be held against, and 198 of the 217 signer rules of Microsoft's published list "
-                       "are narrowed that way")
+                       "a signer deny rule that narrows its certificate root to file attributes, to an OEM id "
+                       "or to an EKU is compared with nothing: a record carries none of those, so only the "
+                       "root is left - a TBS hash - and matching that alone would read blocked for every other "
+                       "vendor under the same CA. 178 of the 217 signer rules of Microsoft's published list are "
+                       "narrowed that way; the 19 that deny a root outright and the 20 that narrow it to a "
+                       "publisher alone are compared, the second by root and publisher together")
 # The posture, in the order the banner reads it: the switch, its name, the words of its two
 # positions, and the value that puts the box in the workbench posture.
 _DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
@@ -1963,7 +1968,8 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
     not blocked", and about a driver the catalog knows it is the BYOVD finding itself. The API's `unknown`
     has three causes and they stay apart: "no deny rule", "nothing comparable" and "not in the catalog" -
     none of them is a clean bill of health. Two blind spots hold for every state: a page-hash rule of a
-    policy is never compared here, and a signer deny rule narrowed to a publisher is compared with nothing.
+    policy is never compared here, and a signer deny rule narrowed to file attributes or to an OEM id is
+    compared with nothing (one narrowed to a publisher alone is compared by root and publisher).
     The signer column says "not asked" where the signature run could not answer for a path, which is not the
     same as a file without a signature.
 

@@ -8,8 +8,9 @@ import os
 
 import pytest
 
-from driver_policy import (PolicyError, comparable, digests, filenames, narrowed_filenames,
-                           narrowed_signers, parse_policy_xml, signers, unenforced_rules)
+from driver_policy import (PolicyError, comparable, comparable_publisher, digests, filenames,
+                           narrowed_filenames, narrowed_signers, parse_policy_xml,
+                           publisher_signers, signers, unenforced_rules)
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
 
@@ -82,14 +83,17 @@ def test_a_narrowed_signer_rule_denies_a_product_and_not_its_root():
     vendor's files under the root - not the root.
 
     Measured on the published list (DriverPolicy_Enforced.xml, 10.0.29545.0): 198 of its
-    217 signer rules are narrowed that way (187 by a publisher or a file-attribute
-    reference, 11 more by an OEM id alone) and only 19 deny a root outright; 56 of the 75
-    distinct roots appear in narrowed rules only, among them
-    `Microsoft Windows Third Party Component CA 2014` (14 rules), the CA every attested
-    third-party driver chains to. Holding a driver against the root of such a rule would
-    block every other vendor under the same CA, so `signers` keeps only the roots a rule
-    denies outright and `narrowed_signers` names the rest - which nothing here can
-    compare, and which the matcher therefore reports as an answer that is not complete.
+    217 signer rules are narrowed that way (164 by a publisher, 167 by a file-attribute
+    reference, 16 by an OEM id; 144 carry a publisher **and** a file-attribute reference)
+    and only 19 deny a root outright. Holding a driver against the root of such a rule
+    would block every other vendor under the same CA, so `signers` keeps only the roots a
+    rule denies outright.
+
+    Of the narrowings, the publisher is the one a record can answer - a signature names
+    the publisher of its leaf certificate - so a rule narrowed to a publisher and to
+    nothing else is published by `publisher_signers` and compared by root *and* publisher
+    (the test below). The other three stay in `narrowed_signers`, which nothing here can
+    compare and which the matcher therefore reports as a gap of the policy.
     """
     policy = parse_policy_xml(
         "<SiPolicy><Signers>"
@@ -109,7 +113,10 @@ def test_a_narrowed_signer_rule_denies_a_product_and_not_its_root():
                   ("ID_SIGNER_PLAIN", "ID_SIGNER_PUBLISHER", "ID_SIGNER_ATTRIB", "ID_SIGNER_OEM"))
         + "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
     assert signers(policy) == frozenset({"aa" * 20})
-    assert narrowed_signers(policy) == frozenset({"bb" * 20, "cc" * 32, "dd" * 20})
+    # the root narrowed to a publisher is no bare root either: it is in neither set, and
+    # `publisher_signers` carries it with the publisher that makes it answerable
+    assert narrowed_signers(policy) == frozenset({"cc" * 32, "dd" * 20})
+    assert "bb" * 20 not in signers(policy) | narrowed_signers(policy)
     # all four are rules of the policy: what is narrowed is read and counted, not dropped -
     # a policy that carries them denies something, and the verdict has to say so
     assert policy.counts == {"signer": 4}
@@ -117,6 +124,97 @@ def test_a_narrowed_signer_rule_denies_a_product_and_not_its_root():
     # and a narrowed rule is named after the vendor it denies, not after the CA it is under
     assert [rule.friendly_name for rule in policy.rules][:2] == ["Example Vendor Code Signing",
                                                                  "Example Driver Publisher"]
+
+
+def test_a_signer_rule_narrowed_to_a_publisher_alone_carries_it_and_is_comparable():
+    """The publisher is the one narrowing a record can answer, so such a rule leaves the
+    "compared with nothing" set and is published as the pair it is.
+
+    A `<CertPublisher>` names the publisher of the leaf certificate, which is what
+    `_authenticode_verify` reads off a signature - so the rule has two conditions and a
+    record can answer both: the root by a TBS hash of the chain, the publisher by the
+    common name of the subject. It is still not a root a driver may be held against
+    alone (`comparable` stays False, and `signers` leaves it out), because the root
+    without the publisher is the false `blocked` for every other vendor under the CA.
+
+    A rule narrowed by the publisher **and** by file attributes is a different thing: only
+    one of its two conditions can be answered, and a `blocked` out of half a rule is a
+    false one. 144 of the 164 publisher rules of the published list are that shape, and 20
+    carry the publisher alone - among them the kernel driver of mimikatz, Cheat Engine and
+    RWEverything, the drivers a detonation chamber sees.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        '<Signer ID="ID_SIGNER_PUBLISHER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Example Driver Publisher"/></Signer>'
+        '<Signer ID="ID_SIGNER_BOTH" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"CC" * 20}"/>'
+        '<CertPublisher Value="Example Driver Publisher"/>'
+        '<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        '<DeniedSigner SignerId="ID_SIGNER_PUBLISHER"/>'
+        '<DeniedSigner SignerId="ID_SIGNER_BOTH"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    publisher, both = policy.rules
+    assert (publisher.publisher, publisher.narrowings) == ("Example Driver Publisher",
+                                                           ("CertPublisher",))
+    assert both.narrowings == ("CertPublisher", "FileAttribRef")
+    # the publisher is carried as the policy spells it, on both of them
+    assert both.publisher == "Example Driver Publisher"
+    # only the one narrowed by nothing else is comparable, and never by its root alone
+    assert comparable_publisher(publisher) is True and comparable_publisher(both) is False
+    assert comparable(publisher) is False and comparable(both) is False
+    assert signers(policy) == frozenset()
+    assert publisher_signers(policy) == frozenset({("bb" * 20, "Example Driver Publisher")})
+    # the rule whose other half nothing can answer is still a gap, and names itself as one
+    assert narrowed_signers(policy) == frozenset({"cc" * 20})
+
+
+def test_a_signer_rule_that_names_two_publishers_is_answerable_by_neither():
+    """`publisher` is the one publisher a rule denies, and None where there is no one of
+    them: no `<CertPublisher>`, an empty value, or two of them.
+
+    All 164 publisher rules of the published list carry exactly one (the schema allows no
+    more), and a policy is a download: a merged or hand-written one may carry two, and
+    answering such a rule by the first would read "this publisher's file is not denied"
+    about a file the second one signed. So the rule stays a gap and is named as one.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        '<Signer ID="ID_SIGNER_TWO" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Example Driver Publisher"/>'
+        '<CertPublisher Value="Another Vendor Ltd"/></Signer>'
+        '<Signer ID="ID_SIGNER_EMPTY" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"CC" * 20}"/>'
+        '<CertPublisher Value=""/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        '<DeniedSigner SignerId="ID_SIGNER_TWO"/><DeniedSigner SignerId="ID_SIGNER_EMPTY"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    assert [rule.publisher for rule in policy.rules] == [None, None]
+    assert publisher_signers(policy) == frozenset()
+    assert signers(policy) == frozenset()
+    # both are narrowed rules nothing here can answer, and both say so
+    assert narrowed_signers(policy) == frozenset({"bb" * 20, "cc" * 20})
+
+
+def test_a_publisher_rule_only_the_user_mode_scenario_denies_is_no_rule_for_a_driver():
+    """A signer the user-mode scenario denies does not stop a driver from loading, and that
+    holds for the publisher half as much as for the root: `publisher_signers` leaves it
+    out, so no driver is ever blocked by it, and `unenforced_rules` names it."""
+    policy = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        '<Signer ID="ID_SIGNER_USER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Example Driver Publisher"/></Signer>'
+        '</Signers><SigningScenarios><SigningScenario Value="12"><ProductSigners>'
+        '<DeniedSigners><DeniedSigner SignerId="ID_SIGNER_USER"/></DeniedSigners>'
+        "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    rule, = policy.rules
+    assert rule.publisher == "Example Driver Publisher" and rule.enforced is False
+    assert publisher_signers(policy) == frozenset() and signers(policy) == frozenset()
+    assert [r.rule_id for r in unenforced_rules(policy)] == ["ID_SIGNER_USER"]
 
 
 def test_an_xml_that_is_no_policy_raises_policy_error_and_is_not_an_empty_policy():

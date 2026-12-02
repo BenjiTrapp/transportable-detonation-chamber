@@ -27,7 +27,7 @@ One object, in every record and in every row, exactly as the matcher made it:
 | `rule_kind` | On `blocked`: `hash`, `signer` or `filename` — which kind of deny rule matched. `null` otherwise |
 | `rule_id` | On `blocked`: the id of that rule in the policy, which is the evidence. Always a rule that took part in the comparison — a rule left out of it (see `uncompared`) is never cited. `null` otherwise |
 | `policy_source` | Where the rules came from (`xml`), or `null` where there is no deny rule at all: no policy, or one that was read and denies nothing. This is the field that separates two kinds of `unknown` |
-| `basis` | What was actually compared, as keys: `sha256`, `sha1`, `authenticode_sha256`, `authenticode_sha1`, `signer_tbs`, `filename`. Empty means nothing was compared |
+| `basis` | What was actually compared, as keys: `sha256`, `sha1`, `authenticode_sha256`, `authenticode_sha1`, `signer_tbs`, `signer_publisher`, `filename`. Empty means nothing was compared |
 | `complete` | **About this file.** `false` as soon as a rule kind the policy carries had no value *of this file* to be held against — a digest that could not be computed, a signature nobody could ask about. It means "no rule matched **among what could be compared**", never "no rule matches" |
 | `uncompared` | **About the policy.** The kinds of rule this policy carries that **no** record could answer, so the same on every row of a run: `signer_narrowed`, `filename_narrowed`, `unenforced` (table below). They matched nothing, and that is a gap in the coverage of every verdict here — not a gap in this file |
 
@@ -63,7 +63,7 @@ of them may produce a `blocked`, and all of them stay in the policy's `rules` an
 
 | Key | The rule, and what it would take to answer it |
 |---|---|
-| `signer_narrowed` | A signer deny rule narrowed below its certificate root: to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. A record carries none of those, so only the root would be left, and matching that alone would read `blocked` for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way (56 of its 75 distinct roots appear in narrowed rules only, among them the CA every attested third-party driver chains to); the 19 that deny a root outright are compared. Comparing the rest needs a rule's publisher beside its root, held against the `publisher` the signature already reports |
+| `signer_narrowed` | A signer deny rule narrowed below its certificate root to **file attributes** (`<FileAttribRef>`), to an OEM id or to an EKU. A record carries none of those, so only the root would be left, and matching that alone would read `blocked` for every other vendor under the same CA. 178 of the 217 signer rules of Microsoft's published list are narrowed that way (54 of its 75 distinct roots appear in such rules only, among them the CA every attested third-party driver chains to), and 144 of them carry a `<CertPublisher>` as well — half a rule answered is no rule answered. Compared are the 19 rules that deny a root outright (`signer_tbs`) and the 20 that narrow a root to a publisher alone (`signer_publisher`, the root **and** the common name of the subject). Winning the rest back needs the version resource and the attribute set a `<FileAttribRef>` points at |
 | `filename_narrowed` | A file-name deny rule scoped to part of the range of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds it against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped: `klmd.sys` ≤ 2.13.0.10, `kprocesshacker.sys` ≤ 3.1.65535.65535, `amp.sys` ≤ 5.4.11.1. Which end of the range a bound names depends on which bounds are there (table below). Comparing them needs the version resource of the image |
 | `unenforced` | A deny rule the driver's own signing scenario does not carry: a file rule no scenario references by `<FileRuleRef>`, or a `<Signer>` only the user-mode scenario's `<DeniedSigner>` names. Code Integrity applies a file rule only where a scenario does, so a file such a rule names **loads**. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all (every `ID_DENY_IOBITUNLOCKER_*`) and all 217 of its denied signers sit in the driver scenario; a policy that references nothing anywhere says nothing about enforcement, and then every rule counts as enforced |
 
@@ -181,7 +181,12 @@ nothing to compare is what makes `complete` false), `subsystem` and
 signature carries — the CA under the root on the machine, which is what a rule's
 `CertRoot` usually names, and not the root certificate itself — and
 `tbs_candidates` every TBS hash of that chain that was held against the signer
-rules), `flags`, and the `posture` it was built under.
+rules. `publisher` is the subject as the certificate spells it, and its common
+name is what a rule's `<CertPublisher>` is held against: a rule that narrows a
+root to one publisher blocks only where the root matches **and** that name does,
+and where the subject is absent the rule is uncomparable for this file —
+`complete` false, never "the publisher differs"), `flags`, and the `posture` it
+was built under.
 
 `400` for an id that is not 64 hexadecimal characters, `404` when no record is
 stored under it. A record whose bytes could not be read has no digest and is

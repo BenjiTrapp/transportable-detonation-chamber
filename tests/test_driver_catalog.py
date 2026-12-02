@@ -7,6 +7,7 @@ disk or computes a digest - the digests are what a caller hands over.
 
 import json
 import os
+from xml.sax import saxutils
 
 import pytest
 
@@ -127,30 +128,48 @@ def test_every_tbs_hash_a_caller_brought_is_held_against_the_signer_rules(entry,
         assert s["complete"] is False, nothing
 
 
-def narrowed_signer_policy(tbs, *, file_rules=""):
-    """A policy whose one denied signer narrows its root to a publisher - the shape 198 of
-    the 217 signer rules of Microsoft's published list have."""
+def narrowed_signer_policy(tbs, *, file_rules="",
+                           narrowing='<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/>'):
+    """A policy whose one denied signer narrows its root below what the root alone answers.
+
+    The default narrowing is a file-attribute reference - 167 of the 217 signer rules of
+    Microsoft's published list carry one, and nothing a record holds can answer it. Pass
+    `narrowing` to make it the publisher instead, which a record *can* answer.
+    """
     return parse_policy_xml(
         f"<SiPolicy><FileRules>{file_rules}</FileRules>"
         '<Signers><Signer ID="ID_SIGNER_N" Name="Example Class 3 Code Signing CA">'
         f'<CertRoot Type="TBS" Value="{tbs.upper()}"/>'
-        '<CertPublisher Value="Another Vendor Ltd"/></Signer></Signers>'
+        f"{narrowing}</Signer></Signers>"
         '<SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>'
         '<DeniedSigner SignerId="ID_SIGNER_N"/>'
         "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
 
 
+def publisher_signer_policy(tbs, publisher="Another Vendor Ltd", **changed):
+    """A policy whose one denied signer narrows its root to `publisher` and to nothing
+    else - the shape 20 of the 217 signer rules of the published list have, among them the
+    rules over mimikatz' kernel driver, Cheat Engine and RWEverything."""
+    value = saxutils.escape(publisher, {'"': "&quot;"})
+    return narrowed_signer_policy(tbs, narrowing=f'<CertPublisher Value="{value}"/>', **changed)
+
+
 def test_a_narrowed_signer_rule_is_compared_with_nothing_and_says_so(entry):
-    """The round-1 ruling on task 10. A signer rule that narrows its root to a publisher,
-    to file attributes or to an OEM id denies one vendor's files under that root, and a
-    record carries no such attribute - so there is nothing to hold the rule against, and
-    the rule matches nothing. Matching such a rule by its root alone would read `blocked`
-    for every other vendor under the same CA, which for the published list is most of them.
+    """The round-1 ruling on task 10. A signer rule that narrows its root to file
+    attributes or to an OEM id denies one vendor's files under that root, and a record
+    carries no such attribute - so there is nothing to hold the rule against, and the rule
+    matches nothing. Matching such a rule by its root alone would read `blocked` for every
+    other vendor under the same CA, which for the published list is most of them.
 
     Where it is said is `uncompared` and **not** `complete` (Ruling 21, as corrected): the
     gap is in the policy and is the same on every record of a run, while `complete` is
     about the values *this* file could bring. Putting it in `complete` made the field False
     on every row the live list produces, which took its one meaning away.
+
+    The publisher is the one narrowing that left this set: a rule narrowed to a publisher
+    and to nothing else is answered by root and publisher together (below). A rule
+    narrowed to a publisher **and** to file attributes is still here, because only one of
+    its two conditions can be answered.
     """
     s = blocklist_state(entry, narrowed_signer_policy("bb" * 20),
                         digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
@@ -169,6 +188,212 @@ def test_a_narrowed_signer_rule_is_compared_with_nothing_and_says_so(entry):
         digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
     assert s["state"] == "allowed" and s["basis"] == ["filename"]
     assert s["complete"] is True and "signer_tbs" not in s["basis"]
+    assert s["uncompared"] == ["signer_narrowed"]
+
+    # and a rule narrowed to a publisher *and* to file attributes is one of these: half a
+    # rule answered is no rule answered, and a `blocked` out of it would be a false one
+    both = narrowed_signer_policy("bb" * 20, narrowing='<CertPublisher Value="Acme Ltd"/>'
+                                  '<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/>')
+    s = blocklist_state(entry, both, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=Acme Ltd, O=Acme Ltd, C=DE")
+    assert s["state"] == "unknown" and s["basis"] == []
+    assert s["uncompared"] == ["signer_narrowed"]
+
+
+def test_a_signer_rule_narrowed_to_a_publisher_blocks_the_publisher_it_names(entry):
+    """The gap this closes: the rule has two conditions and a record can answer both.
+
+    A `<CertPublisher>` names the publisher of the leaf certificate, which is what the
+    signature already reports, so the rule blocks where the root matches **and** the
+    publisher matches. `basis` names the comparison that took part by its own key
+    (`signer_publisher` beside `signer_tbs`), and the evidence is the publisher rule
+    itself - a rule_id that can be looked up in the policy and found to say what the
+    verdict says.
+    """
+    s = blocklist_state(entry, publisher_signer_policy("bb" * 20, "Acme Driver Ltd"),
+                        digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20,
+                        publisher="CN=Acme Driver Ltd, O=Acme Driver Ltd, L=Bonn, C=DE")
+    assert s["state"] == "blocked" and s["rule_kind"] == "signer"
+    assert s["rule_id"] == "ID_SIGNER_N" and s["basis"] == ["signer_publisher"]
+    assert s["complete"] is True
+    # the rule was answered, so it is no longer a gap of the policy
+    assert s["uncompared"] == []
+
+
+def test_another_publisher_under_the_denied_root_is_a_comparison_that_was_made(entry):
+    """The other half, and the one the root-only reading got wrong: a driver of another
+    vendor under the same CA is **not** blocked, and now that is a comparison that was
+    made rather than a rule nobody could ask.
+
+    This is the common case of the live list by far: `VeriSign Class 3 Code Signing 2010
+    CA` carries 21 of its signer rules and `GlobalSign CodeSigning CA - G2` 13, so a root
+    held against a driver alone would have read `blocked` for every other vendor under
+    them. 2211 of 2664 real rule/leaf pairs of the LOLDrivers corpus that share a root
+    have a different publisher.
+    """
+    s = blocklist_state(entry, publisher_signer_policy("bb" * 20, "Acme Driver Ltd"),
+                        digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20,
+                        publisher="CN=Another Vendor Ltd, O=Another Vendor Ltd, C=DE")
+    assert s["state"] == "allowed" and s["rule_kind"] is None and s["rule_id"] is None
+    assert s["basis"] == ["signer_publisher"] and s["complete"] is True
+    assert s["uncompared"] == []
+
+
+def test_a_publisher_rule_a_file_brought_no_publisher_for_was_not_compared(entry):
+    """The difference between "no" and "I could not ask", which this tab is built on.
+
+    An unsigned driver, a signature that could not be read, a batch that timed out: there
+    the rule is uncomparable **for this file** and not "does not match". So the comparison
+    is not in `basis`, `complete` is False - the gap is in this record, not in the policy -
+    and no `allowed` rests on it. The rule is not in `uncompared` either: another record
+    could answer it.
+    """
+    policy = publisher_signer_policy("bb" * 20, "Acme Driver Ltd")
+    for nothing in (None, "", "   ", "O=Acme Driver Ltd, C=DE", "not a distinguished name"):
+        s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                            tbs="bb" * 20, publisher=nothing)
+        assert s["state"] == "unknown", nothing     # nothing was compared, so nothing is said
+        assert s["basis"] == [] and s["complete"] is False, nothing
+        assert s["uncompared"] == [], nothing
+    # the same where the publisher is known and the root is not: both halves or neither
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs=None, publisher="CN=Acme Driver Ltd, C=DE")
+    assert s["state"] == "unknown" and s["basis"] == [] and s["complete"] is False
+
+
+def test_the_publisher_is_read_out_of_the_subject_as_windows_spells_it(entry):
+    """`publisher` is the subject as `Get-AuthenticodeSignature` reports it, and a
+    `<CertPublisher>` is the common name of it.
+
+    The subject comes out of `CertNameToStr` with `CERT_X500_NAME_STR`: the relative names
+    separated by `, `, the most specific first, and a value **in double quotes** where it
+    carries a comma, a plus, an equal sign, a quote or leading or trailing space, with an
+    inner quote written twice. 41 of the 164 publishers of the published list carry a
+    comma - `CAPCOM Co.,Ltd.` and `Open Source Developer, Benjamin Delpy` among the 20
+    rules this can answer - so splitting the subject on commas would cut exactly those
+    names in half and compare `CN="CAPCOM Co.` against nothing.
+    """
+    for publisher, subject in (
+            ("CAPCOM Co.,Ltd.", 'CN="CAPCOM Co.,Ltd.", O="CAPCOM Co.,Ltd.", L=Osaka, C=JP'),
+            ("Open Source Developer, Benjamin Delpy",
+             'CN="Open Source Developer, Benjamin Delpy", O=Open Source Developer, C=FR'),
+            ("Benjamin Delpy", "CN=Benjamin Delpy, O=Benjamin Delpy, C=FR"),
+            # a backslash where another tool escaped instead of quoting, and a subject
+            # whose common name is the whole of it
+            ("Acme, Inc.", r"CN=Acme\, Inc., O=Acme, C=US"),
+            ("Acme Ltd", "CN=Acme Ltd"),
+            # a quote inside the name is written twice inside the quotes
+            ('Acme "Drivers" Ltd', 'CN="Acme ""Drivers"" Ltd", C=US')):
+        s = blocklist_state(entry, publisher_signer_policy("bb" * 20, publisher),
+                            digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20,
+                            publisher=subject)
+        assert s["state"] == "blocked", subject
+        assert s["basis"] == ["signer_publisher"] and s["rule_id"] == "ID_SIGNER_N", subject
+
+
+def test_a_publisher_that_differs_from_the_rule_only_in_case_is_not_decided(entry):
+    """A spelling this cannot decide is not a comparison, and never a "does not match".
+
+    Whether Code Integrity compares a publisher case-insensitively is not something the
+    data settles: Microsoft's own list spells `LENOVO` and `Lenovo`, `SOKNO S.R.L.` and
+    `Sokno S.R.L.` as separate rules, and both spellings turn up as real leaf common names
+    - so each is reached by its own rule and nothing here has to fold case to match them.
+    Of 2664 real rule/leaf pairs of the LOLDrivers corpus sharing a root, 453 are equal
+    and **none** differs only in case or in surrounding space.
+
+    So the comparison is exact, and a pair that differs only in case is reported as a
+    comparison that was not made: an exact match would be a `blocked` Code Integrity might
+    not make, and a "differs" would be an `allowed` it might not give.
+    """
+    policy = publisher_signer_policy("bb" * 20, "Sokno S.R.L.")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=SOKNO S.R.L., C=IT")
+    assert s["state"] == "unknown" and s["basis"] == [] and s["complete"] is False
+    assert s["rule_id"] is None
+    # the spelling the rule carries is compared, and it blocks
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=Sokno S.R.L., C=IT")
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_N"
+    # and where the policy carries both spellings, the file's own is matched exactly
+    both = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        '<Signer ID="ID_SIGNER_LOWER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/><CertPublisher Value="Lenovo"/></Signer>'
+        '<Signer ID="ID_SIGNER_UPPER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/><CertPublisher Value="LENOVO"/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        '<DeniedSigner SignerId="ID_SIGNER_LOWER"/><DeniedSigner SignerId="ID_SIGNER_UPPER"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, both, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=LENOVO, C=CN")
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_UPPER"
+
+
+def test_a_subject_this_cannot_read_is_not_a_publisher_it_guesses_at(entry):
+    """A name read wrong is worse than a name not read: it is compared against a real rule
+    and answers "the publisher differs", which is an `allowed` nothing verified.
+
+    So a subject whose relative names do not come apart cleanly is one nothing is compared
+    for. Windows quotes a value that carries a comma, so `CN=Acme, Inc., O=Acme` is not a
+    subject `Get-AuthenticodeSignature` writes - but it is what a tool that does not quote
+    writes, and read as it stands it yields the publisher `Acme`, which is a different
+    vendor's name. What gives it away is the relative name `Inc., O` that falls out of it:
+    no attribute type looks like that. The same for a subject in another format
+    altogether (OpenSSL's slashes), and for one that names two different publishers.
+    """
+    policy = publisher_signer_policy("bb" * 20, "Acme")
+    for subject in ("CN=Acme, Inc., O=Acme, C=US",          # a comma nobody quoted
+                    "CN=Acme, Ltd",                         # the same, with nothing behind it
+                    "/CN=Acme/O=Acme",                      # OpenSSL's format, not Windows'
+                    "CN=Acme + Sons, O=Acme, C=US",         # a plus nobody quoted
+                    "CN=Acme, CN=Another Vendor Ltd"):      # two publishers, neither decided
+        s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                            tbs="bb" * 20, publisher=subject)
+        assert s["state"] == "unknown", subject         # nothing compared, so nothing said
+        assert s["basis"] == [] and s["complete"] is False, subject
+        assert s["rule_id"] is None, subject
+    # and the one Windows really writes for that name is read, and blocks
+    s = blocklist_state(entry, publisher_signer_policy("bb" * 20, "Acme, Inc."),
+                        digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20,
+                        publisher='CN="Acme, Inc.", O=Acme, C=US')
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_N"
+    # a relative name that really carries two attributes is one Windows writes with a
+    # plus, and its common name is read off it as off any other
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=Acme + O=Acme, C=US")
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_N"
+    # the same subject twice over is one name and not two
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=Acme, CN=Acme, C=US")
+    assert s["state"] == "blocked"
+
+
+def test_a_cited_rule_id_of_a_publisher_hit_is_the_rule_that_took_part(entry):
+    """`rule_id` is the evidence of a `blocked`, so it must be the rule the comparison
+    answered. One root may stand under a rule that denies another publisher, under one
+    narrowed by file attributes and under one that names this file's publisher, and only
+    the last of them took part.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        '<Signer ID="ID_SIGNER_OTHER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Another Vendor Ltd"/></Signer>'
+        '<Signer ID="ID_SIGNER_ATTRIB" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Acme Driver Ltd"/>'
+        '<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/></Signer>'
+        '<Signer ID="ID_SIGNER_THIS" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Acme Driver Ltd"/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        + "".join(f'<DeniedSigner SignerId="{name}"/>' for name in
+                  ("ID_SIGNER_OTHER", "ID_SIGNER_ATTRIB", "ID_SIGNER_THIS"))
+        + "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher="CN=Acme Driver Ltd, C=DE")
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_THIS"
+    # the rule nothing could answer is still named as a gap of the policy
     assert s["uncompared"] == ["signer_narrowed"]
 
 
@@ -385,7 +610,7 @@ def test_a_fully_compared_file_is_complete_even_where_the_policy_has_blind_spots
         "</FileRules>"
         '<Signers><Signer ID="ID_SIGNER_N" Name="Example Class 3 Code Signing CA">'
         f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
-        '<CertPublisher Value="Another Vendor Ltd"/></Signer>'
+        '<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/></Signer>'
         '<Signer ID="ID_SIGNER_P" Name="Example Vendor Code Signing">'
         f'<CertRoot Type="TBS" Value="{"CC" * 20}"/></Signer></Signers>'
         '<SigningScenarios><SigningScenario Value="131"><ProductSigners>'

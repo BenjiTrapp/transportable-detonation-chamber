@@ -43,13 +43,32 @@ Three limits of this model, which whoever matches against it inherits:
     (Ruling 7).
   * A denied signer is denied by the TBS hash of its certificate root, which a
     `<CertPublisher>` may narrow to one publisher - and a `<FileAttribRef>`, a
-    `<CertOemID>` or a `<CertEKU>` narrow in the same way. A rule carries the TBS
-    hash alone, and nothing a record holds can answer a narrowing, so a narrowed
-    rule is not a root a driver may be held against: `signers` names only the
-    roots denied outright and `narrowed_signers` the rest. 198 of the 217 signer
-    rules of the published blocklist are narrowed, so this is the common case and
-    not a corner of it - matching them by their root would have read `blocked`
-    for every other vendor under the same CA (the round-1 ruling on task 10).
+    `<CertOemID>` or a `<CertEKU>` narrow in the same way. Such a rule has two
+    conditions, and whether a driver may be held against it depends on whether a
+    record can answer the second one. The publisher it can: a `<CertPublisher>`
+    names the publisher of the leaf certificate, which is what an Authenticode
+    check reads off a signature - so a rule narrowed to a publisher and to
+    nothing else carries that publisher and is published by `publisher_signers`,
+    as the `(root, publisher)` pair both halves of which can be compared. The
+    other three it cannot: a record holds no file-attribute set, no OEM id and no
+    EKU, so those rules are roots no driver may be held against and
+    `narrowed_signers` names them instead. A rule narrowed by a publisher **and**
+    by file attributes is one of those: only one of its two conditions could be
+    answered, and half a rule answered is a `blocked` about a file that loads.
+    `signers` keeps what it always kept - the roots denied outright, the only
+    values a driver is held against by a root alone, because matching a narrowed
+    rule by its root would read `blocked` for every other vendor under the same
+    CA (the round-1 ruling on task 10).
+    Measured on the published blocklist: of 217 signer rules 19 deny a root
+    outright and 198 are narrowed - 164 by a publisher, 167 by a file-attribute
+    reference, 16 by an OEM id, none by an EKU - and 144 carry a publisher *and* a
+    file-attribute reference. So 20 rules are answerable by root and publisher,
+    178 remain answerable by nothing, and the roots that appear in narrowed rules
+    only fall from 56 of 75 to 54. The 20 are not a random fifth of the list:
+    Microsoft denies a one-off tool by its publisher alone and a vendor with a
+    product line by file attributes, so they are the rules over the kernel driver
+    of mimikatz, Cheat Engine, RWEverything, CAPCOM.sys, VirtualBox, SpeedFan and
+    PC Tools - the drivers a detonation chamber sees.
     Only the driver signing scenario's denied signers are compared: a signer the
     *user-mode* scenario denies says nothing about a driver, so it is read and
     counted and is not `enforced` - `signers` leaves it out and
@@ -90,6 +109,12 @@ _ALGORITHMS = {20: "sha1", 32: "sha256"}
 # must carry. A rule with any of them denies those files under the root and not the root,
 # so its root is no value a driver may be blocked by (see `narrowed_signers`).
 _NARROWINGS = ("CertPublisher", "FileAttribRef", "CertOemID", "CertEKU")
+# The one narrowing a record can answer, which makes a rule carrying it and nothing else a
+# rule a driver may be held against - by its root **and** its publisher
+# (`comparable_publisher`). A signature names the publisher of its leaf certificate and an
+# Authenticode check reads it; a file-attribute set, an OEM id and an EKU a record carries
+# nothing of, and guessing at one would be a `blocked` about a file that loads.
+_ANSWERABLE = ("CertPublisher",)
 # `SigningScenario Value` of kernel mode, which is the only scenario whose rules say
 # anything about a driver; 12 is the user-mode one. A scenario that does not say which it
 # is counts as this one: "it did not say" is not "user mode".
@@ -114,8 +139,16 @@ class DenyRule:
     rule_id: str
     algorithm: str | None = None   # "sha1" | "sha256", from the value's length alone
     friendly_name: str | None = None
-    narrowed: bool = False         # narrowed below what a record can answer (see `comparable`)
+    narrowed: bool = False         # narrowed below what its value alone answers (`comparable`)
     enforced: bool = True          # a driver signing scenario carries this rule
+    # A signer rule's `<CertPublisher>`, as the policy spells it: the publisher of the leaf
+    # certificate the rule narrows its root to, and None where there is no one of them.
+    publisher: str | None = None
+    # What narrows a signer rule, by the policy's own element names and in the order of
+    # `_NARROWINGS` - which of the two conditions of such a rule a record can answer is
+    # read off this (`comparable_publisher`). A file-name rule's version scope is not in
+    # here: it is no element, and `narrowed` is what carries it.
+    narrowings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,17 +181,47 @@ def parse_policy_xml(text: str) -> Policy:
 
 
 def comparable(rule: DenyRule) -> bool:
-    """Whether a driver may be held against this rule at all.
+    """Whether a driver may be held against this rule **by its value alone**.
 
-    Two things take a rule out of the comparison, and both are about the rule and not
-    about the file: it is `narrowed` below what a record carries (a signer rule cut down
-    from its root to one publisher's files, a file-name rule scoped to part of the range of
-    file versions), or it is not `enforced` - no signing scenario of the driver carries it,
-    so Code Integrity would not apply it to a driver load at all. Such a rule is read,
-    counted and published by `unenforced_rules` or the two `narrowed_*` functions; what it
-    must never be is the evidence of a `blocked`, because the file would load.
+    Two things take a rule out of that comparison, and both are about the rule and not
+    about the file: it is `narrowed` below what its value alone answers (a signer rule cut
+    down from its root to one publisher's files, a file-name rule scoped to part of the
+    range of file versions), or it is not `enforced` - no signing scenario of the driver
+    carries it, so Code Integrity would not apply it to a driver load at all. Such a rule
+    is read, counted and published by `unenforced_rules` or the two `narrowed_*` functions;
+    what it must never be is the evidence of a `blocked`, because the file would load.
+
+    A rule this leaves out may still be comparable by more than its value: a signer rule
+    narrowed to a publisher and to nothing else is answered by its root **and** its
+    publisher (`comparable_publisher`), which is a different comparison and has its own
+    gate. This one stays the gate of the value: a root held against a driver without the
+    publisher beside it is the false `blocked` the whole split exists for.
     """
     return rule.enforced and not rule.narrowed
+
+
+def comparable_publisher(rule: DenyRule) -> bool:
+    """Whether a driver may be held against this signer rule by its root **and** its
+    publisher.
+
+    Which needs three things of the rule. It is a signer rule narrowed to a publisher
+    (`publisher`), it is narrowed by nothing else (`narrowings`) - a rule that also names
+    file attributes has a second condition nothing here can answer, and answering half a
+    rule would be a `blocked` about a file Code Integrity lets load - and it is `enforced`,
+    as every rule must be that a verdict rests on.
+
+    20 of the 217 signer rules of the published blocklist pass this, 144 fail it on the
+    file-attribute reference beside their publisher. What the publisher is held against is
+    `driver_catalog`'s: the common name of the subject the signature reports.
+    """
+    return rule.kind == "signer" and rule.enforced and _answerable(rule)
+
+
+def _answerable(rule: DenyRule) -> bool:
+    """Whether the narrowing of a signer rule is one a record can answer at all: a
+    publisher this carries, and nothing beside it. Enforcement is a separate question
+    (`unenforced_rules`), so that a rule left out for it is named by its own cause."""
+    return rule.publisher is not None and rule.narrowings == _ANSWERABLE
 
 
 def digests(policy: Policy) -> dict[str, frozenset[str]]:
@@ -194,33 +257,60 @@ def signers(policy: Policy) -> frozenset[str]:
 
     Only those: a rule that narrows its root to a publisher, to file attributes, to an OEM
     id or to an EKU denies *those* files under the root, and a driver held against the
-    root alone would read as blocked whoever signed it. `narrowed_signers` names the roots
-    left out, so that whoever compares can say the rule was compared with nothing instead
-    of answering for it. Only the driver scenario's denied signers are rules at all
-    (`_signer_rules`).
+    root alone would read as blocked whoever signed it. `publisher_signers` carries the
+    rules whose narrowing a record can answer - the root beside the publisher, as the pair
+    it is - and `narrowed_signers` names the roots of the rest, so that whoever compares
+    can say the rule was compared with nothing instead of answering for it. Only the
+    driver scenario's denied signers are rules at all (`_signer_rules`).
     """
     return frozenset(rule.value for rule in policy.rules
                      if rule.kind == "signer" and comparable(rule))
 
 
-def narrowed_signers(policy: Policy) -> frozenset[str]:
-    """The TBS hashes of the denied signers whose rule narrows them below the root.
+def publisher_signers(policy: Policy) -> frozenset[tuple[str, str]]:
+    """`(TBS hash of the root, publisher)` of every signer rule both halves of which can be
+    compared: the pairs of `comparable_publisher`.
 
-    Which is most of them: of the 217 signer rules of the published blocklist
-    (`DriverPolicy_Enforced.xml`, 10.0.29545.0) 198 carry a narrowing - 187 a
-    `<CertPublisher>` or a `<FileAttribRef>`, 11 more an OEM id alone - and 56 of its 75
-    distinct roots appear in narrowed rules only, among them
-    "Microsoft Windows Third Party Component CA 2014", the CA an attested third-party
-    driver chains to. A record carries no publisher attribute, no file-attribute set and
-    no OEM id to answer such a rule with, so these are the roots of the rules nothing here
-    can compare: a caller holds `signers` against a driver and reports *these* as a
-    comparison it could not make.
+    A pair and not two sets, because the two halves are one condition: `VeriSign Class 3
+    Code Signing 2010 CA` carries 21 of the live signer rules and `GlobalSign CodeSigning
+    CA - G2` 13, so a root matched without its own publisher beside it is the `blocked` for
+    every other vendor under that CA that this whole split exists to prevent - and a
+    publisher matched under another root is a rule that says nothing about the file.
+
+    The publisher is the value as the policy spells it, stripped of surrounding space and
+    in no other way normalised. What it is held against is the common name of the subject
+    an Authenticode check reports, and that comparison is `driver_catalog`'s.
+    """
+    return frozenset((rule.value, rule.publisher) for rule in policy.rules
+                     if comparable_publisher(rule))
+
+
+def narrowed_signers(policy: Policy) -> frozenset[str]:
+    """The TBS hashes of the denied signers whose rule narrows them below what anything
+    here can answer.
+
+    Which is still most of them: of the 217 signer rules of the published blocklist
+    (`DriverPolicy_Enforced.xml`, 10.0.29545.0) 198 carry a narrowing, and 178 of those
+    carry one no record can answer - 167 a `<FileAttribRef>`, 16 a `<CertOemID>`, and 144
+    of them a `<CertPublisher>` as well, which is the half of such a rule that *could* be
+    answered while the other half cannot. 54 of its 75 distinct roots appear in such rules
+    only, among them `Microsoft Windows Third Party Component CA 2014`, the CA an attested
+    third-party driver chains to. A record carries no file-attribute set, no OEM id and no
+    EKU to answer such a rule with, so these are the roots of the rules nothing here can
+    compare: a caller holds `signers` and `publisher_signers` against a driver and reports
+    *these* as a comparison it could not make.
+
+    The 20 rules narrowed to a publisher alone are not here: both of their conditions can
+    be answered, so they are compared (`publisher_signers`) and naming them as a gap would
+    claim one that is closed. Where a record brings no publisher to answer them with, that
+    is a gap in the record and not in the policy, and the matcher reports it as `complete`
+    false - which is the distinction `uncompared` rests on.
 
     Several rules may share one root, so this is which roots, not how many rules; the
     policy's own `counts` carries the number of rules, narrowed and not.
     """
     return frozenset(rule.value for rule in policy.rules
-                     if rule.kind == "signer" and rule.narrowed)
+                     if rule.kind == "signer" and rule.narrowed and not _answerable(rule))
 
 
 def narrowed_filenames(policy: Policy) -> frozenset[str]:
@@ -436,9 +526,11 @@ def _signer_rules(root) -> list[DenyRule]:
     rather than scope it.
 
     A rule carries whether it is `narrowed` - whether the `<Signer>` holds anything that
-    cuts it down from "this root" to "these files under this root" (`_NARROWINGS`). It is
-    read and not dropped: the policy does deny something, and a verdict has to be able to
-    say that the rule was there and could not be compared.
+    cuts it down from "this root" to "these files under this root" (`_NARROWINGS`) - and,
+    where there is one, the publisher it is cut down to. It is read and not dropped: the
+    policy does deny something, and a verdict has to be able to say that the rule was
+    there and could not be compared, or to compare both halves of it where it can
+    (`comparable_publisher`).
     """
     scenarios = _elements(root, "SigningScenario")
     denied = _denied_signers(scenarios or [root])
@@ -448,16 +540,34 @@ def _signer_rules(root) -> list[DenyRule]:
         signer_id = _attribute(signer, "ID")
         if signer_id not in denied:
             continue
-        narrowed = any(_elements(signer, name) for name in _NARROWINGS)
+        narrowings = tuple(name for name in _NARROWINGS if _elements(signer, name))
+        publisher = _publisher(signer)
         for cert_root in _elements(signer, "CertRoot"):
             if _attribute(cert_root, "Type").lower() != "tbs":
                 continue
             tbs = _hex(cert_root.get("Value"))
             if tbs:
                 out.append(DenyRule(kind="signer", value=tbs, rule_id=signer_id,
-                                    friendly_name=_signer_name(signer), narrowed=narrowed,
-                                    enforced=signer_id in for_drivers))
+                                    friendly_name=_signer_name(signer),
+                                    narrowed=bool(narrowings),
+                                    enforced=signer_id in for_drivers,
+                                    publisher=publisher, narrowings=narrowings))
     return out
+
+
+def _publisher(signer) -> str | None:
+    """The one publisher a signer rule narrows its root to, None where there is no one of
+    them: no `<CertPublisher>`, an empty value, or two of them.
+
+    All 164 publisher rules of the published blocklist carry exactly one, and the policy
+    schema allows no more - but a policy is a download, and a merged or hand-written one
+    may carry two. Answering such a rule by the first of them would read "this publisher's
+    file is not denied" about a file the second one signed, so it is no rule this can
+    answer and `narrowed_signers` keeps naming it as the gap it is.
+    """
+    values = [value for value in (_attribute(element, "Value")
+                                  for element in _elements(signer, "CertPublisher")) if value]
+    return values[0] if len(values) == 1 else None
 
 
 def _denied_signers(sources) -> set[str]:

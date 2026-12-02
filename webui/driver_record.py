@@ -43,7 +43,11 @@ What the record has to get right:
     carries every one it computed (`tbs_candidates`) and all of them go to the matcher,
     while `tbs` - the topmost certificate the signature carries, which is what a rule's
     `CertRoot` usually names - is the one the record shows. One value is kept as one
-    value: an answer with no candidates is still compared by its `tbs`.
+    value: an answer with no candidates is still compared by its `tbs`. The signature's
+    `publisher` goes to the matcher beside them, because a signer rule may narrow its
+    root to one publisher and then the root alone answers nothing: 20 of the 217 signer
+    rules of Microsoft's list are that shape, and which part of the subject such a rule is
+    held against is `driver_catalog`'s to decide, not this module's.
   * The verdict stays the matcher's. `blocklist` is the dict `blocklist_state`
     returned, whole: the tri-state, what the answer rests on, whether it is complete
     for *this file* and which kinds of rule the *policy* carries that nothing could be
@@ -175,7 +179,8 @@ def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, postu
                   catalog=_catalog(entry), loaded=_loaded(row), flags=[],
                   blocklist=driver_catalog.blocklist_state(entry, policy, digests=digests,
                                                            name=name,
-                                                           tbs=signature["tbs_candidates"]),
+                                                           tbs=signature["tbs_candidates"],
+                                                           publisher=signature["publisher"]),
                   posture=dict(posture or {}), analyzed_at=now)
     return record
 
