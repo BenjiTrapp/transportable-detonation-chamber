@@ -686,3 +686,40 @@ def test_tdc_driver_analyze_caps_the_findings(monkeypatch):
     _recorded_call(monkeypatch, row)
     out = server.tdc_driver_analyze("aa" * 32)
     assert "0x140000000" in out and "0x14000003b" not in out and "more findings" in out
+
+
+_ANALYSIS = {"sha256": "aa" * 32, "state": "failed", "detail": "RizinDied: rizin exited",
+             "started_at": "2026-12-02T10:00:00+00:00", "finished_at": "2026-12-02T10:01:00+00:00"}
+
+
+def test_tdc_drivers_list_shows_the_last_code_analysis(api):
+    api({"/api/drivers": {"drivers": [_driver_row("vulndrv.sys", "allowed")], "count": 1, "run": None,
+                          "analysis": _ANALYSIS}})
+    out = server.tdc_drivers_list()
+    line = next(line for line in out.splitlines() if line.startswith("Last code analysis:"))
+    assert ("aa" * 32)[:16] in line and "failed" in line and "RizinDied" in line
+    api({"/api/drivers": {"drivers": [], "count": 0, "run": None, "analysis": None}})
+    assert "Last code analysis: none in this web UI process" in server.tdc_drivers_list()
+
+
+def test_tdc_driver_report_shows_the_last_code_analysis_of_its_own_driver_only(api):
+    api({"/api/drivers/" + "aa" * 32: {"driver": _report_record(), "analysis": _ANALYSIS}})
+    out = server.tdc_driver_report("aa" * 32)
+    assert "Last code analysis:" in out and "RizinDied" in out
+    api({"/api/drivers/" + "aa" * 32: {"driver": _report_record(), "analysis": dict(_ANALYSIS, sha256="bb" * 32)}})
+    assert "Last code analysis:" not in server.tdc_driver_report("aa" * 32)
+
+
+def test_the_limits_a_report_prints_are_capped(api):
+    passes = _passes(code="done", code_limits=[f"limit number {n}" for n in range(40)])
+    out = _report_for(api, static=passes)
+    assert "limit number 0" in out and "limit number 39" not in out
+    assert "… and 31 more" in out
+
+
+def test_the_signature_facts_say_they_were_not_verified(api):
+    record = _report_record()
+    record["signature"]["facts_scope"] = "The certificates were read from the file's bytes and not verified."
+    api({"/api/drivers/" + "aa" * 32: {"driver": record}})
+    out = server.tdc_driver_report("aa" * 32)
+    assert "not verified" in out and "outer signature SHA-1 only" in out

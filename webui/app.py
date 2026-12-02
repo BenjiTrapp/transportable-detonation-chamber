@@ -18594,7 +18594,9 @@ def api_driver(sha256):
     record = _driver_records.lookup(_DRIVER_KEY, sha256=digest)
     if not isinstance(record, dict):
         return jsonify({"error": f"no driver record for {digest}"}), 404
-    return jsonify({"driver": _driver_with_code(record)})
+    analysis = _driver_analysis_state()
+    return jsonify({"driver": _driver_with_code(record),
+                    "analysis": analysis if analysis and analysis.get("sha256") == digest else None})
 
 
 def _driver_digest(value):

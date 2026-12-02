@@ -1856,3 +1856,12 @@ def test_the_code_store_lives_in_driver_code_results(app_module):
     assert app_module.DRIVER_RIZIN_PROJECTS.startswith(app_module.DRIVER_CODE_DIR)
     with open(os.path.join(os.path.dirname(app_module.__file__), "..", ".gitignore")) as fh:
         assert "webui/driver_code_results/" in fh.read().split()
+
+
+def test_the_dossier_carries_the_last_analysis_of_its_own_driver_only(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    assert client.get(f"/api/drivers/{sha}").get_json()["analysis"] is None
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert client.get(f"/api/drivers/{sha}").get_json()["analysis"]["state"] == "done"
+    other = inventory_with("tiny.sys")
+    assert client.get(f"/api/drivers/{other}").get_json()["analysis"] is None

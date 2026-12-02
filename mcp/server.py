@@ -1844,6 +1844,7 @@ _DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
 _DRIVER_LIST_MAX = 20            # a box carries some 400 drivers; what an answer is for is the loudest of them
 _DRIVER_PATHS_MAX = 6
 _DRIVER_FLAGS_MAX = 20           # the findings of one driver, the loudest first; the rest are counted
+_DRIVER_LIMITS_MAX = 10          # the limit lines of both passes; a file can make many, the rest are counted
 _DRIVER_SEVERITIES = ("high", "medium", "low")
 _DRIVER_PASSES = (("imports", "Imports and strings pass"), ("code", "Code pass"))
 
@@ -2018,8 +2019,22 @@ def _driver_static_lines(record: dict) -> list[str]:
         limits += [str(limit) for limit in (one.get("limits") or [])]
     if limits:
         lines.append("What the passes did not read:")
-        lines += [f"  - {_one_line(limit, 400)}" for limit in limits]
+        lines += [f"  - {_one_line(limit, 400)}" for limit in limits[:_DRIVER_LIMITS_MAX]]
+        if len(limits) > _DRIVER_LIMITS_MAX:
+            lines.append(f"  … and {len(limits) - _DRIVER_LIMITS_MAX} more, not listed: the DRIVERS tab and "
+                         "/api/drivers/<sha256> have them all")
     return lines
+
+
+def _driver_analysis_line(analysis) -> str:
+    """The last code analysis of the web UI process, from the `analysis` of /api/drivers."""
+    if not isinstance(analysis, dict):
+        return "Last code analysis: none in this web UI process"
+    sha = str(analysis.get("sha256") or "?")
+    when = analysis.get("finished_at") or analysis.get("started_at")
+    return (f"Last code analysis: {sha[:16]}… {analysis.get('state') or '?'}"
+            + (f" at {when}" if when else "")
+            + (f" - {_one_line(analysis['detail'], 200)}" if analysis.get("detail") else ""))
 
 
 def _driver_signature_facts(signature: dict) -> str | None:
@@ -2033,11 +2048,13 @@ def _driver_signature_facts(signature: dict) -> str | None:
         return word.get(signature.get(key), "unknown")
     parts = [f"{len(certificates)} certificate{'' if len(certificates) == 1 else 's'}",
              f"valid at signing: {yes('valid_at_signing')}", f"expired now: {yes('expired_now')}",
-             f"SHA-1 only: {yes('sha1_only')}"]
+             f"outer signature SHA-1 only: {yes('sha1_only')}"]
     if signature.get("revocation") == "not_checked":
         parts.append("revocation not checked (a file does not say)")
     if signature.get("facts_detail"):
         parts.append(_one_line(signature["facts_detail"], 200))
+    parts.append(_one_line(signature.get("facts_scope") or "read from the file, not verified - any file can carry "
+                           "any certificate", 300))
     return "Signature facts: " + ", ".join(parts)
 
 
@@ -2051,7 +2068,8 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
     where a static pass measured the file (a 0 is then a real zero of what was read, not of the driver; no
     mark at all means not analysed). Records of this run and of the
     ones before it; the line under the head says what the last inventory run of the web UI answered, so a
-    run that came up short is not read as a complete inventory. Nothing here loads, unloads or installs a
+    run that came up short is not read as a complete inventory, and the next one how the last code analysis
+    (tdc_driver_analyze) ended - also one that outlived its request. Nothing here loads, unloads or installs a
     driver, and nothing starts an inventory run: that is a press in the DRIVERS tab.
 
     The states, which are not what their names suggest: `blocked` - a deny rule matched, and it is named.
@@ -2107,6 +2125,7 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
     else:
         lines.append("No inventory run in this web UI process: these are the stored records, each with its own "
                      "analyzed_at. INVENTORY in the DRIVERS tab builds them anew.")
+    lines.append(_driver_analysis_line(r.get("analysis")))
     for row in shown:
         entry = row.get("catalog") or {}
         marks = []
@@ -2217,6 +2236,9 @@ def tdc_driver_report(sha256: str) -> str:
     if facts:
         lines.append(facts)
     lines += _driver_static_lines(record)
+    analysis = r.get("analysis")
+    if isinstance(analysis, dict) and analysis.get("sha256") and analysis.get("sha256") == record.get("sha256"):
+        lines.append(_driver_analysis_line(analysis))
     lines.append(f"Posture when taken: {_driver_posture(record.get('posture'))}")
     lines.append(f"Record: state {record.get('state') or '?'}"
                  + (f" ({_one_line(record['detail'], 200)})" if record.get("detail") else "")
@@ -2247,7 +2269,7 @@ def tdc_driver_analyze(sha256: str) -> str:
     if r.get("running"):
         return (f"The code analysis of {digest} is still running on the VM: the request gave up waiting, the pass "
                 "goes on and stores its result. Read it with tdc_driver_report in a few minutes; "
-                "tdc_drivers_list shows the last analysis in the web UI.")
+                "tdc_drivers_list and tdc_driver_report show how the last analysis ended.")
     if r.get("busy"):
         return (f"Busy: a code analysis is already running for {r.get('sha256') or 'another driver'}; one runs at "
                 "a time. Try again when it has ended.")
