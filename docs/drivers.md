@@ -228,15 +228,92 @@ else, by name. At most 600 rows are drawn. The filter above it — text (name,
 path, signer, digest), BYOVD state, source — **dims** what does not match
 instead of removing it, so a row keeps its place while you walk down the list.
 
-Choosing a row opens its dossier. **IDENTITY** is what this release fills:
+Choosing a row opens its dossier. **IDENTITY** is what the file says it is:
 every path and source, every digest a deny rule could be held against, what the
 PE says it is (`kind`, `arch`, `subsystem` — a `.sys` extension decides
-nothing, and a renamed DLL is not a driver), the signature, the catalog entry
-with its tags and its link, and the posture the record was taken under.
-**STATIC**, **DYNAMIC** and **KERNEL** name the later piece of work that fills
-them: the static findings of a driver, the effect diff of a load, and what a
-kernel debugger says. A driver's `flags` are therefore empty today, and an
-empty list is **not** "nothing found".
+nothing, and a renamed DLL is not a driver), the signature with the facts read
+out of its certificate table (see below), the catalog entry with its tags and
+its link, and the posture the record was taken under. **STATIC** holds the
+static findings of the file ([below](#static-findings)). **DYNAMIC** and
+**KERNEL** name the later piece of work that fills them: the effect diff of a
+load, and what a kernel debugger says.
+
+The findings column of the list shows the number of static findings, and a dash
+where nothing was measured: a `0` is a measurement ("no finding in what was
+read") and a dash is none, and the list never shows a zero nobody counted.
+
+## Static findings
+
+Two passes read a driver's file; neither runs it, and neither loads it.
+
+| Pass | When | What it reads |
+|---|---|---|
+| **Imports and strings** | in every inventory, for every file it reads | the import table and the strings in the sections of the image, with `pefile` |
+| **Code** | when you press **Analyse code** in STATIC (`POST /api/drivers/analyze`), one driver at a time | `DriverEntry`, the `IRP_MJ_DEVICE_CONTROL` handler it stores and the IOCTL codes that handler compares, read by rizin |
+
+The code pass runs on a **copy** of the file in the rizin upload folder, in a
+rizin session of its own that it always closes: it never opens the original
+and never touches a session of the RIZIN tab. It reads x64 and ARM64 (both
+natively on an ARM64 box); another architecture is *done* with a named limit —
+the entry point is all that is read. It can take minutes, and the request gives
+up after 300 s with the pass still going: the result is stored when it ends.
+It is kept apart from the record, under the digest of the bytes, so the next
+inventory of the same file keeps it and a changed file inherits nothing.
+
+What the findings are:
+
+| Finding | Pass | Rests on |
+|---|---|---|
+| `memory_primitive`, `process_primitive`, `model_primitive` | imports | an imported name (`MmMapIoSpace`, `ZwTerminateProcess`, `ZwOpenKey`, …); `ZwMapViewOfSection` only together with the string `\Device\PhysicalMemory` |
+| `permissive_device` | imports | an SDDL string in the image that grants Everyone access, or `IoCreateDevice` imported with no SDDL string (a lead, flagged *needs corroboration*) |
+| `no_access_check` | imports | a primitive imported and none of the access checks — always *needs corroboration* |
+| `driver_entry` | code | the entry point, followed once through a tail jump, and the `MajorFunction` stores in it |
+| `ioctl_dispatch` | code | the store into `MajorFunction[IRP_MJ_DEVICE_CONTROL]` |
+| `ioctl_code` | code | each constant the handler compares, decoded as a `CTL_CODE`: **high** for `METHOD_NEITHER` with `FILE_ANY_ACCESS`, **medium** for `METHOD_NEITHER` alone, **low** otherwise |
+
+Every finding has an **address** inside the image (the IAT slot of an import,
+the string, or the instruction) and **Open in Rizin** takes a copy of the
+driver to that address in the RIZIN tab. A finding without an address is not
+made; the reason is a line in the pass's limits instead. **Needs
+corroboration** marks a lead that nothing else supports yet.
+
+A finding says what was *found*, not what the driver *does*. An import names
+what a driver can call, not whether a caller can reach it or for whom; a string
+is in the image, not necessarily handed to the device. Static findings do not
+touch the BYOVD verdict, the row's severity or the order of the list.
+
+`IoCreateDeviceSecure` comes from `wdmsec.lib` and is linked statically, so it
+is **never in an import table** — a device made securely imports
+`IoCreateDevice` too. That is why `permissive_device` rests on the SDDL string,
+and why `IoCreateDevice` without one is only a lead.
+
+**Limits are said, sentence by sentence**, in the STATIC panel under each pass
+and in the answers of the API: no code was decoded by the import pass; an
+import by ordinal or in the delay-load directory is not matched; a driver that
+resolves routines by name at run time (`MmGetSystemRoutineAddress`) has an
+import table that is not the whole list, and `no_access_check` is then not
+reported; a KMDF driver's dispatch is behind `WdfIoQueueCreate` and a
+minifilter's callbacks in its `FLT_REGISTRATION`, neither followed; a
+`MajorFunction` table filled by a loop or a helper, or an IOCTL switch compiled
+into a jump table, is not seen. The exact texts are in
+[API Reference — Drivers](api-drivers.md#the-limits-as-the-passes-say-them). A
+pass that did not run says so (*this pass has not been run on this record*), a
+pass that ran and found nothing says *no static findings in what was read*, and
+neither is the statement that the driver is clean.
+
+**The signature** is not a finding: the certificate table lies outside every
+section, so it has no address. What is read out of it extends the signature in
+IDENTITY — the chain, the validity window of the signer, whether it held when
+the driver was signed and whether it has expired since, whether every
+certificate was signed with SHA-1 — and revocation is always *not checked*,
+because a file does not say. Whether Windows accepts the signature is a
+different statement, the verifier's.
+
+**STATIC** shows both passes with their state and limits, the **Analyse code**
+button, and every finding with its evidence, its address and *Open in Rizin*;
+**FINDINGS** lists the same findings one row each, loudest first. In the
+**RIZIN** tab, a driver opened from here has a **FINDINGS** pane in the dock
+(see [Rizin](rizin.md)).
 
 ## In the LOGS tab
 
@@ -260,18 +337,26 @@ of both.
 
 ## From an MCP client
 
-Two read-only tools, both wired to the routes above:
+Three tools, wired to the routes above:
 `tdc_drivers_list(state, source, limit)` lists the records with the BYOVD
-answer, the loudest first, capped, with the last run's report beside the head;
-`tdc_driver_report(sha256)` is the dossier of one record in text. Both report
-the state in the API's own word *and* in the words that say what it means, both
-keep what *this file* could not answer apart from what *the policy* could not be
-asked, and both name the page-hash blind spot that is in neither.
+answer, the loudest first, capped, with the last run's report beside the head
+and "N static findings" on a row only where a pass measured it;
+`tdc_driver_report(sha256)` is the dossier of one record in text, with its
+static findings (address, severity, *needs corroboration*) and the limits of
+both passes, and it says *not analysed* where no pass ran and *no static
+findings in what was read* where one did and found nothing;
+`tdc_driver_analyze(sha256)` runs the code pass of one stored driver and lists
+the findings loudest first, capped, with the limits (a `504` is "still running",
+and a `409` names the driver whose pass is). The first two are read-only. All
+report the state in the API's own word *and* in the words that say what it
+means, keep what *this file* could not answer apart from what *the policy* could
+not be asked, and name the page-hash blind spot that is in neither.
 
 There is deliberately **no** tool for loading or unloading a driver, none for a
 kernel debugger, and none that starts an inventory run: an agent does not put
 code in a kernel, and a 240-second run that writes to the shared timeline is a
-press in the tab. The routes are in
+press in the tab. `tdc_driver_analyze` takes a digest and never a path. The
+routes are in
 [API Reference — Drivers](api-drivers.md).
 
 ## Limitations
@@ -310,8 +395,15 @@ press in the tab. The routes are in
   rules are data — see [ARM64 Compatibility](setup.md#arm64-compatibility).
 - `policy.p7b` is **placed unread**. Only `policy.xml` is compared, so a box
   whose only policy is the binary one compares nothing.
-- The **static findings of a driver, loading one, and the kernel view** are not
-  in this release, and the three panels that will hold them say so.
+- **Static findings are what a file shows, not what a driver does.** The import
+  pass decodes no code; the code pass reads `DriverEntry`, one IOCTL handler
+  and the functions it calls directly (the first eight), and misses a table
+  filled by a loop, a jump table, a KMDF queue callback and a minifilter's
+  callbacks — each is a named limit. The code pass needs rizin on the VM (`503`
+  with the path where it is not), analyses one driver at a time and cannot run
+  off Windows for a stored record (`501`).
+- **Loading a driver and the kernel view** are not in this release, and the
+  two panels that will hold them say so.
 - Building the inventory is **Windows only**: off Windows `POST
   /api/drivers/inventory` answers `501`, every switch of the posture is `null`
   with that as the reason, and the list answers with whatever records are

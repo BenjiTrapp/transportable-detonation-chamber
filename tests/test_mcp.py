@@ -409,7 +409,8 @@ def _driver_row(name, state, **kw):
     row = {"sha256": "aa" * 32, "name": name, "paths": ["C:\\Windows\\System32\\drivers\\" + name],
            "source": "disk", "sources": ["disk"], "signer": "Contoso Ltd", "signature_status": "valid",
            "catalog": None, "kind": "driver", "arch": "x64", "state": "ok", "detail": None,
-           "loaded": None, "flag_count": 0, "severity": "low", "analyzed_at": "2026-11-30T10:00:00+00:00",
+           "loaded": None, "flag_count": 0, "flag_severity": {"high": 0, "medium": 0, "low": 0}, "static": "none",
+           "severity": "low", "analyzed_at": "2026-11-30T10:00:00+00:00",
            "blocklist": {"state": state, "rule_kind": None, "rule_id": None,
                          "policy_source": "C:\\tools\\loldrivers\\policy.xml",
                          "basis": ["sha256", "filename"], "complete": True, "uncompared": []}}
@@ -535,9 +536,142 @@ def test_there_is_no_mcp_tool_for_loading_a_driver():
     import inspect
     names = {n for n in dir(server) if n.startswith("tdc_")}
     assert not {"tdc_driver_load", "tdc_driver_unload", "tdc_kd_command"} & names
-    assert {"tdc_drivers_list", "tdc_driver_report"} <= names
+    assert {"tdc_drivers_list", "tdc_driver_report", "tdc_driver_analyze"} <= names
     source = inspect.getsource(server)
     for route in ("/api/drivers/load", "/api/drivers/unload", "/api/drivers/inventory",
-                  "/api/kd/", "/api/ppl/"):
+                  "/api/drivers/<sha256>/rizin-copy", "/api/kd/", "/api/ppl/"):
         assert route not in source, route
-    assert sorted(n for n in names if "driver" in n) == ["tdc_driver_report", "tdc_drivers_list"]
+    assert sorted(n for n in names if "driver" in n) == ["tdc_driver_analyze", "tdc_driver_report", "tdc_drivers_list"]
+
+
+# --- Drivers: the static findings -------------------------------------------------------
+
+
+def _flag(type, severity, address, detail="found", **kw):
+    flag = {"type": type, "severity": severity, "detail": detail, "address": address,
+            "evidence": {"why": "because", "basis": kw.pop("basis", "import")}}
+    flag.update(kw)
+    return flag
+
+
+_FLAGS = [_flag("model_primitive", "low", "0x140002000", "ZwOpenKey is imported"),
+          _flag("memory_primitive", "high", "0x140001010", "MmMapIoSpace is imported"),
+          _flag("no_access_check", "medium", "0x140001018", "no check is imported", needs_corroboration=True)]
+_IMPORT_LIMIT = "Only the import table and the strings in the image's sections were read; no code was decoded."
+_CODE_LIMIT = "the handler compares no constant this pass reads as an IOCTL code; a jump table is not read"
+
+
+def _passes(imports="done", code="not_run", code_limits=()):
+    return {"imports": {"state": imports, "detail": None, "limits": [_IMPORT_LIMIT] if imports == "done" else [],
+                        "analyzed_at": "2026-12-02T10:00:00+00:00", "posture": None},
+            "code": {"state": code, "detail": None, "limits": list(code_limits),
+                     "analyzed_at": "2026-12-02T10:05:00+00:00" if code == "done" else None, "posture": None}}
+
+
+def _report_record(**kw):
+    record = dict(_driver_row("vulndrv.sys", "allowed"), flags=list(_FLAGS), static=_passes(), signature={
+        "status": "valid", "signer": "Contoso Ltd", "tbs": None,
+        "certificates": [{"role": "signer"}, {"role": "chain"}], "valid_at_signing": True, "expired_now": True,
+        "sha1_only": False, "revocation": "not_checked"})
+    record.update(kw)
+    return record
+
+
+def _report_for(api, **kw):
+    api({"/api/drivers/" + "aa" * 32: {"driver": _report_record(**kw)}})
+    return server.tdc_driver_report("aa" * 32)
+
+
+def _list_for(api, **kw):
+    api({"/api/drivers": {"drivers": [_driver_row("vulndrv.sys", "allowed", **kw)], "count": 1, "run": None}})
+    return server.tdc_drivers_list()
+
+
+def test_tdc_driver_report_lists_findings_with_addresses_and_limits(api):
+    out = _report_for(api)
+    assert "memory_primitive" in out and "0x140001010" in out and "needs corroboration" in out
+    assert out.index("memory_primitive") < out.index("no_access_check") < out.index("model_primitive")
+    assert _IMPORT_LIMIT in out and "Static findings: 3 (1 high, 1 medium, 1 low)" in out
+    # the signature facts that were read, and the one that was not asked
+    assert "2 certificates" in out and "valid at signing" in out and "expired now" in out
+    assert "revocation not checked" in out
+
+
+def test_tdc_driver_report_tells_unanalysed_from_nothing_found(api):
+    assert "not analysed" in _report_for(api, flags=[], static=_passes(imports="not_run"))
+    assert "not analysed" in _report_for(api, flags=[], static=None)
+    out = _report_for(api, flags=[], static=_passes(imports="done"))
+    assert "no static findings" in out and "not analysed" not in out
+    assert _IMPORT_LIMIT in out and "not read" in out
+
+
+def test_tdc_driver_report_names_a_code_pass_that_has_not_run_and_the_limits_of_one_that_has(api):
+    assert "Code pass: not run" in _report_for(api)
+    out = _report_for(api, static=_passes(code="done", code_limits=[_CODE_LIMIT]))
+    assert _CODE_LIMIT in out and "Code pass: not run" not in out
+
+
+def test_tdc_driver_report_caps_the_findings(api):
+    flags = [_flag("ioctl_code", "low", "0x1400%05x" % i) for i in range(60)]
+    out = _report_for(api, flags=flags)
+    assert "Static findings: 60" in out and "0x140000000" in out and "0x14000003b" not in out
+    assert "more findings" in out and len(out.splitlines()) < 90
+
+
+def test_tdc_drivers_list_marks_zero_only_when_measured(api):
+    assert "0 static findings" in _list_for(api, static="imports")
+    assert "static findings" not in _list_for(api, static="none")
+    out = _list_for(api, static="code", flag_count=3, flag_severity={"high": 1, "medium": 0, "low": 2})
+    assert "3 static findings" in out and "1 high" in out
+
+
+def _recorded_call(monkeypatch, answer):
+    posted = []
+
+    def fake(method, path, **kwargs):
+        posted.append((path, kwargs.get("json")))
+        assert method == "POST" and "data" not in kwargs         # the route reads JSON, not a form
+        return answer
+
+    monkeypatch.setattr(server, "_call", fake)
+    return posted
+
+
+def _analysed_row(**kw):
+    driver = dict(_report_record(static=_passes(code="done", code_limits=[_CODE_LIMIT])),
+                  flags=list(_FLAGS) + [_flag("ioctl_code", "high", "0x140001500", "IOCTL 0x222003", basis="code")])
+    return {"ok": True, "driver": driver, "row": _driver_row("vulndrv.sys", "allowed", **kw)}
+
+
+def test_tdc_driver_analyze_posts_and_lists_the_loudest_first(monkeypatch):
+    posted = _recorded_call(monkeypatch, _analysed_row())
+    out = server.tdc_driver_analyze("AA" * 32)
+    assert posted == [("/api/drivers/analyze", {"sha256": "aa" * 32})]
+    assert out.index("ioctl_code") < out.index("no_access_check") < out.index("model_primitive")
+    assert "0x140001500" in out and "2 high" in out.splitlines()[0]
+    assert "needs corroboration" in out and _CODE_LIMIT in out and _IMPORT_LIMIT in out
+
+
+def test_tdc_driver_analyze_says_a_504_is_still_running(monkeypatch):
+    _recorded_call(monkeypatch, {"running": True, "error": "HTTP 504"})
+    out = server.tdc_driver_analyze("aa" * 32)
+    assert "still running" in out and "tdc_driver_report" in out
+
+
+def test_tdc_driver_analyze_names_the_other_driver_of_a_409_and_passes_errors_on(monkeypatch):
+    _recorded_call(monkeypatch, {"busy": True, "sha256": "bb" * 32, "error": "HTTP 409"})
+    out = server.tdc_driver_analyze("aa" * 32)
+    assert "bb" * 32 in out and "Busy" in out
+    _recorded_call(monkeypatch, {"error": "rizin is not installed at C:\\tools\\rizin", "path": "C:\\tools\\rizin"})
+    assert server.tdc_driver_analyze("aa" * 32).startswith("Error: rizin is not installed")
+    _recorded_call(monkeypatch, {"error": "no driver record for " + "aa" * 32})
+    assert server.tdc_driver_analyze("aa" * 32).startswith("Error: no driver record")
+
+
+def test_tdc_driver_analyze_caps_the_findings(monkeypatch):
+    flags = [_flag("ioctl_code", "low", "0x1400%05x" % i, basis="code") for i in range(60)]
+    row = _analysed_row()
+    row["driver"]["flags"] = flags
+    _recorded_call(monkeypatch, row)
+    out = server.tdc_driver_analyze("aa" * 32)
+    assert "0x140000000" in out and "0x14000003b" not in out and "more findings" in out

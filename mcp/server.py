@@ -1843,6 +1843,9 @@ _DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
                    ("makemeppl", "MakeMePPL", ("loaded", "not loaded"), True))
 _DRIVER_LIST_MAX = 20            # a box carries some 400 drivers; what an answer is for is the loudest of them
 _DRIVER_PATHS_MAX = 6
+_DRIVER_FLAGS_MAX = 20           # the findings of one driver, the loudest first; the rest are counted
+_DRIVER_SEVERITIES = ("high", "medium", "low")
+_DRIVER_PASSES = (("imports", "Imports and strings pass"), ("code", "Code pass"))
 
 
 def _driver_word(blocklist) -> str:
@@ -1952,13 +1955,94 @@ def _driver_source_report(run: dict) -> str:
     return ", ".join(parts)
 
 
+def _driver_measured(record: dict) -> str:
+    """What was measured of a record: `code`, `imports` or `none` (the API's `static` of a row)."""
+    static = record.get("static") if isinstance(record.get("static"), dict) else {}
+
+    def done(name):
+        return isinstance(static.get(name), dict) and static[name].get("state") == "done"
+    return "code" if done("code") else "imports" if done("imports") else "none"
+
+
+def _driver_flag_tally(flags: list) -> str:
+    counts = {s: sum(1 for f in flags if isinstance(f, dict) and f.get("severity") == s)
+              for s in _DRIVER_SEVERITIES}
+    return _driver_tally_words(counts)
+
+
+def _driver_tally_words(counts) -> str:
+    counts = counts if isinstance(counts, dict) else {}
+    return ", ".join(f"{counts.get(s) or 0} {s}" for s in _DRIVER_SEVERITIES)
+
+
+def _driver_static_lines(record: dict) -> list[str]:
+    """The static findings of one record in text: what was measured, every finding loudest first and capped
+    with its address, and the limits of both passes - what a pass did not read is part of what it says."""
+    measured = _driver_measured(record)
+    static = record.get("static") if isinstance(record.get("static"), dict) else {}
+    flags = [f for f in (record.get("flags") or []) if isinstance(f, dict)]
+    flags.sort(key=lambda f: _DRIVER_SEVERITIES.index(f["severity"]) if f.get("severity") in _DRIVER_SEVERITIES
+               else len(_DRIVER_SEVERITIES))
+    lines = []
+    if measured == "none":
+        lines.append("Static findings: not analysed - no static pass has produced a result for this record, so "
+                     "nothing is said about it; that is not \"nothing found\"")
+    elif not flags:
+        lines.append(f"Static findings: no static findings in what was read ({measured}); that is a statement "
+                     "about what was read and not about the driver")
+    else:
+        lines.append(f"Static findings: {len(flags)} ({_driver_flag_tally(flags)}), the loudest first")
+    for flag in flags[:_DRIVER_FLAGS_MAX]:
+        lines.append(f"  {flag.get('severity') or '?':<7}{flag.get('type') or '?'} at {flag.get('address') or '?'}: "
+                     f"{_one_line(flag.get('detail'), 240)}"
+                     + (" (needs corroboration)" if flag.get("needs_corroboration") else ""))
+    if len(flags) > _DRIVER_FLAGS_MAX:
+        lines.append(f"  ... {len(flags) - _DRIVER_FLAGS_MAX} more findings, not listed: "
+                     "the DRIVERS tab and /api/drivers/<sha256> have them all")
+    limits = []
+    for key, label in _DRIVER_PASSES:
+        one = static.get(key) if isinstance(static.get(key), dict) else {"state": "not_run"}
+        state = one.get("state") or "not_run"
+        lines.append(f"{label}: {state.replace('_', ' ')}"
+                     + (f" at {one['analyzed_at']}" if one.get("analyzed_at") else "")
+                     + (f" - {_one_line(one['detail'], 200)}" if one.get("detail") else "")
+                     + (" - nothing of the code was read; tdc_driver_analyze runs it" if state == "not_run"
+                        and key == "code" else ""))
+        limits += [str(limit) for limit in (one.get("limits") or [])]
+    if limits:
+        lines.append("What the passes did not read:")
+        lines += [f"  - {_one_line(limit, 400)}" for limit in limits]
+    return lines
+
+
+def _driver_signature_facts(signature: dict) -> str | None:
+    """The facts read out of the certificate table, or None where the record carries none."""
+    certificates = signature.get("certificates")
+    if not isinstance(certificates, list):
+        return None
+    word = {True: "yes", False: "no", None: "unknown"}
+
+    def yes(key):
+        return word.get(signature.get(key), "unknown")
+    parts = [f"{len(certificates)} certificate{'' if len(certificates) == 1 else 's'}",
+             f"valid at signing: {yes('valid_at_signing')}", f"expired now: {yes('expired_now')}",
+             f"SHA-1 only: {yes('sha1_only')}"]
+    if signature.get("revocation") == "not_checked":
+        parts.append("revocation not checked (a file does not say)")
+    if signature.get("facts_detail"):
+        parts.append(_one_line(signature["facts_detail"], 200))
+    return "Signature facts: " + ", ".join(parts)
+
+
 @mcp.tool()
 def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, limit: int = 20) -> str:
     """List the drivers of this box with the BYOVD answer about each, the loudest first (read-only).
 
     One line per file (they are merged over the SHA-256, so the same driver under two paths is one row):
     severity, the state of the deny rules, the name, the signer, where it was found, the SHA-256 that
-    tdc_driver_report takes, and whether the LOLDrivers catalog knows it. Records of this run and of the
+    tdc_driver_report takes, whether the LOLDrivers catalog knows it, and "N static findings" - there only
+    where a static pass measured the file (a 0 is then a real zero of what was read, not of the driver; no
+    mark at all means not analysed). Records of this run and of the
     ones before it; the line under the head says what the last inventory run of the web UI answered, so a
     run that came up short is not read as a complete inventory. Nothing here loads, unloads or installs a
     driver, and nothing starts an inventory run: that is a press in the DRIVERS tab.
@@ -2023,8 +2107,9 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
             marks.append(f"known-vulnerable {entry.get('id') or '?'}")
         if row.get("loaded"):
             marks.append("loaded")
-        if row.get("flag_count"):
-            marks.append(f"{row['flag_count']} static findings")
+        if row.get("static") in ("imports", "code"):      # a zero is a measurement only where one was made
+            count = row.get("flag_count") or 0
+            marks.append(f"{count} static findings" + (f" ({_driver_tally_words(row.get('flag_severity'))})" if count else ""))
         if (row.get("state") or "ok") != "ok":
             marks.append(_one_line(f"{row['state']}: {row.get('detail') or 'no reason given'}", 120))
         status = row.get("signature_status")
@@ -2049,8 +2134,11 @@ def tdc_driver_report(sha256: str) -> str:
     The dossier of the DRIVERS tab in text: the paths it was found under and the sources it was found in,
     every digest a deny rule could be held against, what the PE says it is, the signature, the LOLDrivers
     entry where there is one, the blocklist state with what the comparison rested on and what it could not
-    compare, the loaded image, and the posture of the box the record was taken under - a BYOVD finding is
-    only readable in the posture it was taken in. Nothing here loads, unloads or installs a driver.
+    compare, the loaded image, the static findings with their addresses (each import, string or code finding the
+    two passes made, loudest first, and the limits of both: what they did not read), and the posture of the box
+    the record was taken under - a BYOVD finding is only readable in the posture it was taken in. "not
+    analysed" and "no static findings in what was read" are two different statements. Nothing here loads,
+    unloads or installs a driver; tdc_driver_analyze runs the code pass.
 
     The state is reported in the API's own word and in the words that say what it means: `allowed` is "no
     rule matched" and never "proven not blocked", and the three causes of `unknown` (no deny rule, nothing
@@ -2118,15 +2206,53 @@ def tdc_driver_report(sha256: str) -> str:
                              f"base {loaded['base']}" if loaded.get("base") else None,
                              f"{loaded['size']} B" if loaded.get("size") else None,
                              f"device {loaded['device']}" if loaded.get("device") else None) if v))
-    flags = record.get("flags") or []
-    lines.append(f"Static findings: {len(flags)}" if flags else
-                 "Static findings: none are computed yet - the static analysis of a .sys is not in this "
-                 'release, so an empty list is not "nothing found"')
+    facts = _driver_signature_facts(signature)
+    if facts:
+        lines.append(facts)
+    lines += _driver_static_lines(record)
     lines.append(f"Posture when taken: {_driver_posture(record.get('posture'))}")
     lines.append(f"Record: state {record.get('state') or '?'}"
                  + (f" ({_one_line(record['detail'], 200)})" if record.get("detail") else "")
                  + f", analyzed at {record.get('analyzed_at') or '?'}")
     return "\n".join(lines)
+
+
+@mcp.tool()
+def tdc_driver_analyze(sha256: str) -> str:
+    """Read the code of one stored driver with rizin and list its static findings, the loudest first.
+
+    The code pass of the DRIVERS tab: DriverEntry, the IRP_MJ_DEVICE_CONTROL handler it stores, and the IOCTL
+    codes that handler compares (x64 and ARM64; another architecture gets a named limit). It runs on a copy of
+    the file in a rizin session of its own, one driver at a time, and can take minutes. The answer is the
+    driver's findings of both passes - each with severity, type, address and what was found, "needs
+    corroboration" where a finding is a lead and not a verdict - and the limits of both passes, which are what
+    the passes did not read. A finding is not a verdict about the driver: an import names what a driver can
+    call, not whether a caller can reach it. The result is kept with the record: tdc_driver_report shows it
+    afterwards. Nothing here loads or installs a driver.
+
+    Args:
+        sha256: The SHA-256 of a stored record, as tdc_drivers_list lists it (64 hex digits)
+    """
+    digest = (sha256 or "").strip().lower()
+    r = _call("POST", "/api/drivers/analyze", json={"sha256": digest}, timeout=330.0)
+    if not isinstance(r, dict):
+        return "Unexpected answer from /api/drivers/analyze"
+    if r.get("running"):
+        return (f"The code analysis of {digest} is still running on the VM: the request gave up waiting, the pass "
+                "goes on and stores its result. Read it with tdc_driver_report in a few minutes; "
+                "tdc_drivers_list shows the last analysis in the web UI.")
+    if r.get("busy"):
+        return (f"Busy: a code analysis is already running for {r.get('sha256') or 'another driver'}; one runs at "
+                "a time. Try again when it has ended.")
+    if r.get("error"):
+        return f"Error: {r['error']}"
+    record = r.get("driver")
+    if not isinstance(record, dict):
+        return f"No driver record came back for {digest}"
+    flags = [f for f in (record.get("flags") or []) if isinstance(f, dict)]
+    return "\n".join([f"{record.get('name') or '?'} ({record.get('sha256') or digest}): code analysis answered, "
+                      f"{len(flags)} static findings ({_driver_flag_tally(flags)})"]
+                     + _driver_static_lines(record))
 
 
 if __name__ == "__main__":

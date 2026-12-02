@@ -66,6 +66,17 @@ The same project opened again shows its first view after about 1 s.
   from it; at a function's start from the whole function), **STRINGS** and
   **IMPORTS** (paged and filtered on the VM; a click on an import shows its
   references). ═ sets the height, ▾ folds them away.
+- **FINDINGS**, a tab of the dock that appears only for a file the DRIVERS tab
+  knows by its SHA-256 (it is hidden for any other file), lists the static
+  findings of that driver, one row each and the loudest first: address,
+  severity, type and what was found, with the evidence in the tooltip and
+  *needs corroboration* where a finding is a lead. A click on a row moves every
+  view to its address; the pane only displays, and rizin is asked nothing new.
+  Before the code pass of the DRIVERS tab (**Analyse code**) it says that
+  `DriverEntry` and the IOCTLs appear after it. A driver opened with **Open in
+  Rizin** from the DRIVERS tab is a copy of the file in the upload folder, and
+  where the record knows `DriverEntry` the views land there when rizin's
+  analysis of the copy is done, instead of at the entry point. See [Drivers](drivers.md#static-findings).
 - A click on a function, an instruction, a jump or call target, a block, a
   line of C, a reference, a string or an import moves every view there, and
   so do **SEEK** (an address, a function or a flag name) + **GO**, **◀ ▶**

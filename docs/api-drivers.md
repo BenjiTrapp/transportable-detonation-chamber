@@ -1,9 +1,10 @@
 # API Reference — Drivers
 
-What the five routes of the DRIVERS tab answer, field by field: a driver
-record, the verdict of the deny rules, and the posture of the box.
+What the routes of the DRIVERS tab answer, field by field: a driver record,
+the verdict of the deny rules, the static findings of its file, and the posture
+of the box.
 
-The one-row-per-route table of these five routes is in
+The one-row-per-route table of these routes is in
 [API Reference](api.md#drivers), with every other route of `webui/app.py` —
 every route has exactly one row, on exactly one page
 (`tests/test_docs.py::test_api_page_documents_every_route_and_nothing_else`).
@@ -141,8 +142,10 @@ from this run and from the ones before it.
 | `kind`, `arch` | What the PE says it is. `kind` is `unknown` with a reason unless the image is a native-subsystem PE that imports a kernel module: a `.sys` extension decides nothing |
 | `state`, `detail` | Whether the bytes could be read, and why not. `ok` says nothing about what the file is. A path that is no file on a drive of this box — a share, a device, a path with a newline in it — is `unreadable` with that as the reason and was never opened |
 | `loaded` | `service`, `base`, `size` of the loaded image, or `null` for a file that is only a file |
-| `flag_count` | How many static findings the record carries. Always 0 in this release: the static analysis of a `.sys` is not in it, and 0 is not "nothing found" |
-| `severity` | `high` where the catalog knows the file and no rule matched (the BYOVD case), `medium` where the catalog knows it and nothing could be said, `low` otherwise |
+| `flag_count` | How many static findings the record carries, as an integer. The import pass runs in every inventory, so a record the pass read has its count, and a `0` there is "nothing in what was read" (see `static`); a record stored before the pass has no measurement at all |
+| `flag_severity` | `{"high": n, "medium": n, "low": n}`, all three keys, the findings of `flag_count` by their own severity (not the row's `severity`) |
+| `static` | What was measured: `none` (no pass is done - `flag_count` is then no measurement, and the tab shows a dash and not a 0), `imports` (the import pass is done) or `code` (the code pass is done as well). A client must read `flag_count` together with this field |
+| `severity` | `high` where the catalog knows the file and no rule matched (the BYOVD case), `medium` where the catalog knows it and nothing could be said, `low` otherwise. It is the BYOVD ladder alone and decides the order of the list: a `high` static finding does not move a row |
 | `analyzed_at` | When this record was built, which can be older than the last run |
 
 Filters: `source` (one of `dropped`, `uploaded`, `loaded`, `disk`, held against
@@ -150,6 +153,12 @@ every source of a record, not only the one it is shown under) and `blocklist`
 (`blocked`, `allowed`, `unknown`); anything else is a `400`. `dropped` and
 `uploaded` are valid values that match nothing in this release — no producer
 fills them yet.
+
+`analysis` is the same for the last code pass of
+[`POST /api/drivers/analyze`](#post-apidriversanalyze) - `{sha256, state, detail,
+started_at, finished_at}` with `state` `running`, `done` or `failed` - or `null`
+before the first, so a pass that ends after its `504` still says how it ended.
+Like `run` it is of this process.
 
 `run` is what the **last inventory run of this process** said about itself, or
 `null` where none has run. Every field is a key in every state, so a missing
@@ -185,12 +194,170 @@ rules. `publisher` is the subject as the certificate spells it, and its common
 name is what a rule's `<CertPublisher>` is held against: a rule that narrows a
 root to one publisher blocks only where the root matches **and** that name does,
 and where the subject is absent the rule is uncomparable for this file —
-`complete` false, never "the publisher differs"), `flags`, and the `posture` it
-was built under.
+`complete` false, never "the publisher differs"), `flags`, `static` and the
+`posture` it was built under. The signature, the static findings and the
+code pass are described below.
 
 `400` for an id that is not 64 hexadecimal characters, `404` when no record is
 stored under it. A record whose bytes could not be read has no digest and is
 reachable only in the list.
+
+## The static findings of a record
+
+Two passes read the file's bytes, and a record says what each of them did in
+`static`: `{"imports": pass, "code": pass}`, where a pass is always
+`{state, detail, limits, analyzed_at, posture}` (the code pass adds `level`, the
+rizin analysis it ran on: `aaa`, or `aa` over a big file). `state` is `done`,
+`skipped` (the file is no driver the pass can read, and `detail` says why),
+`failed` or `not_run`. A pass that is `not_run` says nothing about the file, and
+a pass that is `done` says something about **what it read** - which is why each
+carries `limits`, one sentence for each thing it did not reach.
+
+| Pass | Runs | Reads |
+|---|---|---|
+| `imports` | in every inventory, and for a file `analyze` makes a record of | the import table and the strings in the sections of the image (`pefile`, no rizin) |
+| `code` | on request, `POST /api/drivers/analyze`, one driver at a time | `DriverEntry`, the `IRP_MJ_DEVICE_CONTROL` handler it stores and the IOCTL codes that handler compares, out of a rizin session; x64 and ARM64 (any other architecture is `done` with a named limit and the entry point only) |
+
+`flags` is the list of findings of both, loudest first (`high`, `medium`, `low`,
+and by address inside a severity). A finding is
+
+```json
+{"type": "memory_primitive", "severity": "high", "detail": "MmMapIoSpace is imported: ...",
+ "address": "0x140002038",
+ "evidence": {"why": "...", "basis": "import", "api": "MmMapIoSpace"},
+ "needs_corroboration": true}
+```
+
+`address` is lower-case hex and lies inside the image (`ImageBase <= va <
+ImageBase + SizeOfImage`): a finding with no address is not made, and the
+reason is a line in `limits`. `evidence.why` says what the finding rests on and
+`evidence.basis` is `import`, `string` or `code`. `needs_corroboration` is a key
+only where it is true: the finding is a lead and not a statement about the
+driver. Static findings do **not** reach the BYOVD verdict or `severity`; the
+`blocklist` is the same with or without them.
+
+| `type` | Pass | Rests on | `address` |
+|---|---|---|---|
+| `memory_primitive` | imports | an import name; `ZwMapViewOfSection` only together with the string `\Device\PhysicalMemory` | the IAT slot, or the string for `ZwMapViewOfSection` |
+| `process_primitive` | imports | an import name | the IAT slot |
+| `model_primitive` | imports | an import name | the IAT slot |
+| `permissive_device` | imports | an SDDL string in the image that grants Everyone access; or `IoCreateDevice` imported with no SDDL string, which is `needs_corroboration` | the string, or the IAT slot of `IoCreateDevice` |
+| `no_access_check` | imports | a primitive imported and none of the access checks (`SeAccessCheck`, `SeSinglePrivilegeCheck`, `SePrivilegeCheck`, `SeTokenIsAdmin`, `IoIsSystemThread`) - always `needs_corroboration` | the IAT slot of the first primitive |
+| `driver_entry` | code | the entry point, followed once through a tail `jmp`; the `MajorFunction` stores in it | the function `DriverEntry` |
+| `ioctl_dispatch` | code | the store into `MajorFunction[IRP_MJ_DEVICE_CONTROL]` | the handler |
+| `ioctl_code` | code | the constants the handler (or a function it calls directly) compares, decoded as a `CTL_CODE`; only in the handler, never a byte scan of the image | the comparing instruction |
+
+`ioctl_code` has the severity of how its code reaches the handler: `high` for
+`METHOD_NEITHER` with `FILE_ANY_ACCESS`, `medium` for `METHOD_NEITHER` alone,
+`low` otherwise. The evidence carries the decoded fields (`code`,
+`device_type`, `function`, `method`, `access`).
+
+**`IoCreateDeviceSecure` is never in an import table**: it comes from
+`wdmsec.lib` and is linked statically, so a device made securely imports
+`IoCreateDevice` as well. That is why `permissive_device` rests on the SDDL
+string (which `wdmsec` needs in the image) and why `IoCreateDevice` without
+one is a lead, not a verdict.
+
+### The limits, as the passes say them
+
+Each is a sentence in `static.<pass>.limits`, and the ones with a variable part
+are templates:
+
+- Imports: *Only the import table and the strings in the image's sections were
+  read; no code was decoded, so what a driver does with an import, and for whom,
+  is not shown.* Added where it holds: *N import(s) are by ordinal and carry no
+  name, so they are not matched against any list.* / *The delay-load import
+  directory is not empty and was not read, so a function imported that way is not
+  matched against any list.* / *Import names are matched without regard to the
+  module they are imported from, so a listed name that another module exports
+  counts as the kernel's.* / *`MmGetSystemRoutineAddress` is imported: the
+  driver can look up kernel routines by name at run time, so its import table is
+  not the whole list of what it calls* (and with no access check imported, that
+  `no_access_check` is not reported; the same for `FltGetRoutineAddress`). A
+  string with no address (outside every section), an SDDL string longer than 1024
+  characters and one that holds a deny ACE for Everyone each have a sentence of
+  their own.
+- Code: *KMDF: the framework dispatches; EvtIoDeviceControl is registered through
+  WdfIoQueueCreate and is not followed*; *minifilter: the callbacks are in the
+  FLT_REGISTRATION and are not followed*; *DriverEntry stores no MajorFunction
+  entry this pass recognises; a loop or a helper may fill the table*;
+  *DriverEntry stores no IRP_MJ_DEVICE_CONTROL entry this pass recognises; a loop
+  or a helper may fill it*; *the handler compares no constant this pass reads as
+  an IOCTL code; a jump table is not read*; *the handler calls N functions
+  directly; the first 8 are read*; and for any other architecture, *no
+  MajorFunction pattern for `<arch>` in this release; driver_entry is the entry
+  point only*. A rizin command that gave no answer, or one in a shape the pass
+  does not read, is a line that names the command.
+
+### The signature facts
+
+A signature is not a finding (the certificate table lies outside every section,
+so it has no address). What is read from it extends `signature`:
+
+| Key | What it holds |
+|---|---|
+| `certificates` | one per certificate in the table: `role` (`signer`, `chain` or `timestamp`), `subject`, `issuer`, `not_before`, `not_after` (ISO-8601 UTC) and `hash_algorithm` the certificate itself was signed with |
+| `valid_at_signing` | the signer's validity window holds `signed_at`; `null` without a `signed_at` |
+| `expired_now` | the signer's `not_after` is past; `null` without a signer |
+| `sha1_only` | every certificate was signed with SHA-1; `null` without certificates |
+| `revocation` | always `not_checked`: a file does not say whether a certificate was revoked, and nothing here asks |
+| `facts_detail` | why a fact is missing, `null` where none is |
+
+These are facts about the bytes of the file. Whether Windows accepts the
+signature is `status`, from the verifier, and is a different statement.
+
+## POST `/api/drivers/analyze`
+
+The code pass of one driver. Body `{"sha256": <hex>}` for a stored record, or
+`{"path": <file>}` for a file inside the readable folders. It answers
+`{"ok": true, "driver": record, "row": row}`.
+
+The record's bytes are read again from the first of its paths that still has
+them (through the inventory's path guard), and rizin opens a **copy** in the
+rizin upload folder, named `<sha256[:16]>_<stem>.sys`, whose hash is held
+against the record's. The original is never opened by rizin and the readable
+folders are not widened for it. The pass uses a rizin manager of its own with
+one session (`max_sessions=1`) that it always closes: it never touches the
+sessions of the RIZIN tab, which a second "tab" of the same file would move.
+
+- **A `path` whose bytes already have a record** uses that record as it is: its
+  sources and its loaded image stay. Only bytes with none become a record of
+  their own, with `source: "uploaded"`, and only when they are a PE the pass can
+  read (`422`, and no record, otherwise).
+- **Where the result lives.** The code pass is stored apart from the record, as
+  `drvcode_<sha256>` with its own `analyzed_at`, `posture` and `level`, and is
+  joined into every read of the record (`static.code` and `flags` of
+  `/api/drivers`, `/api/drivers/<sha256>` and the inventory). A later inventory
+  of the same bytes therefore keeps it, a changed file (another SHA-256) inherits
+  nothing, and a failed pass never replaces one that is done. Its findings go to
+  LOGS (`finding=ioctl_code`).
+- **One at a time.** `409 {"busy": true, "sha256": <the one that runs>}`.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{ok, driver, row}` | the pass ended and is stored |
+| `400` | `{error}` | the body is neither `{"sha256"}` nor `{"path"}`, or the digest is no 64 hexadecimal characters |
+| `403` | `{error}` | `path` is outside the readable folders |
+| `404` | `{error}` | no record for that digest, or the `path` could not be read |
+| `409` | `{busy: true, sha256}` | another pass is running |
+| `409` | `{error}` | no path of the record has those bytes any more ("changed or is gone"), or the copy changed before rizin opened it |
+| `422` | `{error}` | a `path` that is no PE the pass can read |
+| `501` | `{error}` | for a stored record, off Windows: its bytes cannot be read again |
+| `502` | `{error}` | rizin's analysis failed, did not end within its limit plus 30 s, or rizin gave up (`RizinTimeout`, `RizinDied`, `RizinTooLarge`, `RizinBusy`, `SessionEnded`, named) |
+| `503` | `{error, path}` | rizin is not installed, at `path` |
+| `504` | `{running: true}` | the request gave up after 300 s: the pass goes on and is still stored |
+
+How the last pass ended, after a `504` too, is the `analysis` of
+`GET /api/drivers`.
+
+## POST `/api/drivers/<sha256>/rizin-copy`
+
+`{"path"}`: a copy of the driver in the rizin upload folder for the RIZIN tab to
+open, made the way `analyze` makes its own, with the copy held against the
+record's SHA-256. A copy that is there and matches is answered as it is, and one
+that is gone (the folder is pruned) is made again, so nobody owns it. `400` and
+`404` as `GET /api/drivers/<sha256>`, `409` where no path of the record still has
+its bytes, `501` off Windows.
 
 ## POST `/api/drivers/inventory`
 
@@ -231,10 +398,11 @@ an empty catalog would leave every driver `unknown` and look like an answer.
 
 ## What is not here
 
-There is no route in this release that loads a driver, unloads one, analyses a
-`.sys` statically or talks to a kernel debugger, and the MCP server exposes
-neither an inventory run nor anything that acts: `tdc_drivers_list` and
-`tdc_driver_report` read, and that is all ([MCP Server](api.md#mcp-server)). An
-agent does not put code in a kernel.
+There is no route in this release that loads a driver, unloads one, or talks to
+a kernel debugger, and the MCP server exposes no inventory run and nothing that
+acts on the box: `tdc_drivers_list` and `tdc_driver_report` read, and
+`tdc_driver_analyze` reads the code of one stored driver (it takes a digest and
+never a path) and keeps only its own result
+([MCP Server](api.md#mcp-server)). An agent does not put code in a kernel.
 
 **Next:** [Development](development.md)
