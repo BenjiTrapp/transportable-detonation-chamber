@@ -812,6 +812,36 @@ Ein Banner, das auf einer Box in ihrem Normalzustand rot ist, erzieht zum
 Weghören — und damit fällt genau das Anti-Ziel, für das es existiert: dass
 niemand still in der Werkbank-Haltung detoniert.
 
+**4. Der erste echte Treffer, und er kommt aus dem Publisher-Abgleich.** Nach
+einem Neustart des Web-UI-Dienstes lagen **385 Records** persistiert — der
+hängende Lauf hatte also gespeichert, bevor er stehenblieb, und
+`signer read: 381 von 385` zeigt, dass der PowerShell-Batch durchlief. Die
+Verteilung: 384 `unknown`, **1 `blocked`**, 0 Katalogtreffer; Quellen 171
+`loaded` und 214 `disk` (aus 325 Dateien, 171 Modulen und 313 Diensten, über
+SHA-256 zusammengeführt); Arten 218 wdm, 125 kmdf, 30 minifilter, 12 unknown.
+
+Der Treffer:
+
+```
+mimidrv.sys  blocked  rule=ID_SIGNER_MIMIKATZ_KERNEL_SHA2
+             basis=['signer_publisher']  severity=low
+```
+
+Das ist mimikatz' Kernel-Treiber, blockiert durch eine **Signer-Regel, die über
+den Publisher-Vergleich getroffen hat** — eine der 20 von 198 verengten Regeln,
+die vergleichbar wurden. Vor dieser Arbeit hätte die Zeile `unknown` gelesen.
+`basis: ['signer_publisher']` beweist, dass es der Publisher war und kein Hash;
+`severity: low` ist richtig, weil die Policy den Treiber wirklich abweist.
+
+Dass 384 Zeilen `unknown` sind und **nicht** „clean", ist die ehrliche Antwort
+für eine Box, auf der kein LOLDriver aus dem Katalog liegt.
+
+**Was die Diagnose des Hängers noch braucht:** die Records waren gespeichert und
+die Signaturen gelesen, trotzdem erreichte der Lauf nie `done`. Der Hänger liegt
+also *nach* dem Speichern — der LOGS-Spiegel pro Record, `_record_scan`, das
+Publizieren des Endzustands, oder ein Rest an Dateien, der noch lief. Nicht
+weiter eingegrenzt.
+
 ## Rahmenbedingungen
 
 | Gegeben | Folge |
