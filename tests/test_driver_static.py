@@ -11,19 +11,27 @@ bytes themselves and share no arithmetic with the implementation: a test that co
 the way the code does would agree with it whatever it did.
 """
 
+import datetime
+import functools
 import os
+import struct
 
 import pefile
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from conftest import make_pe
 from driver_static import (ACCESS_CHECKS, MEMORY_PRIMITIVES, MODEL_PRIMITIVES, PROCESS_PRIMITIVES,
-                           RUNTIME_RESOLVERS, flag_severity, import_pass, make_flag, sorted_flags)
+                           RUNTIME_RESOLVERS, flag_severity, import_pass, make_flag, signature_facts, sorted_flags)
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
 
 PHYS_MEM = "\\Device\\PhysicalMemory"
 SDDL_EVERYONE = "D:P(A;;GA;;;SY)(A;;GA;;;WD)"
+NOW = "2026-12-02T00:00:00Z"
 ALL_LISTED_APIS = (*MEMORY_PRIMITIVES, *PROCESS_PRIMITIVES, *MODEL_PRIMITIVES, "ZwMapViewOfSection", "IoCreateDevice")
 
 
@@ -475,3 +483,188 @@ def test_make_flag_has_the_shape_of_api_file_pe_plus_an_address():
 def test_make_flag_refuses_a_severity_that_is_not_one():
     with pytest.raises(ValueError):
         make_flag("t", "critical", "d", 1, why="w", basis="import")
+
+
+# --- signature_facts: the certificate chain a driver carries ------------------------------------------------------
+#
+# The signed driver is built here: a make_pe image, a WIN_CERTIFICATE behind it and the entry of data directory 4
+# (a file offset and a size, not an RVA) written into the optional header. The PKCS#7 is a certificates-only bag
+# `cryptography` serialises, so the test reads the same structure the code reads and not a copy of its arithmetic.
+# `cryptography` refuses to sign with SHA-1, so a chain that really is SHA-1 comes from two committed
+# certificates (tests/samples/drivers/sha1_*.pem, made as make_driver_samples.py says); the others are
+# generated here with SHA-256, a leaf whose `not_after` the test sets.
+
+DIRECTORY_4 = 0x40 + 24 + 0x70 + 4 * 8            # e_lfanew + "PE\0\0" and COFF header + optional header up to the directories
+
+
+def pem(name):
+    with open(os.path.join(SAMPLES, name), "rb") as f:
+        return x509.load_pem_x509_certificate(f.read())
+
+
+def utc(text):
+    return datetime.datetime.strptime(text, "%Y-%m-%d")
+
+
+@functools.lru_cache(maxsize=None)
+def generated(not_after, usage):
+    """A SHA-256 leaf, self-signed under its own key, valid from 2012-01-01 to `not_after` with `usage` as its EKU."""
+    key = rsa.generate_private_key(65537, 2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"TDC Test {usage.dotted_string}")])
+    return (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(7).not_valid_before(utc("2012-01-01")).not_valid_after(utc(not_after))
+            .add_extension(x509.ExtendedKeyUsage([usage]), critical=False).sign(key, hashes.SHA256()))
+
+
+def signed_driver(*, not_after="2030-01-01", sha1=False, garble=False, extra=(), table=None):
+    """A native PE with an attribute certificate table behind its image.
+
+    sha1:   the chain is the committed SHA-1 CA and the SHA-1 leaf (valid 2012-01-01 to 2015-01-01)
+    else:   the chain is signer.pem, a SHA-256 CA, and a generated SHA-256 leaf valid until `not_after`
+    garble: the DER inside the WIN_CERTIFICATE is damaged, its header kept
+    extra:  more certificates in the bag
+    table:  (offset, size) written into directory 4 instead of where the certificate really is
+    """
+    image = make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("IoCreateDevice",)),))
+    leaf, ca = ((pem("sha1_leaf.pem"), pem("sha1_ca.pem")) if sha1
+                else (generated(not_after, ExtendedKeyUsageOID.CODE_SIGNING), pem("signer.pem")))
+    der = serialization.pkcs7.serialize_certificates([leaf, ca, *extra], serialization.Encoding.DER)
+    if garble:
+        der = der[:20] + bytes(b ^ 0xFF for b in der[20:60]) + der[60:]
+    entry = struct.pack("<IHH", 8 + len(der), 0x0200, 0x0002) + der
+    entry += bytes(-len(entry) % 8)
+    offset, size = table or (len(image), len(entry))
+    out = bytearray(image + entry)
+    out[DIRECTORY_4:DIRECTORY_4 + 8] = struct.pack("<II", offset, size)
+    return bytes(out)
+
+
+def test_the_directory_entry_the_fixture_writes_is_the_one_pefile_reads():
+    pe = pefile.PE(data=signed_driver())
+    entry = pe.OPTIONAL_HEADER.DATA_DIRECTORY[4]
+    assert entry.VirtualAddress == len(make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("IoCreateDevice",)),)))
+    assert entry.Size > 8
+
+
+def test_an_unsigned_driver_has_no_certificates_and_says_so():
+    f = signature_facts(read_bytes("tiny.sys"), signed_at=None, now=NOW)
+    assert f["certificates"] == [] and f["facts_detail"] and f["revocation"] == "not_checked"
+
+
+def test_every_key_is_there_whatever_was_found():
+    keys = {"certificates", "valid_at_signing", "expired_now", "sha1_only", "revocation", "facts_detail"}
+    assert set(signature_facts(read_bytes("tiny.sys"), signed_at=None, now=NOW)) == keys
+    assert set(signature_facts(signed_driver(), signed_at=None, now=NOW)) == keys
+    assert set(signature_facts(b"not a pe at all", signed_at=None, now=NOW)) == keys
+
+
+def test_an_unsigned_driver_claims_nothing_about_validity_or_algorithms():
+    f = signature_facts(read_bytes("tiny.sys"), signed_at="2013-04-01T00:00:00Z", now=NOW)
+    assert (f["valid_at_signing"], f["expired_now"], f["sha1_only"]) == (None, None, None)
+
+
+def test_the_leaf_is_the_signer_and_the_ca_is_chain():
+    f = signature_facts(signed_driver(), signed_at=None, now=NOW)
+    assert sorted(c["role"] for c in f["certificates"]) == ["chain", "signer"]
+    by_role = {c["role"]: c for c in f["certificates"]}
+    assert "CN=Microsoft Windows Third Party Component CA 2014" in by_role["chain"]["subject"]
+    assert by_role["signer"]["subject"].startswith("CN=TDC Test")
+
+
+def test_a_certificate_names_its_subject_issuer_window_and_hash_algorithm():
+    f = signature_facts(signed_driver(not_after="2030-01-01"), signed_at=None, now=NOW)
+    signer = next(c for c in f["certificates"] if c["role"] == "signer")
+    assert signer["not_before"] == "2012-01-01T00:00:00Z" and signer["not_after"] == "2030-01-01T00:00:00Z"
+    assert signer["hash_algorithm"] == "sha256" and signer["issuer"] == signer["subject"]
+    ca = next(c for c in f["certificates"] if c["role"] == "chain")
+    assert ca["hash_algorithm"] == "sha256" and ca["issuer"] != ca["subject"]
+    assert ca["not_after"].endswith("Z") and ca["not_before"].endswith("Z")
+
+
+def test_an_expired_leaf_valid_at_signing_is_the_loldriver_profile():
+    f = signature_facts(signed_driver(sha1=True), signed_at="2013-04-01T00:00:00Z", now=NOW)
+    signer = next(c for c in f["certificates"] if c["role"] == "signer")
+    assert signer["not_after"] == "2015-01-01T00:00:00Z" and signer["hash_algorithm"] == "sha1"
+    assert f["valid_at_signing"] is True and f["expired_now"] is True and f["sha1_only"] is True
+
+
+def test_a_signing_time_outside_the_window_is_not_valid_at_signing():
+    f = signature_facts(signed_driver(sha1=True), signed_at="2016-01-01T00:00:00Z", now=NOW)
+    assert f["valid_at_signing"] is False and f["expired_now"] is True
+    f = signature_facts(signed_driver(sha1=True), signed_at="2011-06-01T00:00:00Z", now=NOW)
+    assert f["valid_at_signing"] is False
+
+
+def test_the_edges_of_the_window_are_inside_it():
+    for edge in ("2012-01-01T00:00:00Z", "2015-01-01T00:00:00Z"):
+        assert signature_facts(signed_driver(sha1=True), signed_at=edge, now=NOW)["valid_at_signing"] is True
+
+
+def test_a_leaf_that_has_not_expired_is_not_expired_now():
+    f = signature_facts(signed_driver(not_after="2030-01-01"), signed_at="2020-01-01T00:00:00Z", now=NOW)
+    assert f["expired_now"] is False and f["valid_at_signing"] is True
+
+
+def test_expiry_is_read_against_now_given_and_not_the_clock():
+    f = signature_facts(signed_driver(not_after="2030-01-01"), signed_at=None, now="2031-01-01T00:00:00Z")
+    assert f["expired_now"] is True
+
+
+def test_one_sha1_certificate_among_sha256_ones_is_not_sha1_only():
+    f = signature_facts(signed_driver(not_after="2015-01-01"), signed_at=None, now=NOW)
+    assert {c["hash_algorithm"] for c in f["certificates"]} == {"sha256"}
+    assert f["sha1_only"] is False
+    mixed = signed_driver(sha1=True, extra=(pem("signer.pem"),))
+    assert signature_facts(mixed, signed_at=None, now=NOW)["sha1_only"] is False
+
+
+def test_without_signed_at_validity_at_signing_is_not_claimed():
+    assert signature_facts(signed_driver(), signed_at=None, now=NOW)["valid_at_signing"] is None
+
+
+def test_a_signed_at_that_is_not_a_time_is_not_claimed_either_and_says_so():
+    f = signature_facts(signed_driver(), signed_at="last Tuesday", now=NOW)
+    assert f["valid_at_signing"] is None and "last Tuesday" in f["facts_detail"]
+    assert f["certificates"]
+
+
+def test_a_timestamping_certificate_is_a_timestamp_not_a_signer():
+    stamp = generated("2030-01-01", ExtendedKeyUsageOID.TIME_STAMPING)
+    f = signature_facts(signed_driver(extra=(stamp,)), signed_at=None, now=NOW)
+    assert sorted(c["role"] for c in f["certificates"]) == ["chain", "signer", "timestamp"]
+
+
+def test_the_signer_is_the_one_expiry_and_validity_are_read_from():
+    stamp = generated("2014-01-01", ExtendedKeyUsageOID.TIME_STAMPING)
+    f = signature_facts(signed_driver(not_after="2030-01-01", extra=(stamp,)), signed_at="2020-01-01T00:00:00Z", now=NOW)
+    assert f["expired_now"] is False and f["valid_at_signing"] is True
+
+
+def test_revocation_is_never_claimed_checked():
+    assert signature_facts(signed_driver(), signed_at=None, now=NOW)["revocation"] == "not_checked"
+    assert signature_facts(read_bytes("tiny.sys"), signed_at=None, now=NOW)["revocation"] == "not_checked"
+
+
+def test_a_garbled_certificate_table_is_a_detail_not_an_exception():
+    f = signature_facts(signed_driver(garble=True), signed_at=None, now=NOW)
+    assert f["certificates"] == [] and f["facts_detail"]
+    assert (f["valid_at_signing"], f["expired_now"], f["sha1_only"]) == (None, None, None)
+
+
+def test_a_table_that_points_past_the_end_of_the_file_is_a_detail_not_an_exception():
+    f = signature_facts(signed_driver(table=(10**6, 4096)), signed_at=None, now=NOW)
+    assert f["certificates"] == [] and f["facts_detail"]
+
+
+def test_a_table_whose_declared_length_overruns_it_is_a_detail_not_an_exception():
+    data = bytearray(signed_driver())
+    offset = struct.unpack_from("<I", data, DIRECTORY_4)[0]
+    struct.pack_into("<I", data, offset, 10**6)
+    f = signature_facts(bytes(data), signed_at=None, now=NOW)
+    assert f["certificates"] == [] and f["facts_detail"]
+
+
+def test_bytes_that_are_not_a_pe_are_a_detail_not_an_exception():
+    for data in (b"", b"MZ", b"not a pe at all" * 100):
+        f = signature_facts(data, signed_at=None, now=NOW)
+        assert f["certificates"] == [] and f["facts_detail"]

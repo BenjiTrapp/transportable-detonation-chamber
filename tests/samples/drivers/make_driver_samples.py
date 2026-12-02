@@ -31,6 +31,22 @@ of DriverPolicy_Enforced.xml are 32 bytes long like it), so the test of the TBS
 hash is held against Microsoft's ground truth and not against the library the
 implementation uses. tests/test_drivers_api.py checks the file is still that
 certificate before it computes anything from it.
+
+`sha1_ca.pem` and `sha1_leaf.pem` are two throwaway test certificates, public halves
+only, whose keys were discarded: a self-signed CA ("TDC Test SHA-1 CA", BasicConstraints
+ca=True, valid 2011-12-01 to 2030-12-01) and a code-signing leaf it signed ("TDC Test
+SHA-1 Signer", serial 4242, valid 2012-01-01 to 2015-01-01), both signed with
+sha1WithRSAEncryption. They are committed because `cryptography` refuses to sign with
+SHA-1, and the signature facts must be held against a chain that really is SHA-1
+(tests/test_driver_static.py). Made with OpenSSL 4.1:
+
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out sha1_ca.pem -sha1 \\
+        -subj "/CN=TDC Test SHA-1 CA" -not_before 20111201000000Z -not_after 20301201000000Z \\
+        -addext "basicConstraints=critical,CA:TRUE"
+    openssl req -newkey rsa:2048 -nodes -keyout leaf.key -out leaf.csr -subj "/CN=TDC Test SHA-1 Signer"
+    openssl x509 -req -in leaf.csr -CA sha1_ca.pem -CAkey ca.key -set_serial 4242 -sha1 \\
+        -not_before 20120101000000Z -not_after 20150101000000Z \\
+        -extfile <(printf "basicConstraints=CA:FALSE\\nextendedKeyUsage=codeSigning\\n") -out sha1_leaf.pem
 """
 
 import os

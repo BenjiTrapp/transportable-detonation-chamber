@@ -42,7 +42,14 @@ Pure logic, importable without Flask and without Windows. The caller sets
 
 from __future__ import annotations
 
+import datetime
 import re
+import struct
+
+import pefile
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import pkcs7
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import driver_inventory
 
@@ -476,3 +483,157 @@ def _no_access_check(primitives: list[tuple[str, int, str]], imports: dict[str, 
         why="A driver that imports a powerful routine and no routine that checks who is asking may let any caller "
             "use it; the import table cannot show a check made by comparing a token or an id by hand.",
         basis=basis, needs_corroboration=True, primitive=first, checks_looked_for=list(ACCESS_CHECKS))]
+
+
+# --- the signature -------------------------------------------------------------------------------------------------
+#
+# The signature of a driver is not a flag. The attribute certificate table lies outside every section, so there is no
+# address to give it, and a finding without an address is a claim (decision 1). What is read from it is a set of facts
+# about the chain, and they extend `record["signature"]`. They are facts about the file's bytes: nothing here asks
+# Windows whether the signature verifies, and nothing asks anybody whether a certificate was revoked.
+
+_WIN_CERTIFICATE = struct.Struct("<IHH")        # dwLength, wRevision, wCertificateType - then the PKCS#7
+_PKCS_SIGNED_DATA = 0x0002
+_CERTIFICATE_TABLE = 4                           # IMAGE_DIRECTORY_ENTRY_SECURITY, a file offset and a size, not an RVA
+
+
+def signature_facts(data: bytes, *, signed_at: str | None, now: str) -> dict:
+    """The certificates a driver carries, the window of the one that signed it, and the algorithms they were signed with.
+
+    Always the same keys:
+
+      certificates      one per certificate in the table: role, subject, issuer, not_before, not_after (ISO-8601
+                        UTC, ending in `Z`) and hash_algorithm, the one the certificate itself was signed with
+                        ("sha1", "sha256", ... or "unknown"). `role` is `timestamp` for a certificate whose
+                        extended key usage is time stamping (1.3.6.1.5.5.7.3.8), else `chain` for one that is a
+                        CA (BasicConstraints ca=True), else `signer`
+      valid_at_signing  the signer's `not_before <= signed_at <= not_after`; None without `signed_at`, because
+                        the verifier gives it only on Windows and a guess would be a claim
+      expired_now       the signer's `not_after < now`; None without a signer
+      sha1_only         True when every certificate was signed with SHA-1; None without certificates
+      revocation        always "not_checked": a file does not say whether a certificate was revoked
+      facts_detail      why a fact is missing, None when nothing is
+
+    The signer is the first certificate of role `signer` in the table. A driver signed twice has two and only the
+    first is read for the dates. Nothing here raises: bytes that are not a PE, a table that overruns the file and a
+    PKCS#7 that does not parse are a `facts_detail` and no certificates.
+    """
+    facts = {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
+             "revocation": "not_checked", "facts_detail": None}
+    blobs, detail = _certificate_table(data)
+    if detail:
+        facts["facts_detail"] = detail
+        return facts
+    certificates: list[x509.Certificate] = []
+    try:
+        for blob in blobs:
+            for certificate in pkcs7.load_der_pkcs7_certificates(blob):
+                if certificate not in certificates:
+                    certificates.append(certificate)
+    except Exception as e:
+        facts["facts_detail"] = f"The certificate table does not hold a PKCS#7 that could be read ({type(e).__name__})."
+        return facts
+    if not certificates:
+        facts["facts_detail"] = "The certificate table holds no certificates."
+        return facts
+    facts["certificates"] = [_certificate(c) for c in certificates]
+    facts["sha1_only"] = all(c["hash_algorithm"] == "sha1" for c in facts["certificates"])
+    details = []
+    signer = next((c for c, row in zip(certificates, facts["certificates"]) if row["role"] == "signer"), None)
+    if signer is None:
+        details.append("The table holds no signer certificate, so no validity window is read.")
+    else:
+        current = _instant(now)
+        if current is None:
+            details.append(f"The time to compare against is not a time ({now!r}), so expiry is not claimed.")
+        else:
+            facts["expired_now"] = signer.not_valid_after_utc < current
+        if signed_at is not None:
+            when = _instant(signed_at)
+            if when is None:
+                details.append(f"The signing time is not a time ({signed_at!r}), so validity at signing is not claimed.")
+            else:
+                facts["valid_at_signing"] = signer.not_valid_before_utc <= when <= signer.not_valid_after_utc
+    facts["facts_detail"] = " ".join(details) or None
+    return facts
+
+
+def _certificate_table(data: bytes) -> tuple[list[bytes], str | None]:
+    """The PKCS#7 blobs of the attribute certificate table, or why there are none.
+
+    Data directory 4 holds a file offset: the table is not mapped, so `data[offset:offset + size]` is it and no RVA
+    is translated. It is a run of WIN_CERTIFICATE entries, each padded to eight bytes, whose eight-byte header
+    (length, revision, type) is cut off before the DER.
+    """
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+    except Exception:
+        return [], "The file is not a PE image, so it has no certificate table."
+    try:
+        directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+        entry = directories[_CERTIFICATE_TABLE] if len(directories) > _CERTIFICATE_TABLE else None
+        start, size = (entry.VirtualAddress, entry.Size) if entry else (0, 0)
+    except Exception:
+        return [], "The optional header could not be read, so the certificate table was not found."
+    finally:
+        pe.close()
+    if not size:
+        return [], "The driver carries no certificate table: it is not Authenticode-signed in the file."
+    if start + size > len(data):
+        return [], (f"The certificate table is declared at file offset {start:#x} for {size:#x} bytes and the file "
+                    f"is {len(data):#x} bytes long, so it was not read.")
+    blobs, position, end = [], start, start + size
+    while position + _WIN_CERTIFICATE.size <= end:
+        length, _revision, kind = _WIN_CERTIFICATE.unpack_from(data, position)
+        if length < _WIN_CERTIFICATE.size or position + length > end:
+            return [], (f"The certificate table entry at file offset {position:#x} declares a length of {length:#x} "
+                        "that does not fit the table, so it was not read.")
+        if kind == _PKCS_SIGNED_DATA:
+            blobs.append(data[position + _WIN_CERTIFICATE.size:position + length])
+        position += (length + 7) & ~7
+    if not blobs:
+        return [], "The certificate table holds no PKCS#7 signature (wCertificateType 0x0002)."
+    return blobs, None
+
+
+def _certificate(certificate: x509.Certificate) -> dict:
+    return {"role": _role(certificate), "subject": certificate.subject.rfc4514_string(),
+            "issuer": certificate.issuer.rfc4514_string(),
+            "not_before": _iso(certificate.not_valid_before_utc), "not_after": _iso(certificate.not_valid_after_utc),
+            "hash_algorithm": _hash_algorithm(certificate)}
+
+
+def _role(certificate: x509.Certificate) -> str:
+    try:
+        if ExtendedKeyUsageOID.TIME_STAMPING in certificate.extensions.get_extension_for_class(
+                x509.ExtendedKeyUsage).value:
+            return "timestamp"
+    except x509.ExtensionNotFound:
+        pass
+    try:
+        if certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+            return "chain"
+    except x509.ExtensionNotFound:
+        pass
+    return "signer"
+
+
+def _hash_algorithm(certificate: x509.Certificate) -> str:
+    try:
+        algorithm = certificate.signature_hash_algorithm
+    except Exception:                                  # an algorithm the library has no name for
+        return "unknown"
+    return algorithm.name if algorithm else "unknown"
+
+
+def _iso(moment: datetime.datetime) -> str:
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _instant(text: str) -> datetime.datetime | None:
+    """An ISO-8601 time as an aware datetime, None where it is not one. A time with no zone is read as UTC."""
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)
