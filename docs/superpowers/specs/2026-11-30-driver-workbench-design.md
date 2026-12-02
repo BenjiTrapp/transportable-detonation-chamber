@@ -746,6 +746,48 @@ Pure Logik ohne Windows und ohne Flask, so wie `syscall_*` und `net_*`:
 - **Ein vierter Fund-Begriff.** Noch ein Vokabular neben `findings`, `flags` und
   `deviations` macht die Werkbank unlesbar.
 
+## Messungen vom ersten echten Lauf (2026-12-02, UTM-Box auf Apple Silicon)
+
+Nachgetragen, nachdem Plan A auf der laufenden TDC (`192.168.64.4`) gegen echte
+Daten lief. Beides korrigiert Annahmen dieses Dokuments.
+
+**1. Secure Boot ist auf der UTM-Box AN.** Dieses Design behauptet unten in den
+Rahmenbedingungen, auf der QEMU/UTM-Seite sei Secure Boot erledigt, weil
+`Vagrantfile.utm` und `build-box-macos.sh` die Nicht-`secboot`-Firmware laden.
+Das gilt nur für eine **von TDC gebaute** Box. Die real benutzte VM ist über
+UTMs GUI entstanden und bootet `edk2-aarch64-secure-code.fd`; die Posture
+meldet `UEFISecureBootEnabled = 1`. Folge: `bcdedit /debug on` (Plan D) und
+Test-Signing (Plan E) werden auf dieser Box **verweigert**, und
+`set-workbench-mode.ps1` aus Plan C tut genau richtig, wenn es abbricht. Wer
+die Werkbank-Haltung will, muss die Box neu bauen oder ihre Firmware tauschen —
+das gehört in Plan C, Abschnitt *Haltung*, als eigener Schritt.
+
+Nebenbei bestätigt: Ruling 16 war richtig. Die Box antwortet deutsch („Das
+System kann den angegebenen Pfad nicht finden"); ein `bcdedit`-Parser auf „on"
+hätte „Ja" als *aus* gelesen.
+
+**2. Der Inventarlauf hat keine Gesamt-Frist, und das sperrt den Tab.** Erste
+Messung auf 325 Treiberdateien, 171 geladenen Modulen und 313 Kernel-Diensten:
+die drei Quellen enumerieren sauber und schnell, danach bleibt der Lauf über
+**zehn Minuten** in `state: running` mit `signatures: null`. Die Anfrage gibt
+nach `DRIVER_INVENTORY_TIMEOUT = 240` korrekt mit 504 auf und der Thread darf
+weiterarbeiten — aber der **Thread selbst hat kein Deadline**, nur der
+PowerShell-Batch (`DRIVER_VERIFY_TIMEOUT = 180`). Solange er läuft, hält er
+`_driver_inventory_running`, und **jedes weitere POST bekommt 409**: der Tab ist
+unbenutzbar, ohne dass etwas als Fehler erscheint.
+
+Das ist kein zu kleiner Timeout, das ist eine fehlende Grenze. Die
+Beobachtbarkeit, die die Fix-Welle eingebaut hat, hat genau das sichtbar
+gemacht — `run.sources` zeigte die drei Quellen fertig, `run.signatures` zeigte
+die Phase, in der es steht. Zu klären, bevor Plan C etwas dazulegt:
+
+- Woran der Thread hängt — der Batch über ~500 Pfade, oder das dreifache Lesen
+  jeder Datei (Zustand, Digests, TBS; Ruling 13 und ein vertagter Minor aus
+  Task 3 nennen es).
+- Eine harte Gesamt-Frist für den Thread, nach der er aufgibt, seinen Zustand
+  als `failed` publiziert und das Schloss freigibt.
+- Ob der Batch stückeln muss, statt ~500 Pfade in einem Aufruf zu prüfen.
+
 ## Rahmenbedingungen
 
 | Gegeben | Folge |
