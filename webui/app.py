@@ -16872,6 +16872,8 @@ DRIVER_ANALYZE_TIMEOUT = 300     # s a code pass may take before the request giv
 DRIVER_RIZIN_TAB = "drivers-code-pass"     # the "tab" the private rizin manager opens a copy for
 DRIVER_ANALYSIS_POLL = 0.05      # s between two looks at whether rizin's own analysis has ended
 DRIVER_RIZIN_WAIT = 30.0         # s one command waits for the session's pipe
+DRIVER_ANALYSIS_GRACE = 30       # s past the manager's analysis_limit before the wait gives up
+DRIVER_COPY_CHANGED = "the copy changed before rizin opened it"
 DRIVER_CHANGED = ("the driver's file changed or is gone since its record was made: "
                   "run the inventory again")
 _DRIVER_SEVERITIES = ("high", "medium", "low")        # the loudest finding first in the list
@@ -16935,6 +16937,10 @@ _driver_rizin_lock = threading.Lock()
 _driver_rizin_manager = None     # the code pass's own rizin sessions, never _get_rizin()'s
 _driver_analyze_lock = threading.Lock()
 _driver_analyzing = None         # the SHA-256 of the driver whose code pass runs now
+# What the last code pass of this process said about itself: {sha256, state (running, done,
+# failed), detail, started_at, finished_at}, or None before the first. Written by the thread,
+# so a pass that ends after its request answered 504 still says how it ended.
+_driver_last_analysis = None
 
 
 def _driver_stamp(epoch=None):
@@ -18027,11 +18033,16 @@ def _driver_stored():
 _DRIVER_CODE_PASS = ("state", "detail", "limits", "analyzed_at", "posture", "level")
 # What ends a code pass without an answer worth keeping: rizin itself gave up on the copy
 _DRIVER_RIZIN_BROKE = (rizin_sessions.RizinTimeout, rizin_sessions.RizinDied,
-                       rizin_sessions.RizinTooLarge)
+                       rizin_sessions.RizinTooLarge, rizin_sessions.RizinBusy,
+                       rizin_sessions.SessionEnded)          # SessionSuperseded is one too
 
 
 class _DriverChanged(Exception):
     """No path of a record has the bytes the record was made of any more."""
+
+
+class _DriverCopyChanged(Exception):
+    """rizin opened a file whose SHA-256 is not the record's."""
 
 
 class _DriverRizinFailed(Exception):
@@ -18178,9 +18189,12 @@ def _driver_image(data):
     except pefile.PEFormatError as exc:
         raise _DriverAnswer(422, {"error": f"not a PE image, so it has no code to read: {exc}"})
     try:
-        base = pe.OPTIONAL_HEADER.ImageBase
-        return {"image_base": base, "size_of_image": pe.OPTIONAL_HEADER.SizeOfImage,
-                "entry": base + pe.OPTIONAL_HEADER.AddressOfEntryPoint}
+        header = getattr(pe, "OPTIONAL_HEADER", None)
+        base = getattr(header, "ImageBase", None)
+        if not isinstance(base, int) or not base:
+            raise _DriverAnswer(422, {"error": "a PE image without an ImageBase, so it has no code to read"})
+        return {"image_base": base, "size_of_image": header.SizeOfImage,
+                "entry": base + header.AddressOfEntryPoint}
     finally:
         pe.close()
 
@@ -18206,10 +18220,20 @@ def _driver_code_pass(record, copy_path, image):
     for rizin's own analysis, ask what `driver_code.analyze` asks, and close the session
     whatever happened. The pass as it is stored."""
     manager = _driver_rizin()
-    sid = manager.open(copy_path, DRIVER_RIZIN_TAB)["session"]
+    described = manager.open(copy_path, DRIVER_RIZIN_TAB)
+    sid = described["session"]
     try:
+        if (described.get("file") or {}).get("sha256") != record["sha256"]:
+            raise _DriverCopyChanged(DRIVER_COPY_CHANGED)
         session = manager.get(sid)
+        # rizin's own limit stops the analysis; this is the bound should it not
+        limit = (getattr(manager, "analysis_limit", None) or 0) + DRIVER_ANALYSIS_GRACE
+        deadline = time.monotonic() + limit
         while session.analysis["state"] == "running":
+            if getattr(session, "closed", False):
+                raise _DriverRizinFailed("the session ended while rizin was still analysing the copy")
+            if time.monotonic() > deadline:
+                raise _DriverRizinFailed(f"rizin's analysis of the copy did not end in {limit:g} s")
             time.sleep(DRIVER_ANALYSIS_POLL)
         analysis = session.analysis
         if analysis.get("state") == "failed":
@@ -18264,10 +18288,33 @@ def _driver_analyze_job(prepare):
     return record
 
 
-def _driver_analyze_release():
-    global _driver_analyzing
+def _driver_analyze_claim(sha):
+    """Take the box for the code pass of `sha`; the SHA-256 of the running one where it is taken."""
+    global _driver_analyzing, _driver_last_analysis
+    with _driver_analyze_lock:
+        if _driver_analyzing is not None:
+            return _driver_analyzing
+        _driver_analyzing = sha
+        _driver_last_analysis = {"sha256": sha, "state": "running", "detail": None,
+                                 "started_at": _driver_stamp(), "finished_at": None}
+    return None
+
+
+def _driver_analyze_release(error=None):
+    """The box is free again, and the last analysis says how its pass ended."""
+    global _driver_analyzing, _driver_last_analysis
     with _driver_analyze_lock:
         _driver_analyzing = None
+        if _driver_last_analysis is not None:
+            _driver_last_analysis = dict(
+                _driver_last_analysis, state="failed" if error is not None else "done",
+                detail=None if error is None else f"{type(error).__name__}: {error}",
+                finished_at=_driver_stamp())
+
+
+def _driver_analysis_state():
+    with _driver_analyze_lock:
+        return copy.deepcopy(_driver_last_analysis)
 
 
 def _driver_analyze_error(exc):
@@ -18276,6 +18323,8 @@ def _driver_analyze_error(exc):
         return jsonify(exc.body), exc.status
     if isinstance(exc, _DriverChanged):
         return jsonify({"error": DRIVER_CHANGED}), 409
+    if isinstance(exc, _DriverCopyChanged):
+        return jsonify({"error": DRIVER_COPY_CHANGED}), 409
     if isinstance(exc, _DriverRizinFailed):
         return jsonify({"error": f"rizin's analysis of the copy failed: {exc}"}), 502
     if isinstance(exc, (*_DRIVER_RIZIN_BROKE, rizin_sessions.RizinBusy, rizin_sessions.RizinRefused,
@@ -18421,7 +18470,8 @@ def api_drivers():
     its own `analyzed_at` and the posture it was taken in. `run` is the provenance of the
     last run of this process (`state` `running`, `done` or `failed`, with `sources`,
     `analyzed_at`, the counters and the state the catalog and the policy were read in), or
-    null where none has run: a run that overran its request still publishes it from its
+    null where none has run; `analysis` is the same for the last code pass
+    (`sha256`, `state` running/done/failed, `detail`, `started_at`, `finished_at`). A run that overran its request still publishes it from its
     thread, so a client that polls after a 504 can see which source came up short instead
     of reading a short inventory as a complete one.
 
@@ -18440,7 +18490,8 @@ def api_drivers():
         rows = [row for row in rows if source in row["sources"]]
     if state:
         rows = [row for row in rows if (row.get("blocklist") or {}).get("state") == state]
-    return jsonify({"drivers": rows, "count": len(rows), "run": _driver_run_state()})
+    return jsonify({"drivers": rows, "count": len(rows), "run": _driver_run_state(),
+                    "analysis": _driver_analysis_state()})
 
 
 @app.route("/api/drivers/catalog")
@@ -18566,9 +18617,12 @@ def api_drivers_analyze():
     One pass at a time: a second is `409 {"busy": true, "sha256": <the running one>}`. The
     pass runs on a thread of its own and the request gives up after DRIVER_ANALYZE_TIMEOUT
     with `504 {"running": true}`; the thread still stores what it read. `503` where rizin is
-    not installed, `502` where rizin's analysis failed or rizin itself gave up (named).
+    not installed, `502` where rizin's analysis failed or rizin itself gave up (named). How
+    the last pass ended - after a 504 too - is the `analysis` of GET /api/drivers.
+
+    A `path` whose bytes already have a record keeps that record as it is; only bytes that
+    have none become an `uploaded` one, and only when they are a PE the pass can read (422).
     """
-    global _driver_analyzing
     body = request.get_json(silent=True)
     if not isinstance(body, dict) or ("sha256" in body) == ("path" in body):
         return jsonify({"error": 'the body is {"sha256": <hex>} or {"path": <file>}'}), 400
@@ -18597,26 +18651,37 @@ def api_drivers_analyze():
         except OSError as exc:
             return jsonify({"error": f"the file could not be read: {exc}"}), 404
         sha = hashlib.sha256(data).hexdigest()
+        try:
+            _driver_image(data)          # a file the code pass cannot read becomes no record
+        except _DriverAnswer as exc:
+            return jsonify(exc.body), exc.status
 
         def prepare():
+            # bytes that already have a record keep it - its sources, its loaded image - and
+            # only bytes nobody has seen become a record of their own
+            stored = _driver_records.lookup(_DRIVER_KEY, sha256=sha)
+            if isinstance(stored, dict):
+                return stored, real, data
             return _driver_uploaded(real, data), real, data
     missing = _driver_rizin_missing()
     if missing:
         return jsonify({"error": f"rizin is not installed at {missing}", "path": missing}), 503
-    with _driver_analyze_lock:
-        if _driver_analyzing is not None:
-            return jsonify({"busy": True, "sha256": _driver_analyzing}), 409
-        _driver_analyzing = sha
+    running = _driver_analyze_claim(sha)
+    if running is not None:
+        return jsonify({"busy": True, "sha256": running}), 409
     box = {}
     released = False
     try:
         def job():
+            error = None
             try:
                 box["record"] = _driver_analyze_job(prepare)
             except Exception as exc:
-                box["error"] = exc
+                error = box["error"] = exc
+                _log_logger.warning("the code pass of driver %s failed: %s: %s",
+                                    sha, type(exc).__name__, exc)
             finally:
-                _driver_analyze_release()
+                _driver_analyze_release(error)
 
         # From here the thread owns the release, as the inventory's does.
         thread = threading.Thread(target=job, name="driver-code-pass", daemon=True)
@@ -18624,7 +18689,7 @@ def api_drivers_analyze():
         released = True
     finally:
         if not released:
-            _driver_analyze_release()
+            _driver_analyze_release(RuntimeError("the code pass could not be started"))
     thread.join(DRIVER_ANALYZE_TIMEOUT)
     if "error" in box:
         return _driver_analyze_error(box["error"])

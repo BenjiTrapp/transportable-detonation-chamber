@@ -1380,6 +1380,10 @@ class FakeDriverSession:
         self.owner = owner
 
     @property
+    def closed(self):
+        return self.owner.session_closed
+
+    @property
     def analysis(self):
         owner = self.owner
         if owner.held and not owner.released.is_set():
@@ -1389,8 +1393,9 @@ class FakeDriverSession:
 
     def json(self, cmd, wait=2.0):
         self.owner.asked.append(cmd)
-        if any(cmd.startswith(prefix) for prefix in self.owner.failing):
-            raise rizin_sessions.RizinDied("rizin is not running (any more)")
+        for prefix, exc in self.owner.failing:
+            if cmd.startswith(prefix):
+                raise exc
         return copy.deepcopy(CODE_X64_ANSWERS.get(cmd))
 
 
@@ -1402,9 +1407,14 @@ class FakeDriverRizin:
         self.paths, self.asked, self.failing = [], [], []
         self.opened = self.closed = 0
         self.state, self.held, self.released = "done", False, threading.Event()
+        self.analysis_limit, self.session_closed, self.opened_sha256 = 600, False, None
 
-    def fail_on(self, cmd):
-        self.failing.append(cmd)
+    def fail_on(self, cmd, exc=None):
+        self.failing.append((cmd, exc or rizin_sessions.RizinDied("rizin is not running (any more)")))
+
+    def answer_sha256(self, digest):
+        """What `open` reports as the SHA-256 of the file it opened, instead of the file's own."""
+        self.opened_sha256 = digest
 
     def analysis_state(self, state):
         self.state = state
@@ -1419,7 +1429,8 @@ class FakeDriverRizin:
     def open(self, path, tab):
         self.paths.append(path)
         self.opened += 1
-        return {"session": "s%d" % self.opened, "file": {"path": path}, "analysis": None}
+        return {"session": "s%d" % self.opened, "analysis": None,
+                "file": {"path": path, "sha256": self.opened_sha256 or sha256_of(path)}}
 
     def get(self, sid):
         return FakeDriverSession(self)
@@ -1653,3 +1664,136 @@ def test_the_real_rizin_reads_code_x64_end_to_end(tdc, client, monkeypatch):
     finally:
         if tdc._driver_rizin_manager is not None:
             tdc._driver_rizin_manager.shutdown()
+
+
+# --- the review's fixes: the last analysis, an inventoried record kept, a bounded wait ----------
+
+
+def analysis_of(client):
+    return client.get("/api/drivers").get_json()["analysis"]
+
+
+def wait_for_the_pass(tdc):
+    deadline = time.monotonic() + 5
+    while tdc._driver_analyzing is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tdc._driver_analyzing is None
+
+
+def test_there_is_no_analysis_to_read_before_the_first(tdc, client):
+    assert analysis_of(client) is None
+
+
+def test_a_running_analysis_says_so(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.hold_open()
+    first = start_in_thread(lambda: client.post("/api/drivers/analyze", json={"sha256": sha}))
+    try:
+        running = analysis_of(client)
+        assert running["state"] == "running" and running["sha256"] == sha
+        assert running["started_at"] and running["finished_at"] is None
+    finally:
+        fake_rizin_for.release(); first.join()
+    assert analysis_of(client)["state"] == "done"
+
+
+def test_a_pass_that_fails_after_a_504_says_how_it_failed(tdc, client, fake_rizin_for, monkeypatch):
+    monkeypatch.setattr(tdc, "DRIVER_ANALYZE_TIMEOUT", 0.05)
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.fail_on("pdfj")
+    fake_rizin_for.hold_open()
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 504
+    fake_rizin_for.release()
+    wait_for_the_pass(tdc)
+    analysis = analysis_of(client)
+    assert analysis["state"] == "failed" and "RizinDied" in analysis["detail"] and analysis["finished_at"]
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1
+
+
+def test_a_pass_that_succeeds_after_a_504_says_done(tdc, client, fake_rizin_for, monkeypatch):
+    monkeypatch.setattr(tdc, "DRIVER_ANALYZE_TIMEOUT", 0.05)
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.hold_open()
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 504
+    fake_rizin_for.release()
+    wait_for_the_pass(tdc)
+    assert analysis_of(client)["state"] == "done" and analysis_of(client)["detail"] is None
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1
+
+
+def test_without_rizin_no_analysis_is_started(tdc, client, monkeypatch):
+    monkeypatch.setattr(rizin_sessions, "RIZIN_EXE", "/nonexistent/rizin")
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert analysis_of(client) is None
+
+
+def test_a_path_to_inventoried_bytes_keeps_the_record_and_attaches_the_code(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    before = tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha)
+    d = client.post("/api/drivers/analyze", json={"path": uploaded("code_x64.sys")}).get_json()["driver"]
+    assert d["source"] == before["source"] == "loaded" and d["sources"] == before["sources"]
+    assert d["loaded"] == before["loaded"] and d["static"]["code"]["state"] == "done"
+    assert tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha) == before
+
+
+def test_a_wait_that_never_ends_is_bounded(tdc, client, fake_rizin_for, monkeypatch):
+    monkeypatch.setattr(tdc, "DRIVER_ANALYSIS_GRACE", 0)
+    fake_rizin_for.analysis_limit = 0.1
+    fake_rizin_for.hold_open()                       # never released: rizin reports "running" for good
+    sha = inventory_with("code_x64.sys")
+    r = client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert r.status_code == 502 and "did not end" in r.get_json()["error"]
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1
+    assert client.get(f"/api/drivers/{sha}").get_json()["driver"]["static"]["code"]["state"] == "not_run"
+
+
+def test_a_session_that_closed_while_waiting_ends_the_wait(tdc, client, fake_rizin_for):
+    fake_rizin_for.hold_open()
+    fake_rizin_for.session_closed = True
+    r = client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert r.status_code == 502 and "session ended" in r.get_json()["error"]
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1
+
+
+def test_a_copy_rizin_opened_with_other_bytes_is_refused(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.answer_sha256("00" * 32)
+    r = client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert r.status_code == 409 and r.get_json()["error"] == tdc.DRIVER_COPY_CHANGED
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1 and not fake_rizin_for.asked
+    assert tdc._driver_code.lookup(tdc._DRIVER_CODE_KEY, sha256=sha) is None
+
+
+def test_a_busy_session_is_a_named_502_and_is_not_stored(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.fail_on("pdfj", rizin_sessions.RizinBusy("aaa"))
+    r = client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert r.status_code == 502 and "RizinBusy" in r.get_json()["error"]
+    assert tdc._driver_code.lookup(tdc._DRIVER_CODE_KEY, sha256=sha) is None
+
+
+def test_a_busy_session_does_not_replace_a_done_pass(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    done = tdc._driver_code.lookup(tdc._DRIVER_CODE_KEY, sha256=sha)
+    fake_rizin_for.fail_on("pdfj", rizin_sessions.SessionEnded("gone"))
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 502
+    assert tdc._driver_code.lookup(tdc._DRIVER_CODE_KEY, sha256=sha) == done
+
+
+def test_a_path_that_is_no_pe_is_422_and_no_record(tdc, client, fake_rizin_for):
+    os.makedirs(app_module.RIZIN_UPLOAD_DIR, exist_ok=True)
+    path = os.path.join(app_module.RIZIN_UPLOAD_DIR, "notes.sys")
+    with open(path, "wb") as fh:
+        fh.write(b"this is not a driver at all")
+    assert client.post("/api/drivers/analyze", json={"path": path}).status_code == 422
+    assert client.get("/api/drivers").get_json()["drivers"] == []
+    assert fake_rizin_for.opened == 0 and analysis_of(client) is None
+
+
+def test_the_session_is_closed_when_the_analysis_failed_or_stopped(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    for state in ("failed", "stopped"):
+        fake_rizin_for.analysis_state(state)
+        client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 2
