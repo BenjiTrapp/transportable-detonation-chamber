@@ -42,6 +42,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -120,6 +121,23 @@ def parse_timed(out):
         elif line.startswith("--- output ---"):
             seen = True
     return ms, rc, "\n".join(lines).strip()
+
+
+_PKTMON_LIMIT = re.compile(r":\s*([0-9]{1,9})\s*MB")
+
+
+def pktmon_limit(start_output):
+    """The file limit **pktmon says it took**, in MB, from what its ``start`` printed ("Max. Dateigroesse: 512 MB"),
+    or None when the line is not there. Asked rather than assumed: measured on the VM, ``--file-size 0`` is not
+    refused but silently taken as the default 512, so the number a phase was given is not always the number in
+    force. (``net_system._capture_size`` refuses 0 before it can reach pktmon, so the web UI never sends one.)"""
+    for line in (start_output or "").splitlines():
+        if "MB" not in line:
+            continue
+        found = _PKTMON_LIMIT.search(line)
+        if found:
+            return int(found.group(1))
+    return None
 
 
 def udp_ps(targets, text):
@@ -327,6 +345,7 @@ class Run:
         self.web = smoke.WebUI(args.vm_ip, args.port)
         self.data = {"vm": args.vm_ip, "started": time.time(), "phases": {}, "errors": []}
         self.raw_capture = None             # the .etl of a raw pktmon capture this script started
+        self._clean = None                  # the clean check's reading, finished by ``confirm_removed``
 
     # -- saying what was read --
 
@@ -339,6 +358,23 @@ class Run:
     def save(self, name, data):
         with open(os.path.join(self.out, name), "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, default=str)
+
+    def phase_result(self, name, work):
+        """Run one phase and keep what it read **here**, so that no return inside it can leave the run without a
+        record of it. A phase returns a dict with ``read`` True only when it measured what it set out to; anything
+        else - every early return, every step that failed on the machine - lands in ``<name>.json``, in
+        ``run.json``, in the summary as NOT MEASURED and in the exit code. The one thing this instrument may never
+        do is let a failure look like a success."""
+        out = work()
+        if not isinstance(out, dict):
+            out = {"read": False, "error": "the %s phase returned %r" % (name, type(out).__name__)}
+        self.data["phases"][name] = out
+        self.save("%s.json" % name, out)
+        if not out.get("read"):
+            reason = out.get("error") or "the phase did not finish and gave no reason"
+            self.data["errors"].append("the %s phase did not read: %s" % (name, reason))
+            self.say("NOT MEASURED", reason[:160])
+        return out
 
     # -- the guest --
 
@@ -410,6 +446,12 @@ class Run:
         _ms, _rc, components = parse_timed(listing)
         help_start = parse_timed(self.ps(pktmon("help", "start"), "pktmon help start"))[2]
         status = self.status_output()
+        # A web UI that has just started is taking back what a dead one left (``recover()``), which is seconds and
+        # not a busy machine - so it is waited out rather than refused. Anything else it is doing is refused below.
+        for read, what in ((self.recording, "recording"), (self.session, "session")):
+            if read().get("phase") == "recovering":
+                print("  [*] the %s is recovering (the web UI has just started): waiting for it" % what)
+                smoke.wait_status(read, lambda s: s.get("phase") != "recovering", 180, every=3.0)
         recorder, session = self.recording(), self.session()
         state = self.guest.state()
         before = {"pktmon_exe": found, "components": components, "help_start": help_start,
@@ -453,8 +495,11 @@ class Run:
             else:
                 verdict[selector] = "sees no traffic between two of this machine's own addresses"
         out["verdict"] = verdict
-        self.data["phases"]["comp"] = out
-        self.save("comp.json", out)
+        # the phase read only when both selectors did: one of the two missing leaves the comparison undecided
+        out["read"] = all(out[s].get("read") for s in ("nics", "all"))
+        if not out["read"]:
+            out["error"] = "; ".join("%s: %s" % (s, out[s].get("error") or "no reason given")
+                                     for s in ("nics", "all") if not out[s].get("read"))
         for selector in ("nics", "all"):
             reading = out[selector]
             self.say("--comp %s" % selector, verdict[selector])
@@ -539,6 +584,7 @@ class Run:
                           "pktmon start (limit)")
         out["start_ms"], out["start_rc"], out["start_out"] = parse_timed(started)
         out["start_said"] = out["start_out"]
+        out["size_mb_pktmon"] = pktmon_limit(out["start_out"])      # what pktmon took, not what it was given
         if out["start_rc"] != 0:
             out["error"] = "pktmon start failed: %s" % out["start_out"][:300]
             if load:
@@ -603,11 +649,10 @@ class Run:
         else:
             out["verdict"] = "NOT MEASURED: %d of %d marked seconds are gone, the newest among them" \
                              % (len(out["lost"]), len(tokens))
-        self.data["phases"]["limit"] = out
-        self.save("limit.json", out)
         self.say("pktmon start said", " / ".join(l.strip() for l in out["start_said"].splitlines()
                                                  if l.strip())[:200])
-        self.say("the .etl at its %d MB limit" % self.args.limit_mb,
+        self.say("the .etl at its limit of %s MB (asked for %d)"
+                 % (out.get("size_mb_pktmon"), self.args.limit_mb),
                  "%s bytes, %s packets" % (out["etl_bytes"], out["packet_count"]))
         self.say("marked seconds kept / lost", "%d / %d" % (len(out["kept"]), len(out["lost"])))
         self.say("the ones kept", ", ".join(t.split("-")[1] for t in out["kept"]) or "none")
@@ -652,8 +697,11 @@ class Run:
         out["status"] = status
         out["session_end"] = self.wait_session_end()
         out.update(self.collect(out, status))
-        self.data["phases"]["record"] = out
-        self.save("record.json", out)
+        # the phase measured what it set out to: the recording ran, it stopped, and both captures were read
+        out["read"] = bool(out.get("cross_check", {}).get("read")) and not out.get("error")
+        if not out["read"] and not out.get("error"):
+            out["error"] = "the captures of the recording could not be read: %s" \
+                           % (out.get("cross_check", {}).get("error") or "no reason given")
         return out
 
     def guest_goarch(self):
@@ -902,6 +950,11 @@ class Run:
         clean["isolation_rules"] = state.get("rules") or []
         clean["session_cas"] = state.get("cas") or []
         clean["dhcp"] = state.get("dhcp")
+        # every folder this script writes to, not only its own: the state reader it borrows from the smoke test is
+        # pushed into that test's folder (``smoke.GUEST_DIR``), so a check that named only ``GUEST_DIR`` would
+        # report a clean guest while leaving a file behind. ``left_behind`` is what is still there of both, and
+        # both are removed after this check (``run``).
+        clean["own_dirs"] = self.left_behind(GUEST_DIR, smoke.GUEST_DIR)
         clean["clean"] = (not clean["fake_addresses"] and not clean["isolation_rules"]
                           and not clean["session_cas"] and bool(clean["dhcp"])
                           and not status["reads_as_running"] and recorder.get("phase") == "idle"
@@ -912,10 +965,39 @@ class Run:
         self.say("the adapter on DHCP", clean["dhcp"])
         self.say("a capture running", status["reads_as_running"])
         self.say("the recorder / the session", "%s / %s" % (recorder.get("phase"), session.get("phase")))
+        self.say("this script's own files, before removing them", json.dumps(clean["own_dirs"]))
+        self.data["phases"]["clean"] = clean
+        self.save("clean.json", clean)
+        self._clean = clean
+        return clean
+
+    def confirm_removed(self):
+        """What is left of this script's own files after they were removed, into the same reading: ``THE VM IS
+        CLEAN`` is said here, with that answered, and not before it."""
+        clean = self._clean
+        if clean is None:
+            return None
+        left = self.left_behind(GUEST_DIR, smoke.STATE_SCRIPT)
+        clean["own_files_after"] = left
+        clean["own_files_gone"] = all(v == "absent" or not v for v in left.values())
+        clean["clean"] = bool(clean["clean"]) and clean["own_files_gone"]
+        self.say("this script's own files, after removing them", json.dumps(left))
         self.say("THE VM IS CLEAN", clean["clean"])
         self.data["phases"]["clean"] = clean
         self.save("clean.json", clean)
         return clean
+
+    def left_behind(self, *paths):
+        """What is still at each of ``paths`` on the guest: a folder answers its file names, a file its own name,
+        and either answers ``"absent"`` when it is not there."""
+        out = {}
+        for path in paths:
+            answer = self.guest.ps("$p = %s; if (Test-Path -LiteralPath $p) { if ((Get-Item -LiteralPath $p) -is "
+                                   "[IO.DirectoryInfo]) { (Get-ChildItem -LiteralPath $p -Recurse -File | "
+                                   "ForEach-Object { $_.Name }) -join ',' } else { (Get-Item -LiteralPath $p).Name } "
+                                   "} else { 'ABSENT' }; exit 0" % ps_quote(path))[1].strip()
+            out[path] = "absent" if answer == "ABSENT" else [n for n in answer.split(",") if n]
+        return out
 
     # -- the whole run --
 
@@ -924,11 +1006,11 @@ class Run:
         try:
             self.preflight()
             if self.args.only in (None, "comp"):
-                self.comp_check()
+                self.phase_result("comp", self.comp_check)
             if self.args.only in (None, "limit"):
-                self.limit_check()
+                self.phase_result("limit", self.limit_check)
             if self.args.only in (None, "record"):
-                self.record_run()
+                self.phase_result("record", self.record_run)
         except Exception:                       # noqa: BLE001 - the VM is put back whatever failed
             ok = False
             self.data["errors"].append(traceback.format_exc())
@@ -940,8 +1022,17 @@ class Run:
             except Exception:                   # noqa: BLE001 - the reading of the guest is itself a reading
                 self.data["errors"].append(traceback.format_exc())
                 print("[!] the state of the guest could not be read:\n%s" % traceback.format_exc())
-            # last, so that the clean check above could still run this script's own readers on the guest
+            # this script's own files go after the check above, which still needed the readers it pushed - and then
+            # the check is finished with what is left of them, so that "THE VM IS CLEAN" covers them too. Only
+            # what this script wrote: its own folder whole, and the one file it pushed into the smoke test's
+            # folder, whose other contents (a dead man's log of some earlier run) are not this script's to remove
             self.remove(GUEST_DIR)
+            self.remove(smoke.STATE_SCRIPT)
+            try:
+                self.confirm_removed()
+            except Exception:                   # noqa: BLE001 - the last reading is still only a reading
+                self.data["errors"].append(traceback.format_exc())
+                print("[!] what this script left could not be read:\n%s" % traceback.format_exc())
             self.data["ended"] = time.time()
             self.save("run.json", self.data)
             print("\nthe run is in %s" % self.out)
@@ -956,14 +1047,21 @@ class Run:
             except Exception as exc:            # noqa: BLE001
                 print("[!] the raw capture could not be stopped: %s" % exc)
             self.raw_capture = None
+        # Only the phases this script can have caused. ``recovering`` is the web UI's own work at its start - it
+        # ends by itself and a DELETE of it would be this script stopping something it never began - so it is
+        # waited out instead, and the preflight refuses to measure until it is over.
         for what, path in (("recording", "/api/network/recording"), ("session", "/api/network/session")):
+            read = self.recording if what == "recording" else self.session
             try:
-                phase = (self.recording() if what == "recording" else self.session()).get("phase")
-                if phase not in (None, "idle"):
+                phase = read().get("phase")
+                if phase == "recovering":
+                    print("[*] the %s is recovering (the web UI's own, not this script's): waiting" % what)
+                    smoke.wait_status(read, lambda s: s.get("phase") != "recovering", 600, every=3.0)
+                    phase = read().get("phase")
+                if phase in ("starting", "running", "stopping"):
                     print("[*] the %s is %s: stopping it" % (what, phase))
                     self.web.call("DELETE", path, timeout=90)
-                    smoke.wait_status(self.recording if what == "recording" else self.session,
-                                      lambda s: s.get("phase") == "idle", 600, every=3.0)
+                    smoke.wait_status(read, lambda s: s.get("phase") == "idle", 600, every=3.0)
             except Exception as exc:            # noqa: BLE001
                 print("[!] the %s could not be stopped: %s" % (what, exc))
 

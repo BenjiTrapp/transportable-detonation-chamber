@@ -267,7 +267,7 @@ def test_a_capture_that_hit_its_size_limit_says_from_when_it_is_cut(tmp_path):
     # the numbers the judgement was made on are in the report too, so it can be checked rather than believed
     assert status["cleanup"]["etl_bytes"] == 1024 * 1024
     assert status["cleanup"]["etl_limit_bytes"] == 1024 * 1024
-    # and what is in the file is still cut: a recording cut at its end is not a recording of nothing
+    # and what is in the file is still cut out: a recording missing part of itself is not a recording of nothing
     assert status["submissions"][0]["packets"] == 2
 
 
@@ -1430,11 +1430,12 @@ def test_recordings_beyond_the_byte_budget_are_dropped(tmp_path):
 
 
 def test_the_limits_hold_together():
-    """The three numbers Measurement 1 of the spec will set, in the relations that must hold whatever it measures."""
+    """The three numbers Measurement 1 of the spec set, in the relations that must hold whatever it measured."""
     # a recording that ended mid-session would cut a detonation in half (the spec's open question)
     assert net_record.CAP_S >= net_session.HARD_CAP_S
     # a recording folder holds an .etl, its conversion and the cuts; a session folder holds a generated capture
     assert net_record.KEEP < net_runner.NETWORK_KEEP
-    # a budget that cannot hold one recording would delete every older one at every stop
+    # the budget covers the newest folder too (``_prune`` charges it first), so one that reached the .etl's own
+    # limit would leave no room for a single older one
     assert net_record.BUDGET_BYTES > net_record.SIZE_MB * 1024 * 1024
     assert net_record.LEAD_S > 0

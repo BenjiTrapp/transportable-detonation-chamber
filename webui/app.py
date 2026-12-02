@@ -10182,8 +10182,8 @@ def _net_note_recording_submission(entry):
     """Tell the recording of the adapter, if one runs, of a submission that just went out: it owns a window of that
     recording from now on (`net_record.Recorder.note_submission`).
 
-    Only a recorder that is already there is asked, and nothing of this reaches the submit route: a recording is
-    the cross-check beside a detonation and never a reason one fails. Without a recorder there is no recording and
+    Only a recorder that is already there is asked, and nothing of this reaches the submit route: a recording runs
+    beside a detonation and is never a reason one fails. Without a recorder there is no recording and
     so nothing to tell; what the recorder says of the submission it says in the web UI's log.
     """
     recorder = _net_recorder
@@ -10191,7 +10191,7 @@ def _net_note_recording_submission(entry):
         return
     try:
         recorder.note_submission(entry.get("id"), entry.get("sha256"), entry.get("filename"))
-    except Exception as e:              # noqa: BLE001 - the submission went out; the recording is a cross-check
+    except Exception as e:              # noqa: BLE001 - the submission went out; a recording never fails one
         net_runner._say("[network] the submission %s could not be noted in the recording (%s: %s)"
                         % (entry.get("id"), type(e).__name__, e))
 

@@ -293,10 +293,11 @@ lookups do not vanish.
 **A recording's report never displaces a session's.** A window's report carries
 its sample's hash, so it is kept in that sample's index as an imported capture's
 is, and the Submit tab's Network panel draws it when there is nothing else. The
-newest report that is **not** a recording's wins, though: record *beside* an
-isolated detonation to collect the indicators of the real wire, and the
-session's richer report — the attribution, the attempts the isolation blocked,
-its own reasons for being incomplete — still drives the verdict.
+newest report that is **not** a recording's wins, though: the session's richer
+report — the attribution, the attempts the isolation blocked, its own reasons for
+being incomplete — still drives the verdict, and beside an *isolated* session a
+recording adds little to it (what it does and does not hold is below). Beside an
+**online** detonation it is the one record of what really crossed the wire.
 
 **Every file becomes a report.** The stop runs each capture through the analysis
 an import goes through, so nothing in the analysis learns that a capture came
@@ -307,9 +308,10 @@ over the wire. A fake-internet session that ran beside the recording is a *note*
 in the report and never its mode: what reached that session's names was answered
 by TDC's own servers inside this machine — and those servers sit on addresses of
 this machine, so that traffic went back through the stack over no network card.
-The note says so, because it was measured: of 44 conversations in one session's
-own generated capture, two packets were in the recording of the same minute. A
-recording beside an isolated session is the wire that session is not talking on.
+The note says so, because it was measured twice: of the 44 and the 24
+conversations two sessions' own generated captures held, the recording of the
+same minute held two packets and then none at all. A recording beside an
+isolated session is the wire that session is not talking on.
 
 In OVERVIEW such a report carries a **RECORDING** block: the recording's id and
 how long it ran, every reason that recording is not to be read as a complete one
@@ -378,11 +380,12 @@ under it, so a capture can be fetched by its path as well.
 - **What a recording of an isolated session does and does not hold.** The red
   button may be pressed while the fake internet runs, and it records — but not
   that session's traffic. Its servers sit on this machine's own `198.18`
-  addresses, so the packets never reach a network card: measured, of the 44
-  conversations the session's own generated `capture.pcap` held, the recording of
-  the same minute held **two packets**, a SYN and its retransmission, and neither
-  of two marked UDP datagrams. `--comp all` makes no difference (it only logs
-  every packet four times). So a recording beside an isolated session is the wire
+  addresses, so the packets never reach a network card: measured twice, of the
+  44 and the 24 conversations the session's own generated `capture.pcap` held,
+  the recording of the same minute held **two packets** (a SYN and its
+  retransmission) and then **none at all**, and neither run held either of two
+  marked UDP datagrams. `--comp all` makes no difference (it only logs every
+  packet four times). So a recording beside an isolated session is the wire
   that session is not talking on; it is a recording of an **online** detonation
   that holds what crossed the wire. Nothing in the report says this for itself —
   read it here.
@@ -405,17 +408,23 @@ under it, so a capture can be fetched by its path as well.
   are named and left as they are — their capture file may hold a detonation's
   traffic.
 - **The disk.** Only the newest few recording folders are kept, and of those only
-  as many bytes as a budget allows. All three numbers are measured
-  (`webui/net_record.py`): a minute of recording is **~2 MB** on an idle wire,
-  **29 MB** through the button with a detonation beside it and **~290 MB** when
+  as many as a byte budget holds — all of them counted together, the newest
+  included. All three numbers are measured (`webui/net_record.py`). What a minute
+  of recording **costs the disk**, folder and all: **~4 MB** on a quiet wire
+  (one 41.6 s recording; Task 7's two shorter samples read ~6 MB a minute),
+  **29 and 105 MB** in two runs through the button with a detonation beside it —
+  the same length and the same sample, the wire differing — and **288 MB** when
   the operator's own FIREWALL tab is polling its connections over the recorded
-  adapter — the heaviest wire measured on this chamber, and TDC's own traffic.
-  The converted capture is 1.0 to 3.1 times its `.etl`, so a folder is up to
-  twice the `.etl` plus the cuts. Hence `SIZE_MB = 10240` (a large limit, see
-  above), `KEEP = 5` folders and `BUDGET_BYTES = 12 GiB` of
-  older ones — enough for one whole recording of the longest a session may run.
-  The newest recording is never pruned, so an hour of the heaviest wire takes its
-  ~17 GB whatever the budget says.
+  adapter — the heaviest wire measured on this chamber, and TDC's own traffic. Of
+  that, the `.etl` itself is 1.0, 9.0, 44.1 and 142.8 MB a minute; the converted
+  capture is 1.0 to 3.1 times the `.etl`, so a folder is **2 to 4 times** its
+  `.etl` (3.2× and 2.4× measured through the button), and more when a
+  submission's window covers much of the recording, because that cut is a second
+  copy of what it holds. Hence `SIZE_MB = 10240` (a large limit, see above), `KEEP = 5` folders
+  and `BUDGET_BYTES = 20 GiB` for all of them together — which holds two whole
+  recordings of the longest a session may run at that heaviest rate, so the one
+  before the current is not pruned away for being long. The newest is never
+  removed, so a folder bigger than the whole budget leaves only itself.
 
 ### Fake internet: the isolated session
 

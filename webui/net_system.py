@@ -291,8 +291,17 @@ class SystemOps:
 
     def capture_start(self, path, size_mb):
         """Start the machine's one packet capture: whole packets of the network cards into the ``.etl`` file ``path``,
-        which the capture stops growing at ``size_mb`` megabytes. The oldest packets are never overwritten - a
-        recording that loses its beginning is worse than one that ends early."""
+        with ``size_mb`` megabytes given to pktmon as its ``--file-size``.
+
+        **What that limit does was measured and is not what this contract used to promise** (Measurement 1 of
+        docs/superpowers/specs/2026-12-01-packet-capture-design.md): pktmon's log mode is circular unless
+        ``--log-mode`` says otherwise, and not passing it is what selects circular - ``pktmon start`` prints
+        "Protokollierungsmodus: Circular" on every start. So the oldest packets are what goes, not the newest, and
+        an implementation may not claim otherwise. Neither is ``size_mb`` a bound on the file: ``--file-size 4``
+        left 7,327,450 bytes and ``--file-size 1`` left 1,837,886, about 1.8 times the limit in both. A caller that
+        needs a recording's beginning sets a limit the recording cannot reach and reads
+        ``net_record.ETL_AT_LIMIT``, which says what the reading is worth.
+        """
         raise NotImplementedError
 
     def capture_stop(self):
@@ -2682,9 +2691,17 @@ class WindowsSystemOps(SystemOps):
     # -- the packet capture --
 
     def capture_start(self, path, size_mb):
-        # The arguments as the VM's own usage names them, and never --log-mode: its circular mode overwrites the
-        # *oldest* packets, and a recording that loses its beginning is the first thing this must not do. --pkt-size 0
-        # logs the whole packet (the default is 128 bytes), --comp restricts it to the network cards.
+        # The arguments as the VM's own usage names them. ``--pkt-size 0`` logs the whole packet (the default is
+        # 128 bytes) and ``--comp`` restricts it to the network cards (see ``CAPTURE_COMPONENTS``).
+        #
+        # ``--log-mode`` is never passed, and the measurement took away the reason this comment used to give.
+        # Omitting it does not avoid the circular mode: it *selects* it, which ``pktmon start`` prints back
+        # ("Protokollierungsmodus: Circular"). It stays unpassed all the same - writing ``circular`` would be the
+        # same choice spelled out, and the only other modes pktmon offers are not this recorder's (``multi-file``
+        # writes a second and a third ``.etl`` that nothing here looks for, ``memory`` and ``real-time`` write no
+        # log at all). What the circular mode costs is said where a reader of a recording looks for it
+        # (``net_record.ETL_AT_LIMIT``) and the size limit is set so that a recording does not reach it
+        # (``net_record.SIZE_MB``); choosing a different mode is a decision of its own and not this measurement's.
         self._checked([PKTMON, "start", "--capture", "--comp", CAPTURE_COMPONENTS, "--pkt-size", "0",
                        "--file-name", _capture_file(path, "capture file"),
                        "--file-size", str(_capture_size(size_mb))], "pktmon start")
@@ -2708,9 +2725,10 @@ class WindowsSystemOps(SystemOps):
         if rc != 0:
             raise SystemOpsError(f"pktmon status failed ({rc}): {_first_line(err, out) or 'no message'}")
         # Only the "not running" line is read (``_CAPTURE_NOT_RUNNING``): everything else pktmon prints about its
-        # session is in the machine's language. Which of the two streams it writes that line to was not measured, so
-        # both are read. An output this cannot read counts as running, never as stopped: the safe direction is to
-        # attempt a stop.
+        # session is in the machine's language. Measured on the VM, both outputs came on **stdout** with an empty
+        # stderr and exit code 0 (the two of them are in tests/test_net_system.py); both streams are read all the
+        # same, because one measured machine does not say where every build and locale writes that line. An output
+        # this cannot read counts as running, never as stopped: the safe direction is to attempt a stop.
         return not _CAPTURE_NOT_RUNNING.search(f"{out}\n{err}")
 
     def capture_to_pcapng(self, etl_path, out_path):

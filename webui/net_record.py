@@ -74,7 +74,8 @@ by the same patterns:
     removed: their ``.etl`` may hold a detonation's traffic. A recovery while a recording runs is refused, because
     it would stop that recording's own capture.
   * **The disk cannot be filled unseen** (the third anti-goal): the newest ``KEEP`` recordings are kept and only as
-    many of them as ``BUDGET_BYTES`` holds, counted from the newest.
+    many of them as ``BUDGET_BYTES`` holds counted together, the newest among them - it is charged to the budget
+    first and is only never removed (``_prune``).
 
 What this module does *not* claim: ``pktmon --comp nics`` records every network card of the machine, not the one
 adapter of the default route, so "the adapter" here is the machine's cards. On this chamber that is one adapter; on
@@ -131,45 +132,70 @@ MB = 1024 * 1024
 
 # The three numbers of the space a recording may take, **measured on the project's VM on 2026-12-02** with
 # scripts/measure-recording.py (Measurement 1 of docs/superpowers/specs/2026-12-01-packet-capture-design.md, which
-# carries every reading). Three things it found, and all three are in the numbers below:
+# carries every reading). Bytes below are decimal (10^6, 10^9) where they come from a measurement and binary where
+# a constant is written as a power of two; each says which. Three things it found, and all three are in the numbers:
 #
-#   * **How large a minute is depends on what is on the wire, over two orders of magnitude.** Through this button,
-#     with the Phase 2 probe detonating in an isolated session beside it, 60.5 s left 9,032,738 bytes of ``.etl``
-#     and 19,713,464 of ``adapter.pcapng``: 9 and 20 MB a minute, 29 MB a minute of folder. With the operator's own
-#     panel polling its connections - TDC's own traffic, over the very adapter being recorded - 22.9 s left
-#     54,519,390 bytes of ``.etl``: **143 MB a minute**, and the conversion as much again. On an idle wire it is
-#     2 MB a minute.
+#   * **How large a minute is depends on what is on the wire, over two orders of magnitude.** Two recordings
+#     through this button, each with the Phase 2 probe detonating in an isolated session beside it: 60.5 s left
+#     9,032,738 bytes of ``.etl``, 19,713,464 of ``adapter.pcapng`` and a folder of 28,984,727 (**9.0, 19.6 and
+#     29.0 MB a minute**), and 60.1 s on a busier wire left 44,194,493, 52,259,000 and a folder of 105,447,848
+#     (**44.1, 52.1 and 105.2 MB a minute**). With the operator's own panel polling its connections - TDC's own
+#     traffic, over the very adapter being recorded - 22.9 s left 54,519,390 bytes of ``.etl`` and 55,300,280 of
+#     conversion: **142.8, 144.9 and 287.7 MB a minute**. On a quiet wire a 41.6 s recording left 702,042 bytes of
+#     ``.etl`` and a folder of 2,751,340: **1.0 and 4.0 MB a minute** (Task 7's two shorter samples read ~1.6-2.0
+#     MB a minute of ``.etl``). Two recordings of the same length and the same detonation differ by 3.6x, so no
+#     number here is "a minute": they are the range a minute has been seen to cost.
 #   * **The conversion is 1.0 to 3.1 times the ``.etl``**, not a constant: the ``.etl`` is compressed and a pcapng
-#     is not, so the ratio follows how compressible the traffic was (1.01x bulk HTTP, 2.18x through the button,
-#     3.1x an idle wire). A folder is therefore up to about twice its ``.etl``, plus the cuts.
+#     is not, so the ratio follows how compressible the traffic was (1.01x and 1.18x bulk HTTP, 1.72x, 2.18x
+#     through the button, 3.1x a quiet wire). A folder is therefore **2 to 4 times its ``.etl``** - measured 3.21x
+#     and 2.39x in the two runs through the button - and more when a submission's window is a large part of the
+#     recording, because that cut is a second copy of what it holds (the first run's window was 582 packets of
+#     16,163 and its cuts added 0.8%; the second run's cuts added 8,994,355 bytes, 8.5% of its folder).
 #   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
 #     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
 #     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes
-#     is the *oldest*, not the newest. Measured, with this host pulling the web UI's page to load the wire: at
-#     ``--file-size 16`` the capture came out holding **no packet at all**, twice (the ``.etl`` 3,397 and 3,409
-#     bytes, ``pktmon stop`` reporting no lost events and ``etl2pcap`` "Pakete insgesamt: 0"); at 32 and 64, under
-#     5.7 MB/s of wire, the oldest 12 s were missing although the file was far below its limit (3.1 MB of 32,
-#     8.5 MB of 64); at 512 a 44 s window came out whole, and so did a 60 s recording through the button (its first
-#     packet 0.55 s after the start). The limit is also not a bound: ``--file-size 4`` left 7,327,450 bytes.
-#     What follows for the number is modest and measured: the values that came out whole were the large ones.
-SIZE_MB = 10240                         # --file-size of one recording's .etl, 10 GiB: large, because every capture
-                                        # that came out whole was measured at 512 or above and both that came out
-                                        # empty were at 16, and above the 8.4 GB the heaviest wire measured
-                                        # (143 MB/min) writes in a whole ``CAP_S``. The file is not reserved
-                                        # (``--file-size 10240`` took 27,536 bytes in 2 s) and C:\ on this chamber
-                                        # had 94.4 GB free
+#     is the *oldest*, not the newest. And the number is no bound: ``--file-size 4`` left 7,327,450 bytes,
+#     ``--file-size 1`` left 1,837,886, about 1.8 times the limit in both. Measured with this host pulling the web
+#     UI's page to load the wire: at ``--file-size 16`` the capture came out holding **no packet at all**, twice
+#     (the ``.etl`` 3,397 and 3,409 bytes, ``pktmon stop`` reporting no lost events and ``etl2pcap`` "Pakete
+#     insgesamt: 0"); at 32 and 64, under 6.35 and 5.58 MB/s of wire, the oldest 12 s were missing although the
+#     file was far below its limit; at 512, under 0.56 MB/s, a 44 s window came out whole, and so did the 60 s
+#     recording through the button (its first packet 0.55 s after the start). **Two things differ between those
+#     rows at once**, the limit and the load, so which of the two did it is **not** established here - the run that
+#     would have separated them (a small limit under a small load) was lost to the guest's intermittent WinRM
+#     fault. What is established: every capture that came out whole had a limit of 512 or more, and both that came
+#     out empty had 16.
+SIZE_MB = 10240                         # --file-size of one recording's .etl, 10 GiB (10.74e9 bytes): large,
+                                        # because every capture that came out whole was measured at 512 or above
+                                        # and both that came out empty were at 16, and above the 8.57e9 bytes the
+                                        # heaviest wire measured (142.8 MB/min) writes in a whole ``CAP_S``. It is
+                                        # not a promise about the file's size - measured, pktmon went 1.8x over its
+                                        # limit - only a limit that wire does not reach in that time. The file is
+                                        # not reserved (``--file-size 10240`` left 27,536 bytes after 2 s) and C:\
+                                        # on this chamber had 101.42e9 bytes (94.46 GiB) free
 KEEP = 5                                # recording folders kept, newest first - fewer than the session's
                                         # net_runner.NETWORK_KEEP = 20, and it is not what bounds the disk: one
-                                        # folder measured 3 MB (an idle minute) to 29 MB (a minute through the
-                                        # button) and reaches ~17 GB for an hour of the heaviest wire, a span of
-                                        # three orders of magnitude that no count of folders can bound. The budget
-                                        # below is what bites; this keeps the ordinary case tidy
-BUDGET_BYTES = 12 * 1024 * MB           # and no more of them than this many bytes (12 GiB), counted from the
-                                        # newest: enough for one whole recording of the longest a session may run
-                                        # (net_session.HARD_CAP_S = 1800 s at 290 MB/min of folder, 8.5 GB), so the
-                                        # recording before this one is not pruned away for being long. The newest
-                                        # is never counted out (``_prune``), so the worst case on disk is one
-                                        # recording plus this
+                                        # folder measured 2.8 MB (a quiet 41.6 s) to 29 MB (a minute through the
+                                        # button) and reaches 17.3e9 bytes for an hour of the heaviest wire, a span
+                                        # of four orders of magnitude that no count of folders can bound. The
+                                        # budget below is what bites; this keeps the ordinary case tidy
+BUDGET_BYTES = 20 * 1024 * MB           # and no more than this many bytes (20 GiB, 21.47e9) in the newest ``KEEP``
+                                        # folders **counted together**, which is how ``_prune`` counts: the
+                                        # recording that was just made is charged to the budget first
+                                        # (``used = _folder_bytes(current)``) and is only never *removed*, so this
+                                        # is the room for all of them and not the room beside the newest one. What
+                                        # it is measured to guarantee: two whole recordings of the longest a
+                                        # session may run (net_session.HARD_CAP_S = 1800 s at 287.7 MB/min of
+                                        # folder, 8.63e9 bytes each) fit side by side, so the recording before this
+                                        # one is not pruned away for being long - which 8 GiB did not do, missing
+                                        # one of them by half a percent - and a whole ``CAP_S`` recording of that
+                                        # wire (17.3e9) fits as well, so an hour-long one does not by itself empty
+                                        # the list. What it cannot bound: a folder larger than all of it, which a
+                                        # window spanning its whole recording would make (the cut is then a second
+                                        # conversion: ~26e9 bytes for an hour of that wire). Then every older
+                                        # folder goes and the disk holds that one, because ``_prune`` never removes
+                                        # the newest - 20 GiB is 21% of the free disk measured above, and that case
+                                        # is a quarter of it
 
 # A session runs for at most ``net_session.HARD_CAP_S``, so a recording must be able to hold a whole one: written as
 # a multiple of it, because a recording that ended mid-session would cut a detonation in half. Twice over leaves
@@ -256,19 +282,19 @@ NOT_ANALYZED = ("the capture %s of this recording could not be analyzed (%s), so
 # A session beside the recording is a note and never the mode (the spec's decision 8). What the note said before
 # Measurement 3 - that this recording is the cross-check of the capture that session generated for itself - is
 # measured to be false on this chamber and says the opposite of what the file holds, so it says what was measured
-# instead: of the 44 conversations one session's own generated capture held, the recording of the same minute held
-# two packets, a SYN and its retransmission, because the fake internet's servers sit on this machine's own
-# addresses and that traffic never reaches a network card (with ``--comp all`` no more than with ``nics``). The
-# note is the one place a reader of *this* report would look for it.
+# instead: in two runs, of the 44 and 24 conversations one session's own generated capture held, the recording of
+# the same minute held two packets (a SYN and its retransmission) and then none at all, because the fake
+# internet's servers sit on this machine's own addresses and that traffic never reaches a network card (with
+# ``--comp all`` no more than with ``nics``). The note is the one place a reader of *this* report would look.
 SESSION_RAN = ("a session of the fake internet ran while this recording was made (%s): what reached the names of "
                "that session was answered by TDC's own servers inside this machine and not by the internet - and "
                "those servers sit on addresses of this machine, so that traffic went back through the stack and "
                "over no network card. It is therefore not in this recording and this recording is no cross-check "
-               "of the capture that session generated for itself: measured on this chamber, of 44 conversations in "
-               "such a capture two packets were in the recording of the same minute. What is here is the wire that "
-               "session was not talking on. The mode of this report is %s all the same: these are the packets that "
-               "went over the wire. A session that began and ended between two of the moments this recording was "
-               "asked anything is in no note here")
+               "of the capture that session generated for itself: measured on this chamber twice, of 44 and of 24 "
+               "conversations in such a capture, two packets and then none were in the recording of the same "
+               "minute. What is here is the wire that session was not talking on. The mode of this report is %s "
+               "all the same: these are the packets that went over the wire. A session that began and ended "
+               "between two of the moments this recording was asked anything is in no note here")
 
 # What the report of the *whole adapter* says of what it scored and what it set aside. A session's own sentences
 # (``net_session._traffic_note``, ``net_session.unattributed_incomplete``) are exact for the report of one
@@ -984,9 +1010,11 @@ class Recorder:
         cleanup["converted"] = os.path.isfile(out)
 
     def _at_limit(self, cleanup):
-        # ``>=`` and nothing looser: whether pktmon stops exactly at its ``--file-size``, just under or just over it
-        # is not measured, so a file that ends just under its limit is not read as cut here - the size and the limit
-        # are both in the report (``_measure_etl``) for exactly that case.
+        # ``>=`` and nothing looser. pktmon does not stop at its ``--file-size`` - measured, it went about 1.8
+        # times over it (``_measure_etl``) - so this fires on a file that is *at or past* the limit and on no
+        # other, and a file that ends just under it is not read as cut here. The size and the limit are both in the
+        # report (``_measure_etl``) for exactly that case, and a file under its limit is no promise that nothing
+        # was lost: under load a capture did not always hold its whole span either (``ETL_AT_LIMIT``).
         return cleanup["etl_bytes"] is not None and cleanup["etl_bytes"] >= cleanup["etl_limit_bytes"]
 
     def _findings(self, state):
@@ -1322,14 +1350,15 @@ class Recorder:
         _write_json(os.path.join(state["dir"], STATE_NAME), document)
 
     def _prune(self, current):
-        """Keep the newest ``keep`` recording folders, and of those only as many as ``budget_bytes`` holds, counted
-        from the newest (the pattern of ``net_runner._prune``, with a byte budget of its own: a recording folder
-        measured 3 MB for an idle minute and 29 MB for a minute through the button, and is the one of the two the
-        count of folders cannot bound - see ``BUDGET_BYTES``).
+        """Keep the newest ``keep`` recording folders, and only as many of them as ``budget_bytes`` holds **counted
+        together, the newest included** (the pattern of ``net_runner._prune``, with a byte budget of its own: a
+        recording folder measured 2.8 MB for a quiet 41.6 s and 29 MB for a minute through the button, and is the
+        one of the two the count of folders cannot bound - see ``BUDGET_BYTES``).
 
-        The recording that was just made is never counted out and never removed; a folder that is not a recording's
-        is never touched. A folder a web UI that died left is pruned like any other: it is the recovery that names
-        it, and a leftover nothing ever removed would fill the disk the button must not fill.
+        The recording that was just made is charged to the budget first (``used``) and is never removed; everything
+        older has to fit beside it. A folder that is not a recording's is never touched. A folder a web UI that
+        died left is pruned like any other: it is the recovery that names it, and a leftover nothing ever removed
+        would fill the disk the button must not fill.
         """
         if not os.path.isdir(self.root):
             return

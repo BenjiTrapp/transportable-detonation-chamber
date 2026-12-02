@@ -1997,15 +1997,18 @@ def test_asking_whether_a_capture_runs_is_not_recorded_because_it_is_polled():
         ops.capture_running()
 
 
-def test_the_capture_takes_whole_packets_of_the_network_cards_and_never_overwrites_the_oldest(win):
+def test_the_capture_takes_whole_packets_of_the_network_cards_and_names_no_log_mode(win):
     ops, run = _ops()
     ops.capture_start(r"C:\dumps\network\rec-1\adapter.etl", 512)
     [args] = run.calls
     assert args[0] == net_system.PKTMON and args[0].lower().endswith("\\system32\\pktmon.exe")
     assert args[1:] == ["start", "--capture", "--comp", "nics", "--pkt-size", "0",
                         "--file-name", r"C:\dumps\network\rec-1\adapter.etl", "--file-size", "512"]
-    # --log-mode circular overwrites the *oldest* packets: a recording that loses its beginning is the first thing
-    # this must not do, so the mode is never given at all
+    # The argument list is the one pinned here, and ``--log-mode`` is no part of it. What that buys is *not* what
+    # this test used to claim: measured on the VM, omitting the flag selects the circular mode rather than avoiding
+    # it, and pktmon prints so on every start. Writing ``circular`` would be the same choice spelled out, and the
+    # other modes are not this recorder's, so the argument stays absent - and the capture is not to be read as one
+    # that keeps its oldest packets (``net_record.ETL_AT_LIMIT``, ``SystemOps.capture_start``).
     assert "--log-mode" not in args and "circular" not in args
 
 
@@ -2032,7 +2035,8 @@ def test_a_capture_runs_unless_the_status_says_it_does_not(win):
     # read as "a capture is running" for ever
     ops, _ = _ops({"pktmon.exe": [(0, "Packet Monitor is not running.", "")]})
     assert ops.capture_running() is False
-    # which of the two streams pktmon writes that line to was not measured, so both are read
+    # on the measured machine that line came on stdout (see the constants above), but one machine does not say
+    # where every build and locale writes it, so stderr is read too
     ops, _ = _ops({"pktmon.exe": [(0, "", STATUS_NOT_RUNNING)]})
     assert ops.capture_running() is False
 

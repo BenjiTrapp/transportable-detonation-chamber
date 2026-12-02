@@ -479,7 +479,7 @@ def test_a_submission_a_stopped_recording_could_not_name_reaches_the_client_whol
 
 
 def test_a_recorder_that_raises_never_reaches_the_submit_route(client, tdc, recorder, monkeypatch):
-    """A recording is the cross-check beside a detonation and never a reason one fails: what the recorder raises is
+    """A recording runs beside a detonation and is never a reason one fails: what the recorder raises is
     said in the web UI's log and the submission is recorded as it always was."""
     _started(client)
 
