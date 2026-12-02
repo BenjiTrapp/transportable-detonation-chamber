@@ -60,10 +60,12 @@ is visible in a policy. They are named with every verdict:
 - A hash rule of a policy may be an Authenticode hash **or a page hash**, and
   nothing in the policy says which it is. A page hash is never computed here,
   so such a rule is compared with nothing and matches nothing.
-- A **signer deny rule matches nothing at all yet**: the signature check does
-  not produce the TBS hash those rules are held against, so a driver that the
-  policy blocks by its signer reads as "no rule matched" here. Closing that is
-  the next piece of work on this feature.
+- A **signer deny rule is matched by the TBS hash alone**: the hashes are
+  computed over the certificates of the file's *embedded* signature, and the
+  publisher a rule may narrow a certificate root to is not compared — so another
+  vendor's driver under the same denied CA reads as *blocked*. A catalog-signed
+  driver carries no embedded chain, and then a signer rule has nothing to be
+  held against at all.
 
 ## The two files, and where they come from
 
@@ -220,9 +222,10 @@ press in the tab. The routes are in
 
 - **A page-hash rule matches nothing**, and no field can say that it was one:
   nothing in a policy distinguishes a page hash from an Authenticode hash.
-- **Signer deny rules match nothing yet** — no TBS hash is produced for them
-  (see above). Until that is closed, a driver blocked by its signer reads as
-  *no rule matched*.
+- **A signer rule is matched by the TBS hash alone** (see above) — the publisher
+  a rule may narrow a certificate root to is not compared, so another vendor's
+  driver under the same denied CA reads as *blocked*; and a catalog-signed
+  driver has no embedded chain to be held against.
 - The **catalog is x64**. On an ARM64 box it answers about the x64 drivers a
   sample brings; the box's own ARM64 drivers end up *nothing is known* rather
   than clean. Everything else here is architecture-neutral, because hashes and

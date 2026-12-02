@@ -1812,8 +1812,9 @@ _DRIVER_BASIS_WORDS = {"sha256": "the file's SHA-256", "sha1": "the file's SHA-1
 # every state, as the tab names them.
 _DRIVER_BLIND_SPOTS = ("a hash rule of a policy may be a page hash, which is never computed here, so such a rule "
                        "is compared with nothing and matches nothing",
-                       "a signer deny rule matches nothing at all yet: the signature check produces no TBS hash "
-                       "for those rules to be held against")
+                       "a signer deny rule is matched by the TBS hash of a certificate of the embedded signature "
+                       "alone: the publisher a rule may narrow it to is not compared, and a catalog-signed driver "
+                       "has no embedded chain to be held against")
 # The posture, in the order the banner reads it: the switch, its name, the words of its two
 # positions, and the value that puts the box in the workbench posture.
 _DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
@@ -1923,7 +1924,7 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
     not blocked", and about a driver the catalog knows it is the BYOVD finding itself. The API's `unknown`
     has three causes and they stay apart: "no policy", "nothing comparable" and "not in the catalog" - none
     of them is a clean bill of health. Two blind spots hold for every state: a page-hash rule of a policy is
-    never compared here, and a signer deny rule matches nothing yet.
+    never compared here, and a signer deny rule is matched by the TBS hash of the embedded chain alone.
 
     Args:
         state: Only records in this blocklist state: blocked, allowed, unknown (default: all)
@@ -2007,8 +2008,8 @@ def tdc_driver_report(sha256: str) -> str:
     The state is reported in the API's own word and in the words that say what it means: `allowed` is "no
     rule matched" and never "proven not blocked", and the three causes of `unknown` (no policy, nothing
     comparable, not in the catalog) stay apart, because none of them is a clean bill of health. Two blind
-    spots are named with every state: a page-hash rule is never compared here, and a signer deny rule
-    matches nothing yet, so a driver blocked by its signer reads as "no rule matched".
+    spots are named with every state: a page-hash rule is never compared here, and a signer deny rule is
+    matched by the TBS hash of the embedded chain alone, without the publisher it may be narrowed to.
 
     Args:
         sha256: The SHA-256 of the file, as tdc_drivers_list lists it (64 hex digits; a record whose bytes

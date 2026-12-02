@@ -106,6 +106,27 @@ def test_a_signer_deny_rule_blocks_by_tbs(entry, policy):
     assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["basis"] == ["signer_tbs"]
 
 
+def test_every_tbs_hash_a_caller_brought_is_held_against_the_signer_rules(entry, policy):
+    """A signature carries a chain and a rule may name any certificate of it, under any of
+    the lengths a policy writes, so `tbs` takes one value or several and each of them is
+    compared. The rule is still the evidence: the one that matched names its id, and the
+    candidates that did not match are not in the answer."""
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs=["77" * 20, "BB" * 20, "66" * 32])
+    assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["rule_id"] == "ID_SIGNER_A"
+    assert s["basis"] == ["signer_tbs"]
+    # none of them denied is one comparison that was made and matched nothing, not several
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs=["77" * 20, "66" * 32])
+    assert s["state"] == "allowed" and s["basis"].count("signer_tbs") == 1
+    # and a list with nothing comparable in it is nothing to compare, as None is
+    for nothing in ([], ["", None, "not a digest"]):
+        s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                            tbs=nothing)
+        assert s["state"] == "allowed" and "signer_tbs" not in s["basis"], nothing
+        assert s["complete"] is False, nothing
+
+
 def test_a_filename_deny_rule_blocks_by_name(entry, policy):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32, "authenticode_sha256": "88" * 32},
                         name="VulnDrv.sys", tbs="77" * 20)

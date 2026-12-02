@@ -20,6 +20,7 @@ import hashlib
 import json
 import ntpath
 import os
+import struct
 import time
 
 import pytest
@@ -42,6 +43,149 @@ TINY_SHA256 = hashlib.sha256(TINY).hexdigest()
 
 LOADED = r"C:\Windows\System32\drivers\tiny.sys"
 DROPPED = r"C:\Users\analyst\AppData\Local\Temp\tiny.sys"
+
+# --- the signer of a driver, as a policy denies one ---------------------------------------------
+#
+# samples/drivers/signer.pem is the certificate "Microsoft Windows Third Party Component CA 2014"
+# (see make_driver_samples.py for where it comes from). The three constants below are not computed
+# here: the first is the value Microsoft's own published blocklist carries for this certificate
+# (`<CertRoot Type="TBS" Value="D8BE9E4D...CF0AE" />` in DriverPolicy_Enforced.xml, version
+# 10.0.29545.0, where it stands under 14 of the 217 signer rules), which is what makes the test of
+# `_tbs_hash` a check against Microsoft's ground truth rather than against the library the
+# implementation uses. The other two are the same TBS bytes under the other two lengths a rule
+# carries, and the certificate's thumbprint - the digest of the *whole* certificate, which is the
+# value a TBS hash is confused with and which this one must not be.
+SIGNER_TBS_SHA256 = "d8be9e4d9074088ef818bc6f6fb64955e90378b2754155126feebbbd969cf0ae"
+SIGNER_TBS_SHA1 = "0c5e5f24590b53bc291e28583acb78e5adc95601"
+SIGNER_TBS_SHA384 = ("260ad59ba706420f68ba212931153bd89f760c464b21be55fba9d014fff32240"
+                     "7859d4ebfb78ea9a3330f60dc9821a63")
+SIGNER_THUMBPRINT = "1906dcf62629b563252c826fdd874efceb6856c6"
+SIGNER_DER_SHA256 = "a0f259a07039908eeb943e223fdf996e5e1e131d9aa6a602ff4672f7b9298aee"
+SIGNER_SUBJECT = "CN=Microsoft Windows Third Party Component CA 2014"
+
+
+def certificate_der(name="signer.pem"):
+    """The DER bytes of a PEM certificate beside this file.
+
+    PEM is what the fixture is kept as - text, which anybody can read with any tool - and
+    the DER it decodes to is the certificate's own bytes, byte for byte: nothing is
+    re-encoded here, so a hash over them is a hash over what the CA published.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    with open(os.path.join(SAMPLES, name), "rb") as fh:
+        certificate = x509.load_pem_x509_certificate(fh.read())
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+def tbs_of(der):
+    """The TBSCertificate of a DER certificate, sliced out by hand: the first element of
+    the outer SEQUENCE, header included.
+
+    A second implementation on purpose. The expectation of a test about a digest must not
+    come out of the same library the code under test uses, or the test says only that the
+    library agrees with itself - so this walks the two DER tag-length headers itself and
+    nothing of `cryptography` is involved.
+    """
+    def header(at):
+        length, head = der[at + 1], 2
+        if length & 0x80:                       # a long form length: n bytes of it follow
+            count = length & 0x7F
+            length = int.from_bytes(der[at + 2:at + 2 + count], "big")
+            head = 2 + count
+        return der[at], head, length
+
+    tag, head, _ = header(0)                    # Certificate ::= SEQUENCE
+    assert tag == 0x30, hex(tag)
+    tag, inner_head, inner_length = header(head)       # its first element: TBSCertificate
+    assert tag == 0x30, hex(tag)
+    return der[head:head + inner_head + inner_length]
+
+
+def leaf_der(issuer):
+    """A DER certificate that names `issuer` as its issuer: the leaf of a chain.
+
+    Made here rather than kept as a fixture, because a chain under the real certificate
+    this file carries cannot be made at all - a CA's key is not in a repository. Nothing
+    of a TBS hash depends on the signature being one that verifies: the hash is over the
+    bytes the issuer signed, and this certificate carries those bytes like any other.
+    """
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Example Driver Publisher")])
+    since = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder()
+                   .subject_name(subject).issuer_name(issuer)
+                   .public_key(key.public_key()).serial_number(0x4242)
+                   .not_valid_before(since).not_valid_after(since + datetime.timedelta(days=365))
+                   .sign(key, hashes.SHA256()))
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+def issuer_name(der):
+    """The subject of a DER certificate, as the issuer field of a certificate under it."""
+    from cryptography import x509
+    return x509.load_der_x509_certificate(der).subject
+
+
+def pkcs7_blob(*certificates):
+    """A PKCS#7 SignedData carrying `certificates` and nothing else.
+
+    What the attribute certificate table of a signed image holds. It is written out here
+    instead of being signed with a key: the code under test reads the certificates out of
+    the blob and verifies nothing, and a hand-written envelope keeps the fixture
+    deterministic. `openssl pkcs7 -print_certs` reads it.
+    """
+    def element(tag, body):
+        if len(body) < 0x80:
+            return bytes([tag, len(body)]) + body
+        count = (len(body).bit_length() + 7) // 8
+        return bytes([tag, 0x80 | count]) + len(body).to_bytes(count, "big") + body
+
+    signed_data = element(0x30,
+                          element(0x02, b"\x01")                       # version
+                          + element(0x31, b"")                         # digestAlgorithms
+                          + element(0x30, element(0x06, bytes([42, 134, 72, 134, 247, 13, 1, 7, 1])))
+                          + element(0xA0, b"".join(certificates))      # [0] certificates
+                          + element(0x31, b""))                        # signerInfos
+    return element(0x30, element(0x06, bytes([42, 134, 72, 134, 247, 13, 1, 7, 2]))
+                   + element(0xA0, signed_data))
+
+
+def signed_pe(data, *certificates):
+    """`data` with an attribute certificate table appended that carries `certificates`.
+
+    What `signtool` leaves behind: one WIN_CERTIFICATE of revision 2 and type
+    PKCS_SIGNED_DATA at the end of the file, and the certificate table's entry in the
+    data directory pointing at it by *file offset* (the one directory that is not an
+    RVA). The Authenticode digest of the image is unchanged by it, which is the point of
+    cutting the table out of that digest - test_driver_record.py holds that side.
+    """
+    import pefile
+    image = pefile.PE(data=data, fast_load=True)
+    directory = image.OPTIONAL_HEADER.DATA_DIRECTORY[4].get_file_offset()
+    image.close()
+    out = bytearray(data)
+    out += bytes(-len(out) % 8)
+    at = len(out)
+    blob = pkcs7_blob(*certificates)
+    entry = struct.pack("<IHH", 8 + len(blob), 0x0200, 0x0002) + blob
+    entry += bytes(-len(entry) % 8)
+    out += entry
+    out[directory:directory + 8] = struct.pack("<II", at, len(entry))
+    return bytes(out)
+
+
+SIGNER_DER = certificate_der()
+SIGNED = signed_pe(TINY, SIGNER_DER)            # tiny.sys, signed under the certificate above
+SIGNED_SHA256 = hashlib.sha256(SIGNED).hexdigest()
+SIGNED_PATH = r"C:\Windows\System32\drivers\signed.sys"
 
 
 class FakeMachine(driver_inventory.SystemReader):
@@ -109,16 +253,32 @@ def catalog_file(path, *digests, entry_id="entry-tiny", name="tiny.sys"):
     return str(path)
 
 
-def policy_file(path, *rules):
-    """A Code Integrity policy on disk that denies what the `<Deny .../>` fragments say."""
-    path.write_text("<SiPolicy><FileRules>" + "".join(rules) + "</FileRules></SiPolicy>", encoding="utf-8")
+def policy_file(path, *rules, signers=()):
+    """A Code Integrity policy on disk that denies what the `<Deny .../>` fragments say,
+    and the certificate roots `signers` names by TBS hash.
+
+    A denied signer is two halves in a policy: a `<Signer>` with its `<CertRoot>`, and a
+    `<DeniedSigner>` of a signing scenario that references it - a `<Signer>` nothing
+    denies is one the policy allows, which is why `driver_policy` wants both.
+    """
+    denied = "".join(f'<Signer ID="ID_SIGNER_{at}" Name="Example Code Signing CA">'
+                     f'<CertRoot Type="TBS" Value="{tbs}" /></Signer>'
+                     for at, tbs in enumerate(signers))
+    references = "".join(f'<DeniedSigner SignerId="ID_SIGNER_{at}" />' for at in range(len(signers)))
+    scenario = (f"<Signers>{denied}</Signers><SigningScenarios><SigningScenario Value=\"131\""
+                ' ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners><DeniedSigners>'
+                f"{references}</DeniedSigners></ProductSigners></SigningScenario>"
+                "</SigningScenarios>") if signers else ""
+    path.write_text("<SiPolicy><FileRules>" + "".join(rules) + "</FileRules>" + scenario
+                    + "</SiPolicy>", encoding="utf-8")
     return str(path)
 
 
-def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=()):
+def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=()):
     """Point CATALOG_FILE and POLICY_FILE at files of this test's own."""
     monkeypatch.setattr(tdc, "CATALOG_FILE", catalog_file(tmp_path / "loldrivers.json", *catalog))
-    monkeypatch.setattr(tdc, "POLICY_FILE", policy_file(tmp_path / "policy.xml", *policy))
+    monkeypatch.setattr(tdc, "POLICY_FILE",
+                        policy_file(tmp_path / "policy.xml", *policy, signers=signers))
 
 
 def inventory(tdc, monkeypatch, reader):
@@ -432,6 +592,158 @@ def test_a_path_the_batch_said_nothing_about_is_a_signature_with_a_reason(tdc, c
     signature = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]["signature"]
     assert signature["signer"] is None and signature["status"] == "unknown"
     assert "Windows" in signature["detail"]
+
+
+# --- the signer rules of a policy, over the TBS hash --------------------------------------------
+
+
+def verified(*paths, signer="Example Driver Publisher"):
+    """A `_driver_verify_batch` that answers for `paths` as Get-AuthenticodeSignature does.
+
+    It is faked because PowerShell is the half of the answer this machine cannot have -
+    and it answers with no TBS hash, because that is what Get-AuthenticodeSignature
+    publishes: a thumbprint and no TBS hash. What the test is about is the other half,
+    which is computed from the file's own bytes and is therefore real here.
+    """
+    answers = {path.lower(): {"signer": signer, "publisher": f"CN={signer}", "tbs": None,
+                              "status": "Valid", "signed_at": None} for path in paths}
+    return lambda wanted: (answers, "no answer for this path")
+
+
+def signed_machine(path=SIGNED_PATH, data=SIGNED):
+    """A box with one driver, loaded from System32 and signed."""
+    return FakeMachine(files={path: data}, modules=[path], disk=[path])
+
+
+def test_the_signer_fixture_is_the_certificate_microsofts_blocklist_denies():
+    """Every expectation of the tests below rests on these bytes being that certificate,
+    so a fixture somebody replaced is caught here and not as three wrong digests."""
+    from cryptography import x509
+    assert hashlib.sha256(SIGNER_DER).hexdigest() == SIGNER_DER_SHA256
+    assert SIGNER_SUBJECT in x509.load_der_x509_certificate(SIGNER_DER).subject.rfc4514_string()
+
+
+def test_the_verifier_computes_the_tbs_hash_not_the_thumbprint(tdc):
+    """A TBS hash is not a thumbprint, and the whole gap this closes hangs on it.
+
+    A thumbprint is a digest over the whole certificate, the issuer's signature included;
+    a policy's `CertRoot Type="TBS"` carries a digest over the TBSCertificate alone - the
+    part the issuer signed. The two are different values over overlapping bytes, so a
+    thumbprint held against a signer rule matches nothing and reads as "no rule matched".
+
+    The expectations come from two places outside the implementation: `SIGNER_TBS_SHA256`
+    is the value Microsoft's published blocklist denies this certificate by, and `tbs_of`
+    slices the TBSCertificate out of the DER by hand, so no digest here is checked against
+    the library that computed it.
+    """
+    assert tdc._tbs_hash(SIGNER_DER) == SIGNER_TBS_SHA1
+    assert tdc._tbs_hash(SIGNER_DER) != hashlib.sha1(SIGNER_DER).hexdigest()
+    assert hashlib.sha1(SIGNER_DER).hexdigest() == SIGNER_THUMBPRINT     # what it is not
+    assert tdc._tbs_hash(SIGNER_DER, "sha256") == SIGNER_TBS_SHA256      # Microsoft's own value
+    assert tdc._tbs_hash(SIGNER_DER, "sha384") == SIGNER_TBS_SHA384
+    for algorithm in ("sha1", "sha256", "sha384"):
+        assert tdc._tbs_hash(SIGNER_DER, algorithm) == \
+            hashlib.new(algorithm, tbs_of(SIGNER_DER)).hexdigest(), algorithm
+
+
+def test_every_certificate_of_the_signature_is_a_candidate_in_every_length(tdc):
+    """A rule says no more about its value than how long it is, and the published list
+    carries all three lengths (116 of its 217 signer rules are 20 bytes, 84 are 32, 17 are
+    48), so each certificate is hashed under each of them. The first candidate is what the
+    record shows: the digest the certificate's own signature algorithm names, which is the
+    one a policy written for it carries."""
+    tbs, candidates = tdc._signer_tbs(SIGNED)
+    assert tbs == SIGNER_TBS_SHA256 and candidates[0] == tbs
+    assert set(candidates) == {SIGNER_TBS_SHA1, SIGNER_TBS_SHA256, SIGNER_TBS_SHA384}
+    assert SIGNER_THUMBPRINT not in candidates
+
+
+def test_the_root_of_the_chain_is_the_tbs_hash_the_record_shows(tdc):
+    """`CertRoot` names the root of the chain in the rule's sense, which for a driver's
+    signature is the CA above the vendor and not the leaf that names it - the certificate
+    Microsoft's list denies 14 times over. The leaf stays a candidate behind it."""
+    leaf = leaf_der(issuer_name(SIGNER_DER))
+    tbs, candidates = tdc._signer_tbs(signed_pe(TINY, leaf, SIGNER_DER))
+    assert tbs == SIGNER_TBS_SHA256
+    leaf_tbs = hashlib.sha256(tbs_of(leaf)).hexdigest()
+    assert leaf_tbs in candidates and candidates.index(tbs) < candidates.index(leaf_tbs)
+
+
+def test_a_file_with_no_embedded_signature_has_no_tbs_hash_to_compare(tdc):
+    """Nothing is ever guessed at: a file with no signature, a file that is no PE and a
+    certificate table that cannot be read all yield no hash, which the matcher reports as
+    `complete` false - and never a digest over the wrong bytes."""
+    assert tdc._signer_tbs(TINY) == (None, [])
+    assert tdc._signer_tbs(b"MZ this is not a PE") == (None, [])
+    assert tdc._signer_tbs(signed_pe(TINY, b"\x30\x03\x02\x01\x01")) == (None, [])
+
+
+def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client, monkeypatch, tmp_path):
+    """The gap, closed end to end through the route: the policy denies the certificate root
+    of the driver's signature and says nothing else about the file, and the record reads
+    `blocked` with that rule as its evidence. The rule's value is upper case as Microsoft
+    writes it, and the comparison is a comparison and not a case question."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
+              signers=(SIGNER_TBS_SHA256.upper(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
+    record = client.get(f"/api/drivers/{SIGNED_SHA256}").get_json()["driver"]
+    assert record["signature"]["tbs"] == SIGNER_TBS_SHA256
+    assert record["signature"]["signer"] == "Example Driver Publisher"   # the PowerShell half
+    assert record["blocklist"] == {"state": "blocked", "rule_kind": "signer",
+                                   "rule_id": "ID_SIGNER_0", "policy_source": "xml",
+                                   "basis": ["signer_tbs"], "complete": True}
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["severity"] == "low"             # a known-vulnerable driver a rule stops
+
+
+def test_a_rule_that_names_the_leaf_certificate_blocks_as_well(tdc, client, monkeypatch, tmp_path):
+    """The list denies some drivers by the CA above them and others by the vendor's own
+    certificate, and a rule carries its value and not the level it was made at - so every
+    certificate of the chain is held against the rules, the leaf included."""
+    leaf = leaf_der(issuer_name(SIGNER_DER))
+    image = signed_pe(TINY, leaf, SIGNER_DER)
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(hashlib.sha256(image).hexdigest(),),
+              signers=(hashlib.sha256(tbs_of(leaf)).hexdigest(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine(data=image))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked" and row["blocklist"]["rule_kind"] == "signer"
+    assert row["blocklist"]["rule_id"] == "ID_SIGNER_0"
+
+
+def test_a_signed_driver_no_signer_rule_denies_is_a_comparison_that_was_made(tdc, client,
+                                                                             monkeypatch, tmp_path):
+    """The other half of closing the gap: a signer rule this chain is not named by is a
+    comparison that *was* made, so `signer_tbs` is in the basis and the answer is complete.
+    Before this task the same row said `complete` false with an empty basis, which is the
+    honest reading of having nothing to compare - and the loudest finding of the tab
+    (`allowed` about a driver the catalog knows) could never be a complete one."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,), signers=("bb" * 20,))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["basis"] == ["signer_tbs"]
+    assert row["blocklist"]["complete"] is True
+    assert row["severity"] == "high"            # known-vulnerable and no rule stops it: BYOVD
+
+
+def test_a_driver_without_an_embedded_signature_keeps_the_honest_gap(tdc, client,
+                                                                     monkeypatch, tmp_path):
+    """Most drivers of a Windows box are catalog-signed and carry no embedded signature, so
+    there is no chain to hash and the signer rules of the policy have nothing to be held
+    against. That is still `complete` false with an empty basis: the gap is narrower now,
+    not gone, and a row must not read as "the signer was compared"."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,), signers=("bb" * 20,))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(LOADED))
+    inventory(tdc, monkeypatch, machine(services=[], disk=[]))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "unknown" and row["blocklist"]["basis"] == []
+    assert row["blocklist"]["complete"] is False and row["blocklist"]["policy_source"] == "xml"
 
 
 # --- the posture a record carries (carried finding 4) -------------------------------------------

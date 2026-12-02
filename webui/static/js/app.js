@@ -32198,10 +32198,10 @@ function binaryGraphMetricGo(id) {
 //   * `blocked`  a deny rule of the policy matched this file. The quiet state.
 //   * `allowed`  a comparison was made and no rule matched. Never "proven not
 //     blocked": a policy hash may be a page hash, which nothing here computes,
-//     and a signer deny rule matches nothing while the verifier produces no TBS
-//     hash. `basis` and `complete` of the row are the honest signal, so the word
-//     on screen is "no rule matched" and the findings panel says what was
-//     compared and what could not be.
+//     and a signer rule is matched by the TBS hash of the embedded chain alone,
+//     without the publisher it may be narrowed to. `basis` and `complete` of the
+//     row are the honest signal, so the word on screen is "no rule matched" and
+//     the findings panel says what was compared and what could not be.
 //   * `unknown`  nothing was said - the normal state of almost every Windows
 //     driver. It has three causes the API keeps apart, and collapsing them would
 //     show "nothing is known" as "nothing is wrong": no policy was read
@@ -32249,8 +32249,10 @@ const DRIVER_BASIS_WORDS = {
 const DRIVER_BLIND_SPOTS = [
     'A hash rule of a policy may be a page hash, and nothing in the policy says which it is. A page hash is '
     + 'never computed here, so such a rule is compared with nothing and matches nothing.',
-    'A signer deny rule matches nothing at all yet: the signature check does not produce the TBS hash those '
-    + 'rules are held against, so a driver blocked by its signer reads as "no rule matched" here.',
+    'A signer deny rule is matched by the TBS hash of a certificate of the embedded signature alone: the '
+    + 'publisher a rule may narrow that certificate root to is not compared, so another vendor\'s driver under '
+    + 'the same denied CA reads as blocked - and a catalog-signed driver has no embedded chain for such a rule '
+    + 'to be held against at all.',
 ];
 const DRIVER_ROWS_MAX = 600;        // a box carries some 400 drivers; a list this long still scrolls
 

@@ -11,9 +11,11 @@ Two things are injected, and neither for the sake of testing alone:
     about a file, not a copy of it, and holding ~400 driver files in memory to carry
     their bytes here would be the wrong trade (Ruling 13).
   * `verify`, because the Authenticode check lives in `app.py`
-    (`_authenticode_verify`, `_pe_embedded_signature`) and runs PowerShell on the
-    box. This module must import and run on a machine that has neither Flask nor
-    Windows, so the signer arrives as an answer, not as a call.
+    (`_authenticode_verify`, `_driver_verifier`) and runs PowerShell on the box -
+    and because the TBS hashes of the signature's certificates are computed there
+    too, over the image's own bytes. This module must import and run on a machine
+    that has neither Flask nor Windows, so the signer arrives as an answer, not as
+    a call.
 
 What the record has to get right:
 
@@ -36,6 +38,12 @@ What the record has to get right:
     driver's path is `C:\\Windows\\System32\\drivers\\foo.sys` or a service's
     `\\SystemRoot\\System32\\drivers\\foo.sys`, so the base name is what the rules
     are held against - a path would miss every file-name rule and read `allowed`.
+  * The signer is a chain, not a certificate. A signer rule denies a TBS hash and does
+    not say which certificate of the chain it was made over, so the verifier's answer
+    carries every one it computed (`tbs_candidates`) and all of them go to the matcher,
+    while `tbs` - the root of the chain, which is what a rule's `CertRoot` names - is
+    the one the record shows. One value is kept as one value: an answer with no
+    candidates is still compared by its `tbs`.
   * The verdict stays the matcher's. `blocklist` is the dict `blocklist_state`
     returned, whole: the tri-state, what the answer rests on and whether it is
     complete. `unknown` has three causes - no policy, nothing comparable, a file the
@@ -80,8 +88,8 @@ CERTIFICATE_TABLE = 4            # IMAGE_DIRECTORY_ENTRY_SECURITY, the attribute
 # what the record carries, and what the matcher is given under the same names
 _DIGESTS = ("sha256", "sha1", "md5", "authenticode_sha256", "authenticode_sha1")
 _STATEMENTS = ("blocked", "allowed", "unknown")     # the strongest statement about a file first
-_UNVERIFIED = {"signer": None, "publisher": None, "tbs": None, "status": "unknown",
-               "signed_at": None, "detail": None}
+_UNVERIFIED = {"signer": None, "publisher": None, "tbs": None, "tbs_candidates": [],
+               "status": "unknown", "signed_at": None, "detail": None}
 
 
 def build(found: list[driver_inventory.Found], *, read: Callable[[str], bytes],
@@ -153,7 +161,7 @@ def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, postu
     data, state, detail = _contents(read, row)
     digests = _digests(data) if data is not None else {}
     identity = driver_inventory.identify(data) if data is not None else _unidentified()
-    signature = _signature(verify, row.path) if data is not None else dict(_UNVERIFIED)
+    signature = _signature(verify, row.path) if data is not None else _unverified()
     entry = driver_catalog.match(catalog, digests=digests) if catalog is not None else None
     name = ntpath.basename(row.path)
     record = {key: digests.get(key) for key in _DIGESTS}
@@ -164,7 +172,8 @@ def _record(row: driver_inventory.Found, *, read, verify, catalog, policy, postu
                   signer=signature["signer"], signature=signature,
                   catalog=_catalog(entry), loaded=_loaded(row), flags=[],
                   blocklist=driver_catalog.blocklist_state(entry, policy, digests=digests,
-                                                           name=name, tbs=signature["tbs"]),
+                                                           name=name,
+                                                           tbs=signature["tbs_candidates"]),
                   posture=dict(posture or {}), analyzed_at=now)
     return record
 
@@ -285,22 +294,44 @@ def _hashed(data: bytes, excluded: list[tuple[int, int]]) -> list[bytes]:
 
 
 def _signature(verify, path: str) -> dict:
-    """What `verify` says about one path, in its five fields and never an exception.
+    """What `verify` says about one path, in its fields and never an exception.
 
     The check runs PowerShell on the box, and one file's signature is not the
     inventory's fate: where it could not be asked, `detail` says why, `signer` stays
     None and nothing reads a failure as a signature. `tbs` comes back lower case, as
     the signer rules of a policy are.
+
+    `tbs_candidates` is every TBS hash the verifier computed and `tbs` the one of them a
+    rule's `CertRoot` most likely names - the root of the chain. A signature carries a
+    certificate chain, a rule carries its value and not the level it was made at, so all
+    of them are what the matcher is given; an answer from a verifier that names no
+    candidates carries the one `tbs` it has, which is still a comparison that can be made.
     """
     try:
         answer = verify(path) or {}
     except Exception as exc:
-        return dict(_UNVERIFIED, detail=f"cannot be verified: {exc}")
-    tbs = answer.get("tbs")
+        return _unverified(detail=f"cannot be verified: {exc}")
+    tbs = _tbs(answer.get("tbs"))
+    answered = answer.get("tbs_candidates")
+    answered = [answered] if isinstance(answered, str) else list(answered or [])
+    candidates = [value for value in (_tbs(item) for item in answered) if value]
     return {"signer": answer.get("signer"), "publisher": answer.get("publisher"),
-            "tbs": tbs.strip().lower() if isinstance(tbs, str) and tbs.strip() else None,
+            "tbs": tbs, "tbs_candidates": candidates or ([tbs] if tbs else []),
             "status": answer.get("status") or "unknown",
             "signed_at": answer.get("signed_at"), "detail": None}
+
+
+def _unverified(detail: str | None = None) -> dict:
+    """What a record says about a signature nobody could ask about: every field empty and
+    `detail` naming why. A copy each time, because `tbs_candidates` is a list."""
+    return dict(_UNVERIFIED, tbs_candidates=[], detail=detail)
+
+
+def _tbs(value) -> str | None:
+    """A TBS hash as the rules of a policy carry it: lower case, or None where there is
+    none. `driver_policy` stores a rule's value lower case, so this is where the one
+    comparison the signer side rests on is made into a comparison and not a case question."""
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
 
 
 def _unidentified() -> dict:

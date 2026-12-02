@@ -18,6 +18,19 @@ Both carry IMAGE_FILE_DLL, because `make_pe` sets it on every image that has an
 import table (its `dll` parameter is shadowed in the import loop). It makes no
 difference here: a driver is a native subsystem and a kernel import, and
 `identify` does not read the characteristics at all.
+
+Beside them lies `signer.pem`, which this script does not write: the
+certificate "Microsoft Windows Third Party Component CA 2014" (serial
+330000000d690d5d7893d076df00000000000d, SHA-256 of its DER
+a0f259a07039908eeb943e223fdf996e5e1e131d9aa6a602ff4672f7b9298aee), as published
+in the certificate transparency logs (crt.sh id 12725867). It is a public CA
+certificate and carries no key. It is here because the TBS hash of *this*
+certificate is a value Microsoft's own published blocklist denies
+(`<CertRoot Type="TBS" Value="D8BE9E4D...CF0AE" />`, 84 of the 217 signer rules
+of DriverPolicy_Enforced.xml are 32 bytes long like it), so the test of the TBS
+hash is held against Microsoft's ground truth and not against the library the
+implementation uses. tests/test_drivers_api.py checks the file is still that
+certificate before it computes anything from it.
 """
 
 import os

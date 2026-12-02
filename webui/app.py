@@ -17438,11 +17438,10 @@ def _driver_verify_batch(paths):
     takes the answer that found a signer, which is the copy in System32 and not the one a
     sample dropped in Temp).
 
-    `tbs` is None in every answer: a policy denies a signer by the TBS hash of its
-    certificate root, which is not the thumbprint Get-AuthenticodeSignature publishes, and
-    nothing here computes one. So the signer rules of a policy are compared against
-    nothing - which `blocklist_state` reports as `complete` False and a `basis` without
-    `signer_tbs`, and not as "no rule matched".
+    `tbs` is None in every answer of the batch: a policy denies a signer by the TBS hash of
+    a certificate of the chain, which is not the thumbprint Get-AuthenticodeSignature
+    publishes. It is computed from the image's own bytes instead, in `_driver_tbs`, which is
+    what `_driver_verifier` adds to each answer before a record is built from it.
     """
     if os.name != "nt":
         return {}, VERIFY_WINDOWS_ONLY
@@ -17499,12 +17498,204 @@ def _driver_signatures(done):
     return out, "Get-AuthenticodeSignature named no answer for this path"
 
 
-def _driver_verifier(paths):
+# --- the TBS hash a signer rule denies a driver by -----------------------------------
+
+# The lengths a `CertRoot Type="TBS"` carries. Microsoft's published list spells 116 of its
+# 217 signer rules as 20 bytes, 84 as 32 and 17 as 48, and a rule says no more about its
+# value than how long it is - so a certificate is hashed under each of them and a value of
+# the wrong length matches nothing (Ruling 7's reading, for signers).
+_TBS_ALGORITHMS = ("sha1", "sha256", "sha384")
+WIN_CERT_PKCS7 = 0x0002          # WIN_CERTIFICATE.wCertificateType: a PKCS#7 SignedData
+WIN_CERT_HEADER = 8              # dwLength, wRevision, wCertificateType
+
+
+def _tbs_hash(der, algorithm="sha1"):
+    """`algorithm` over the TBSCertificate of a DER certificate, lower-case hex.
+
+    This is not the certificate's thumbprint, and the difference is the whole point. A
+    thumbprint is a digest over the whole certificate, the issuer's signature included; a
+    policy's `CertRoot Type="TBS"` carries one over the TBSCertificate alone - the part the
+    issuer signed. They are different digests over overlapping bytes, so a thumbprint held
+    against a signer rule matches nothing and would read as "no rule matched".
+
+    `cryptography` hands over exactly those bytes, so nothing here parses ASN.1:
+    `tbs_certificate_bytes` is the element the certificate carries, as it carries it.
+    Raises for bytes that are not a certificate; the caller decides what that is worth.
+    """
+    from cryptography import x509
+    certificate = x509.load_der_x509_certificate(der)
+    return hashlib.new(algorithm, certificate.tbs_certificate_bytes).hexdigest()
+
+
+def _signer_tbs(data):
+    """`(the TBS hash of the chain's root, every TBS hash a signer rule could name)`.
+
+    A policy denies a signer by the TBS hash of a certificate, and which certificate of a
+    chain it means depends on the level the rule was made at, which the rule does not
+    carry: Microsoft's list denies drivers by the CA above the vendor (`d8be9e4d...` is
+    "Microsoft Windows Third Party Component CA 2014", under 14 of its rules) and others by
+    the vendor's own certificate. So every certificate of the signature is a candidate,
+    each under all three lengths, and the comparison is `driver_catalog`'s - as with the
+    hash rules, whose digest a policy does not name either (Ruling 5).
+
+    The first value is the one the record shows: the root of the chain, which is what
+    `CertRoot` names, hashed with the algorithm the certificate's own signature names.
+    For this CA that is the value Microsoft's blocklist carries, byte for byte; that the
+    rule is general is an inference from the lengths the published list uses (the SHA-1
+    era CAs under the 20-byte rules, the SHA-256 ones under the 32-byte rules), and no
+    verdict rests on it, because every length is a candidate either way.
+
+    Two limits, both of them widening the comparison rather than narrowing it:
+
+      * The certificates of a timestamp counter-signature sit in the same blob and become
+        candidates too. Which chain signed the image is in the SignerInfo, which is not
+        read here, so the roots of the timestamping CAs are compared as well - no rule of
+        the published list denies one.
+      * Only an *embedded* signature has a chain to hash. A catalog-signed driver (most of
+        the OS's own) carries none, and then there is nothing for a signer rule to be held
+        against: no value, and `complete` false - the honest answer, as before this.
+    """
+    certificates = _embedded_certificates(data)
+    if not certificates:
+        return None, []
+    candidates = []
+    for der in _root_first(certificates):
+        for algorithm in _tbs_algorithms(der):
+            try:
+                digest = _tbs_hash(der, algorithm)
+            except Exception:
+                break                  # not a certificate: nothing of it is a candidate
+            if digest not in candidates:
+                candidates.append(digest)
+    return (candidates[0] if candidates else None), candidates
+
+
+def _embedded_certificates(data):
+    """The DER certificates of an image's embedded signature, in the order it carries them.
+
+    The attribute certificate table is a row of WIN_CERTIFICATE structures at a *file*
+    offset (the one data directory that is not an RVA), each a header and a PKCS#7
+    SignedData. The bytes are a file off a machine under analysis, so every failure of a
+    parser's own is answered with no certificate and never with a guess.
+    """
+    try:
+        import pefile
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.serialization import pkcs7
+    except ImportError:
+        return []
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+    except Exception:
+        return []
+    try:
+        directory = _certificate_table(pe)
+        if directory is None:
+            return []
+        start, size = directory.VirtualAddress, directory.Size
+        if not (size and 0 < start and start + size <= len(data)):
+            return []
+        out = []
+        for blob in _win_certificates(data[start:start + size]):
+            try:
+                # Authenticode blobs are BER in practice (the certificates of the chain in
+                # chain order, not sorted as a DER SET must be), which `cryptography` reads
+                # with a fallback and a warning. Should a later version raise there instead,
+                # this answers with no certificate and the matcher reports `complete` false -
+                # the gap, honestly, and never a verdict over bytes nothing could read.
+                certificates = pkcs7.load_der_pkcs7_certificates(blob)
+            except Exception:
+                continue               # one unreadable blob is not the other blobs' fate
+            for certificate in certificates:
+                der = certificate.public_bytes(serialization.Encoding.DER)
+                if der not in out:
+                    out.append(der)
+        return out
+    except Exception:
+        return []
+    finally:
+        pe.close()
+
+
+def _certificate_table(pe):
+    """The certificate table's entry in the data directory, None where the image has none:
+    `NumberOfRvaAndSizes` is a field of the file and may be smaller than five."""
+    directories = getattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or ()
+    index = driver_record.CERTIFICATE_TABLE
+    return directories[index] if len(directories) > index else None
+
+
+def _win_certificates(table):
+    """The PKCS#7 blobs of an attribute certificate table, one per WIN_CERTIFICATE.
+
+    An entry states its own length including the header and the next one starts at the next
+    8-byte boundary; an entry that claims more than the table holds ends the reading, as a
+    table that was cut short is not a table of other entries.
+    """
+    out, at = [], 0
+    while at + WIN_CERT_HEADER <= len(table):
+        length, _revision, kind = struct.unpack_from("<IHH", table, at)
+        if length < WIN_CERT_HEADER or at + length > len(table):
+            break
+        if kind == WIN_CERT_PKCS7:
+            out.append(bytes(table[at + WIN_CERT_HEADER:at + length]))
+        at += length + (-length % 8)
+    return out
+
+
+def _root_first(certificates):
+    """`certificates` with the roots of their chains first, each chain's leaves behind them.
+
+    A rule's `CertRoot` names the root of the chain in its sense: the highest certificate
+    the signature carries, which for a driver is the CA under Microsoft's root (the root
+    itself is on the machine and not in the file). A certificate no other certificate of
+    the set issued is such a root; the rest keep the order the signature has them in, so
+    the answer is the same for the same bytes.
+    """
+    from cryptography import x509
+    subjects = set()
+    for der in certificates:
+        try:
+            subjects.add(x509.load_der_x509_certificate(der).subject.public_bytes())
+        except Exception:
+            continue
+
+    def issued_here(der):
+        try:
+            certificate = x509.load_der_x509_certificate(der)
+        except Exception:
+            return True                # not a certificate: never the root of anything
+        return (certificate.issuer != certificate.subject
+                and certificate.issuer.public_bytes() in subjects)
+    return sorted(certificates, key=issued_here)
+
+
+def _tbs_algorithms(der):
+    """The three lengths for one certificate, the one a policy written for it carries first:
+    the algorithm its own signature names, which is how Windows computes its TBS hash."""
+    from cryptography import x509
+    try:
+        own = x509.load_der_x509_certificate(der).signature_hash_algorithm.name
+    except Exception:
+        own = None
+    if own not in _TBS_ALGORITHMS:
+        own = "sha256"                 # a certificate signed with none of the three: no
+                                       # policy value would be its, so no order is better
+    return (own,) + tuple(a for a in _TBS_ALGORITHMS if a != own)
+
+
+def _driver_verifier(paths, read=None):
     """The `verify` driver_record.build takes, out of one batch for all of `paths`.
 
     A path the batch has no answer for raises, which is the channel `_signature` turns
     into a `detail` on the record: without it a file nobody could ask about would read as
     unsigned, which is a different statement.
+
+    `read` is how the file's bytes are had, for the half of the answer PowerShell does not
+    give: Get-AuthenticodeSignature publishes a thumbprint and no TBS hash, so the hashes
+    the signer rules of a policy are held against are computed from the image itself. That
+    reads the file a second time - driver_record read it for its digests - and the price is
+    paid rather than widening the `verify(path)` contract, which five tasks rest on.
     """
     answers, missing = _driver_verify_batch(paths)
 
@@ -17512,8 +17703,28 @@ def _driver_verifier(paths):
         answer = answers.get((path or "").lower())
         if answer is None:
             raise OSError(missing)
-        return answer
+        return dict(answer, **_driver_tbs(path, read))
     return verify
+
+
+def _driver_tbs(path, read):
+    """`{"tbs", "tbs_candidates"}` out of the file's embedded signature, or nothing at all.
+
+    Nothing is a file with no signature, a reader that has no bytes for the path any more,
+    or a signature nothing could be read out of: an absent key is "nothing to compare",
+    which the matcher reports as `complete` false, and that is the one honest answer here -
+    a digest over the wrong bytes would be compared against a real deny rule.
+    """
+    if read is None:
+        return {}
+    try:
+        data = read(path)
+    except Exception:
+        return {}
+    if not data:
+        return {}
+    tbs, candidates = _signer_tbs(data)
+    return {"tbs": tbs, "tbs_candidates": candidates} if candidates else {}
 
 
 # --- the catalog and the deny rules, as files on this box ------------------------------
@@ -17747,7 +17958,8 @@ def _driver_inventory_job(reader, store):
         policy, policy_state = _driver_policy_state()
         posture = _posture()
         found = driver_inventory.collect(sources)
-        verify = _driver_verifier([row.path for row in found if row.state == "ok"])
+        verify = _driver_verifier([row.path for row in found if row.state == "ok"],
+                                  read=sources.read_file)
         records = driver_record.build(found, read=sources.read_file, verify=verify,
                                       catalog=catalog, policy=policy, posture=posture,
                                       now=analyzed_at)

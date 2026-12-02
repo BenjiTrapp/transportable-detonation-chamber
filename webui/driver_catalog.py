@@ -54,18 +54,20 @@ Two limits of the matching:
     it is one, so such a rule is compared against like any other and silently
     matches nothing. `complete` cannot express that.
   * A signer matches as widely as `driver_policy` reads it - by the TBS hash of
-    the certificate root, without the `CertPublisher` a rule may narrow to, so
-    another vendor's driver under the same root reads as blocked. The catalog's
-    own `Authentihash` per sample is not read: an entry is looked up by the
-    file's digests, and the Authenticode ones exist for the policy, whose rules
-    are the ambiguous side.
+    a certificate, without the `CertPublisher` a rule may narrow to, so another
+    vendor's driver under the same root reads as blocked. `tbs` is every TBS
+    hash the caller could compute over the file's certificate chain (a rule may
+    name the root of it or the leaf, and does not say which it did), so the
+    comparison is as wide as the chain is long. The catalog's own `Authentihash`
+    per sample is not read: an entry is looked up by the file's digests, and the
+    Authenticode ones exist for the policy, whose rules are the ambiguous side.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import driver_policy
@@ -157,7 +159,7 @@ def match(catalog: Catalog, *, digests: Mapping[str, str]) -> CatalogEntry | Non
 
 def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | None, *,
                     digests: Mapping[str, str],
-                    name: str, tbs: str | None) -> dict:
+                    name: str, tbs: str | Iterable[str] | None) -> dict:
     """Whether the policy blocks this driver, and what the answer rests on.
 
     `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete"}`.
@@ -166,32 +168,45 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     `allowed` and `unknown` where comparisons were made and none matched, never
     whether it is `blocked`; where none could be made at all the answer is
     `unknown`, as with no policy, so `basis` is never empty on an `allowed`.
+
+    `tbs` is one TBS hash or several: a signature carries a certificate chain and a
+    signer rule may name any certificate of it, under any of the lengths a policy
+    writes, so the caller hands over every hash it could compute and each is held
+    against the rules. They are one comparison all the same - `signer_tbs` stands in
+    the basis once, and a hit names the rule the value that matched belongs to.
     """
     if policy is None or not policy.rules:
         # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
         # Nothing was compared here, so there is no basis and the answer is not complete.
         return _state("unknown", None, None, policy_source=None, basis=[], complete=False)
     hash_rules = driver_policy.digests(policy)
-    comparisons = []               # (rule kind, what is compared, the value, what it is held against)
+    # one entry per comparison: (rule kind, what is compared, the values, what they are
+    # held against) - the values, because a signature carries a chain and a rule may name
+    # any certificate of it
+    comparisons = []
     for algorithm, keys in _HASH_COMPARISONS:
         denied = hash_rules.get(algorithm, frozenset())  # only the algorithms with rules are keys
         if denied:
-            comparisons += [("hash", key, _digest(digests.get(key)), denied) for key in keys]
+            comparisons += [("hash", key, _values(digests.get(key)), denied) for key in keys]
+    filename = _filename(name)     # not a digest, so not a value `_values` would keep
     for kind, what, given, denied in (
-            ("signer", "signer_tbs", _digest(tbs), driver_policy.signers(policy)),
-            ("filename", "filename", _filename(name), driver_policy.filenames(policy))):
+            ("signer", "signer_tbs", _values(tbs), driver_policy.signers(policy)),
+            ("filename", "filename", (filename,) if filename else (),
+             driver_policy.filenames(policy))):
         if denied:
             comparisons.append((kind, what, given, denied))
 
     basis: list[str] = []
     hit, complete = None, True
     for kind, what, given, denied in comparisons:
-        if given is None:
+        if not given:
             complete = False       # a rule kind the policy carries that nothing was given for
             continue
         basis.append(what)
-        if hit is None and given in denied:
-            hit = (kind, what, given)
+        if hit is None:
+            matched = next((value for value in given if value in denied), None)
+            if matched is not None:
+                hit = (kind, what, matched)
     if not basis:
         # Ruling 10: a verdict rests on a comparison, not on a rule, so one condition
         # covers both ways of having none - a policy whose rules can be compared with
@@ -266,6 +281,22 @@ def _digest(value) -> str | None:
 def _filename(value) -> str | None:
     """A file name to compare, lower case as the rules are; None where there is none."""
     return _text(value).lower() or None
+
+
+def _values(value) -> tuple[str, ...]:
+    """The digests of `value`, which is one of them or several, each once and in order.
+
+    A string is one value and not a sequence of characters, so a caller that hands over a
+    single hash is read as it always was. A value that is no digest is left out, as it is
+    singly: nothing that could not be compared may pass as something that was.
+    """
+    items = [value] if value is None or isinstance(value, str) else list(value)
+    out: list[str] = []
+    for item in items:
+        digest = _digest(item)
+        if digest and digest not in out:
+            out.append(digest)
+    return tuple(out)
 
 
 def _sample_hashes(samples: list, key: str, size: int) -> frozenset[str]:

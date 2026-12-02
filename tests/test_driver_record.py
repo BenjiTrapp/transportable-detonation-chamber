@@ -286,6 +286,30 @@ def test_a_signer_deny_rule_reaches_the_record_through_the_tbs():
     assert rec["blocklist"]["rule_id"] == "ID_SIGNER_A"
 
 
+def test_every_tbs_hash_the_verifier_found_is_held_against_the_rules():
+    """A signature carries a certificate chain and a policy may name any certificate of it
+    under any of the lengths it writes, so the verifier answers with every TBS hash it
+    computed and all of them are compared. `tbs` is the one the record shows - the root of
+    the chain, which is what a rule's `CertRoot` names - and a rule that names another
+    certificate of the same chain blocks the file all the same."""
+    answer = dict(signer="Acme", publisher="Acme", status="Valid",
+                  tbs="aa" * 32, tbs_candidates=["aa" * 32, "AA" * 20, "bb" * 20])
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=signer_policy("bb" * 20),
+                verify=verifier(**answer))[0]
+    assert rec["blocklist"]["state"] == "blocked" and rec["blocklist"]["rule_kind"] == "signer"
+    assert rec["signature"]["tbs"] == "aa" * 32            # what the record shows is the root's
+    assert rec["signature"]["tbs_candidates"] == ["aa" * 32, "aa" * 20, "bb" * 20]
+    # an answer from before this field existed is still one tbs hash to compare
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=signer_policy("bb" * 20),
+                verify=verifier(signer="Acme", tbs="bb" * 20, status="Valid"))[0]
+    assert rec["blocklist"]["state"] == "blocked"
+    assert rec["signature"]["tbs_candidates"] == ["bb" * 20]
+    # and a signature nobody could ask about carries no candidate, which is not an empty answer
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=signer_policy("bb" * 20),
+                verify=lambda path: (_ for _ in ()).throw(OSError("this is Windows only")))[0]
+    assert rec["signature"]["tbs_candidates"] == [] and rec["blocklist"]["complete"] is False
+
+
 def test_an_unknown_blocklist_state_is_never_written_as_allowed():
     rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=None)[0]
     assert rec["blocklist"]["state"] == "unknown" and rec["blocklist"]["policy_source"] is None

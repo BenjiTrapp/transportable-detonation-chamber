@@ -383,7 +383,7 @@ def test_the_findings_panel_names_what_the_answer_rests_on_and_its_two_blind_spo
     assert "SHA-256" in allowed and "file name" in allowed, allowed
     assert "not complete" in allowed, "the row's incomplete comparison is not said"
     assert "page hash" in allowed, "the page-hash blind spot is not named"
-    assert "TBS" in allowed and "signer" in allowed, "the signer-rule gap is not named"
+    assert "TBS" in allowed and "signer" in allowed, "the signer-rule limit is not named"
     assert "page hash" in r["blocked"], "a blocked row rests on the same comparison and carries the same limits"
     assert "<" in r["none"], "no driver chosen: the panel still says something"
 
