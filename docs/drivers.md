@@ -31,7 +31,9 @@ read as more than they are, so the tab spells them out and so does this page:
 `unknown` is not "clean". It has three causes, and the row carries the word of
 its cause instead of the bare state so that they cannot be read as one:
 
-- **no policy** — there is none on this box to check against. Nothing was
+- **no deny rule** — there is no deny rule on this box to check against: either
+  there is no policy, or the policy was read and denies nothing. The answer
+  cannot tell those two apart (`policy_source` is `null` for both). Nothing was
   compared and nothing was said, which is not the same as a deny rule looked
   for and not found.
 - **nothing comparable** — the policy was read and carries deny rules, but
@@ -42,31 +44,46 @@ its cause instead of the bare state so that they cannot be read as one:
   box is in this state: no rule matching says nothing about a file nobody
   published as vulnerable.
 
-## What the answer rests on, and its two blind spots
+## What the answer rests on, and what it could not reach
 
 **FINDINGS**, under the list, says in words what the comparison rested on:
 which digests and which names were held against the rules (the file's SHA-256
 and SHA-1, the image's Authenticode SHA-256 and SHA-1, the signer's TBS hash,
-the file name), and which rule kinds the policy carries that nothing of this
-file could be given for — that last part is the API's `complete: false`, and it
-means "no rule matched among what could be compared", never "no rule matches".
-The file's MD5 is never among them: a policy's hash rules are 20 or 32 bytes
-long and never 16, so the MD5 serves the catalog lookup and has no rule it
-could be compared with.
+the file name). The file's MD5 is never among them: a policy's hash rules are
+20 or 32 bytes long and never 16, so the MD5 serves the catalog lookup and has
+no rule it could be compared with.
 
-Two limits hold for **every** state, they are structural, and neither of them
-is visible in a policy. They are named with every verdict:
+What could **not** be reached is two different statements, and the panel keeps
+them apart because conflating them makes both useless:
 
-- A hash rule of a policy may be an Authenticode hash **or a page hash**, and
-  nothing in the policy says which it is. A page hash is never computed here,
-  so such a rule is compared with nothing and matches nothing.
-- A **signer deny rule narrowed below its root is compared with nothing**: a rule
-  may narrow its certificate root to a publisher, to file attributes, to an OEM
-  id or to an EKU, and nothing a record carries can answer that — so only the
-  root would be left, and matching that alone would read *blocked* for every
-  other vendor under the same CA. 198 of the 217 signer rules of Microsoft's
-  published list are narrowed that way, so they match nothing here and the answer
-  is not complete; the 19 that deny a root outright are compared.
+- **About this file** — the API's `complete: false`. A rule kind the policy
+  carries that nothing *of this file* could be given for: an Authenticode digest
+  that could not be computed because the image is not a readable PE, a signature
+  nobody could ask about, a driver with no embedded signature at all. It means
+  "no rule matched among what could be compared", never "no rule matches".
+- **About the policy** — the API's `uncompared`. A kind of rule that **no**
+  record could answer, so it is the same on every row of a run and is said once,
+  with the verdict, rather than marked on each row:
+
+| In `uncompared` | What the rule is, and why nothing here can answer it |
+|---|---|
+| `signer_narrowed` | A signer deny rule narrowed below its certificate root — to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. Only the root is a TBS hash a driver can be held against, and matching that alone would read *blocked* for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way; the 19 that deny a root outright are compared |
+| `filename_narrowed` | A file-name deny rule scoped to a window of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds such a rule against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped that way: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535, `amp.sys` up to 5.4.11.1 |
+| `unenforced` | A deny rule **no signing scenario of the driver references**. Code Integrity applies a file rule only where a scenario does, so a file such a rule names loads, and reading it as a block would be a false *blocked*. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all — the whole `ID_DENY_IOBITUNLOCKER_*` family, over a LOLDrivers entry |
+
+And one blind spot is in neither field, because nothing in a policy marks it:
+a hash rule may be an Authenticode hash **or a page hash**, and the policy does
+not say which. A page hash is never computed here, so such a rule is compared
+with nothing, matches nothing, and no count can say how many of them there were.
+It is named with every verdict all the same.
+
+A note on the one comparison whose two sides are not the same thing: a file-name
+rule is held here against the **base name of the path**, which is the only name
+a record has, while Code Integrity holds it against the file's own `FileName`
+attribute out of its version resource. The two agree for a file nobody renamed
+and differ for one somebody did, in both directions. That the live values are
+version-resource attributes and not path names is visible in the list itself:
+one of them is `FileName="安全专用"`, which is no name a file on disk carries.
 
 ## The two files, and where they come from
 
@@ -135,9 +152,24 @@ and its signature verified) and the request gives up after 240 s with a `504` �
 the run then carries on and stores what it built, because the next one would
 take just as long. The line under the banner is the run's own report: what each
 of the three sources answered (`ok`, `partial` with how many rows it had to
-leave out, `failed` where it could not be read at all), so **a run that came up
-short is never read as a complete inventory**. A source that fails costs only
-itself; the run answers with the two it has.
+leave out, `failed` where it could not be read at all), and what the signature
+batch answered, so **a run that came up short is never read as a complete
+inventory**. A source that fails costs only itself; the run answers with the two
+it has. The signature check is the fourth entry in that line because it is one
+PowerShell run with one timeout for every path of the run: when it fails it
+fails for the whole box, and then every record carries *not asked* instead of a
+signer — which is a different statement from *no signer*, and the line says
+which it was.
+
+A path a driver source names is only opened when it is a file on a drive of this
+box (`C:\...`). Those values come out of a registry a detonated sample can
+write, and three shapes of them are not a driver file: a share
+(`\??\UNC\host\share\x.sys`), which reading would reach out to and authenticate
+against from inside the chamber; a device (`\\.\PhysicalDrive0`), which is
+absolute and is not a file; and a path with a newline in it, which would put a
+second line into the list the signature batch hands PowerShell. Each is carried
+as `unreadable` with that as the reason — the row still names the path, because
+a driver service pointing at a share is a finding.
 
 One run is one entry in the shared scan history, never one per driver, and its
 verdict there is `analyzed`: inspecting the drivers of a box is not a verdict
@@ -210,8 +242,9 @@ Two read-only tools, both wired to the routes above:
 `tdc_drivers_list(state, source, limit)` lists the records with the BYOVD
 answer, the loudest first, capped, with the last run's report beside the head;
 `tdc_driver_report(sha256)` is the dossier of one record in text. Both report
-the state in the API's own word *and* in the words that say what it means, and
-both name the two blind spots.
+the state in the API's own word *and* in the words that say what it means, both
+keep what *this file* could not answer apart from what *the policy* could not be
+asked, and both name the page-hash blind spot that is in neither.
 
 There is deliberately **no** tool for loading or unloading a driver, none for a
 kernel debugger, and none that starts an inventory run: an agent does not put
@@ -226,11 +259,23 @@ press in the tab. The routes are in
 - **A signer rule narrowed below its root matches nothing** (see above) — 198 of
   the 217 signer rules of Microsoft's list narrow their root to a publisher, to
   file attributes or to an OEM id, and a record carries none of those; only the
-  19 rules that deny a root outright are compared. Winning the rest back needs a
-  rule's publisher beside its root, held against the `publisher` the signature
-  already reports. A driver with no *embedded* signature (a catalog-signed one,
-  which most of the OS's own are) has no certificate chain to hash at all, and
-  then even those 19 have nothing to be held against.
+  19 rules that deny a root outright are compared. The policy's own count of them
+  is in `uncompared`. Winning the rest back needs a rule's publisher beside its
+  root, held against the `publisher` the signature already reports. A driver with
+  no *embedded* signature (a catalog-signed one, which most of the OS's own are)
+  has no certificate chain to hash at all, and then even those 19 have nothing to
+  be held against.
+- **A file-name rule scoped to a version window matches nothing**, because a
+  record carries no file version to answer it with — 3 of the 11 file-name rules
+  of Microsoft's list. Winning them back needs the version resource of the image
+  (`FileVersion` and `OriginalFilename`), which nothing in this release reads.
+- **A file-name rule is compared by the base name of the path**, and Code
+  Integrity compares it against the file's own `FileName` attribute. A renamed
+  file is therefore answered differently here than by the kernel, in both
+  directions.
+- **A deny rule no signing scenario references is not compared at all** — 50 of
+  the 1713 deny rules of Microsoft's list, which Code Integrity never applies.
+  They are read and counted (the policy carries them) and named in `uncompared`.
 - The **catalog is x64**. On an ARM64 box it answers about the x64 drivers a
   sample brings; the box's own ARM64 drivers end up *nothing is known* rather
   than clean. Everything else here is architecture-neutral, because hashes and

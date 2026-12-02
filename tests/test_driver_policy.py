@@ -8,8 +8,8 @@ import os
 
 import pytest
 
-from driver_policy import (PolicyError, digests, filenames, narrowed_signers, parse_policy_xml,
-                           signers)
+from driver_policy import (PolicyError, comparable, digests, filenames, narrowed_filenames,
+                           narrowed_signers, parse_policy_xml, signers, unenforced_rules)
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
 
@@ -119,3 +119,110 @@ def test_an_xml_that_is_no_policy_raises_policy_error_and_is_not_an_empty_policy
     # a file that is not a policy at all must not read as one that denies nothing
     with pytest.raises(PolicyError):
         parse_policy_xml("<Rules><Rule><Option>Enabled:Audit Mode</Option></Rule></Rules>")
+
+
+# --- what Code Integrity would not apply to a driver -----------------------------------
+
+
+SCENARIO = ('<SigningScenarios><SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_DRIVERS_1">'
+            "<ProductSigners><FileRulesRef>%s</FileRulesRef></ProductSigners>"
+            "</SigningScenario></SigningScenarios>")
+
+
+def test_a_deny_rule_no_signing_scenario_references_is_no_rule_to_be_blocked_by():
+    """Code Integrity applies a file rule only where a signing scenario references it by
+    id, and 50 of the 1713 `<Deny>` rules of the published list (10.0.29545.0) are
+    referenced from **nowhere**: the whole `ID_DENY_IOBITUNLOCKER_*` family, over
+    `IObitUnlocker.sys`, which is a LOLDrivers entry (Cuba ransomware) and which loads.
+    Such a rule used to answer `blocked` with `severity: low` - the quiet state - about a
+    driver nothing stops.
+
+    It is read, counted and published (`unenforced_rules`), because the policy does carry
+    it; it is in none of the sets a driver is held against.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        f'<Deny ID="ID_DENY_LIVE" Hash="{"aa" * 32}"/>'
+        f'<Deny ID="ID_DENY_IOBITUNLOCKER_3" Hash="{"bb" * 32}"/>'
+        '<Deny ID="ID_DENY_DEAD_NAME" FileName="iobitunlocker.sys"/>'
+        "</FileRules>" + SCENARIO % '<FileRuleRef RuleID="ID_DENY_LIVE"/>' + "</SiPolicy>")
+    assert policy.counts == {"hash": 2, "filename": 1}      # all three are rules of the policy
+    assert [rule.enforced for rule in policy.rules] == [True, False, False]
+    # and only the referenced one is a value anything may be held against
+    assert digests(policy) == {"sha256": frozenset({"aa" * 32})}
+    assert filenames(policy) == frozenset()
+    assert [rule.rule_id for rule in unenforced_rules(policy)] == ["ID_DENY_IOBITUNLOCKER_3",
+                                                                   "ID_DENY_DEAD_NAME"]
+    assert [comparable(rule) for rule in policy.rules] == [True, False, False]
+
+
+def test_a_file_rule_only_the_user_mode_scenario_references_is_not_enforced_for_a_driver():
+    """131 is kernel mode and 12 is user mode. A rule the user-mode scenario references
+    does not stop a driver from loading, so it is no rule a driver may be held against -
+    the same statement as a rule nothing references at all."""
+    policy = parse_policy_xml(
+        f'<SiPolicy><FileRules><Deny ID="ID_DENY_USER" Hash="{"cc" * 32}"/></FileRules>'
+        '<SigningScenarios><SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_WINDOWS">'
+        '<ProductSigners><FileRulesRef><FileRuleRef RuleID="ID_DENY_USER"/>'
+        "</FileRulesRef></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    assert policy.counts == {"hash": 1} and digests(policy) == {}
+    assert [rule.rule_id for rule in unenforced_rules(policy)] == ["ID_DENY_USER"]
+
+
+def test_a_policy_that_references_nothing_at_all_has_every_rule_enforced():
+    """A hand-written policy or a fragment carries no `<FileRuleRef>` anywhere, and says
+    nothing about enforcement - so a rule of it counts as enforced. The absence of a
+    reference refutes nothing; only references that exist and leave a rule out do."""
+    policy = parse_policy_xml(f'<SiPolicy><FileRules><Deny ID="ID_DENY_X" Hash="{"dd" * 32}"/>'
+                              "</FileRules></SiPolicy>")
+    assert digests(policy) == {"sha256": frozenset({"dd" * 32})} and unenforced_rules(policy) == ()
+
+
+def test_a_file_name_rule_scoped_to_a_version_window_is_not_compared_by_the_name():
+    """A `<Deny FileName=...>` carries `MinimumFileVersion` and `MaximumFileVersion`, and
+    Code Integrity holds them against the file's **own** version resource. Measured on the
+    published list: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535,
+    `amp.sys` up to 5.4.11.1; the other eight reach to 65535.65535.65535.65535 and
+    therefore to every version of the file.
+
+    A record carries neither a file version nor an original file name, so a scoped rule is
+    a rule nothing here can answer: a current Kaspersky `klmd.sys` used to read `blocked`
+    by `ID_DENY_KLMD` while Code Integrity loads it. `narrowed_filenames` names them -
+    the shape of `narrowed_signers`, so `counts` stays honest and the gap is named.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        '<Deny ID="ID_DENY_GDRV" FileName="gdrv.sys" MinimumFileVersion="0.0.0.0"'
+        ' MaximumFileVersion="65535.65535.65535.65535"/>'
+        '<Deny ID="ID_DENY_KLMD" FileName="klmd.sys" MinimumFileVersion="0.0.0.0"'
+        ' MaximumFileVersion="2.13.0.10"/>'
+        '<Deny ID="ID_DENY_FROM" FileName="fromhere.sys" MinimumFileVersion="2.0.0.0"/>'
+        '<Deny ID="ID_DENY_ODDWINDOW" FileName="odd.sys" MaximumFileVersion="not a version"/>'
+        '<Deny ID="ID_DENY_BARE" FileName="bare.sys"/>'
+        "</FileRules></SiPolicy>")
+    assert policy.counts == {"filename": 5}          # all five are rules of the policy
+    # unscoped: the window reaches across every version, or there is none at all
+    assert filenames(policy) == frozenset({"gdrv.sys", "bare.sys"})
+    # scoped at either end - and a bound nothing could read counts as a bound
+    assert narrowed_filenames(policy) == frozenset({"klmd.sys", "fromhere.sys", "odd.sys"})
+    assert [rule.narrowed for rule in policy.rules] == [False, True, True, True, False]
+
+
+def test_a_signer_the_user_mode_scenario_denies_is_no_rule_about_a_driver():
+    """`<DeniedSigner>` used to be read from every signing scenario. All 217 denied signers
+    of the published list sit in the driver scenario, so this is latent there - but a
+    merged or user-mode policy would deny a signer for user mode and this would have read
+    `blocked` about a driver that loads."""
+    def policy(value):
+        return parse_policy_xml(
+            '<SiPolicy><Signers><Signer ID="ID_SIGNER_U" Name="Example CA">'
+            f'<CertRoot Type="TBS" Value="{"ee" * 20}"/></Signer></Signers>'
+            f'<SigningScenarios><SigningScenario Value="{value}"><ProductSigners>'
+            '<DeniedSigners><DeniedSigner SignerId="ID_SIGNER_U"/></DeniedSigners>'
+            "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    assert signers(policy("131")) == frozenset({"ee" * 20})
+    user_mode = policy("12")
+    assert user_mode.rules == () and user_mode.counts == {} and user_mode.note
+    # a scenario that does not say which it is is not read as user mode: a hand-written
+    # policy writes `<SigningScenario>` bare, and dropping its rules would lose them
+    assert signers(policy("")) == frozenset({"ee" * 20})

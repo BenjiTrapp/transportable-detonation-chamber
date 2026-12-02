@@ -48,12 +48,13 @@ OUT = "const out = value => console.log(JSON.stringify(value));\n"
 DRIVERS_FUNCTION_NAME = re.compile(r"^(?:async )?function ((?:drivers|driver|renderDrivers)\w*)\(", re.M)
 DRIVERS_FUNCTIONS = list(dict.fromkeys(DRIVERS_FUNCTION_NAME.findall(SOURCE)))
 BLOCK_CONSTS = ["DRIVER_STATES", "DRIVER_POSTURE", "DRIVER_SOURCES", "DRIVER_STATE_LABEL", "DRIVER_BASIS_WORDS",
-                "DRIVER_BLIND_SPOTS", "DRIVER_POSTURE_SAID", "DRIVER_ROWS_MAX"]
+                "DRIVER_UNCOMPARED_WORDS", "DRIVER_BLIND_SPOTS", "DRIVER_POSTURE_SAID", "DRIVER_ROWS_MAX"]
 # What every function of the block may call: the helpers of the page, and the
 # block's own small ones that say a word, a number or one field
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "driversHasNumber", "driversNumber",
            "driversSourceWord", "driversLink", "driversFieldHtml", "driversTextField", "driverUnknownCause",
-           "driverStateWord", "driverStateText", "driverBasisWords", "driverPostureChips", "driverPostureStance"]
+           "driverStateWord", "driverStateText", "driverBasisWords", "driverUncomparedWords",
+           "driverSignerWord", "driverPostureChips", "driverPostureStance"]
 STATES = ("blocked", "allowed", "unknown")
 # Every element of #tab-drivers the block writes into; the prelude builds them.
 ELEMENT_IDS = ["drivers-subtitle", "drivers-posture", "drivers-run", "drivers-notice", "drivers-filter",
@@ -119,17 +120,18 @@ globalThis.showToast = (...args) => { toasts.push(args); };
 # A row of /api/drivers, and the blocklist states it can carry. The three shapes of
 # `unknown` are spelled as driver_catalog.blocklist_state returns them: no policy
 # (no source, no basis), nothing comparable (a source, no basis) and a file the
-# catalog does not know (a source, a basis, no entry).
+# catalog does not know (a source, a basis, no entry). `complete` is about the file
+# and `uncompared` about the policy, so they are two keys and not one.
 NO_POLICY = {"state": "unknown", "rule_kind": None, "rule_id": None, "policy_source": None,
-             "basis": [], "complete": False}
+             "basis": [], "complete": False, "uncompared": []}
 NOTHING_COMPARABLE = {"state": "unknown", "rule_kind": None, "rule_id": None, "policy_source": "xml",
-                      "basis": [], "complete": False}
+                      "basis": [], "complete": False, "uncompared": ["signer_narrowed"]}
 NOT_IN_CATALOG = {"state": "unknown", "rule_kind": None, "rule_id": None, "policy_source": "xml",
-                  "basis": ["sha256", "filename"], "complete": True}
+                  "basis": ["sha256", "filename"], "complete": True, "uncompared": []}
 ALLOWED = {"state": "allowed", "rule_kind": None, "rule_id": None, "policy_source": "xml",
-           "basis": ["sha256", "filename"], "complete": False}
+           "basis": ["sha256", "filename"], "complete": False, "uncompared": []}
 BLOCKED = {"state": "blocked", "rule_kind": "hash", "rule_id": "ID_DENY_A_0", "policy_source": "xml",
-           "basis": ["sha256"], "complete": True}
+           "basis": ["sha256"], "complete": True, "uncompared": []}
 CATALOG_ENTRY = {"id": "a1b2", "tags": ["rtcore"], "category": "vulnerable driver",
                  "link": "https://www.loldrivers.io/drivers/a1b2/", "commands": None}
 
@@ -239,7 +241,7 @@ def test_the_help_guide_carries_the_tab_and_says_what_the_three_words_mean():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 180)):
+    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 181)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -339,7 +341,11 @@ def test_the_three_causes_of_unknown_are_told_apart():
     assert len({case["cause"] for case in r.values()}) == 3, r
     assert len({case["word"] for case in r.values()}) == 3, "the three causes read alike in the list"
     assert len({case["text"] for case in r.values()}) == 3, r
-    assert "policy" in r["noPolicy"]["word"] and "no policy" in r["noPolicy"]["text"]
+    # "no deny rule" and not "no policy": `policy_source` is null both where there is no
+    # policy and where one was read and denies nothing, and the row must not say the first
+    # about a box that has one
+    assert "deny rule" in r["noPolicy"]["word"] and "no policy" in r["noPolicy"]["text"]
+    assert "denies nothing" in r["noPolicy"]["text"], r["noPolicy"]["text"]
     assert "compar" in r["nothingComparable"]["word"] and "compar" in r["nothingComparable"]["text"]
     assert "catalog" in r["notInCatalog"]["word"]
     # Review Focus 1 in its sharpest form: a policy that had nothing to compare is
@@ -389,17 +395,92 @@ def test_the_findings_panel_names_what_the_answer_rests_on_and_its_two_blind_spo
 
 
 @needs_node
+def test_what_the_policy_could_not_be_asked_is_said_apart_from_what_this_file_could_not():
+    """`complete` is about this file and `uncompared` about the policy (Ruling 21, as
+    corrected). The panel says them in two places and in two voices: a value this file
+    could not bring, and a kind of rule *no* record could answer - the narrowed signer
+    rules, the file-name rules scoped to a version window, and the rules no signing
+    scenario references. A row is marked for the first only: an asterisk earned by a
+    policy-wide gap would sit on all ~450 rows and say nothing about any one of them.
+    """
+    gaps = ["signer_narrowed", "filename_narrowed", "unenforced"]
+    complete = dict(ALLOWED, complete=True, uncompared=list(gaps))
+    r = _run_node(["driversFindingsHtml", "driverRowHtml"], """
+      const complete = %s, incomplete = %s, clean = %s;
+      out({ complete: driversFindingsHtml({ ...%s, blocklist: complete }),
+            incomplete: driversFindingsHtml({ ...%s, blocklist: incomplete }),
+            clean: driversFindingsHtml({ ...%s, blocklist: clean }),
+            rowComplete: driverRowHtml({ ...%s, blocklist: complete }, false, false),
+            rowIncomplete: driverRowHtml({ ...%s, blocklist: incomplete }, false, false) });
+    """ % (json.dumps(complete), json.dumps(dict(complete, complete=False)),
+           json.dumps(dict(ALLOWED, complete=True)), *(json.dumps(_row()) for _ in range(5))))
+    # the three gaps of the policy are named, each with what would be needed to answer it
+    for part in ("Not compared", "narrow their certificate root", "window of file versions",
+                 "no signing scenario"):
+        assert part in r["complete"], part
+    # and a file that brought every value is not called incomplete for them
+    assert "This comparison is not complete" not in r["complete"], r["complete"]
+    assert "This comparison is not complete" in r["incomplete"]
+    assert "Not compared" in r["incomplete"]
+    # a policy without those rules says neither
+    assert "Not compared" not in r["clean"] and "not complete" not in r["clean"]
+    # the row carries the mark for the file's own gap only
+    assert "drivers-row-partial" not in r["rowComplete"], r["rowComplete"]
+    assert "the comparison is not complete" not in r["rowComplete"]
+    assert "drivers-row-partial" in r["rowIncomplete"]
+
+
+@needs_node
+def test_a_signature_nobody_could_ask_about_is_not_a_driver_without_one():
+    """The signature check is one PowerShell run with one timeout for all ~400 paths: when
+    it does not answer, every record carries `signer: null`, `status: "unknown"` and a
+    `detail`. That is a different statement from `NotSigned`, the data keeps the two apart,
+    and the tab printed "no signer" for the whole box either way."""
+    whole = dict(_row(), flags=[], posture=_posture())
+    unsigned = dict(whole, signer=None, signature_status="NotSigned",
+                    signature={"signer": None, "publisher": None, "tbs": None,
+                               "status": "NotSigned", "signed_at": None, "detail": None})
+    not_asked = dict(whole, signer=None, signature_status="unknown",
+                     signature={"signer": None, "publisher": None, "tbs": None, "status": "unknown",
+                                "signed_at": None,
+                                "detail": "cannot be verified: Get-AuthenticodeSignature did not "
+                                          "answer within 180s"})
+    r = _run_node(["driversIdentityHtml", "driversWholeRecord", "driversDigestsHtml", "driversSignatureHtml",
+                   "driversCatalogEntryHtml", "driversRecordPostureHtml", "driverRowHtml"], """
+      const cases = %s;
+      out(Object.fromEntries(Object.entries(cases).map(([key, record]) => [key, {
+        dossier: driversSignatureHtml(record), row: driverRowHtml(record, false, false) }])));
+    """ % json.dumps({"unsigned": unsigned, "notAsked": not_asked,
+                      "signed": dict(whole, signature={"signer": "MSI", "publisher": "MSI", "tbs": None,
+                                                       "status": "Valid", "signed_at": None,
+                                                       "detail": None})}))
+    for where in ("dossier", "row"):
+        assert "not asked" in r["notAsked"][where], (where, r["notAsked"][where])
+        assert "no signer" not in r["notAsked"][where], (where, r["notAsked"][where])
+        assert "no signer" in r["unsigned"][where], (where, r["unsigned"][where])
+        assert "not asked" not in r["unsigned"][where], (where, r["unsigned"][where])
+    # and the reason the question could not be asked is in the dossier
+    assert "did not answer within 180s" in r["notAsked"]["dossier"]
+    # a file that is signed says neither
+    assert "MICRO-STAR" in r["signed"]["row"] and "not asked" not in r["signed"]["row"]
+
+
+@needs_node
 def test_the_basis_keys_are_spelled_out():
     r = _run_node([], """
       out({ all: driverBasisWords(['sha256', 'sha1', 'md5', 'authenticode_sha256', 'authenticode_sha1',
                                    'signer_tbs', 'filename']),
-            unknownKey: driverBasisWords(['<img src=x>']), empty: driverBasisWords([]) });""")
+            unknownKey: driverBasisWords(['<img src=x>']), empty: driverBasisWords([]),
+            uncompared: driverUncomparedWords(['signer_narrowed', 'filename_narrowed', 'unenforced']),
+            uncomparedUnknown: driverUncomparedWords(['<img src=x>']) });""")
     assert len(r["all"]) == 7 and len(set(r["all"])) == 7, r["all"]
     assert any("Authenticode" in word for word in r["all"])
     assert r["empty"] == []
     # a key the policy grew that this does not know comes through as it came, not guessed
     # and not dropped; the panel that writes it is what escapes it
     assert r["unknownKey"] == ["<img src=x>"], r["unknownKey"]
+    assert len(r["uncompared"]) == 3 and len(set(r["uncompared"])) == 3, r["uncompared"]
+    assert r["uncomparedUnknown"] == ["<img src=x>"], r["uncomparedUnknown"]
 
 
 # --- The posture banner ---------------------------------------------------------
@@ -748,11 +829,13 @@ def test_the_run_line_says_what_each_source_answered_even_while_it_still_runs():
     # client that polls after a 504 reads those as "not known yet", never as zero.
     running = dict({key: None for key in
                     ("took", "detail", "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
-                     "flag_count", "catalog", "policy", "posture")},
+                     "flag_count", "catalog", "policy", "posture", "signatures")},
                    state="running", analyzed_at="2026-11-30T10:00:00+00:00", sources=sources)
     done = dict(running, state="done", took=96.4, count=402, found=604, known_vulnerable=2, blocked=1,
-                allowed=1, unknown=400, flag_count=0)
-    r = _run_node(["driversRunHtml"], """
+                allowed=1, unknown=400, flag_count=0,
+                signatures={"state": "failed", "asked": 402, "answered": 0,
+                            "detail": "Get-AuthenticodeSignature did not answer within 180s"})
+    r = _run_node(["driversRunHtml", "driversRunSignaturesHtml"], """
       out({ running: driversRunHtml(%s), done: driversRunHtml(%s), none: driversRunHtml(null) });
     """ % (json.dumps(running), json.dumps(done)))
     # what each source answered is there in both, which is what the line exists for
@@ -763,10 +846,18 @@ def test_the_run_line_says_what_each_source_answered_even_while_it_still_runs():
     for word in ("records", "known-vulnerable", "blocked", "nothing is known", " s"):
         assert word not in r["running"], word
     assert "–" not in r["running"], r["running"]
+    assert "signatures" not in r["running"], "a batch that has not run yet is not a failed one"
     # and a run that is done says every one of them
     for part in ("402 records", "2 known-vulnerable", "96.4 s", "blocked 1", "no rule matched 1",
                  "nothing is known 400"):
         assert part in r["done"], part
+    # the signature batch is the fourth source of a run: one PowerShell run with one
+    # timeout answers for the whole box, so a batch that failed takes the signer half of
+    # every record with it, and three sources reading `ok` beside it would read as a
+    # complete inventory
+    assert "signatures" in r["done"] and "0 of 402 answered" in r["done"], r["done"]
+    assert 'data-state="failed"' in r["done"]
+    assert "did not answer within 180s" in r["done"]
     assert r["none"] == "", "no run of this process: the line stays away"
 
 

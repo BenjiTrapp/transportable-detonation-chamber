@@ -9,12 +9,13 @@ nothing else; matching a driver against the rules is `driver_catalog`'s.
 
 What the reading has to get right:
 
-  * Only what denies. A policy carries allow rules in the same `<FileRules>`
-    (the `FileName="*"` of a base policy, and the same hash spelled once more as
-    an `<Allow>`) and signers it allows beside the ones it denies. A reader that
-    took every hash it saw would report a driver as blocked on the strength of a
-    rule that allows it. So `<Deny>` elements become rules, and a `<Signer>`
-    only where a `<DeniedSigner>` names it.
+  * Only what denies, and only where it would be applied. A policy carries allow
+    rules in the same `<FileRules>` (the `FileName="*"` of a base policy, and the
+    same hash spelled once more as an `<Allow>`) and signers it allows beside the
+    ones it denies. A reader that took every hash it saw would report a driver as
+    blocked on the strength of a rule that allows it. So `<Deny>` elements become
+    rules, and a `<Signer>` only where a `<DeniedSigner>` of the driver signing
+    scenario names it.
   * The namespace is not fixed. The published file carries
     `xmlns="urn:schemas-microsoft-com:sipolicy"` and ElementTree puts that into
     every tag name; a policy somebody merged or converted may carry no
@@ -49,12 +50,24 @@ Three limits of this model, which whoever matches against it inherits:
     rules of the published blocklist are narrowed, so this is the common case and
     not a corner of it - matching them by their root would have read `blocked`
     for every other vendor under the same CA (the round-1 ruling on task 10).
-  * A `<Deny>` counts wherever it stands. Code Integrity enforces a file rule
-    only where a signing scenario references it, and a version-scoped rule only
-    up to its `MinimumFileVersion`; neither is checked here. The published
-    blocklist references all of its file rules from the driver scenario and
-    scopes them to every version. A rule keyed on `InternalName` or
-    `ProductName` instead of `FileName` is not read.
+    Only the driver signing scenario's denied signers are read: a signer the
+    *user-mode* scenario denies says nothing about a driver, and all 217 of the
+    published list sit in scenario 131.
+  * A `<Deny>` only counts where Code Integrity would apply it, and two things
+    decide that. A file rule is enforced only where a signing scenario
+    references it by id, and only the driver scenario's references say anything
+    about a driver: of the 1713 `<Deny>` rules of the published blocklist
+    (10.0.29545.0) 1663 are referenced from scenario 131 and **50 from
+    nowhere** - the whole `ID_DENY_IOBITUNLOCKER_*` family, for a driver that
+    loads. And a file rule scoped to a window of file versions
+    (`MinimumFileVersion` .. `MaximumFileVersion`) applies only to a file whose
+    own version resource falls in it; 3 of the published list's 11 file-name
+    rules are so scoped. Neither is a rule a driver may be held against:
+    `digests` and `filenames` name only what would be enforced and is
+    unscoped, `unenforced_rules` and `narrowed_filenames` name the rest, and
+    `rules` and `counts` keep all of them - the policy does carry them.
+    A rule keyed on `InternalName` or `ProductName` instead of `FileName` is
+    not read.
 """
 
 from __future__ import annotations
@@ -72,6 +85,14 @@ _ALGORITHMS = {20: "sha1", 32: "sha256"}
 # must carry. A rule with any of them denies those files under the root and not the root,
 # so its root is no value a driver may be blocked by (see `narrowed_signers`).
 _NARROWINGS = ("CertPublisher", "FileAttribRef", "CertOemID", "CertEKU")
+# `SigningScenario Value` of kernel mode, which is the only scenario whose rules say
+# anything about a driver; 12 is the user-mode one. A scenario that does not say which it
+# is counts as this one: "it did not say" is not "user mode".
+DRIVER_SCENARIO = "131"
+# The ends of a `MinimumFileVersion`/`MaximumFileVersion` window: a rule that reaches from
+# the one to the other is scoped to every version of the file and therefore to the file.
+_VERSION_FLOOR = (0, 0, 0, 0)
+_VERSION_CEILING = (65535, 65535, 65535, 65535)
 _EMPTY_NOTE = "this policy denies nothing: it carries no deny rule and no denied signer"
 
 
@@ -86,7 +107,8 @@ class DenyRule:
     rule_id: str
     algorithm: str | None = None   # "sha1" | "sha256", from the value's length alone
     friendly_name: str | None = None
-    narrowed: bool = False         # a signer rule narrowed below its root (see _NARROWINGS)
+    narrowed: bool = False         # narrowed below what a record can answer (see `comparable`)
+    enforced: bool = True          # a signing scenario of the driver references this rule
 
 
 @dataclass(frozen=True)
@@ -118,22 +140,46 @@ def parse_policy_xml(text: str) -> Policy:
                   note=None if rules else _EMPTY_NOTE)
 
 
+def comparable(rule: DenyRule) -> bool:
+    """Whether a driver may be held against this rule at all.
+
+    Two things take a rule out of the comparison, and both are about the rule and not
+    about the file: it is `narrowed` below what a record carries (a signer rule cut down
+    from its root to one publisher's files, a file-name rule scoped to a window of file
+    versions), or it is not `enforced` - no signing scenario of the driver references it,
+    so Code Integrity would not apply it to a driver load at all. Such a rule is read,
+    counted and published by `unenforced_rules` or the two `narrowed_*` functions; what it
+    must never be is the evidence of a `blocked`, because the file would load.
+    """
+    return rule.enforced and not rule.narrowed
+
+
 def digests(policy: Policy) -> dict[str, frozenset[str]]:
     """The hash rules under `sha1` and `sha256`, the names their lengths give.
 
     A value of no digest's length has no algorithm and is in neither set: nothing
     could look it up, and guessing a length would be a comparison the policy does
-    not support."""
+    not support. A rule no signing scenario references is in neither set either
+    (`comparable`): a file it names loads, and reporting it as a block would be the
+    one error this module may not make."""
     out: dict[str, set[str]] = {}
     for rule in policy.rules:
-        if rule.kind == "hash" and rule.algorithm:
+        if rule.kind == "hash" and rule.algorithm and comparable(rule):
             out.setdefault(rule.algorithm, set()).add(rule.value)
     return {algorithm: frozenset(values) for algorithm, values in out.items()}
 
 
 def filenames(policy: Policy) -> frozenset[str]:
-    """The denied file names, lower case."""
-    return frozenset(rule.value for rule in policy.rules if rule.kind == "filename")
+    """The denied file names a driver may be held against, lower case.
+
+    Only the rules that are unscoped and enforced (`comparable`). A rule scoped to a
+    window of file versions is in `narrowed_filenames` instead: Code Integrity holds such
+    a rule against the file's own version resource, a record carries no file version, and
+    answering it by the name alone would read `blocked` for a current file the rule does
+    not reach.
+    """
+    return frozenset(rule.value for rule in policy.rules
+                     if rule.kind == "filename" and comparable(rule))
 
 
 def signers(policy: Policy) -> frozenset[str]:
@@ -143,10 +189,11 @@ def signers(policy: Policy) -> frozenset[str]:
     id or to an EKU denies *those* files under the root, and a driver held against the
     root alone would read as blocked whoever signed it. `narrowed_signers` names the roots
     left out, so that whoever compares can say the rule was compared with nothing instead
-    of answering for it.
+    of answering for it. Only the driver scenario's denied signers are rules at all
+    (`_signer_rules`).
     """
     return frozenset(rule.value for rule in policy.rules
-                     if rule.kind == "signer" and not rule.narrowed)
+                     if rule.kind == "signer" and comparable(rule))
 
 
 def narrowed_signers(policy: Policy) -> frozenset[str]:
@@ -167,6 +214,44 @@ def narrowed_signers(policy: Policy) -> frozenset[str]:
     """
     return frozenset(rule.value for rule in policy.rules
                      if rule.kind == "signer" and rule.narrowed)
+
+
+def narrowed_filenames(policy: Policy) -> frozenset[str]:
+    """The denied file names whose rule is scoped to a window of file versions.
+
+    `MinimumFileVersion` and `MaximumFileVersion` on a `<Deny FileName=...>` are what Code
+    Integrity holds against the file's **own** version resource, and 3 of the 11 file-name
+    rules of the published blocklist carry such a window: `klmd.sys` up to 2.13.0.10,
+    `kprocesshacker.sys` up to 3.1.65535.65535, `amp.sys` up to 5.4.11.1. A record carries
+    neither a file version nor an original file name - and one of the live values,
+    `FileName="安全专用"`, is no name a file on disk has, which is what these values are:
+    version-resource attributes, not the base name of a path. So such a rule is a rule
+    nothing here can be held against, like a narrowed signer rule, and this is where it is
+    named instead of guessed at.
+
+    The same shape as `narrowed_signers`: which names, not how many rules.
+    """
+    return frozenset(rule.value for rule in policy.rules
+                     if rule.kind == "filename" and rule.narrowed)
+
+
+def unenforced_rules(policy: Policy) -> tuple[DenyRule, ...]:
+    """The deny rules no signing scenario of the driver references, in the order read.
+
+    Code Integrity applies a file rule only where a signing scenario references it by id
+    (`<FileRuleRef RuleID="...">`), and only the driver scenario's references say anything
+    about a driver load. 50 of the 1713 `<Deny>` rules of the published blocklist
+    (10.0.29545.0) are referenced from nowhere at all - every `ID_DENY_IOBITUNLOCKER_*`,
+    the Cuba-ransomware driver - and a file one of them names **loads**. They are read and
+    counted, because the policy carries them, and they are kept out of `digests` and
+    `filenames`, because a verdict of `blocked` on one of them would be a false one.
+
+    The rules themselves and not their values: the kinds differ, and what a reader needs
+    in order to look one up in the policy is its id. A policy that carries no
+    `<FileRuleRef>` at all - a hand-written one, a fragment - says nothing about
+    enforcement, and then every rule counts as enforced rather than as refuted.
+    """
+    return tuple(rule for rule in policy.rules if not rule.enforced)
 
 
 def _local(tag: str) -> str:
@@ -204,21 +289,87 @@ def _file_rules(root) -> list[DenyRule]:
     references file rules by id (`<FileRuleRef RuleID="...">`), and an `<Allow>`
     listed there among the deny rules of the driver scenario is still a rule that
     allows.
+
+    Two things a rule carries about itself, because Code Integrity would not apply it to a
+    driver without them (`comparable`): whether a signing scenario of the driver
+    references it (`enforced`), and for a file-name rule whether it reaches across every
+    version of the file (`narrowed` where it does not).
     """
+    referenced = _referenced(root)
     out = []
     for element in _elements(root, "Deny"):
         rule_id = _attribute(element, "ID")
         friendly_name = _attribute(element, "FriendlyName") or None
+        enforced = referenced is None or rule_id in referenced
         digest = _hex(element.get("Hash"))
         if digest:
             out.append(DenyRule(kind="hash", value=digest, rule_id=rule_id,
                                 algorithm=_ALGORITHMS.get(len(digest) // 2),
-                                friendly_name=friendly_name))
+                                friendly_name=friendly_name, enforced=enforced))
         name = _attribute(element, "FileName").lower()
         if name:
             out.append(DenyRule(kind="filename", value=name, rule_id=rule_id,
-                                friendly_name=friendly_name))
+                                friendly_name=friendly_name, narrowed=_version_scoped(element),
+                                enforced=enforced))
     return out
+
+
+def _referenced(root) -> set[str] | None:
+    """The `RuleID`s the driver signing scenarios reference, None where nothing does.
+
+    None is "this policy says nothing about enforcement" - a hand-written policy or a
+    fragment with no `<FileRuleRef>` anywhere - and then a rule counts as enforced: the
+    absence of a reference refutes nothing. Where there are references, a rule outside
+    them is one Code Integrity would not apply (`unenforced_rules`).
+    """
+    if not _elements(root, "FileRuleRef"):
+        return None
+    out = set()
+    for scenario in _driver_scenarios(root):
+        out |= {_attribute(reference, "RuleID")
+                for reference in _elements(scenario, "FileRuleRef")}
+    out.discard("")
+    return out
+
+
+def _driver_scenarios(root) -> list:
+    """The signing scenarios whose rules apply to a driver load.
+
+    Kernel mode (`Value="131"`), and a scenario that does not say which it is - a
+    hand-written policy writes `<SigningScenario>` bare, and "it did not say" must not read
+    as "user mode" and drop its rules. A scenario that *does* say user mode (12) is left
+    out: a rule of it says nothing about a driver.
+    """
+    return [scenario for scenario in _elements(root, "SigningScenario")
+            if _attribute(scenario, "Value") in ("", DRIVER_SCENARIO)]
+
+
+def _version_scoped(element) -> bool:
+    """Whether a `<Deny>` is scoped to a window of file versions rather than to the file.
+
+    Code Integrity holds `MinimumFileVersion` and `MaximumFileVersion` against the file's
+    **own** version resource, which a record does not carry - so a rule with a window is a
+    rule nothing here can be held against. An attribute that is absent is the open end of
+    the window (every version); one that is there and is no version counts as a bound,
+    because "this may not apply" is the only honest reading of a bound nobody could read.
+    """
+    minimum = _file_version(element.get("MinimumFileVersion"), _VERSION_FLOOR)
+    maximum = _file_version(element.get("MaximumFileVersion"), _VERSION_CEILING)
+    if minimum is None or maximum is None:
+        return True
+    return minimum > _VERSION_FLOOR or maximum < _VERSION_CEILING
+
+
+def _file_version(value, default: tuple[int, ...]) -> tuple[int, ...] | None:
+    """A file version as four numbers, `default` where there is none, None where the value
+    is no version at all."""
+    text = (value or "").strip() if isinstance(value, str) else ""
+    if not text:
+        return default
+    parts = text.split(".")
+    if len(parts) > 4 or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts) + (0,) * (4 - len(parts))
 
 
 def _signer_rules(root) -> list[DenyRule]:
@@ -228,12 +379,23 @@ def _signer_rules(root) -> list[DenyRule]:
     the roots Windows ships, which is no hash and nothing a certificate can be
     compared with.
 
+    Only the **driver** scenario's `<DeniedSigner>`s are read (`_driver_scenarios`): a
+    signer the user-mode scenario denies does not stop a driver from loading, and a rule of
+    it would be a `blocked` about a file that loads. All 217 signer rules of the published
+    blocklist sit in the driver scenario, so this is latent there and not a change of its
+    answer. A policy with no `<SigningScenario>` at all is read as it was before: a
+    `<DeniedSigner>` is then not in any scenario, and dropping it would lose the rule
+    rather than scope it.
+
     A rule carries whether it is `narrowed` - whether the `<Signer>` holds anything that
     cuts it down from "this root" to "these files under this root" (`_NARROWINGS`). It is
     read and not dropped: the policy does deny something, and a verdict has to be able to
     say that the rule was there and could not be compared.
     """
-    denied = {_attribute(reference, "SignerId") for reference in _elements(root, "DeniedSigner")}
+    scenarios = _driver_scenarios(root)
+    sources = scenarios if _elements(root, "SigningScenario") else [root]
+    denied = {_attribute(reference, "SignerId")
+              for source in sources for reference in _elements(source, "DeniedSigner")}
     denied.discard("")
     out = []
     for signer in _elements(root, "Signer"):

@@ -144,22 +144,32 @@ def test_a_narrowed_signer_rule_is_compared_with_nothing_and_says_so(entry):
     """The round-1 ruling on task 10. A signer rule that narrows its root to a publisher,
     to file attributes or to an OEM id denies one vendor's files under that root, and a
     record carries no such attribute - so there is nothing to hold the rule against, and
-    the honest answer is the one a page-hash rule gets: it matches nothing, and the answer
-    is not complete. Matching such a rule by its root alone would read `blocked` for every
-    other vendor under the same CA, which for the published list is most of them."""
+    the rule matches nothing. Matching such a rule by its root alone would read `blocked`
+    for every other vendor under the same CA, which for the published list is most of them.
+
+    Where it is said is `uncompared` and **not** `complete` (Ruling 21, as corrected): the
+    gap is in the policy and is the same on every record of a run, while `complete` is
+    about the values *this* file could bring. Putting it in `complete` made the field False
+    on every row the live list produces, which took its one meaning away.
+    """
     s = blocklist_state(entry, narrowed_signer_policy("bb" * 20),
                         digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
     # the driver is signed under exactly that root, and it is still not blocked
     assert s["state"] == "unknown" and s["rule_kind"] is None and s["rule_id"] is None
+    # nothing of this policy could be compared at all, so there is no basis either way
     assert s["basis"] == [] and s["complete"] is False
+    assert s["uncompared"] == ["signer_narrowed"]
     assert s["policy_source"] == "xml"        # the policy was read; nothing of it was compared
 
-    # with something else to compare, the row is the BYOVD finding it is - and incomplete
+    # with something else to compare, the row is the BYOVD finding it is - and the
+    # comparison of *this file* is complete, because every value a compared rule kind
+    # wanted was there; the narrowed rule is named in `uncompared`
     s = blocklist_state(entry, narrowed_signer_policy(
         "bb" * 20, file_rules='<Deny ID="ID_DENY_OTHER" FileName="notthis.sys"/>'),
         digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
     assert s["state"] == "allowed" and s["basis"] == ["filename"]
-    assert s["complete"] is False and "signer_tbs" not in s["basis"]
+    assert s["complete"] is True and "signer_tbs" not in s["basis"]
+    assert s["uncompared"] == ["signer_narrowed"]
 
 
 def test_a_root_a_rule_denies_outright_is_still_compared(entry):
@@ -174,7 +184,70 @@ def test_a_root_a_rule_denies_outright_is_still_compared(entry):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
                         tbs="bb" * 20)
     assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["rule_id"] == "ID_SIGNER_P"
-    assert s["basis"] == ["signer_tbs"] and s["complete"] is True
+    assert s["basis"] == ["signer_tbs"] and s["complete"] is True and s["uncompared"] == []
+
+
+def test_a_cited_rule_id_is_always_a_rule_that_took_part_in_the_comparison(entry):
+    """`rule_id` exists so that a `blocked` can be looked up in the policy. Where one value
+    stands under two rules - here a root denied outright and the same root narrowed to
+    another vendor - the lookup must name the rule that was actually compared, not whichever
+    `<Signer>` stands first. Latent on the published list (no root appears in both), and the
+    point of the field all the same.
+    """
+    policy = parse_policy_xml(
+        '<SiPolicy><Signers>'
+        '<Signer ID="ID_SIGNER_NARROW" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Another Vendor Ltd"/></Signer>'
+        '<Signer ID="ID_SIGNER_OUTRIGHT" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        '<DeniedSigner SignerId="ID_SIGNER_NARROW"/>'
+        '<DeniedSigner SignerId="ID_SIGNER_OUTRIGHT"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20)
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_OUTRIGHT"
+
+
+def test_a_rule_no_signing_scenario_enforces_blocks_nothing_and_is_named(entry):
+    """Critical 1 through the matcher: 50 of the 1713 `<Deny>` rules of the published list
+    are referenced from no signing scenario, so Code Integrity never applies them - and a
+    `blocked` on one of them is a false `blocked` about a driver that loads. The policy
+    carries the rule, `counts` keeps it, and `uncompared` says that it was left out."""
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        f'<Deny ID="ID_DENY_IOBITUNLOCKER_3" Hash="{"AA" * 32}"/>'
+        f'<Deny ID="ID_DENY_LIVE" Hash="{"99" * 32}"/>'
+        "</FileRules>"
+        '<SigningScenarios><SigningScenario Value="131"><ProductSigners><FileRulesRef>'
+        '<FileRuleRef RuleID="ID_DENY_LIVE"/>'
+        "</FileRulesRef></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "aa" * 32}, name="vulndrv.sys",
+                        tbs=None)
+    assert s["state"] == "allowed" and s["rule_kind"] is None and s["rule_id"] is None
+    assert s["basis"] == ["sha256"] and s["uncompared"] == ["unenforced"]
+    # the rule the scenario does reference still blocks, and names itself
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="vulndrv.sys",
+                        tbs=None)
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_DENY_LIVE"
+
+
+def test_a_file_name_rule_scoped_to_a_version_window_blocks_nothing_and_is_named(entry):
+    """Critical 2 through the matcher: `ID_DENY_KLMD` of the published list denies
+    `klmd.sys` up to version 2.13.0.10, and Code Integrity reads that version off the
+    file's own version resource. A record carries neither a file version nor an original
+    file name, so a current Kaspersky `klmd.sys` used to read `blocked` by a rule that does
+    not reach it. The rule is named in `uncompared` as a rule nothing could answer."""
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        '<Deny ID="ID_DENY_KLMD" FileName="klmd.sys" MinimumFileVersion="0.0.0.0"'
+        ' MaximumFileVersion="2.13.0.10"/>'
+        f'<Deny ID="ID_DENY_H" Hash="{"99" * 32}"/>'
+        "</FileRules></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "88" * 32}, name="klmd.sys", tbs=None)
+    assert s["state"] == "allowed" and s["rule_kind"] is None and s["rule_id"] is None
+    assert s["basis"] == ["sha256"] and s["uncompared"] == ["filename_narrowed"]
 
 
 def test_a_filename_deny_rule_blocks_by_name(entry, policy):
@@ -197,8 +270,47 @@ def test_an_allowed_answer_names_every_comparison_it_rests_on(entry, policy):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32, "authenticode_sha256": "88" * 32,
                                                 "md5": "cc" * 16},
                         name="other.sys", tbs="77" * 20)
+    assert s["state"] == "allowed" and s["complete"] is True and s["uncompared"] == []
+    assert s["basis"] == ["sha256", "authenticode_sha256", "signer_tbs", "filename"]
+
+
+def test_a_fully_compared_file_is_complete_even_where_the_policy_has_blind_spots(entry):
+    """Ruling 21, as corrected: `complete` is about this file and `uncompared` about the
+    policy. This file brought every value every compared rule kind wanted, so its
+    comparison **is** complete - while the policy carries all three kinds of rule nothing
+    could answer. A `complete` that fell over them would be False on every one of the ~450
+    rows of a real box, and a file whose Authenticode digest could not be computed could no
+    longer be told from one that was fully compared.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        f'<Deny ID="ID_DENY_LIVE" Hash="{"99" * 32}"/>'
+        f'<Deny ID="ID_DENY_UNREFERENCED" Hash="{"77" * 32}"/>'
+        '<Deny ID="ID_DENY_SCOPED" FileName="klmd.sys" MaximumFileVersion="2.13.0.10"/>'
+        '<Deny ID="ID_DENY_NAME" FileName="notthis.sys"/>'
+        "</FileRules>"
+        '<Signers><Signer ID="ID_SIGNER_N" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Another Vendor Ltd"/></Signer>'
+        '<Signer ID="ID_SIGNER_P" Name="Example Vendor Code Signing">'
+        f'<CertRoot Type="TBS" Value="{"CC" * 20}"/></Signer></Signers>'
+        '<SigningScenarios><SigningScenario Value="131"><ProductSigners>'
+        '<FileRulesRef><FileRuleRef RuleID="ID_DENY_LIVE"/>'
+        '<FileRuleRef RuleID="ID_DENY_SCOPED"/><FileRuleRef RuleID="ID_DENY_NAME"/>'
+        "</FileRulesRef><DeniedSigners>"
+        '<DeniedSigner SignerId="ID_SIGNER_N"/><DeniedSigner SignerId="ID_SIGNER_P"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "11" * 32, "authenticode_sha256": "22" * 32},
+                        name="other.sys", tbs="33" * 20)
     assert s["state"] == "allowed" and s["complete"] is True
     assert s["basis"] == ["sha256", "authenticode_sha256", "signer_tbs", "filename"]
+    # the three gaps of the policy, in one place and in one order
+    assert s["uncompared"] == ["signer_narrowed", "filename_narrowed", "unenforced"]
+    # and a value this file could not bring is what still makes it incomplete
+    s = blocklist_state(entry, policy, digests={"sha256": "11" * 32}, name="other.sys",
+                        tbs="33" * 20)
+    assert s["complete"] is False and "authenticode_sha256" not in s["basis"]
+    assert s["uncompared"] == ["signer_narrowed", "filename_narrowed", "unenforced"]
 
 
 def test_no_policy_means_unknown_never_allowed(entry):        # Review Focus 1

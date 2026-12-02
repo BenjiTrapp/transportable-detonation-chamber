@@ -1808,14 +1808,25 @@ _DRIVER_BASIS_WORDS = {"sha256": "the file's SHA-256", "sha1": "the file's SHA-1
                        "authenticode_sha256": "the image's Authenticode SHA-256",
                        "authenticode_sha1": "the image's Authenticode SHA-1",
                        "signer_tbs": "the signer's TBS hash", "filename": "the file name"}
+# What `uncompared` names: a kind of rule the *policy* carries that nothing of any record
+# could be held against. A statement about the policy, the same on every record of a run -
+# which is why it is not in `complete`, and why it is reported beside it and not as it.
+_DRIVER_UNCOMPARED_WORDS = {
+    "signer_narrowed": "signer deny rules narrowed below their certificate root (to a publisher, to file "
+                       "attributes, to an OEM id or to an EKU), which a record carries nothing to answer",
+    "filename_narrowed": "file-name deny rules scoped to a window of file versions, which Code Integrity "
+                         "holds against the file's own version resource and a record carries none of",
+    "unenforced": "deny rules no signing scenario of the driver references, which Code Integrity never "
+                  "applies - a file one of them names loads",
+}
 # Both limits are structural and neither is visible in a policy, so they are named with
 # every state, as the tab names them.
 _DRIVER_BLIND_SPOTS = ("a hash rule of a policy may be a page hash, which is never computed here, so such a rule "
-                       "is compared with nothing and matches nothing",
+                       "is compared with nothing and matches nothing, and no count can say how many there were",
                        "a signer deny rule that narrows its certificate root to a publisher, to file attributes "
                        "or to an OEM id is compared with nothing: only a root denied outright is a TBS hash a "
                        "driver can be held against, and 198 of the 217 signer rules of Microsoft's published list "
-                       "are narrowed that way, so the answer is not complete")
+                       "are narrowed that way")
 # The posture, in the order the banner reads it: the switch, its name, the words of its two
 # positions, and the value that puts the box in the workbench posture.
 _DRIVER_POSTURE = (("secure_boot", "Secure Boot", ("on", "off"), False),
@@ -1832,14 +1843,16 @@ def _driver_word(blocklist) -> str:
     """The word a state is shown under, and for an `unknown` the word of its cause.
 
     The three causes are told apart the only way the answer allows: no `policy_source` is
-    no policy at all, an empty `basis` under a policy that was read is "nothing could be
-    compared", and a basis compared without a match is a file the catalog does not know.
+    no deny rule at all (no policy, or one that was read and denies nothing - the answer
+    cannot tell those apart), an empty `basis` under a policy that was read is "nothing
+    could be compared", and a basis compared without a match is a file the catalog does
+    not know.
     """
     state = blocklist if isinstance(blocklist, dict) else {}
     if state.get("state") != "unknown":
         return _DRIVER_WORDS.get(state.get("state"), "nothing is known")
     if state.get("policy_source") is None:
-        return "no policy"
+        return "no deny rule"
     return "not in the catalog" if (state.get("basis") or []) else "nothing comparable"
 
 
@@ -1856,13 +1869,28 @@ def _driver_said(blocklist, entry) -> str:
                 + (". The catalog knows this driver and the policy of this box does not stop it: that is the "
                    "BYOVD case, and the loudest finding this tab has" if entry else ""))
     if state.get("policy_source") is None:
-        return ("there is no policy on this box to check it against: nothing was compared and nothing was said, "
-                "which is not the same as a deny rule looked for and not found")
+        return ("there is no deny rule on this box to check it against - either there is no policy, or the "
+                "policy was read and denies nothing: nothing was compared and nothing was said, which is not "
+                "the same as a deny rule looked for and not found")
     if not (state.get("basis") or []):
         return ("the policy was read and carries deny rules, but nothing of this file could be held against them, "
                 "so no comparison was made at all")
     return ("the deny rules were compared and none matched, and the LOLDrivers catalog does not know this file: "
             "no rule matching says nothing about a file nobody published as vulnerable")
+
+
+def _driver_signer_word(row) -> str:
+    """The word for a row's or a record's signer, and never "no signer" where nobody could
+    ask: the signature check is one PowerShell run with one timeout for all ~400 paths of a
+    box, and a run that did not answer leaves every record with `signer: null`,
+    `status: "unknown"` and a `detail`. That is a different statement from `NotSigned`."""
+    said = row if isinstance(row, dict) else {}
+    signature = said.get("signature") if isinstance(said.get("signature"), dict) else {}
+    signer = said.get("signer") or signature.get("signer")
+    if signer:
+        return str(signer)
+    status = signature.get("status") or said.get("signature_status")
+    return "not asked" if (signature.get("detail") or status in (None, "", "unknown")) else "no signer"
 
 
 def _driver_posture(posture) -> str:
@@ -1894,8 +1922,10 @@ def _driver_posture(posture) -> str:
 
 
 def _driver_source_report(run: dict) -> str:
-    """What each of the three enumerations answered: `ok`, `partial` with how many it left
-    out, or `failed`. A run that came up short must not read as a complete inventory."""
+    """What each of the three enumerations and the signature batch answered: `ok`,
+    `partial` with how many it left out, or `failed`. A run that came up short must not
+    read as a complete inventory - and the batch is one PowerShell run with one timeout
+    for the whole box, so a batch that failed takes the signer half of every record."""
     parts = []
     for name, info in (run.get("sources") or {}).items():
         said = info if isinstance(info, dict) else {}
@@ -1905,6 +1935,13 @@ def _driver_source_report(run: dict) -> str:
             part += f" ({said['skipped']} skipped: {_one_line(said.get('detail') or 'no reason given', 120)})"
         elif said.get("detail"):
             part += f" ({_one_line(said['detail'], 120)})"
+        parts.append(part)
+    batch = run.get("signatures")
+    if isinstance(batch, dict):
+        part = (f"signatures {batch.get('state', '?')} "
+                f"{batch.get('answered')} of {batch.get('asked')} answered")
+        if batch.get("detail"):
+            part += f" ({_one_line(batch['detail'], 120)})"
         parts.append(part)
     return ", ".join(parts)
 
@@ -1923,9 +1960,11 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
     The states, which are not what their names suggest: `blocked` - a deny rule matched, and it is named.
     "no rule matched" (the API's `allowed`) - a comparison was made and nothing matched; it is not "proven
     not blocked", and about a driver the catalog knows it is the BYOVD finding itself. The API's `unknown`
-    has three causes and they stay apart: "no policy", "nothing comparable" and "not in the catalog" - none
-    of them is a clean bill of health. Two blind spots hold for every state: a page-hash rule of a policy is
-    never compared here, and a signer deny rule narrowed to a publisher is compared with nothing.
+    has three causes and they stay apart: "no deny rule", "nothing comparable" and "not in the catalog" -
+    none of them is a clean bill of health. Two blind spots hold for every state: a page-hash rule of a
+    policy is never compared here, and a signer deny rule narrowed to a publisher is compared with nothing.
+    The signer column says "not asked" where the signature run could not answer for a path, which is not the
+    same as a file without a signature.
 
     Args:
         state: Only records in this blocklist state: blocked, allowed, unknown (default: all)
@@ -1957,8 +1996,8 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
         head += f" | the {len(shown)} loudest shown"
     lines = [head,
              'Reading it: "no rule matched" is the API\'s `allowed` and means a comparison found nothing, not '
-             '"proven not blocked"; "no policy", "nothing comparable" and "not in the catalog" are the three '
-             'causes of the API\'s `unknown`, and none of them is clean. Blind spots: '
+             '"proven not blocked"; "no deny rule", "nothing comparable" and "not in the catalog" are the '
+             'three causes of the API\'s `unknown`, and none of them is clean. Blind spots: '
              + "; ".join(_DRIVER_BLIND_SPOTS) + "."]
     run = r.get("run")
     if isinstance(run, dict):
@@ -1983,7 +2022,7 @@ def tdc_drivers_list(state: Optional[str] = None, source: Optional[str] = None, 
             marks.append(_one_line(f"{row['state']}: {row.get('detail') or 'no reason given'}", 120))
         status = row.get("signature_status")
         lines.append(f"{row.get('severity') or '?':<7}{_driver_word(row.get('blocklist')):<18} | "
-                     f"{row.get('name') or '?'} | {_one_line(row.get('signer') or 'no signer', 60)}"
+                     f"{row.get('name') or '?'} | {_one_line(_driver_signer_word(row), 60)}"
                      + (f" ({status})" if status else "") + " | "
                      f"{','.join(row.get('sources') or []) or '?'} | "
                      + (row.get("sha256") or "no digest, so no dossier: " + str(row.get("id") or "?"))
@@ -2007,10 +2046,12 @@ def tdc_driver_report(sha256: str) -> str:
     only readable in the posture it was taken in. Nothing here loads, unloads or installs a driver.
 
     The state is reported in the API's own word and in the words that say what it means: `allowed` is "no
-    rule matched" and never "proven not blocked", and the three causes of `unknown` (no policy, nothing
-    comparable, not in the catalog) stay apart, because none of them is a clean bill of health. Two blind
-    spots are named with every state: a page-hash rule is never compared here, and a signer deny rule that
-    narrows its root to a publisher is compared with nothing, which is 198 of the 217 rules of the list.
+    rule matched" and never "proven not blocked", and the three causes of `unknown` (no deny rule, nothing
+    comparable, not in the catalog) stay apart, because none of them is a clean bill of health. What could
+    not be compared is two statements and they are two lines: `complete` is about this file (a digest that
+    could not be computed), and "Not compared" is about the policy - kinds of rule nothing of any record can
+    answer, the same on every record of a run. One blind spot is in neither, because nothing in a policy
+    marks it: a hash rule may be a page hash, which is never computed here.
 
     Args:
         sha256: The SHA-256 of the file, as tdc_drivers_list lists it (64 hex digits; a record whose bytes
@@ -2049,13 +2090,20 @@ def tdc_driver_report(sha256: str) -> str:
     lines.append("What it is: " + ", ".join(str(v) for v in (record.get("kind"), record.get("arch"),
                                                              record.get("subsystem")) if v)
                  + (f" | {_one_line(record['kind_detail'], 200)}" if record.get("kind_detail") else ""))
-    lines.append(f"Signature: {_one_line(signature.get('signer') or 'no signer', 120)} "
+    lines.append(f"Signature: {_one_line(signature.get('signer') or _driver_signer_word(record), 120)} "
                  f"({signature.get('status') or 'not verified'})"
                  + (f" | {_one_line(signature['detail'], 200)}" if signature.get("detail") else ""))
     lines.append(f"Compared: {basis or 'nothing'}"
                  f" | policy: {blocklist.get('policy_source') or 'none on this box'}"
                  + ("" if blocklist.get("complete") else
-                    " | not complete: the policy carries a rule kind nothing of this file could be given for"))
+                    " | not complete: a rule kind of the policy had nothing of this file to be held against"))
+    uncompared = [_DRIVER_UNCOMPARED_WORDS.get(key, str(key))
+                  for key in (blocklist.get("uncompared") or [])]
+    if uncompared:
+        # about the policy and not about this file, so it is said on its own line: the same
+        # sentence on every record of a run, and a coverage gap every verdict here inherits
+        lines.append("Not compared, whatever this file brought - the policy of this box carries "
+                     + "; ".join(uncompared) + ".")
     lines.append("Blind spots: " + "; ".join(_DRIVER_BLIND_SPOTS) + ".")
     if loaded:
         lines.append("Loaded image: " + ", ".join(

@@ -412,7 +412,7 @@ def _driver_row(name, state, **kw):
            "loaded": None, "flag_count": 0, "severity": "low", "analyzed_at": "2026-11-30T10:00:00+00:00",
            "blocklist": {"state": state, "rule_kind": None, "rule_id": None,
                          "policy_source": "C:\\tools\\loldrivers\\policy.xml",
-                         "basis": ["sha256", "filename"], "complete": True}}
+                         "basis": ["sha256", "filename"], "complete": True, "uncompared": []}}
     row.update(kw)
     row.setdefault("id", row["sha256"])
     return row
@@ -427,7 +427,8 @@ def test_tdc_drivers_list_formats_text_and_caps_the_list(api):
     every one of them would bury the loudest finding it put first."""
     rows = [_driver_row("d%02d.sys" % i, "unknown", sha256="%064x" % i,
                         blocklist={"state": "unknown", "rule_kind": None, "rule_id": None,
-                                   "policy_source": None, "basis": [], "complete": False})
+                                   "policy_source": None, "basis": [], "complete": False,
+                                   "uncompared": []})
             for i in range(40)]
     fake = api({"/api/drivers": {"drivers": rows, "count": len(rows), "run": None}})
     out = server.tdc_drivers_list()
@@ -435,8 +436,10 @@ def test_tdc_drivers_list_formats_text_and_caps_the_list(api):
     assert fake.calls[0][0] == "/api/drivers" and fake.calls[0][1] is None
     assert "40 records" in out and "d00.sys" in out and "d39.sys" not in out
     assert "{" not in out
-    # an `unknown` carries the word of its cause, never the bare state
-    assert "no policy" in out
+    # an `unknown` carries the word of its cause, never the bare state - and the cause is
+    # "no deny rule": `policy_source` is null both where there is no policy and where one
+    # was read and denies nothing, so the word must not claim the first
+    assert "no deny rule" in out
     # a run has not happened in this process: the records are the stored ones
     assert "no inventory run" in out.lower()
 
@@ -444,7 +447,8 @@ def test_tdc_drivers_list_formats_text_and_caps_the_list(api):
 def test_tdc_driver_report_surfaces_the_blocklist_state(api):
     """The dossier of one record, and the state in the API's word and in the words that say what it means:
     `allowed` is "no rule matched", never "proven not blocked", and the two structural blind spots travel
-    with every state."""
+    with every state. What the *policy* could not be asked is its own line, apart from what *this file*
+    could not bring."""
     record = dict(_driver_row("vulndrv.sys", "allowed", catalog=_CATALOG_ENTRY,
                               source="dropped", sources=["dropped", "disk"], severity="high",
                               paths=["C:\\Users\\a\\AppData\\vulndrv.sys",
@@ -454,6 +458,8 @@ def test_tdc_driver_report_surfaces_the_blocklist_state(api):
                   flags=[], loaded={"service": "vulndrv", "base": "0xfffff80012340000", "size": 40960},
                   posture={"secure_boot": False, "hvci": False, "blocklist": False,
                            "testsigning": True, "kernel_debug": False, "makemeppl": False})
+    record["blocklist"] = dict(record["blocklist"],
+                               uncompared=["signer_narrowed", "filename_narrowed", "unenforced"])
     fake = api({"/api/drivers/" + "aa" * 32: {"driver": record}})
     out = server.tdc_driver_report("aa" * 32)
     assert "allowed" in out
@@ -464,9 +470,34 @@ def test_tdc_driver_report_surfaces_the_blocklist_state(api):
     assert "the file's SHA-256" in out and "the file name" in out
     # the two blind spots, with every state
     assert "page hash" in out and "TBS hash" in out
+    # and the three kinds of rule the policy carries that nothing could answer - on their
+    # own line, because that is about the policy and not about this file
+    assert "Not compared" in out and "window of file versions" in out
+    assert "no signing scenario" in out and "narrowed below their certificate root" in out
     # the posture the record was taken under, and that it is the workbench one
     assert "Test signing on" in out and "workbench" in out
     assert "dropped" in out and "vulndrv" in out and "{" not in out
+
+
+def test_tdc_driver_report_tells_a_signature_nobody_asked_about_from_an_unsigned_file(api):
+    """The signature check is one PowerShell run with one timeout for all ~400 paths of a box: a run that
+    did not answer leaves every record with no signer and a `detail`, which is not the same statement as
+    `NotSigned`. "not asked" is the word for the first."""
+    def record(**signature):
+        out = dict(_driver_row("vulndrv.sys", "allowed", signer=None), flags=[],
+                   signature=dict({"signer": None, "tbs": None, "detail": None}, **signature))
+        out["signature_status"] = out["signature"]["status"]
+        return out
+
+    not_asked = record(status="unknown", detail="cannot be verified: powershell did not answer")
+    unsigned = record(status="NotSigned")
+    api({"/api/drivers/" + "aa" * 32: {"driver": not_asked}})
+    out = server.tdc_driver_report("aa" * 32)
+    assert "not asked" in out and "no signer" not in out
+    assert "powershell did not answer" in out
+    api({"/api/drivers/" + "aa" * 32: {"driver": unsigned}})
+    out = server.tdc_driver_report("aa" * 32)
+    assert "no signer" in out and "not asked" not in out
 
 
 def test_tdc_drivers_list_filters_by_state(api):

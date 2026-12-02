@@ -16868,10 +16868,12 @@ _DRIVER_SOURCE_OK = {"state": "ok", "count": 0, "skipped": 0, "detail": None}
 # What the last run of the inventory says about itself, in one shape whatever happened to
 # it: every field a finished run reports is a key while it still runs, because a client
 # that polls after a 504 reads the run's own `sources` here and a missing key would read
-# as "nothing came up short" (review Important 1).
-_DRIVER_RUN_FIELDS = ("state", "analyzed_at", "took", "detail", "sources", "count", "found",
-                      "known_vulnerable", "blocked", "allowed", "unknown", "flag_count",
-                      "catalog", "policy", "posture")
+# as "nothing came up short" (review Important 1). `signatures` is the fourth source of a
+# run beside the three enumerations: one PowerShell run with one timeout answers for the
+# whole box, so a batch that failed takes the signer half of every record with it.
+_DRIVER_RUN_FIELDS = ("state", "analyzed_at", "took", "detail", "sources", "signatures",
+                      "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
+                      "flag_count", "catalog", "policy", "posture")
 DRIVER_WINDOWS_ONLY = "the drivers of this machine can only be read on Windows"
 POSTURE_WINDOWS_ONLY = "the posture of this machine can only be read on Windows"
 VERIFY_WINDOWS_ONLY = "a signature can only be verified on Windows"
@@ -16899,6 +16901,13 @@ POSTURE_FIELDS = ("secure_boot", "hvci", "blocklist", "testsigning", "kernel_deb
 _SYSTEM_ROOT_PREFIXES = ("\\systemroot\\", "%systemroot%\\", "%windir%\\")
 _OBJECT_PREFIX = "\\??\\"        # the object namespace, which `sc create` writes
 _UNC_PREFIX = "unc\\"            # ... and \??\UNC\host\share for a share
+# What may be opened, hashed and verified: a path on a drive of this box, with no control
+# character in it. Every path of this tab comes out of a registry a detonated sample can
+# write, and three shapes of it are not a driver file at all - see `_driver_openable`.
+_LOCAL_PATH_RE = re.compile(r"[A-Za-z]:\\[^\x00-\x1f]*")
+DRIVER_PATH_REFUSED = ("not a path on a drive of this box, so it was not opened: "
+                       "a share would be reached out to and authenticated against from "
+                       "inside the chamber, and a device is not a driver file")
 
 _posture_lock = threading.Lock()
 _posture_cache = (0.0, None)     # (monotonic, the posture read then)
@@ -17277,6 +17286,10 @@ def _driver_resolve_path(value, system_root):
     as a fact. A shape nothing here can resolve - a `\\Device\\HarddiskVolume3\\...` path
     needs the drive letter map - is answered as it came rather than guessed at: its row
     then says `missing` about the path it really names.
+
+    Resolving is not permission to open: every one of these values comes out of a registry
+    a detonated sample can write, and `_driver_openable` is what decides whether the
+    resolved path may be touched at all.
     """
     path = value.strip() if isinstance(value, str) else ""
     if not path:
@@ -17291,6 +17304,40 @@ def _driver_resolve_path(value, system_root):
         if low.startswith(prefix):
             return ntpath.join(system_root, path[len(prefix):])
     return path if ntpath.isabs(path) else ntpath.join(system_root, path)
+
+
+def _driver_local(path):
+    """Whether `path` is a file on a drive of this box: `C:\\...`, no control character.
+
+    The three shapes this keeps out are all reachable from a service's `ImagePath`, which
+    a detonated sample writes:
+
+      * `\\??\\UNC\\host\\share\\x.sys`, which resolves to `\\\\host\\share\\x.sys`. An
+        `os.stat` of it is a reach-out and an SMB authentication from inside the chamber,
+        against the run's own budget - and the one thing this tab is not allowed to do is
+        to act on what a sample wrote.
+      * `\\\\.\\PhysicalDrive0` and its kin, which `ntpath.isabs` calls absolute and which
+        would be read up to DRIVER_READ_MAX. A device is not a driver file.
+      * a path with a newline in it, which would write a second line into the list
+        `_driver_verify_batch` hands PowerShell and make the real path's answer
+        unfindable. NTFS allows no control character in a name, so none is lost.
+
+    This module's own doctrine, one step earlier: a path that may not be opened is a row
+    with a state and a reason, never a row that was quietly acted on.
+    """
+    return bool(_LOCAL_PATH_RE.fullmatch(path or ""))
+
+
+def _driver_openable(path):
+    """`path` where it may be opened, an OSError with the reason where it may not.
+
+    The row then reads `unreadable` with that reason (driver_inventory._reachable), which
+    is what the tab shows - and the path itself is still in the record, so a driver
+    service pointing at a share is a finding and not a missing row.
+    """
+    if not _driver_local(path):
+        raise OSError(DRIVER_PATH_REFUSED)
+    return path
 
 
 class _DriverSources(driver_inventory.SystemReader):
@@ -17308,10 +17355,13 @@ class _DriverSources(driver_inventory.SystemReader):
       * A source that answered but had to leave rows out says so: `partial`, with how many
         in `skipped` and the first reason in `detail`. A short count with nothing beside
         it is not readable as short (review Important 2).
-      * A path is resolved before anything opens it (`_driver_resolve_path`).
+      * A path is resolved before anything opens it (`_driver_resolve_path`), and only a
+        path on a drive of this box is opened at all (`_driver_openable`): every one of
+        them comes out of a registry a detonated sample can write.
 
-    `read_file` and `stat` are passed through untouched: driver_inventory catches those
-    per path, where a file's own state is the answer.
+    `read_file` and `stat` go through that one guard and are otherwise passed through
+    untouched: driver_inventory catches both per path, where a file's own state is the
+    answer, so a refused path is a row that says why.
     """
 
     def __init__(self, fetcher, system_root=None):
@@ -17332,10 +17382,10 @@ class _DriverSources(driver_inventory.SystemReader):
                 for path in self._enumerate("driver_files", self._fetcher.driver_files)]
 
     def read_file(self, path):
-        return self._fetcher.read_file(path)
+        return self._fetcher.read_file(_driver_openable(path))
 
     def stat(self, path):
-        return self._fetcher.stat(path)
+        return self._fetcher.stat(_driver_openable(path))
 
     def _enumerate(self, source, read):
         try:
@@ -17445,7 +17495,7 @@ def _driver_verify_batch(paths):
     """
     if os.name != "nt":
         return {}, VERIFY_WINDOWS_ONLY
-    wanted = [path for path in dict.fromkeys(paths) if path]
+    wanted = _driver_verify_paths(paths)
     if not wanted:
         return {}, "no path was given to verify"
     try:
@@ -17469,6 +17519,18 @@ def _driver_verify_batch(paths):
         except OSError:
             pass
     return _driver_signatures(done)
+
+
+def _driver_verify_paths(paths):
+    """The paths one batch asks about: each once, and only the ones that may be opened.
+
+    The list goes into a file PowerShell reads line by line, so a path with a newline in
+    it would be two lines there and the real path's answer would be unfindable. The same
+    guard as `_DriverSources` (`_driver_local`), at the place the lines are written: a
+    path that is no file on a drive of this box is already an `unreadable` row and never
+    reaches here, and this is what makes that true of the listing as well.
+    """
+    return [path for path in dict.fromkeys(paths) if _driver_local(path)]
 
 
 def _driver_signatures(done):
@@ -17689,11 +17751,18 @@ def _tbs_algorithms(der):
 
 
 def _driver_verifier(paths, read=None):
-    """The `verify` driver_record.build takes, out of one batch for all of `paths`.
+    """The `verify` driver_record.build takes and what the batch answered, out of one
+    batch for all of `paths`.
 
     A path the batch has no answer for raises, which is the channel `_signature` turns
     into a `detail` on the record: without it a file nobody could ask about would read as
     unsigned, which is a different statement.
+
+    The second half is that same statement about the run: `{"state", "asked", "answered",
+    "detail"}`, which goes into the run's own report as `signatures`. The batch is one
+    PowerShell run with one timeout for all ~400 paths, so it fails for the whole box at
+    once - and a run line that said `ok` for its three sources while the signer half of
+    every answer is absent would read as a complete inventory (review Important 2).
 
     `read` is how the file's bytes are had, for the half of the answer PowerShell does not
     give: Get-AuthenticodeSignature publishes a thumbprint and no TBS hash, so the hashes
@@ -17702,13 +17771,19 @@ def _driver_verifier(paths, read=None):
     paid rather than widening the `verify(path)` contract, which five tasks rest on.
     """
     answers, missing = _driver_verify_batch(paths)
+    asked = _driver_verify_paths(paths)
+    answered = [path for path in asked if (path or "").lower() in answers]
+    state = ("ok" if len(answered) == len(asked)
+             else "partial" if answered else "failed")
+    report = {"state": state, "asked": len(asked), "answered": len(answered),
+              "detail": None if state == "ok" else missing}
 
     def verify(path):
         answer = answers.get((path or "").lower())
         if answer is None:
             raise OSError(missing)
         return dict(answer, **_driver_tbs(path, read))
-    return verify
+    return verify, report
 
 
 def _driver_tbs(path, read):
@@ -17956,14 +18031,15 @@ def _driver_inventory_job(reader, store):
     """
     started, analyzed_at = time.monotonic(), _driver_stamp()
     sources = _DriverSources(reader)
+    signatures = None
     _driver_run_publish(_driver_run("running", analyzed_at=analyzed_at, sources=sources.report))
     try:
         catalog, catalog_state = _driver_catalog_state()
         policy, policy_state = _driver_policy_state()
         posture = _posture()
         found = driver_inventory.collect(sources)
-        verify = _driver_verifier([row.path for row in found if row.state == "ok"],
-                                  read=sources.read_file)
+        verify, signatures = _driver_verifier([row.path for row in found if row.state == "ok"],
+                                              read=sources.read_file)
         records = driver_record.build(found, read=sources.read_file, verify=verify,
                                       catalog=catalog, policy=policy, posture=posture,
                                       now=analyzed_at)
@@ -17973,12 +18049,13 @@ def _driver_inventory_job(reader, store):
         rows = _driver_rows(records)
     except BaseException as exc:
         _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
-                                        sources=sources.report,
+                                        sources=sources.report, signatures=signatures,
                                         took=round(time.monotonic() - started, 2),
                                         detail=f"{type(exc).__name__}: {exc}"))
         raise
     answer = {"ok": True, "count": len(rows), "drivers": rows, "found": len(found),
-              "sources": sources.report, "catalog": catalog_state, "policy": policy_state,
+              "sources": sources.report, "signatures": signatures,
+              "catalog": catalog_state, "policy": policy_state,
               "posture": posture, "analyzed_at": analyzed_at,
               "took": round(time.monotonic() - started, 2), **_driver_counters(rows)}
     _driver_run_publish(_driver_run(
@@ -18090,28 +18167,33 @@ def api_drivers_inventory():
         if _driver_inventory_running:
             return jsonify({"error": "an inventory run is already going on"}), 409
         _driver_inventory_running = True
+    released = False
     try:
-        reader = _win32_system_reader()
-    except OSError as exc:
-        _driver_inventory_release()
-        return jsonify({"error": str(exc)}), 501
-    box, store = {}, _driver_records
-
-    def job():
-        global _driver_inventory_running
         try:
-            box["answer"] = _driver_inventory_job(reader, store)
-        except Exception as exc:
-            box["error"] = exc
-        finally:
-            _driver_inventory_release()
+            reader = _win32_system_reader()
+        except OSError as exc:
+            return jsonify({"error": str(exc)}), 501
+        box, store = {}, _driver_records
 
-    try:
+        def job():
+            global _driver_inventory_running
+            try:
+                box["answer"] = _driver_inventory_job(reader, store)
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                _driver_inventory_release()
+
+        # From here the thread owns the release: a request that gives up does not, because
+        # the run goes on. Anything that goes wrong before it starts releases here - in a
+        # `finally`, because an exception no `except` of this route names would otherwise
+        # leave the box busy and answer every later POST with a 409 until a restart.
         thread = threading.Thread(target=job, name="driver-inventory", daemon=True)
         thread.start()
-    except BaseException:
-        _driver_inventory_release()
-        raise
+        released = True
+    finally:
+        if not released:
+            _driver_inventory_release()
     thread.join(DRIVER_INVENTORY_TIMEOUT + DRIVER_INVENTORY_GRACE)
     error = box.get("error")
     if error is not None:

@@ -28,9 +28,11 @@ What the reading has to get right:
     collision in them cannot outvote a SHA-256.
   * `unknown` is not clean, and `allowed` is not "not blocked". The states are
     the design's: `blocked` - a deny rule applies, with its kind and id as the
-    evidence; `allowed` - the catalog knows this driver and no rule applies,
-    which is the BYOVD case; `unknown` - there is no policy, no comparison could
-    be made against the one there is, or the catalog does not know the file. A
+    evidence, and the rule is one Code Integrity would apply; `allowed` - the
+    catalog knows this driver and no rule applies, which is the BYOVD case;
+    `unknown` - there is no deny rule to check against (no policy, or one that
+    denies nothing), no comparison could be made against the rules there are, or
+    the catalog does not know the file. A
     verdict rests on a comparison and not on a rule: a policy that denies
     nothing, one whose rules can be compared with nothing, and a caller that
     brought nothing any rule could be held against all say the same thing, which
@@ -46,25 +48,44 @@ What the reading has to get right:
     carries had no value to be compared with (Ruling 5). An `allowed` with
     `complete` False means "no rule matched among what could be compared", and
     whoever shows it has to say so.
+  * `complete` is about this file, `uncompared` is about the policy (Ruling 21,
+    as corrected). A digest that could not be computed is a gap in *this* record
+    and makes `complete` False; a rule the policy carries that **no** record could
+    ever answer - a signer rule narrowed below its root, a file-name rule scoped
+    to a version window, a rule no signing scenario enforces - is a gap in the
+    policy and is named in `uncompared`. Putting the second kind into `complete`
+    (as the first cut of the narrowed-signer fix did) made it False on every row
+    of the live list, which took the field's one meaning away: a file that was
+    fully compared could no longer be told from one whose Authenticode digest
+    failed. Both are shown, and neither is read as the other.
 
-Two limits of the matching:
+Three limits of the matching:
 
   * A page-hash rule can never hit. The third thing a policy hash may be is the
     hash of the image's first page; nothing here computes one, and no rule says
     it is one, so such a rule is compared against like any other and silently
-    matches nothing. `complete` cannot express that.
+    matches nothing. Neither `complete` nor `uncompared` can express that - the
+    policy does not mark such a rule, so nothing here can count them.
   * A signer matches only where a rule denies a root outright. `driver_policy`
     reads whether a rule narrows its root to a publisher, to file attributes, to
     an OEM id or to an EKU; a record carries none of those, so such a rule is a
-    rule nothing here can be held against - like a page hash - and it is
-    reported the same way: it matches nothing and `complete` is False. 198 of
-    the 217 signer rules of the published list are narrowed, so most of the
-    signer coverage is this gap and not a match (the round-1 ruling on task 10).
+    rule nothing here can be held against. It matches nothing and is named in
+    `uncompared` as `signer_narrowed`. 198 of the 217 signer rules of the
+    published list are narrowed, so most of the signer coverage is this gap and
+    not a match (the round-1 ruling on task 10).
     What *is* compared is `tbs`: every TBS hash the caller could compute over the
     file's certificate chain, because a rule may name the top of it or the leaf
     and does not say which it did. The catalog's own `Authentihash` per sample is
     not read: an entry is looked up by the file's digests, and the Authenticode
     ones exist for the policy, whose rules are the ambiguous side.
+  * A file-name rule is held against the base name of the path, and Code
+    Integrity holds one against the file's **own** `FileName` attribute out of its
+    version resource. The two agree for a file nobody renamed and differ for one
+    somebody did, in both directions - so a rule scoped to a version window,
+    which is what makes the attribute reading visible, is not compared at all and
+    is named in `uncompared` as `filename_narrowed` (`driver_policy`). The
+    unscoped ones are compared by the base name, which is the only name a record
+    has.
 """
 
 from __future__ import annotations
@@ -166,12 +187,16 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
                     name: str, tbs: str | Iterable[str] | None) -> dict:
     """Whether the policy blocks this driver, and what the answer rests on.
 
-    `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete"}`.
-    Hash rules first (both digests of every length the policy carries rules for),
-    then the signer by `tbs`, then the file name. `entry` decides between
+    `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete",
+    "uncompared"}`. Hash rules first (both digests of every length the policy carries
+    rules for), then the signer by `tbs`, then the file name. `entry` decides between
     `allowed` and `unknown` where comparisons were made and none matched, never
     whether it is `blocked`; where none could be made at all the answer is
     `unknown`, as with no policy, so `basis` is never empty on an `allowed`.
+
+    `complete` is about this file and `uncompared` about the policy: a value this record
+    could not bring makes the answer incomplete, while a rule **no** record could answer
+    is named in `uncompared` and leaves `complete` alone (Ruling 21, as corrected).
 
     `tbs` is one TBS hash or several: a signature carries a certificate chain and a
     signer rule may name any certificate of it, under any of the lengths a policy
@@ -182,7 +207,9 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     if policy is None or not policy.rules:
         # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
         # Nothing was compared here, so there is no basis and the answer is not complete.
-        return _state("unknown", None, None, policy_source=None, basis=[], complete=False)
+        return _state("unknown", None, None, policy_source=None, basis=[], complete=False,
+                      uncompared=[])
+    uncompared = _uncompared(policy)
     hash_rules = driver_policy.digests(policy)
     # one entry per comparison: (rule kind, what is compared, the values, what they are
     # held against) - the values, because a signature carries a chain and a rule may name
@@ -195,15 +222,6 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     filename = _filename(name)     # not a digest, so not a value `_values` would keep
     for kind, what, given, denied in (
             ("signer", "signer_tbs", _values(tbs), driver_policy.signers(policy)),
-            # A narrowed signer rule is a rule with nothing to hold it against: it denies
-            # one publisher's (or one product's, or one OEM's) files under that root, and a
-            # record carries no such attribute - so there is never a value for it, and
-            # `complete` is what says so, exactly as for a digest that could not be
-            # computed (Ruling 5). Holding the root alone against a driver would read
-            # `blocked` for every other vendor under the same CA, and 198 of the 217
-            # signer rules of Microsoft's list are narrowed that way (the round-1 ruling
-            # on task 10).
-            ("signer", "signer_narrowed", (), driver_policy.narrowed_signers(policy)),
             ("filename", "filename", (filename,) if filename else (),
              driver_policy.filenames(policy))):
         if denied:
@@ -223,31 +241,75 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     if not basis:
         # Ruling 10: a verdict rests on a comparison, not on a rule, so one condition
         # covers both ways of having none - a policy whose rules can be compared with
-        # nothing (a hash of neither 20 nor 32 bytes is in none of the sets above) and a
-        # caller that brought nothing any of its rules could be held against. The policy
-        # was read and does carry rules, so it keeps its source; only no policy has none.
-        return _state("unknown", None, None, policy_source=policy.source, basis=[], complete=False)
+        # nothing (a hash of neither 20 nor 32 bytes is in none of the sets above, and
+        # neither is a rule no signing scenario enforces) and a caller that brought
+        # nothing any of its rules could be held against. The policy was read and does
+        # carry rules, so it keeps its source; only no policy has none.
+        return _state("unknown", None, None, policy_source=policy.source, basis=[],
+                      complete=False, uncompared=uncompared)
     if hit is None:
         # `allowed` is "no rule matched", and that is a BYOVD finding only about a driver
         # the catalog knows; about a file it does not know, no rule matching says nothing
         return _state("allowed" if entry else "unknown", None, None,
-                      policy_source=policy.source, basis=basis, complete=complete)
+                      policy_source=policy.source, basis=basis, complete=complete,
+                      uncompared=uncompared)
     kind, what, given = hit
     return _state("blocked", kind, _rule_id(policy, kind, given),
-                  policy_source=policy.source, basis=[what], complete=complete)
+                  policy_source=policy.source, basis=[what], complete=complete,
+                  uncompared=uncompared)
 
 
 def _state(state: str, rule_kind: str | None, rule_id: str | None, *,
-           policy_source: str | None, basis: list[str], complete: bool) -> dict:
+           policy_source: str | None, basis: list[str], complete: bool,
+           uncompared: list[str]) -> dict:
     return {"state": state, "rule_kind": rule_kind, "rule_id": rule_id,
-            "policy_source": policy_source, "basis": basis, "complete": complete}
+            "policy_source": policy_source, "basis": basis, "complete": complete,
+            "uncompared": uncompared}
+
+
+def _uncompared(policy: driver_policy.Policy) -> list[str]:
+    """The kinds of rule this policy carries that nothing of any record could answer.
+
+    A statement about the policy and not about the file, so it is the same on every record
+    of one run - which is exactly why it is not in `complete`. Three kinds, each named
+    after what a caller would have had to bring:
+
+      * `signer_narrowed` - a signer rule cut down from its root to one publisher's (or
+        one product's, or one OEM's) files. A record carries no such attribute, and
+        holding the root alone against a driver would read `blocked` for every other
+        vendor under the same CA: 198 of the 217 signer rules of Microsoft's list are
+        narrowed that way (the round-1 ruling on task 10).
+      * `filename_narrowed` - a file-name rule scoped to a window of file versions, which
+        Code Integrity holds against the file's own version resource. 3 of the 11
+        file-name rules of the published list carry such a window.
+      * `unenforced` - a deny rule no signing scenario of the driver references, which
+        Code Integrity would not apply to a driver load at all. 50 of the 1713 `<Deny>`
+        rules of the published list are referenced from nowhere.
+
+    In that order, loudest coverage gap first; `driver_policy` is what reads each of them.
+    """
+    out = []
+    if driver_policy.narrowed_signers(policy):
+        out.append("signer_narrowed")
+    if driver_policy.narrowed_filenames(policy):
+        out.append("filename_narrowed")
+    if driver_policy.unenforced_rules(policy):
+        out.append("unenforced")
+    return out
 
 
 def _rule_id(policy: driver_policy.Policy, kind: str, value: str) -> str | None:
     """The id of the rule a value matched: the sets of `digests`, `signers` and
-    `filenames` carry values and no ids, and the evidence of a block is the rule."""
+    `filenames` carry values and no ids, and the evidence of a block is the rule.
+
+    Only a rule that took part in the comparison (`driver_policy.comparable`): where one
+    value stands under two rules - a root denied outright and narrowed under another
+    vendor, a hash a scenario references and one it does not - the one that was left out
+    of the comparison must not be cited as the evidence. The point of `rule_id` is that a
+    `blocked` can be looked up in the policy and found to say what the verdict says.
+    """
     for rule in policy.rules:
-        if rule.kind == kind and rule.value == value:
+        if rule.kind == kind and rule.value == value and driver_policy.comparable(rule):
             return rule.rule_id
     return None
 

@@ -25,10 +25,16 @@ One object, in every record and in every row, exactly as the matcher made it:
 |---|---|
 | `state` | `blocked`, `allowed` or `unknown` |
 | `rule_kind` | On `blocked`: `hash`, `signer` or `filename` — which kind of deny rule matched. `null` otherwise |
-| `rule_id` | On `blocked`: the id of that rule in the policy, which is the evidence. `null` otherwise |
-| `policy_source` | Where the rules came from (`xml`), or `null` when there is no policy at all. This is the field that separates two kinds of `unknown` |
+| `rule_id` | On `blocked`: the id of that rule in the policy, which is the evidence. Always a rule that took part in the comparison — a rule left out of it (see `uncompared`) is never cited. `null` otherwise |
+| `policy_source` | Where the rules came from (`xml`), or `null` where there is no deny rule at all: no policy, or one that was read and denies nothing. This is the field that separates two kinds of `unknown` |
 | `basis` | What was actually compared, as keys: `sha256`, `sha1`, `authenticode_sha256`, `authenticode_sha1`, `signer_tbs`, `filename`. Empty means nothing was compared |
-| `complete` | `false` as soon as the policy carries a rule kind that nothing of this file could be given for. It means "no rule matched **among what could be compared**", never "no rule matches" |
+| `complete` | **About this file.** `false` as soon as a rule kind the policy carries had no value *of this file* to be held against — a digest that could not be computed, a signature nobody could ask about. It means "no rule matched **among what could be compared**", never "no rule matches" |
+| `uncompared` | **About the policy.** The kinds of rule this policy carries that **no** record could answer, so the same on every row of a run: `signer_narrowed`, `filename_narrowed`, `unenforced` (table below). They matched nothing, and that is a gap in the coverage of every verdict here — not a gap in this file |
+
+`complete` and `uncompared` are two fields on purpose. A `complete` that also
+fell over the policy's own blind spots would be `false` on every row Microsoft's
+published list produces, and a file whose Authenticode digest could not be
+computed could no longer be told from one that was fully compared.
 
 Reading the three states, which is the whole point of this tab:
 
@@ -44,28 +50,35 @@ Reading the three states, which is the whole point of this tab:
 
 | Cause | How it reads | What happened |
 |---|---|---|
-| no policy | `policy_source: null`, `basis: []` | There is no policy on this box. Nothing was compared and nothing was said |
+| no deny rule | `policy_source: null`, `basis: []` | There is no deny rule on this box: no policy, or one that was read and denies nothing. Nothing was compared and nothing was said |
 | nothing comparable | `policy_source` set, `basis: []` | The policy was read and carries deny rules, but nothing of this file could be held against them |
 | not in the catalog | `policy_source` set, `basis` not empty | The rules were compared, none matched, and the LOLDrivers catalog does not know the file. This is where almost every driver of a Windows box lands |
 
-Two blind spots hold for every state, both structural, neither visible in a
-policy, and so named wherever a verdict is shown:
+### What `uncompared` names
 
-- A hash rule may be an Authenticode hash **or a page hash**, and nothing in the
-  policy says which. A page hash is never computed here, so such a rule is
-  compared with nothing and matches nothing. `complete` cannot express it.
-- A **signer deny rule narrowed below its root is compared with nothing**. A rule
-  may narrow its certificate root to a publisher (`<CertPublisher>`), to file
-  attributes, to an OEM id or to an EKU, and a record carries none of those — so
-  only the root would be left to compare, and matching that alone would read
-  `blocked` for every other vendor under the same CA. 198 of the 217 signer rules
-  of Microsoft's published list are narrowed that way (56 of its 75 distinct
-  roots appear in narrowed rules only, among them the CA every attested
-  third-party driver chains to), so they match nothing here: `signer_tbs` is not
-  in `basis` and `complete` is `false`. The 19 rules that deny a root outright
-  are compared. Comparing the rest needs a rule's publisher beside its root, held
-  against the `publisher` the signature already reports — that is the way to win
-  the coverage back.
+Each of these is a rule the policy carries that Code Integrity either would not
+apply to this kind of load, or applies on something a record does not have. None
+of them may produce a `blocked`, and all of them stay in the policy's `rules` and
+`counts` — the policy does carry them.
+
+| Key | The rule, and what it would take to answer it |
+|---|---|
+| `signer_narrowed` | A signer deny rule narrowed below its certificate root: to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. A record carries none of those, so only the root would be left, and matching that alone would read `blocked` for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way (56 of its 75 distinct roots appear in narrowed rules only, among them the CA every attested third-party driver chains to); the 19 that deny a root outright are compared. Comparing the rest needs a rule's publisher beside its root, held against the `publisher` the signature already reports |
+| `filename_narrowed` | A file-name deny rule scoped to a window of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds it against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped: `klmd.sys` ≤ 2.13.0.10, `kprocesshacker.sys` ≤ 3.1.65535.65535, `amp.sys` ≤ 5.4.11.1. Comparing them needs the version resource of the image |
+| `unenforced` | A deny rule no signing scenario of the driver references by `<FileRuleRef>`. Code Integrity applies a file rule only where a scenario does, so a file such a rule names **loads**. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all (every `ID_DENY_IOBITUNLOCKER_*`); a policy that references nothing anywhere says nothing about enforcement, and then every rule counts as enforced |
+
+One blind spot is in neither field, because nothing in a policy marks it, and so
+it is named wherever a verdict is shown: a hash rule may be an Authenticode hash
+**or a page hash**, and nothing in the policy says which. A page hash is never
+computed here, so such a rule is compared with nothing and matches nothing —
+neither `complete` nor `uncompared` can express it.
+
+A second statement the comparison makes and the kernel does not: a `filename`
+rule is held here against the **base name of the path**, which is the only name
+a record has, while Code Integrity holds it against the file's own `FileName`
+attribute. The two agree for a file nobody renamed. That the live values are
+version-resource attributes is visible in the list itself — one of them is
+`FileName="安全专用"`, which is no name a file on disk carries.
 
 ## GET `/api/posture`
 
@@ -104,11 +117,11 @@ from this run and from the ones before it.
 | `sha256` | The file's digest, and what addresses it. `null` where the bytes could not be read — `id` then names the row, and it has no dossier |
 | `id` | What the record is stored under: the SHA-256, or `path:<first path>` for a record without one |
 | `name`, `paths`, `source`, `sources` | The base name, every path the file was found under, the strongest source and all of them (`dropped`, `uploaded`, `loaded`, `disk`) |
-| `signer`, `signature_status` | The Authenticode signer and what the check made of it |
+| `signer`, `signature_status` | The Authenticode signer and what the check made of it. `signer: null` with `signature_status: "unknown"` is a signature that could not be **asked** about (the batch is one run for the whole inventory, and the record's `signature.detail` says why) — not a file without one, which is `NotSigned` |
 | `blocklist` | The object above, whole |
 | `catalog` | The LOLDrivers entry (`id`, `tags`, `category`, `link`, `commands`), or `null` where the catalog does not know the file |
 | `kind`, `arch` | What the PE says it is. `kind` is `unknown` with a reason unless the image is a native-subsystem PE that imports a kernel module: a `.sys` extension decides nothing |
-| `state`, `detail` | Whether the bytes could be read, and why not. `ok` says nothing about what the file is |
+| `state`, `detail` | Whether the bytes could be read, and why not. `ok` says nothing about what the file is. A path that is no file on a drive of this box — a share, a device, a path with a newline in it — is `unreadable` with that as the reason and was never opened |
 | `loaded` | `service`, `base`, `size` of the loaded image, or `null` for a file that is only a file |
 | `flag_count` | How many static findings the record carries. Always 0 in this release: the static analysis of a `.sys` is not in it, and 0 is not "nothing found" |
 | `severity` | `high` where the catalog knows the file and no rule matched (the BYOVD case), `medium` where the catalog knows it and nothing could be said, `low` otherwise |
@@ -130,7 +143,8 @@ one never reads as "nothing came up short":
 | `analyzed_at`, `took` | When it started, and how many seconds it took |
 | `detail` | Why it failed, where it did |
 | `sources` | One entry per enumeration — `kernel_modules`, `kernel_services`, `driver_files` — each with `state` (`ok`, `partial`, `failed`), `count`, `skipped` and `detail`. This is what keeps a short inventory from reading as a complete one |
-| `count`, `found`, `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count` | The counters of that run: records, rows before the merge, and the verdicts among them |
+| `signatures` | What the Authenticode batch answered: `state` (`ok`, `partial`, `failed`), `asked`, `answered` and `detail` where a path has no answer. It is one PowerShell run with one timeout for every path of the run, so it fails for the whole box at once — and every record then carries no signer and a `detail`, which is *not asked* and not *no signer* |
+| `count`, `found`, `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count` | The counters of that run: records, rows before the merge, and the verdicts among them. `allowed: n` is "no rule matched for n of them" and is only readable with the `uncompared` of those records beside it |
 | `catalog`, `policy`, `posture` | What it was read against |
 
 A run publishes this from its own thread, so a client that polls after a `504`
@@ -160,9 +174,10 @@ reachable only in the list.
 Builds everything anew — find, read, hash, identify, verify, match — and
 answers the records of that run together with the counters, the `catalog`,
 `policy` and `posture` it was read against, `analyzed_at`, `took`, the per-source
-report, and `scan_id`: the one entry this run has in the scan history. One
-entry per run, never one per record, and its verdict there is `analyzed`,
-because inspecting the drivers of a box is not a verdict about a file.
+report, what the signature batch answered (`signatures`), and `scan_id`: the one
+entry this run has in the scan history. One entry per run, never one per record,
+and its verdict there is `analyzed`, because inspecting the drivers of a box is
+not a verdict about a file.
 
 The run has a thread of its own. `409` while one is going on, `501` where this
 is not Windows, and `504` after 240 s — **the run then carries on and stores
@@ -188,7 +203,7 @@ an empty catalog would leave every driver `unknown` and look like an answer.
 |---|---|
 | `state`, `detail` | as above |
 | `path`, `version` | The policy XML, and the version it names |
-| `rules`, `counts` | How many deny rules, and how many of each kind (`hash`, `signer`, `filename`); only kinds that are there are counted |
+| `rules`, `counts` | How many deny rules, and how many of each kind (`hash`, `signer`, `filename`); only kinds that are there are counted. Every rule the policy carries is counted, the ones no verdict can be held against included (`uncompared` above) — the policy does carry them |
 | `note` | Set for a policy that denies nothing: *this policy denies nothing: it carries no deny rule and no denied signer*. An empty policy is not a clean machine |
 
 ## What is not here

@@ -45,10 +45,12 @@ What the record has to get right:
     `CertRoot` usually names - is the one the record shows. One value is kept as one
     value: an answer with no candidates is still compared by its `tbs`.
   * The verdict stays the matcher's. `blocklist` is the dict `blocklist_state`
-    returned, whole: the tri-state, what the answer rests on and whether it is
-    complete. `unknown` has three causes - no policy, nothing comparable, a file the
-    catalog does not know - and collapsing them, here or in a log line, would make
-    "nothing is known" read as "nothing is wrong".
+    returned, whole: the tri-state, what the answer rests on, whether it is complete
+    for *this file* and which kinds of rule the *policy* carries that nothing could be
+    held against (`uncompared`). `unknown` has three causes - no deny rule to check
+    against, nothing comparable, a file the catalog does not know - and collapsing
+    them, here or in a log line, would make "nothing is known" read as "nothing is
+    wrong".
   * The strongest source names the record, and none is lost. `dropped` >
     `uploaded` > `loaded` > `disk`, as `driver_inventory` orders them (Ruling 11):
     `sources` keeps all of them, so the precedence only decides which one the record
@@ -63,7 +65,7 @@ Three limits of this model:
 
   * A page hash is never computed, so a rule that carries one matches nothing and no
     field says so: nothing in a policy distinguishes a page-hash rule from any other
-    (Ruling 8), and `complete` cannot express it.
+    (Ruling 8), so neither `complete` nor `uncompared` can express it.
   * The Authenticode digest is taken over the whole file with the three excluded
     stretches cut out, which is what `signify` computes and what Windows answers for
     every image a linker wrote. The spec gets there by hashing the headers and then
@@ -78,7 +80,7 @@ from __future__ import annotations
 
 import hashlib
 import ntpath
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import driver_catalog
 import driver_inventory
@@ -466,13 +468,19 @@ def _verdict(blocklist: dict) -> str:
     """What the blocklist state says in words, and `allowed` says "no rule matched"
     and never "not blocked" (Ruling 5). The two causes an `unknown` can have about a
     driver the catalog knows are told apart: a policy that was read and had nothing to
-    compare is not the same as having no policy at all."""
+    compare is not the same as having no policy at all.
+
+    "no deny rule to check it against" and not "no policy": `policy_source` is None both
+    where there is no policy file and where one was read and denies nothing
+    (`driver_catalog.blocklist_state`), so the sentence names both rather than claiming
+    the first about a box that has a policy.
+    """
     if blocklist["state"] == "blocked":
         return f"blocked by a {blocklist['rule_kind']} rule"
     if blocklist["state"] == "allowed":
         return "no deny rule matches it"
     if blocklist["policy_source"] is None:
-        return "there is no policy to check it against"
+        return "there is no deny rule to check it against: no policy, or one that denies nothing"
     return "nothing in the policy could be compared with it"
 
 
@@ -480,9 +488,16 @@ def _severity(record: dict) -> str:
     """What the record is worth in the log, and it answers the BYOVD question alone:
     `high` where the catalog knows this driver and no deny rule matched, which is the
     BYOVD case; `medium` where the catalog knows it and nothing could be said about a
-    rule; `low` otherwise - a driver a rule blocks, and a file no catalog knows."""
+    rule; `low` otherwise - a driver a rule blocks, and a file no catalog knows.
+
+    Both loud rungs ask the record's own `catalog` and not only the state.
+    `driver_catalog` answers `allowed` only about a file it knows, so the two conditions
+    agree today - but the ladder is read off a record, a stored one included, and a `high`
+    that rested on another module's invariant would score a row with no catalog entry as
+    the loudest finding of the tab.
+    """
     state = record["blocklist"]["state"]
-    if state == "allowed":           # which driver_catalog answers only about a catalog entry
+    if record["catalog"] and state == "allowed":
         return "high"
     if record["catalog"] and state == "unknown":
         return "medium"

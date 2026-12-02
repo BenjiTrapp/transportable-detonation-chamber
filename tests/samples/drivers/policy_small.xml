@@ -19,7 +19,12 @@
   <!--File Rules-->
   <FileRules>
     <Deny ID="ID_DENY_A" FriendlyName="vulndrv.sys Hash Sha256" Hash="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
-    <Deny ID="ID_DENY_B" FriendlyName="VulnDrv.sys FileRule" FileName="VulnDrv.sys" MinimumFileVersion="65535.65535.65535.65535" />
+    <!-- a file-name rule as the published list writes an unscoped one: the window reaches
+         from 0.0.0.0 to 65535.65535.65535.65535, so Code Integrity holds it against every
+         version of the file and it is a rule a record's base name can answer. 3 of the 11
+         file-name rules of the published list carry a real MaximumFileVersion instead, and
+         those are in the tests that are about the version window -->
+    <Deny ID="ID_DENY_B" FriendlyName="VulnDrv.sys FileRule" FileName="VulnDrv.sys" MinimumFileVersion="0.0.0.0" MaximumFileVersion="65535.65535.65535.65535" />
     <Allow ID="ID_ALLOW_A" FriendlyName="vulndrv.sys Hash Sha256" Hash="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
     <Allow ID="ID_ALLOW_A_1" FriendlyName="Allow all" FileName="*" />
   </FileRules>

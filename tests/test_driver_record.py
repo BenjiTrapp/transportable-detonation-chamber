@@ -314,9 +314,11 @@ def test_an_unknown_blocklist_state_is_never_written_as_allowed():
     rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=None)[0]
     assert rec["blocklist"]["state"] == "unknown" and rec["blocklist"]["policy_source"] is None
     # the matcher's answer whole, so that whoever shows it can tell the three
-    # causes of `unknown` apart: no policy, nothing comparable, not in the catalog
+    # causes of `unknown` apart: no policy, nothing comparable, not in the catalog -
+    # and `complete` (this file) from `uncompared` (this policy)
     assert rec["blocklist"] == {"state": "unknown", "rule_kind": None, "rule_id": None,
-                                "policy_source": None, "basis": [], "complete": False}
+                                "policy_source": None, "basis": [], "complete": False,
+                                "uncompared": []}
 
 
 def test_a_file_the_catalog_does_not_know_is_unknown_and_not_allowed():
@@ -525,6 +527,31 @@ def test_a_driver_the_catalog_does_not_know_is_one_event():
     events = log_events(record)
     assert [e["fields"]["finding"] for e in events] == ["driver_found"]
     assert events[0]["fields"]["severity"] == "low"
+
+
+def test_the_byovd_severity_asks_the_record_s_own_catalog_entry():
+    """`high` is "the catalog knows this driver and no rule stopped it" and the ladder is
+    read off a record - a stored one, one a later matcher built. `allowed` alone used to be
+    enough, on the strength of an invariant in `driver_catalog`; a record with no catalog
+    entry then scored as the loudest finding the tab has."""
+    record = built([found()], catalog=catalog_of(TINY_SHA256),
+                   policy=policy_of('<Deny ID="ID_DENY_H" Hash="%s" />' % ("ab" * 32)))[0]
+    assert record["blocklist"]["state"] == "allowed"
+    assert log_events(record)[0]["fields"]["severity"] == "high"
+    assert log_events(dict(record, catalog=None))[0]["fields"]["severity"] == "low"
+
+
+def test_every_annotation_of_this_module_names_something():
+    """`from __future__ import annotations` makes an annotation a string, so an undefined
+    name in one raises nowhere until somebody resolves it - which `get_type_hints` does,
+    and which a tool that reads the record's shape would. `Mapping` was such a name."""
+    import typing
+
+    import driver_record
+    for name in dir(driver_record):
+        value = getattr(driver_record, name)
+        if callable(value) and getattr(value, "__module__", None) == "driver_record":
+            typing.get_type_hints(value)
 
 
 def test_the_posture_of_an_event_is_the_switches_it_was_found_under():

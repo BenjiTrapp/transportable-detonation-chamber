@@ -253,7 +253,7 @@ def catalog_file(path, *digests, entry_id="entry-tiny", name="tiny.sys"):
     return str(path)
 
 
-def policy_file(path, *rules, signers=(), narrowed=()):
+def policy_file(path, *rules, signers=(), narrowed=(), references=()):
     """A Code Integrity policy on disk that denies what the `<Deny .../>` fragments say,
     the certificate roots `signers` names outright, and the roots `narrowed` names for one
     publisher only.
@@ -264,6 +264,11 @@ def policy_file(path, *rules, signers=(), narrowed=()):
     `<CertPublisher>` beside the root is what makes a rule a narrowed one: 198 of the 217
     signer rules of Microsoft's published list carry such a narrowing, and such a rule
     denies that vendor's files under the root and not the root itself.
+
+    `references` are the `RuleID`s the driver scenario references by `<FileRuleRef>`, which
+    is what makes a file rule one Code Integrity enforces. Empty writes no references at
+    all, as a policy fragment has none - and then every file rule counts as enforced,
+    because a policy that references nothing says nothing about enforcement.
     """
     denied = "".join(f'<Signer ID="ID_SIGNER_{at}" Name="Example Vendor Code Signing">'
                      f'<CertRoot Type="TBS" Value="{tbs}" /></Signer>'
@@ -274,22 +279,26 @@ def policy_file(path, *rules, signers=(), narrowed=()):
                       for at, tbs in enumerate(narrowed))
     identifiers = [f"ID_SIGNER_{at}" for at in range(len(signers))]
     identifiers += [f"ID_SIGNER_N{at}" for at in range(len(narrowed))]
-    references = "".join(f'<DeniedSigner SignerId="{at}" />' for at in identifiers)
+    denied_signers = "<DeniedSigners>%s</DeniedSigners>" % "".join(
+        f'<DeniedSigner SignerId="{at}" />' for at in identifiers) if identifiers else ""
+    file_rules_ref = "<FileRulesRef>%s</FileRulesRef>" % "".join(
+        f'<FileRuleRef RuleID="{at}" />' for at in references) if references else ""
     scenario = (f"<Signers>{denied}</Signers><SigningScenarios><SigningScenario Value=\"131\""
-                ' ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners><DeniedSigners>'
-                f"{references}</DeniedSigners></ProductSigners></SigningScenario>"
-                "</SigningScenarios>") if identifiers else ""
+                ' ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners>'
+                f"{file_rules_ref}{denied_signers}</ProductSigners></SigningScenario>"
+                "</SigningScenarios>") if identifiers or references else ""
     path.write_text("<SiPolicy><FileRules>" + "".join(rules) + "</FileRules>" + scenario
                     + "</SiPolicy>", encoding="utf-8")
     return str(path)
 
 
-def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=(), narrowed=()):
+def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=(), narrowed=(),
+              references=()):
     """Point CATALOG_FILE and POLICY_FILE at files of this test's own."""
     monkeypatch.setattr(tdc, "CATALOG_FILE", catalog_file(tmp_path / "loldrivers.json", *catalog))
     monkeypatch.setattr(tdc, "POLICY_FILE",
                         policy_file(tmp_path / "policy.xml", *policy, signers=signers,
-                                    narrowed=narrowed))
+                                    narrowed=narrowed, references=references))
 
 
 def inventory(tdc, monkeypatch, reader):
@@ -408,14 +417,16 @@ def test_the_dossier_is_the_whole_record_and_the_row_is_what_the_list_shows(
 def test_the_blocklist_dict_reaches_the_api_verbatim(tdc, client, monkeypatch, tmp_path):
     """`unknown` has three causes and only `policy_source` with an empty `basis` tells
     them apart, so the matcher's dict is passed through whole - in the row and in the
-    dossier."""
+    dossier. `uncompared` travels with it: it is what the policy could not be asked, as
+    `complete` is what this file could not answer."""
     artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
               policy=('<Deny ID="ID_DENY_X" FileName="tiny.sys" />',))
     inventory(tdc, monkeypatch, machine())
     client.post("/api/drivers/inventory")
     row = client.get("/api/drivers").get_json()["drivers"][0]
     assert row["blocklist"] == {"state": "blocked", "rule_kind": "filename", "rule_id": "ID_DENY_X",
-                                "policy_source": "xml", "basis": ["filename"], "complete": True}
+                                "policy_source": "xml", "basis": ["filename"], "complete": True,
+                                "uncompared": []}
     assert client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]["blocklist"] == row["blocklist"]
 
 
@@ -441,6 +452,111 @@ def test_a_driver_whose_file_is_gone_is_a_record_with_a_state(tdc, client, monke
     assert rows[0]["state"] == "missing" and rows[0]["detail"] == "no file at this path"
     # a missing digest is no identity: the record is listed, and the dossier is for digests
     assert client.get("/api/drivers/" + rows[0]["id"]).status_code == 400
+
+
+# --- a deny rule Code Integrity would not apply (the two Criticals of the fix wave) ------------
+
+
+def test_a_deny_rule_no_signing_scenario_references_does_not_block_a_driver(
+        tdc, client, monkeypatch, tmp_path):
+    """Critical 1, end to end. Code Integrity enforces a file rule only where a signing
+    scenario references it, and 50 of the 1713 `<Deny>` rules of Microsoft's published list
+    (10.0.29545.0) are referenced from nowhere at all - the whole `ID_DENY_IOBITUNLOCKER_*`
+    family, over a LOLDrivers entry (Cuba ransomware) that loads.
+
+    Such a rule answered `blocked` with `severity: low` - the quiet state - and the tab
+    printed "Code Integrity refuses to load it while the policy is in force" about a driver
+    nothing stops. Now it is the BYOVD row it is, and the rule is named as one the policy
+    could not be asked.
+    """
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=(f'<Deny ID="ID_DENY_IOBITUNLOCKER_3" Hash="{TINY_SHA256.upper()}" />',
+                      '<Deny ID="ID_DENY_LIVE" FileName="notthis.sys" />'),
+              references=("ID_DENY_LIVE",))
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["uncompared"] == ["unenforced"]
+    assert row["severity"] == "high"          # the BYOVD finding, not a quiet `blocked`/`low`
+    # and the policy still carries the rule: it is counted, not dropped
+    assert client.get("/api/drivers/catalog").get_json()["policy"]["counts"] == {"hash": 1,
+                                                                                 "filename": 1}
+
+
+def test_a_file_name_rule_scoped_to_a_version_window_does_not_block_a_driver(
+        tdc, client, monkeypatch, tmp_path):
+    """Critical 2, end to end. `ID_DENY_KLMD` of the published list denies `klmd.sys` up to
+    version 2.13.0.10, and Code Integrity reads that version out of the file's own version
+    resource. A record carries neither a file version nor an original file name - and one
+    live rule, `FileName="安全专用"`, is no name any file on disk has, which is what these
+    values are - so a current Kaspersky `klmd.sys` read `blocked` by a rule that does not
+    reach it while Code Integrity loads it.
+    """
+    path = r"C:\Windows\System32\drivers\klmd.sys"
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD" FileName="klmd.sys" MinimumFileVersion="0.0.0.0"'
+                      ' MaximumFileVersion="2.13.0.10" />',
+                      f'<Deny ID="ID_DENY_H" Hash="{"ab" * 32}" />'))
+    inventory(tdc, monkeypatch, FakeMachine(files={path: TINY}, modules=[path], disk=[path]))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["name"] == "klmd.sys"
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["basis"] == ["sha256", "authenticode_sha256"]   # not `filename`
+    assert row["blocklist"]["uncompared"] == ["filename_narrowed"]
+    assert row["severity"] == "high"
+    # an unscoped rule of the same name is compared and does block, as it always did
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_ALL" FileName="klmd.sys"'
+                      ' MinimumFileVersion="0.0.0.0"'
+                      ' MaximumFileVersion="65535.65535.65535.65535" />',))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked" and row["blocklist"]["rule_id"] == "ID_DENY_KLMD_ALL"
+
+
+# --- a path a sample wrote is not a path this box opens ----------------------------------------
+
+
+@pytest.mark.parametrize("image_path,resolved", [
+    (r"\??\UNC\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"\\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
+    ("C:\\temp\\vuln.sys\nC:\\Windows\\System32\\drivers\\tiny.sys", None),
+])
+def test_a_path_that_is_no_file_on_a_drive_of_this_box_is_never_opened(
+        tdc, client, monkeypatch, image_path, resolved):
+    """Every path of this tab comes out of a registry a detonated sample can write, and
+    three shapes of it are not a driver file: a share, which `os.stat` would reach out to
+    and authenticate against from inside the chamber; a device, which `isabs` calls
+    absolute and which would be read up to 64 MB; and a path with a newline, which would
+    put a second line into the list the signature batch hands PowerShell and make the real
+    path's answer unfindable.
+
+    Each is carried as `unreadable` with that as the reason - the row still names the path,
+    because a driver service pointing at a share is a finding - and nothing is opened.
+    """
+    reader = inventory(tdc, monkeypatch, FakeMachine(services=[image_path]))
+    assert client.post("/api/drivers/inventory").status_code == 200
+    rows = client.get("/api/drivers").get_json()["drivers"]
+    assert len(rows) == 1 and rows[0]["sha256"] is None
+    assert rows[0]["state"] == "unreadable", rows[0]
+    assert "not a path on a drive of this box" in rows[0]["detail"], rows[0]["detail"]
+    assert reader.reads == [], "the path was opened"
+    if resolved:
+        assert rows[0]["paths"] == [resolved]
+
+
+def test_the_path_guard_is_the_one_the_signature_batch_uses(tdc):
+    """One predicate for both places: the row's state and the lines of the verify listing.
+    A path with a newline in it would otherwise be two lines in that file."""
+    assert tdc._driver_local(r"C:\Windows\System32\drivers\tiny.sys")
+    for path in (r"\\host\share\x.sys", r"\\.\PhysicalDrive0", "C:\\a.sys\nC:\\b.sys",
+                 r"\Device\HarddiskVolume3\temp\vuln.sys", r"System32\drivers\x.sys", "", None):
+        assert not tdc._driver_local(path), path
+    assert tdc._driver_verify_paths([r"C:\a.sys", r"C:\a.sys", r"\\host\share\x.sys",
+                                     "C:\\b.sys\nC:\\c.sys"]) == [r"C:\a.sys"]
 
 
 def test_the_list_filters_by_source_and_by_blocklist_state(tdc, client, monkeypatch, tmp_path):
@@ -605,6 +721,37 @@ def test_a_path_the_batch_said_nothing_about_is_a_signature_with_a_reason(tdc, c
     assert "Windows" in signature["detail"]
 
 
+def test_a_signature_batch_that_answered_for_nothing_is_a_named_state_of_the_run(
+        tdc, client, monkeypatch):
+    """The batch is one PowerShell run with one timeout for all ~400 paths, so it fails for
+    the whole box at once: every record then carries `signer: None` and a `detail`. A run
+    line that said `ok` for its three enumerations while the signer half of every answer is
+    absent would read as a complete inventory, which is the one thing that line exists
+    against - so the batch is the fourth source of a run and says what it answered.
+    """
+    inventory(tdc, monkeypatch, machine())
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"]["state"] == "failed"
+    assert answer["signatures"] == {"state": "failed", "asked": 1, "answered": 0,
+                                    "detail": tdc.VERIFY_WINDOWS_ONLY}
+    assert client.get("/api/drivers").get_json()["run"]["signatures"]["state"] == "failed"
+
+    # a batch that answered for every path it was given says `ok` and names no reason
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(LOADED))
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"] == {"state": "ok", "asked": 1, "answered": 1, "detail": None}
+
+    # and one that answered for some of them is `partial`: the paths with no answer are
+    # the records that will carry a `detail`, and the run says how many there were
+    reader = inventory(tdc, monkeypatch, machine(files={DROPPED: RENAMED},
+                                                 disk=[LOADED, DROPPED]))
+    assert reader
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"]["state"] == "partial"
+    assert (answer["signatures"]["asked"], answer["signatures"]["answered"]) == (2, 1)
+    assert answer["signatures"]["detail"]
+
+
 # --- the signer rules of a policy, over the TBS hash --------------------------------------------
 
 
@@ -706,7 +853,8 @@ def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client, monkeypatch,
     assert record["signature"]["signer"] == "Example Driver Publisher"   # the PowerShell half
     assert record["blocklist"] == {"state": "blocked", "rule_kind": "signer",
                                    "rule_id": "ID_SIGNER_0", "policy_source": "xml",
-                                   "basis": ["signer_tbs"], "complete": True}
+                                   "basis": ["signer_tbs"], "complete": True,
+                                   "uncompared": []}
     row = client.get("/api/drivers").get_json()["drivers"][0]
     assert row["severity"] == "low"             # a known-vulnerable driver a rule stops
 
@@ -719,9 +867,15 @@ def test_a_driver_under_a_narrowed_signer_rule_is_not_blocked(tdc, client, monke
     driver chains to.
 
     Nothing of the record can answer the narrowing, so the rule is compared with nothing:
-    the driver is **not** blocked, the answer is not complete, and the row keeps the BYOVD
-    severity it has as a known-vulnerable driver no rule stopped. Matching such a rule by
-    its root alone would have turned this very row into a quiet `blocked`/`low`.
+    the driver is **not** blocked, the rule is named as one the policy could not be asked,
+    and the row keeps the BYOVD severity it has as a known-vulnerable driver no rule
+    stopped. Matching such a rule by its root alone would have turned this very row into a
+    quiet `blocked`/`low`.
+
+    Where that is said is `uncompared` and not `complete` (Ruling 21, as corrected): the
+    narrowed rule is a gap in the policy, the same on every row of a run, while `complete`
+    is about the values this file brought - and this file brought every one a compared rule
+    kind wanted.
     """
     artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
               policy=('<Deny ID="ID_DENY_OTHER" FileName="notthis.sys" />',),
@@ -734,7 +888,8 @@ def test_a_driver_under_a_narrowed_signer_rule_is_not_blocked(tdc, client, monke
     assert record["blocklist"]["state"] == "allowed"              # and held against nothing
     assert record["blocklist"]["rule_kind"] is None and record["blocklist"]["rule_id"] is None
     assert record["blocklist"]["basis"] == ["filename"]           # `signer_tbs` is not in it
-    assert record["blocklist"]["complete"] is False
+    assert record["blocklist"]["complete"] is True
+    assert record["blocklist"]["uncompared"] == ["signer_narrowed"]
     row = client.get("/api/drivers").get_json()["drivers"][0]
     assert row["severity"] == "high"            # the BYOVD finding, not a silenced one
 
@@ -940,6 +1095,24 @@ def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):
     monkeypatch.setattr(tdc, "_driver_inventory_running", True)
     answer = client.post("/api/drivers/inventory")
     assert answer.status_code == 409 and "already" in answer.get_json()["error"]
+
+
+def test_a_reader_that_raises_anything_else_still_frees_the_box_for_the_next_run(
+        tdc, client, monkeypatch):
+    """The route takes the box before it has a reader, and only an OSError used to give it
+    back: anything else escaped with `_driver_inventory_running` still True, and every
+    later POST answered 409 until the web UI was restarted. The release is in a `finally`
+    now, so a reader that raises is one failed request and not a tab that is over."""
+    def broken():
+        raise RuntimeError("winreg is gone")
+
+    monkeypatch.setattr(tdc, "_win32_system_reader", broken)
+    with pytest.raises(RuntimeError, match="winreg is gone"):
+        client.post("/api/drivers/inventory")
+    assert tdc._driver_inventory_running is False
+    # and the next run goes through
+    inventory(tdc, monkeypatch, machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
 
 
 def test_one_scan_history_entry_per_run_and_not_one_per_record(tdc, client, monkeypatch, tmp_path):
