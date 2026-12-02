@@ -57,6 +57,15 @@ IOC-Gewinn, um den es geht:
 | Bei UDP außer DNS steht die geteilte Adresse im Capture, nicht die echte | Die **echte Zieladresse** steht im IP-Header jedes Datagramms |
 | Geblockte TCP-Versuche kommen aus TCP-Tabelle und Audit, gesampelt | Die **echten SYN-Pakete** mit Headern, Zeiten und Wiederholungen |
 
+> **Nachtrag (Aufgabe 8, auf der VM nachgemessen).** Diese drei Zeilen gelten für
+> eine **online**-Detonation, deren Verkehr die Maschine verlässt. Für eine
+> *isolierte* Session gelten sie nicht: deren Server liegen auf eigenen Adressen
+> dieser Maschine, der Verkehr läuft im Stack zurück und erreicht die Netzkarte
+> nie. Gemessen (Messung 3 und 4): von 44 Gesprächen der erzeugten
+> `capture.pcap` standen **zwei Pakete** im Adapter-Mitschnitt — ein SYN und
+> seine Wiederholung —, und beide markierten UDP-Datagramme standen gar nicht
+> darin. `--comp all` ändert das nicht.
+
 ## Ziele
 
 1. **Ein roter Knopf im NETWORK-Tab**, der eine Aufnahme des Adapters startet und
@@ -73,9 +82,14 @@ IOC-Gewinn, um den es geht:
    welcher Abschnitt die Detonation war.
 5. **Beide Dateien gehen durch dieselbe Analyse** wie ein Import — kein zweiter
    Weg in dreizehn Modulen.
-6. **Während einer isolierten Session erlaubt**, und dann ausdrücklich als
+6. ~~**Während einer isolierten Session erlaubt**, und dann ausdrücklich als
    Gegenprobe: zum ersten Mal lässt sich prüfen, ob das Erzeugte dem Draht
-   entspricht.
+   entspricht.~~ **Zurückgezogen am 02.12.2026, Messung 3 und 4.** Erlaubt
+   bleibt es (der Knopf läuft neben einer Session und nimmt auf), die Gegenprobe
+   ist es nicht: der Verkehr einer isolierten Session erreicht die Netzkarte
+   nicht, mit `--comp nics` so wenig wie mit `--comp all`. Was der Mitschnitt
+   neben einer isolierten Session hält, ist der Draht, auf dem die Session nicht
+   redet.
 7. **Nichts wird installiert.** `pktmon` liegt in Windows.
 
 ## Nicht-Ziele
@@ -204,8 +218,9 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    Adapter übergeben — die Erfassung wählt also keinen, und eine Angabe, welcher es sei,
    behauptete eine Entscheidung, die nicht getroffen wird. Der Aufnehmer nennt darum
    keinen Adapter, und Ziel 2 heißt genauer: **jede Netzkarte dieser Maschine**, was auf
-   dieser VM die mit der Standardroute und sonst nichts ist. Aufgabe 8 misst, ob das auch
-   den Verkehr zwischen zwei eigenen Adressen einschließt; nur dann trägt Ziel 6.
+   dieser VM die mit der Standardroute und sonst nichts ist. Aufgabe 8 hat gemessen, ob das
+   auch den Verkehr zwischen zwei eigenen Adressen einschließt: **nein**, und mit
+   `--comp all` ebenso nicht — siehe Messung 3. Ziel 6 trägt damit nicht.
 4. **Das Fenster einer Einreichung reicht von ihrem `submitted_at` bis zur
    nächsten Einreichung oder zum Stopp der Aufnahme, je was zuerst kommt.**
 
@@ -267,11 +282,25 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    worum es ging, und die Aufnahme läse sich wie eine vollständige. Das ist das
    erste Anti-Ziel wörtlich. Am Limit wird gestoppt, und dass gestoppt wurde,
    steht im Bericht.
+
+   **Nachtrag (Aufgabe 8, auf der VM nachgemessen).** Die zweite Hälfte dieser
+   Entscheidung hält nicht: `--log-mode` *nicht* anzugeben wählt zirkulär.
+   `pktmon start` druckt „Protokollierungsmodus: Circular", `pktmon start help`
+   sagt „Standard ist kreisförmig". Am Limit wird also nicht gestoppt, sondern
+   es gehen die ältesten Pakete — und mit kleiner Grenze kam eine belastete
+   Erfassung zweimal mit **null Paketen** heraus, während mit großer Grenze
+   dieselbe Last vollständig durchkam. Was bleibt: `--log-mode circular` wird
+   weiter nicht geschrieben (es wäre dieselbe Wahl, nur ausgesprochen), `SIZE_MB`
+   ist groß gesetzt, und die Sätze, die „stoppt am Limit" behauptet haben, sagen
+   jetzt, was gemessen wurde (`net_record.ETL_AT_LIMIT`). Den Modus zu wechseln
+   (`--log-mode multi-file` schreibt mehrere Dateien, die dieser Aufnehmer nicht
+   kennt) ist eine Entscheidung für eine eigene Aufgabe, keine Messung.
 12. **Platz:** ein eigener, kleinerer Behalte-Zähler und ein Byte-Budget, nicht
    die `NETWORK_KEEP = 20` Ordner der Session. Ein Session-Ordner hält eine
    *erzeugte* Capture mit eigenen Obergrenzen; ein Aufnahme-Ordner hält eine
-   `.etl`, die gewandelte `adapter.pcapng` und die Dateien der Einreichungen, von
-   einer Größe, die noch niemand gemessen hat. Die Zahl setzt Messung 1.
+   `.etl`, die gewandelte `adapter.pcapng` und die Dateien der Einreichungen.
+   Die Zahlen setzt Messung 1 und hat sie gesetzt: `SIZE_MB = 10240`,
+   `KEEP = 5`, `BUDGET_BYTES = 12 GiB`.
 13. **Die Dateien verlassen die VM über eine enge Route**, die nur die Dateien
    *einer* Aufnahme an ihrer Id ausliefert — und keinen Pfad annimmt, den der
    Client schickt. Grund: so wird kein Text des Clients hier zu einem Pfad. Die
@@ -308,20 +337,138 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
   (verworfene Pakete meldet pktmon selbst über `--type drop` und seine Zähler).
 - Die Zeitgrenze einer Aufnahme. Sie darf nicht unter der `HARD_CAP_S = 1800`
   einer Session liegen, sonst endet die Aufnahme mitten in einer Session.
-- Ob `--comp nics` den Verkehr zu den eigenen `198.18`-Adressen der Maschine
-  sieht (beide Enden lokal). Sieht er ihn nicht, braucht Ziel 6 `--comp all`
-  oder fällt weg — das entscheidet Messung 3, nicht eine Annahme.
 
-## Was nachgemessen werden muss, bevor es als fertig gilt
+  **Nachtrag (Aufgabe 8, gemessen).** `CAP_S = 2 * HARD_CAP_S` = 3600 s steht
+  weiter, und Messung 1 spricht dagegen: bei 143 MB/min sind das 8,4 GB `.etl`
+  und ebenso viel Wandlung, ein Ordner von ~17 GB. Geändert wird die Zahl hier
+  nicht — die Beziehung ist von einem Test festgehalten und in drei Dokumenten
+  als *Luft* beschrieben, nicht als Versprechen —, aber gesagt: wer eine ganze
+  Stunde auf dem stärksten gemessenen Draht aufnimmt, schreibt 17 GB. `SIZE_MB`
+  ist darum über diesen Wert gesetzt, nicht darunter.
+- ~~Ob `--comp nics` den Verkehr zu den eigenen `198.18`-Adressen der Maschine
+  sieht (beide Enden lokal).~~ **Gemessen (Aufgabe 8):** nein — und `--comp all`
+  auch nicht. Siehe Messung 3; `nics` bleibt, Ziel 6 fällt weg.
 
-Keine dieser Zahlen ist heute bekannt:
+## Was nachgemessen wurde
 
-1. **Wie groß eine Minute Aufnahme auf dieser Kammer wird.** Die Dienste reden
-   dauernd: in einem Lauf waren von 75 Ereignissen 40 Windows-Hausarbeit.
-2. **Was `pktmon start` und `stop` kosten** (die Session misst ihre eigenen
-   Schritte genauso: 108–151 ms für eine Adresse, 135 ms für eine Entfernung).
-3. **Ob die Gegenprobe aufgeht:** enthält der Adapter-Mitschnitt einer isolierten
-   Session dieselben Gespräche wie die erzeugte `capture.pcap`? Das ist Ziel 6,
-   und es ist die erste Gelegenheit, `CaptureWriter` am Draht zu prüfen.
-4. **Ob die verworfenen UDP-Datagramme wirklich auftauchen** — der Grund, aus dem
-   der Knopf im abgeschotteten Modus laufen darf.
+Alle vier Zahlen sind am 02.12.2026 auf der Projekt-VM (192.168.64.4, deutsches
+Windows, Build 26200.9974, ARM64, Web-UI auf Port 9000) mit
+`scripts/measure-recording.py` gemessen. Jede Messung steht mit dem, was lief,
+daneben; die Rohwerte liegen in den Lauf-Ordnern unter
+`.superpowers/measure/recording/` und im Bericht
+`.superpowers/sdd/2026-12-01-packet-capture/task-8-report.md`.
+
+1. **Wie groß eine Minute Aufnahme auf dieser Kammer wird — es hängt am Draht,
+   über zwei Größenordnungen.** Gemessen mit `--comp nics --pkt-size 0`:
+
+   | Draht | `.etl` je Minute | `adapter.pcapng` je Minute | Verhältnis | Pakete/s |
+   |---|---|---|---|---|
+   | leer (Task 7, über den Knopf) | ~1,9 MB | ~5,6 MB | 3,1× | ~220 |
+   | über den Knopf, Phase-2-Probe isoliert daneben, Panel offen (60,5 s: 9.032.738 B / 19.713.464 B) | **8,96 MB** | **19,56 MB** | **2,18×** | 267 |
+   | 4 Host-Threads holen die Seite (44,1 s: 34.744.957 B / 59.725.208 B) | 47,2 MB | 81,2 MB | 1,72× | 1066 |
+   | das Panel des Betreibers pollt `/api/firewall/connections?max=5000` (22,9 s: 54.519.390 B / 55.300.280 B) | **142,8 MB** | **144,9 MB** | **1,01×** | 1804 |
+
+   Zwei Dinge, die niemand erwartet hatte. Erstens: **das Verhältnis ist keine
+   Konstante** (die 3× aus Task 7 waren ein Punkt, nicht die Regel). Die `.etl`
+   ist komprimiert, das pcapng nicht — je besser der Verkehr komprimiert, desto
+   größer das Verhältnis. Ein Ordner ist also bis zu doppelt so groß wie seine
+   `.etl`, plus die Schnitte. Zweitens: **der stärkste gemessene Draht ist TDCs
+   eigener.** Die Request-Zeilen im Mitschnitt nennen ihn: `GET
+   /api/firewall/connections?max=5000&since=…` im Sekundentakt, User-Agent
+   „Mozilla/5.0 (Macintosh…)" — der offene FIREWALL-Tab des Betreibers auf dem
+   Host, über genau den Adapter, der aufgenommen wird (Entscheidung 9). Wer den
+   roten Knopf drückt, hat die Seite offen; 143 MB/min ist damit der Fall, für
+   den die Zahlen da sind, und nicht der Ausnahmefall.
+
+   Dazu eine Messung, die Entscheidung 11 den Boden wegzieht: **was `--file-size`
+   tut, ist nicht, was die Entscheidung annahm — und es ist aus der Zahl nicht
+   vorhersagbar.** `pktmon start` druckt selbst „Protokollierungsmodus:
+   Circular", und `pktmon start help` sagt „Standard ist kreisförmig" — wer
+   `--log-mode` nicht angibt, *bekommt* zirkulär, und was geht, sind die
+   **ältesten** Pakete. Gemessen, während dieser Host die Seite der Web-UI zog,
+   um den Draht zu belasten: bei `--file-size 16` kam die Erfassung mit **null
+   Paketen** heraus (zweimal, `.etl` 3.397 bzw. 3.409 Byte, `pktmon stop`: „keine
+   Ereignisse verloren", `etl2pcap`: „Pakete insgesamt: 0"); bei 32 und 64, unter
+   5,7 MB/s Draht, fehlten die ältesten ~12 s, obwohl die Datei weit unter ihrer
+   Grenze lag (3,1 MB von 32, 8,5 MB von 64); bei 512 kamen 44 s vollständig
+   heraus (47.019 Pakete, erstes Paket 0,8 s nach dem Start) und ebenso die
+   Minute über den Knopf (erstes Paket 0,55 s nach dem Start, 60,46 s von
+   60,49 s in der Datei). Eine Grenze ist die Zahl auch nicht: `--file-size 4`
+   ließ 7.327.450 Byte. Was daraus für die Zahl folgt, ist bescheiden und
+   gemessen: vollständig kam heraus, was eine große Grenze hatte.
+
+   Gesetzt (`webui/net_record.py`, mit der Messung im Kommentar):
+   `SIZE_MB = 10240` (10 GiB — groß, weil jede Erfassung, die vollständig
+   herauskam, 512 oder mehr hatte und beide leeren 16; und über den 8,4 GB, die
+   143 MB/min in einem ganzen `CAP_S` schreiben. Die Datei wird nicht reserviert:
+   `--file-size 10240` ergab nach 2 s 27.536 Byte, und C:\ hatte 94,4 GB frei),
+   `KEEP = 5` (unverändert, aber nicht mehr als Platzgrenze: ein Ordner reicht
+   von 3 MB bis ~17 GB), `BUDGET_BYTES = 12 GiB` (eine ganze Aufnahme über
+   `HARD_CAP_S` bei 290 MB/min Ordnerwachstum sind 8,5 GB — die Aufnahme vor
+   dieser soll nicht weggeräumt werden, weil sie lang war).
+
+2. **Was `pktmon start` und `stop` kosten.** Auf dem Gast gemessen (Stopwatch um
+   den Aufruf): `pktmon start` **100–342 ms** (sechs Läufe: 100, 107, 139, 164,
+   190, 342), `pktmon stop` **655–2.249 ms**, `pktmon etl2pcap` **276 ms** für
+   eine 0,7-MB-`.etl` bis **7.464 ms** für 34,7 MB (~215 ms je MB).
+
+   Über den Knopf, also was der Betreiber wartet: `POST /api/network/recording`
+   antwortet nach **0,64 s**, `phase` liest `running` nach **2,65 s**. `DELETE`
+   antwortet sofort (<10 ms); die Phasen des Stopps, durch Pollen von `GET` im
+   Viertelsekundentakt auseinandergehalten: Erfassung gestoppt **1,84 s**, `.etl`
+   gemessen 1,84 s, gewandelt **2,39 s**, Schnitte 2,39 s, `idle` (Berichte,
+   `recording.json`, Pflege) **5,55 s**. Der Stopp einer Minute kostet den
+   Betreiber also **5,5 s**, davon ein Drittel pktmon und der Rest die dreizehn
+   Module der Analyse.
+
+3. **Die Gegenprobe geht nicht auf — und `--comp all` hilft nicht.** Das ist die
+   Messung, die Ziel 6 entscheidet, und sie entscheidet dagegen.
+
+   Zuerst die Frage der zurückgezogenen Entscheidung 3: sieht die Erfassung ein
+   Paket, dessen beide Enden Adressen dieser Maschine sind? Zweimal je Selektor
+   gemessen, mit einer Gegenkontrolle außerhalb der Maschine in derselben Datei
+   (eine Namensauflösung, die den Rechner verlässt, steht in beiden Mitschnitten):
+   **weder `nics` noch `all` sieht ihn.** Ein Gespräch zur eigenen Adresse
+   (`http://192.168.64.4:9000/…` vom Gast, HTTP 200) und ein Datagramm dorthin
+   stehen in keinem der vier Mitschnitte; `local_pair_packets` ist überall 0.
+   `--comp all` kostet dabei: es protokolliert **jedes Paket viermal** (ein
+   gesendetes Datagramm, vier Frames) und schreibt Frames **ohne
+   Ethernet-Header** in eine Datei, deren einziges Interface LINKTYPE_ETHERNET
+   (1) sagt — 73 bis 103 von ~7.000–8.000 —, die `net_flows` dann 14 Byte
+   versetzt liest. Also bleibt **`--comp nics`**, und zwar gemessen.
+
+   Dann die Gegenprobe selbst, in der Aufnahme über den Knopf, mit der
+   Phase-2-Probe isoliert daneben: die erzeugte `capture.pcap` der Session hält
+   **44 Gespräche / 286 Pakete**, alle `192.168.64.4:<port> ↔ 198.18.1.x:<port>`.
+   Der Adapter-Mitschnitt derselben Minute (16.163 Pakete) hält davon **zwei
+   Pakete**: das SYN von `192.168.64.4:54437 → 198.18.1.1:80` und seine
+   Wiederholung eine Sekunde später (`flags=0x02`, 66 Byte, Ethernet-Frame) — und
+   von den anderen 43 Gesprächen **nichts**. Der Grund ist der der ersten
+   Messung: die Server des Fake Internet liegen auf eigenen Adressen dieser
+   Maschine, der Verkehr läuft im Stack zurück und erreicht die Netzkarte nie;
+   die beiden SYN sind das, was hinausging, bevor die Route zur frisch gesetzten
+   198.18.1.1 stand.
+
+   **Ziel 6 trägt damit nicht.** Für eine isolierte Session ist der
+   Adapter-Mitschnitt keine Gegenprobe der erzeugten `capture.pcap`, und mit
+   `pktmon` ist auf dieser Maschine auch keine zu bekommen. Was der Knopf
+   liefert, liefert er für **online**-Detonationen, wo der Verkehr die Maschine
+   wirklich verlässt; neben einer isolierten Session nimmt er den Draht auf, auf
+   dem die Session nicht redet. Der Bericht sagt das von sich aus nicht — das ist
+   die eine Lücke, die diese Messung offenlässt (siehe den Bericht zu Aufgabe 8).
+
+4. **Die verworfenen UDP-Datagramme tauchen nicht auf.** Dieselbe Aufnahme, zwei
+   markierte Datagramme während ihrer Minute, jedes mit einem eindeutigen Text in
+   der Nutzlast:
+
+   | Datagramm | in `capture.pcap` | im Adapter-Mitschnitt |
+   |---|---|---|
+   | an `198.18.1.1:49999`, nichts gebunden (`net_catchall.UDP_GAP`) | nein | **nein** |
+   | an `198.18.1.1:69`, gebunden, nicht DNS (`net_listen.UDP_ADDRESS_NOTE`) | ja, 1× (mit der geteilten Adresse als Ziel) | **nein** |
+
+   Beide Lücken der Tabelle oben bleiben also offen: das verworfene Datagramm
+   ist in keiner Datei, und die echte Zieladresse des Nicht-DNS-Datagramms ist
+   nirgends nachzulesen. Der Grund ist derselbe wie bei 3. Damit ist auch der
+   Satz „Auch während einer isolierten Detonation erlaubt, um IOCs zu sammeln"
+   nicht falsch — der Knopf läuft und nimmt auf —, aber die IOCs, um die es dabei
+   ging, kommen so nicht dazu.

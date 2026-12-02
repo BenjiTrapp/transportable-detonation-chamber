@@ -244,9 +244,10 @@ def test_a_capture_the_sample_stopped_is_noticed_and_said(tmp_path):
 
 
 def test_a_capture_that_hit_its_size_limit_says_from_when_it_is_cut(tmp_path):
-    """The ``.etl`` at its limit: pktmon stops logging there and never overwrites the oldest packets, so the end of
-    the recording is missing. ``incomplete`` must name the limit and the last moment the recording holds - without
-    it a submission late in the recording reads as having been quiet."""
+    """The ``.etl`` at its limit: pktmon's log mode is circular, so what goes is the *oldest* - and measured on the
+    VM a loaded capture does not always hold its whole span even below its limit (Measurement 1). ``incomplete``
+    must name the limit and the last moment the recording holds - without it a submission anywhere in the recording
+    reads as having been quiet."""
     clock = _Clock(1000.0)
     rec, ops = _running(tmp_path, clock=clock, size_mb=1)
     clock.at(1010.0)
@@ -700,9 +701,10 @@ def test_a_submission_outside_a_recording_asks_nothing_of_the_session_hook(tmp_p
 
 
 def test_a_session_that_ran_during_the_recording_is_a_note_and_not_the_mode(tmp_path):
-    """Goal 6: a recording during an isolated session is allowed and is expressly the cross-check. That session's
-    own servers answered inside this machine, and that is a note in the report - never the mode, because what is in
-    an adapter capture went over the wire."""
+    """A recording during an isolated session is allowed, and what it is worth beside one is what Measurement 3
+    found: that session's own servers answered inside this machine, over no network card, so the note says the
+    session ran *and* that its traffic is not in here - never the mode, because what is in an adapter capture went
+    over the wire."""
     clock = _Clock(1000.0)
     session = {"phase": "running", "id": "ses-1", "mode": "isolated"}
     rec, _ops = _running(tmp_path, clock=clock, session_status=lambda: dict(session))
@@ -719,7 +721,9 @@ def test_a_session_that_ran_during_the_recording_is_a_note_and_not_the_mode(tmp_
     for row in status["reports"]:
         assert row["report"]["mode"] == "online"
         note = row["report"]["note"]
-        assert "ses-1" in note and "isolated" in note and "cross-check" in note
+        assert "ses-1" in note and "isolated" in note and "no cross-check" in note
+        # and it never reads as the cross-check it was planned to be, which the measurement took away
+        assert "is the cross-check" not in note
 
 
 def test_a_recording_beside_no_session_says_nothing_about_one(tmp_path):

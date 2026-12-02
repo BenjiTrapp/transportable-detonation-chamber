@@ -129,16 +129,47 @@ REPORT_MODE = "online"
 
 MB = 1024 * 1024
 
-# The three numbers of the space a recording may take are **provisional**: nobody has measured how large a minute of
-# recording is on this chamber (Measurement 1 of docs/superpowers/specs/2026-12-01-packet-capture-design.md, which
-# Task 8 of its plan runs on the VM and which then replaces these values and this comment). They are named here,
-# with what they are for, rather than written into the code as numbers that would look measured.
-SIZE_MB = 512                           # --file-size of one recording's .etl: pktmon stops logging there
+# The three numbers of the space a recording may take, **measured on the project's VM on 2026-12-02** with
+# scripts/measure-recording.py (Measurement 1 of docs/superpowers/specs/2026-12-01-packet-capture-design.md, which
+# carries every reading). Three things it found, and all three are in the numbers below:
+#
+#   * **How large a minute is depends on what is on the wire, over two orders of magnitude.** Through this button,
+#     with the Phase 2 probe detonating in an isolated session beside it, 60.5 s left 9,032,738 bytes of ``.etl``
+#     and 19,713,464 of ``adapter.pcapng``: 9 and 20 MB a minute, 29 MB a minute of folder. With the operator's own
+#     panel polling its connections - TDC's own traffic, over the very adapter being recorded - 22.9 s left
+#     54,519,390 bytes of ``.etl``: **143 MB a minute**, and the conversion as much again. On an idle wire it is
+#     2 MB a minute.
+#   * **The conversion is 1.0 to 3.1 times the ``.etl``**, not a constant: the ``.etl`` is compressed and a pcapng
+#     is not, so the ratio follows how compressible the traffic was (1.01x bulk HTTP, 2.18x through the button,
+#     3.1x an idle wire). A folder is therefore up to about twice its ``.etl``, plus the cuts.
+#   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
+#     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
+#     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes
+#     is the *oldest*, not the newest. Measured, with this host pulling the web UI's page to load the wire: at
+#     ``--file-size 16`` the capture came out holding **no packet at all**, twice (the ``.etl`` 3,397 and 3,409
+#     bytes, ``pktmon stop`` reporting no lost events and ``etl2pcap`` "Pakete insgesamt: 0"); at 32 and 64, under
+#     5.7 MB/s of wire, the oldest 12 s were missing although the file was far below its limit (3.1 MB of 32,
+#     8.5 MB of 64); at 512 a 44 s window came out whole, and so did a 60 s recording through the button (its first
+#     packet 0.55 s after the start). The limit is also not a bound: ``--file-size 4`` left 7,327,450 bytes.
+#     What follows for the number is modest and measured: the values that came out whole were the large ones.
+SIZE_MB = 10240                         # --file-size of one recording's .etl, 10 GiB: large, because every capture
+                                        # that came out whole was measured at 512 or above and both that came out
+                                        # empty were at 16, and above the 8.4 GB the heaviest wire measured
+                                        # (143 MB/min) writes in a whole ``CAP_S``. The file is not reserved
+                                        # (``--file-size 10240`` took 27,536 bytes in 2 s) and C:\ on this chamber
+                                        # had 94.4 GB free
 KEEP = 5                                # recording folders kept, newest first - fewer than the session's
-                                        # net_runner.NETWORK_KEEP = 20, because a recording folder holds an .etl,
-                                        # its conversion and the cuts, where a session folder holds a generated
-                                        # capture with limits of its own
-BUDGET_BYTES = 8 * 1024 * MB            # and no more of them than this many bytes (8 GiB), counted from the newest
+                                        # net_runner.NETWORK_KEEP = 20, and it is not what bounds the disk: one
+                                        # folder measured 3 MB (an idle minute) to 29 MB (a minute through the
+                                        # button) and reaches ~17 GB for an hour of the heaviest wire, a span of
+                                        # three orders of magnitude that no count of folders can bound. The budget
+                                        # below is what bites; this keeps the ordinary case tidy
+BUDGET_BYTES = 12 * 1024 * MB           # and no more of them than this many bytes (12 GiB), counted from the
+                                        # newest: enough for one whole recording of the longest a session may run
+                                        # (net_session.HARD_CAP_S = 1800 s at 290 MB/min of folder, 8.5 GB), so the
+                                        # recording before this one is not pruned away for being long. The newest
+                                        # is never counted out (``_prune``), so the worst case on disk is one
+                                        # recording plus this
 
 # A session runs for at most ``net_session.HARD_CAP_S``, so a recording must be able to hold a whole one: written as
 # a multiple of it, because a recording that ended mid-session would cut a detonation in half. Twice over leaves
@@ -165,9 +196,12 @@ CONVERTED_IN_PART = ("the conversion of this recording did not finish (the faile
                      "is there: it holds as much of the recording as had been written when the conversion broke "
                      "off, and it is the only capture a window of this recording could be cut out of. No window "
                      "of this recording is a window of the whole recording; what each one came to is on its row")
-ETL_AT_LIMIT = ("the capture file reached its size limit of %d MB (%d bytes of %d): pktmon stops logging there and "
-                "never overwrites the oldest packets, so this recording is cut at its end. %s. A submission late in "
-                "the recording reads as quiet when its traffic is simply not in the file")
+ETL_AT_LIMIT = ("the capture file reached its size limit of %d MB (%d bytes of %d): pktmon's log mode is circular - "
+                "its own start prints so - so what goes at the limit is the *oldest* of this recording and not its "
+                "end, and measured on this chamber a loaded capture does not always hold its whole span even below "
+                "its limit. So this recording is not to be read as one that holds its own beginning, and how much "
+                "of it is missing cannot be told from here. %s. A submission anywhere in the recording reads as "
+                "quiet when its traffic is simply not in the file")
 TRUNCATED = ("the converted capture ends in the middle of a record: the recording was cut off, and what was on the "
              "wire after that point is in no file of this recording")
 WINDOW_TOO_EARLY = ("the window of submission %s (%s to %s) ends before the moment that submission was sent (%s), so "
@@ -219,11 +253,22 @@ STEP_FAILED = "the step %s of the stop failed: %s"
 NOT_ANALYZED = ("the capture %s of this recording could not be analyzed (%s), so it is in no report of this web UI: "
                 "what it holds is in the file alone, and nothing here says it holds nothing")
 
+# A session beside the recording is a note and never the mode (the spec's decision 8). What the note said before
+# Measurement 3 - that this recording is the cross-check of the capture that session generated for itself - is
+# measured to be false on this chamber and says the opposite of what the file holds, so it says what was measured
+# instead: of the 44 conversations one session's own generated capture held, the recording of the same minute held
+# two packets, a SYN and its retransmission, because the fake internet's servers sit on this machine's own
+# addresses and that traffic never reaches a network card (with ``--comp all`` no more than with ``nics``). The
+# note is the one place a reader of *this* report would look for it.
 SESSION_RAN = ("a session of the fake internet ran while this recording was made (%s): what reached the names of "
-               "that session was answered by TDC's own servers inside this machine and not by the internet, and "
-               "this recording is the cross-check of the capture that session generated for itself. The mode of "
-               "this report is %s all the same: these are the packets that went over the wire. A session that "
-               "began and ended between two of the moments this recording was asked anything is in no note here")
+               "that session was answered by TDC's own servers inside this machine and not by the internet - and "
+               "those servers sit on addresses of this machine, so that traffic went back through the stack and "
+               "over no network card. It is therefore not in this recording and this recording is no cross-check "
+               "of the capture that session generated for itself: measured on this chamber, of 44 conversations in "
+               "such a capture two packets were in the recording of the same minute. What is here is the wire that "
+               "session was not talking on. The mode of this report is %s all the same: these are the packets that "
+               "went over the wire. A session that began and ended between two of the moments this recording was "
+               "asked anything is in no note here")
 
 # What the report of the *whole adapter* says of what it scored and what it set aside. A session's own sentences
 # (``net_session._traffic_note``, ``net_session.unattributed_incomplete``) are exact for the report of one
@@ -914,8 +959,10 @@ class Recorder:
 
     def _measure_etl(self, state):
         """How large the capture file is, now that it is closed, and how large it was allowed to be. Both are in
-        the report: whether pktmon stops exactly at its ``--file-size``, just under or just over it is not measured
-        (Measurement 1), so the reading is there to be checked rather than believed.
+        the report, because pktmon does not stop at its ``--file-size``: measured on the VM (Measurement 1), a
+        capture given ``--file-size 4`` left 7,327,450 bytes and one given 1 left 1,837,886 - about 1.8 times the
+        limit in both - so the reading is there to be checked rather than believed, and a file *under* the limit is
+        no promise that nothing was lost (``ETL_AT_LIMIT``).
 
         ``etl_measured`` is whether the reading was made at all. A reading that failed must not be read as "there
         is no capture file": "measured and absent" and "could not be measured" are two different statements, and
@@ -1157,7 +1204,8 @@ class Recorder:
 
     def _session_note(self, state):
         """What a report says when a session of the fake internet was seen beside this recording, or "" when none
-        was (the spec's Goal 6: the recording is allowed during one and is expressly the cross-check). Beyond
+        was (the spec's Goal 6, retracted by Measurement 3: the recording is allowed during one and is **not** the
+        cross-check it was planned to be - ``SESSION_RAN`` says which and why). Beyond
         ``MAX_SESSIONS_NAMED`` the rest are counted rather than dropped: a note that named some of them and said
         nothing of the others would read as the whole list."""
         seen = state["sessions"]
@@ -1276,7 +1324,8 @@ class Recorder:
     def _prune(self, current):
         """Keep the newest ``keep`` recording folders, and of those only as many as ``budget_bytes`` holds, counted
         from the newest (the pattern of ``net_runner._prune``, with a byte budget of its own: a recording folder
-        holds a capture file of a size nobody has measured yet).
+        measured 3 MB for an idle minute and 29 MB for a minute through the button, and is the one of the two the
+        count of folders cannot bound - see ``BUDGET_BYTES``).
 
         The recording that was just made is never counted out and never removed; a folder that is not a recording's
         is never touched. A folder a web UI that died left is pruned like any other: it is the recovery that names

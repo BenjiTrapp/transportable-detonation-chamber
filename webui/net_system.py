@@ -74,14 +74,23 @@ _THUMBPRINT = re.compile(r"[0-9A-Fa-f]{40}")
 
 # The packet capture. pktmon has one session: one ``start``, one ``stop``, one ``status`` (measured on the project's
 # VM, where PktMon.exe is in System32 and ``etl2pcap`` writes pcapng).
-CAPTURE_COMPONENTS = "nics"     # --comp: the network cards. Whether that also sees traffic between two of this
-                                # machine's own addresses is still to be measured on the VM; the measurement may
-                                # make it "all".
+#
+# ``--comp nics`` stays, and now by measurement rather than by assumption (Measurement 3 of
+# docs/superpowers/specs/2026-12-01-packet-capture-design.md, run on 2026-12-02 by scripts/measure-recording.py).
+# The open question was whether the network cards also see a packet whose two ends are both this machine - what an
+# isolated session's traffic is, because the fake internet puts its servers on this machine's own addresses.
+# Measured, twice for each selector, with an off-machine control in the same capture: **neither ``nics`` nor ``all``
+# sees it**. A conversation to this machine's own address (``http://192.168.64.4:9000/...`` from the guest) and a
+# datagram to it are in neither capture, while a lookup that leaves the machine is in both. So ``all`` buys nothing
+# here, and it costs: it logs every packet **four times** (one datagram, four frames) and writes frames without
+# their Ethernet header into a file whose one interface says LINKTYPE_ETHERNET, which ``net_flows`` then reads 14
+# bytes out of place. What that measurement means for the recording's worth is in the spec, under Measurement 3.
+CAPTURE_COMPONENTS = "nics"     # --comp: the network cards, and not ``all`` - see above
 # The one thing read of ``pktmon status``: the line that says no capture is under way. Its words are the machine's
-# language. Measured on the project's VM (German): "Paketmonitor wird nicht ausgef" + u-umlaut + "hrt." - and the
-# runner decodes a console of an OEM code page as UTF-8, so that byte arrives broken and the match stops before it.
-# "not running" is the English form of the same message, admitted without having been measured. Anything else counts
-# as *running* (``capture_running``).
+# language. Measured on the project's VM (German): "Paketmonitor wird nicht ausgef" + u-umlaut + "hrt." - whole, as
+# UTF-8, because that is what pktmon writes and what the runner decodes (the two outputs, as the runner hands them
+# over, are in tests/test_net_system.py). "not running" is the English form of the same message, admitted without
+# having been measured. Anything else counts as *running* (``capture_running``).
 _CAPTURE_NOT_RUNNING = re.compile(r"not running|nicht ausgef", re.IGNORECASE)
 
 ERROR_INSUFFICIENT_BUFFER = 122

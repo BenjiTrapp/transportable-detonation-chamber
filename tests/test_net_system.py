@@ -1934,13 +1934,36 @@ def test_every_one_of_windows_own_processes_has_its_folders_or_has_no_image_file
 # the packet capture: pktmon's one session
 # --------------------------------------------------------------------------------------------------
 
-# What pktmon status prints when no capture is under way, as the web UI's runner hands it over. Measured on the
-# project's VM (a German Windows): "Paketmonitor wird nicht ausgef" + u-umlaut + "hrt." - and the runner decodes the
-# console as UTF-8, so a single byte of an OEM code page arrives as the replacement character.
-NOT_RUNNING_DE = "\r\nPaketmonitor wird nicht ausgef\ufffdhrt.\r\n"
-# What a *running* session prints was not measured. This stands for any output that is not the "not running" line,
-# which is all these tests need: everything else counts as running.
-OTHER_STATUS = "\r\nPaketmonitor l\ufffduft\r\nPaketzaehler: 1234\r\n"
+# What pktmon status prints, as the web UI's own runner hands it over - ``firewall_rules.run_powershell``: no shell,
+# ``text=True``, ``encoding="utf-8"``, ``errors="replace"``. **Both measured** on the project's VM (German Windows,
+# build 26200.9974, ARM64) on 2026-12-02 with scripts/measure-recording.py, which runs that very runner in the guest
+# under the web UI's own interpreter and prints what it returned: ``STATUS_NOT_RUNNING`` in its preflight, with no
+# capture under way, and ``STATUS_RUNNING`` while its own ``pktmon start --capture --comp nics`` ran. Both arrived on
+# stdout, stderr empty, exit code 0.
+#
+# Two things the constants here claimed before the measurement were wrong, and the strings are kept exactly as they
+# came rather than tidied: pktmon writes its output as UTF-8, so the umlaut arrives whole and not as the replacement
+# character this file used to carry, and the runner reads with universal newlines, so every line ends in "\n" and
+# none in "\r\n". Only the "not running" line is read by ``capture_running`` (``_CAPTURE_NOT_RUNNING``); everything
+# in the running output - which names the log mode, the file, its limit and the lost events - counts as *running*
+# because none of it matches that line.
+STATUS_NOT_RUNNING = "\nPaketmonitor wird nicht ausgef\u00fchrt.\n"
+STATUS_RUNNING = (
+    "\nErfasste Daten:\n    Paketz\u00e4hler, Paketerfassung\n"
+    "\nAufzeichnungstyp:\n    Alle Pakete\n"
+    "\n\u00dcberwachte Komponenten:\n    Netzwerkadapter\n"
+    "\nPaketfilter:\n    Keine\n"
+    "\nLogger-Parameter:\n"
+    "    Logger-Name:        PktMon\n"
+    "    Protokollierungsmodus:       Circular\n"
+    "    Protokolldatei:           C:\\ProgramData\\TDC-measure\\comp-nics.etl\n"
+    "    Max. Dateigr\u00f6\u00dfe:      64 MB\n"
+    "    Verwendeter Arbeitsspeicher:        192 MB\n"
+    "    Verlorene Ereignisse:        0\n"
+    "\nEreignisanbieter:\n"
+    "    ID                       Stufe Schl\u00fcsselw\u00f6rter \n"
+    "    --                       ----- --------------- \n"
+    "    Microsoft-Windows-PktMon     4            0x32 \n")
 
 
 def test_the_fake_records_the_capture_calls_and_answers_whether_one_runs():
@@ -2002,7 +2025,7 @@ def test_the_capture_file_is_converted_to_pcapng_by_etl2pcap(win):
 
 
 def test_a_capture_runs_unless_the_status_says_it_does_not(win):
-    ops, run = _ops({"pktmon.exe": [(0, NOT_RUNNING_DE, "")]})
+    ops, run = _ops({"pktmon.exe": [(0, STATUS_NOT_RUNNING, "")]})
     assert ops.capture_running() is False
     assert [c[1:] for c in run.calls] == [["status"]]
     # the English words of the same message are read too, so a machine that is not the project's German VM is not
@@ -2010,11 +2033,18 @@ def test_a_capture_runs_unless_the_status_says_it_does_not(win):
     ops, _ = _ops({"pktmon.exe": [(0, "Packet Monitor is not running.", "")]})
     assert ops.capture_running() is False
     # which of the two streams pktmon writes that line to was not measured, so both are read
-    ops, _ = _ops({"pktmon.exe": [(0, "", NOT_RUNNING_DE)]})
+    ops, _ = _ops({"pktmon.exe": [(0, "", STATUS_NOT_RUNNING)]})
     assert ops.capture_running() is False
 
 
-@pytest.mark.parametrize("out", ["", OTHER_STATUS, "Packet Monitor is running", "garbage that is no status at all"])
+def test_the_measured_status_of_a_running_capture_reads_as_running(win):
+    """The output measured while a capture ran, word for word: nothing in it matches the "not running" line, so it
+    counts as running - the reading the stop of a recording depends on."""
+    ops, _ = _ops({"pktmon.exe": [(0, STATUS_RUNNING, "")]})
+    assert ops.capture_running() is True
+
+
+@pytest.mark.parametrize("out", ["", STATUS_RUNNING, "Packet Monitor is running", "garbage that is no status at all"])
 def test_a_status_that_cannot_be_read_counts_as_running_so_that_a_stop_is_attempted(win, out):
     ops, _ = _ops({"pktmon.exe": [(0, out, "")]})
     assert ops.capture_running() is True
@@ -2035,13 +2065,13 @@ def test_a_capture_that_stops_is_stopped_with_one_command(win):
 def test_stopping_a_capture_that_is_not_running_is_not_an_error(win):
     # pktmon's exit code and message are localised and a capture that is not running is one of its failures, so
     # absence is judged by looking, as remove_ca does
-    ops, run = _ops({"pktmon.exe": [(1, "", "Error: no capture is running."), (0, NOT_RUNNING_DE, "")]})
+    ops, run = _ops({"pktmon.exe": [(1, "", "Error: no capture is running."), (0, STATUS_NOT_RUNNING, "")]})
     ops.capture_stop()
     assert [c[1:] for c in run.calls] == [["stop"], ["status"]]
 
 
 def test_a_capture_that_will_not_stop_is_an_error_with_the_first_line_of_the_stop(win):
-    ops, run = _ops({"pktmon.exe": [(5, "", "Error: access is denied."), (0, OTHER_STATUS, "")]})
+    ops, run = _ops({"pktmon.exe": [(5, "", "Error: access is denied."), (0, STATUS_RUNNING, "")]})
     with pytest.raises(net_system.SystemOpsError, match="access is denied"):
         ops.capture_stop()
     assert [c[1:] for c in run.calls] == [["stop"], ["status"]]

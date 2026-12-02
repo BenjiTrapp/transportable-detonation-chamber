@@ -223,9 +223,10 @@ knows no processes, so its events are shown capture-wide.
 every network card of this machine with Windows' own `pktmon` — nothing is
 installed for it, and no driver is added — and every sample submitted while it
 runs comes out as a capture of its own, cut out of that one recording by time.
-It is a cross-check beside a detonation and not a replacement for one: it may
+It records the wire beside a detonation and is no replacement for one: it may
 run during an isolated session, and that session's own report still drives the
-verdict.
+verdict. What it is worth beside an isolated session is measured and small —
+that session's traffic never reaches a network card, see below.
 
 One control, and its label is its stage: `RECORD THE ADAPTER` → `STARTING…` →
 `RECORDING` → `STOPPING…` and back. The band beside it says what is happening
@@ -304,8 +305,11 @@ window that held a packet (`kind` `submission`), each opening in the NETWORK tab
 like any other. The mode is `online` — these are the packets that really went
 over the wire. A fake-internet session that ran beside the recording is a *note*
 in the report and never its mode: what reached that session's names was answered
-by TDC's own servers inside this machine, and the recording is the cross-check
-of the capture that session generated for itself.
+by TDC's own servers inside this machine — and those servers sit on addresses of
+this machine, so that traffic went back through the stack over no network card.
+The note says so, because it was measured: of 44 conversations in one session's
+own generated capture, two packets were in the recording of the same minute. A
+recording beside an isolated session is the wire that session is not talking on.
 
 In OVERVIEW such a report carries a **RECORDING** block: the recording's id and
 how long it ran, every reason that recording is not to be read as a complete one
@@ -361,11 +365,27 @@ under it, so a capture can be fetched by its path as well.
   from: the reason of a stop reads "the operator stopped it" whoever asked for
   it, a request from inside the guest included. A session's stop names the
   address it came from; a recording's does not.
-- The capture file has a size limit, and pktmon **stops logging** there rather
-  than overwriting the oldest packets, so a recording that reaches it is cut at
-  its **end**. INCOMPLETE says so and names the last moment the recording holds,
-  or says that how far it got cannot be told, because a submission late in such
-  a recording would otherwise read as having been quiet.
+- The capture file has a size limit, and reaching it is **worse than it was
+  thought to be**: pktmon's log mode is circular (its own `start` says so), so
+  what goes at the limit is the **oldest** packets, not the newest — and measured
+  on the chamber a loaded capture does not always hold its whole span even below
+  its limit (with a small limit two came out holding no packet at all, with a
+  large one the same load came through whole). The limit is therefore set large
+  (`SIZE_MB`, below). If it is reached anyway, INCOMPLETE says so, names the last
+  moment the recording holds — or says that how far it got cannot be told — and
+  says that the beginning is what is missing, because a submission anywhere in
+  such a recording would otherwise read as having been quiet.
+- **What a recording of an isolated session does and does not hold.** The red
+  button may be pressed while the fake internet runs, and it records — but not
+  that session's traffic. Its servers sit on this machine's own `198.18`
+  addresses, so the packets never reach a network card: measured, of the 44
+  conversations the session's own generated `capture.pcap` held, the recording of
+  the same minute held **two packets**, a SYN and its retransmission, and neither
+  of two marked UDP datagrams. `--comp all` makes no difference (it only logs
+  every packet four times). So a recording beside an isolated session is the wire
+  that session is not talking on; it is a recording of an **online** detonation
+  that holds what crossed the wire. Nothing in the report says this for itself —
+  read it here.
 - **Nothing is invented.** A window with no packet in it gets no file (an empty
   capture reads to every tool as "nothing happened on the wire"), and a file
   whose analysis failed gets no report — each with its reason on the row or in
@@ -384,11 +404,18 @@ under it, so a capture can be fetched by its path as well.
   stopped nothing can record), and the folders of recordings that never stopped
   are named and left as they are — their capture file may hold a detonation's
   traffic.
-- **The disk.** Only the newest few recording folders are kept, and of those
-  only as many bytes as a budget allows. How large a minute of recording is on
-  this chamber has not been measured yet, so the size limit, the number of
-  folders kept and that budget (`SIZE_MB`, `KEEP` and `BUDGET_BYTES` in
-  `webui/net_record.py`) are **provisional** values and change when it is.
+- **The disk.** Only the newest few recording folders are kept, and of those only
+  as many bytes as a budget allows. All three numbers are measured
+  (`webui/net_record.py`): a minute of recording is **~2 MB** on an idle wire,
+  **29 MB** through the button with a detonation beside it and **~290 MB** when
+  the operator's own FIREWALL tab is polling its connections over the recorded
+  adapter — the heaviest wire measured on this chamber, and TDC's own traffic.
+  The converted capture is 1.0 to 3.1 times its `.etl`, so a folder is up to
+  twice the `.etl` plus the cuts. Hence `SIZE_MB = 10240` (a large limit, see
+  above), `KEEP = 5` folders and `BUDGET_BYTES = 12 GiB` of
+  older ones — enough for one whole recording of the longest a session may run.
+  The newest recording is never pruned, so an hour of the heaviest wire takes its
+  ~17 GB whatever the budget says.
 
 ### Fake internet: the isolated session
 
