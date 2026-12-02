@@ -16176,7 +16176,8 @@ function networkSessionHtml(report) {
 }
 
 // What the stop did to the sample's processes before it gave the network back (Ruling 196)
-function networkSessionSampleHtml(sample) {    const p = sample && typeof sample === 'object' ? sample : null;
+function networkSessionSampleHtml(sample) {
+    const p = sample && typeof sample === 'object' ? sample : null;
     if (!p) return '';
     const named = list => networkList(list).filter(e => typeof e === 'object')
         .map(e => `${networkText(e.pid)} ${networkText(e.process)}${e.reason ? ' (' + networkText(e.reason) + ')' : ''}${e.error ? ': ' + networkText(e.error) : ''}`);
@@ -16212,35 +16213,75 @@ function networkRecordingOf(report) {
     return r && typeof r === 'object' && !Array.isArray(r) ? r : null;
 }
 
-// The RECORDING block of OVERVIEW: the recording, its reasons, and the window of every submission in it
+// Which list of windows report.recording.submissions is: `all` when it can only be the whole recording's,
+// `own` when it can only be the one window this report is of, and neither when nothing proves either.
+//
+// net_record narrows the list to the single row of a submission's window report and leaves every row on the
+// whole adapter's (`_report_of`: marked["submissions"] = [submission]; `_marks`: "the windows it names - its
+// own, or all of them"). So a count of these rows is this *report's* and is not the recording's, and a block
+// that puts one beside RECORDING and RAN - which are the recording's - states a number the recording did not
+// have on every window report of a recording with more than one submission. Only a proven reading is claimed:
+//
+//   * more than one row can only be the whole recording's list: a window report carries exactly one
+//   * report.sample_sha256 is set on exactly a window's report and is null on the adapter's (net_record:
+//     "only a window belongs to a sample"), so a sha here says this report is one window's
+//
+// Neither proves anything about the adapter's report of a recording with a single submission, nor about a
+// window of a submission whose hash could not be read (net_record keeps the row and names its file
+// "nosha256"), so in that case the list is named as what it is - the windows in this report - and nothing is
+// said of the recording's own count. The two are mutually exclusive by construction, so a hash arriving beside
+// several rows - which net_record does not do - falls to the neutral reading and never titles a list of many
+// as one window.
+function networkRecordingWindows(report, rows) {
+    return {all: rows.length > 1, own: rows.length === 1 && !!networkText(report && report.sample_sha256)};
+}
+
+// The RECORDING block of OVERVIEW: the recording, its reasons, and the window of every submission this report names
 function networkRecordingHtml(report) {
     const r = networkRecordingOf(report);
     if (!r) return '';
     const windows = networkList(r.submissions).filter(s => s && typeof s === 'object');
+    const whose = networkRecordingWindows(report, windows);
     const meta = [['Recording', r.id]];
     const started = Number(r.started), stopped = Number(r.stopped);
     if (Number.isFinite(started) && Number.isFinite(stopped) && stopped >= started) {
         meta.push(['Ran', networkSessionClock(stopped - started)]);
     }
-    meta.push(['Windows', windows.length]);
     let html = '<div class="net-section-label">RECORDING</div>'
         + `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
     const reasons = networkList(r.incomplete).map(networkText).filter(Boolean);
     if (reasons.length) {
         html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">INCOMPLETE</span>${networkItemsHtml(reasons)}</div>`;
+        // net_record puts every reason the recording has on every report that came out of it, "a reason of
+        // another window included: what cut the recording short is a reason for every file that came out of
+        // it". So on a window's report a reason can name a submission that is not the one below, and the list
+        // above and the list below would read as one if that were not said here.
+        if (whose.own) {
+            html += '<div class="net-note">Every reason the recording has is here, a reason of another window of'
+                + ' it included: what cut the recording short is a reason for every file that came out of it.</div>';
+        }
     }
     if (!windows.length) return html;
     const lead = Number(r.lead_s);
-    // The lead is named once for every row below it: a window begins that much before its submission was sent,
-    // so it is not that submission's own span. An end, a file or a count the stop never filled in is named as
-    // what it is - this report is of a recording that is over, so nothing of it is still to come.
-    html += '<div class="net-section-label">WINDOWS OF THIS RECORDING</div>'
+    // The lead is named once for every row below it, and named as the bound it is: a window begins at most
+    // `lead_s` before its submission was sent and never before the recording itself (net_record clamps it:
+    // max(started, at - LEAD_S)), so a sample sent inside the first seconds of a recording has less lead than
+    // that, or none at all when it was sent at the press. Nothing corrects that afterwards - the clamp is no
+    // reason in `incomplete` - so each row carries SENT (UTC) beside WINDOW (UTC), as the live panel's rows do:
+    // the lead a window really had is then read off the two readings instead of believed from this sentence.
+    // An end, a file or a count the stop never filled in is named as what it is - this report is of a recording
+    // that is over, so nothing of it is still to come.
+    html += `<div class="net-section-label">${whose.own ? 'THE WINDOW OF THIS REPORT'
+        : `${whose.all ? 'WINDOWS OF THIS RECORDING' : 'WINDOWS IN THIS REPORT'} (${windows.length})`}</div>`
+        + (whose.own ? '<div class="net-note">This file holds one submission\u2019s window of the recording. Any'
+            + ' other window of it has a file and a report of its own.</div>' : '')
         + `<div class="net-note">${Number.isFinite(lead)
-            ? `Each window begins ${escapeHtml(networkText(lead))} s before its submission was sent, so the start of a connection made just before it is in the file: a window is not its submission\u2019s own span.`
-            : 'How much lead a window begins with was not said, so a window is not its submission\u2019s own span either.'}</div>`;
+            ? `A window begins up to ${escapeHtml(networkText(lead))} s before its submission was sent, so that the start of a connection made just before it is in the file. Never before the recording itself: a submission sent in the first ${escapeHtml(networkText(lead))} s of it has less lead than that, or none. A window is therefore not its submission\u2019s own span, and SENT (UTC) on a row is the moment it is counted back from.`
+            : 'How much lead a window begins with was not said, so a window is not its submission\u2019s own span either, and SENT (UTC) on a row is the moment it is counted back from.'}</div>`;
     html += '<ul class="net-record-subs">' + windows.map(s => '<li class="net-record-sub">'
         + `<span class="net-record-sub-name">${escapeHtml(networkText(s.filename) || 'no file name')}</span>`
         + (s.sha256 ? `<span class="net-record-sub-sha">${escapeHtml(networkText(s.sha256).slice(0, 16))}&hellip;</span>` : '')
+        + `<span class="net-record-sub-sent"><b>SENT (UTC)</b> ${escapeHtml(networkTime(s.submitted_at) || 'not timed')}</span>`
         + `<span class="net-record-window"><b>WINDOW (UTC)</b> ${escapeHtml(networkTime(s.at) || 'not known')}`
         + ` &rarr; ${escapeHtml(networkTime(s.until) || 'not timed')}</span>`
         // the name and not the path, and no link: the recorder may hold another recording by now, and the
@@ -16254,7 +16295,8 @@ function networkRecordingHtml(report) {
 }
 
 function networkOverviewPane(report) {
-    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);    const meta = [['Capture', report.filename], ['Mode', report.mode], ['Process', report.process], ['Format', report.format],
+    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);
+    const meta = [['Capture', report.filename], ['Mode', report.mode], ['Process', report.process], ['Format', report.format],
         ['Packets', report.packet_count], ['Flows', report.flow_count], ['Imported', report.timestamp]]
         .filter(([, v]) => v !== null && v !== undefined && v !== '');
     let html = `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
@@ -16919,8 +16961,9 @@ async function networkSessionStopSession() {
 // so two asks never overlap), while the NETWORK tab is on screen and a recording is under way. An idle answer
 // schedules nothing, and a 503 - no pktmon on this machine, or the network packages missing - is asked no more:
 // it is the one answer that cannot change while this page is open.
-// Two readings are never guessed at. A window begins `lead_s` before its submission was sent, so the lead is
-// named wherever a window is shown; and `until`, `file` and `packets` are null until the stop, where they read
+// Two readings are never guessed at. A window begins at most `lead_s` before its submission was sent - never
+// before the recording itself - so the lead is named as the bound it is wherever a window is shown, beside the
+// row's own SENT (UTC); and `until`, `file` and `packets` are null until the stop, where they read
 // "not yet known" and never 0 or a dash - after the stop the same null means there is no file, which the row's
 // own note explains. What the panel offers is the recording's files and reports; a sample's verdict is not its
 // to claim.
@@ -17066,18 +17109,24 @@ function networkRecordMetaHtml(status) {
     <div class="net-meta">${meta.join('')}</div>`;
 }
 
-// A window as it may be read: from `at`, which is `lead_s` before the submission was sent, to its end, which
-// only the stop knows. The lead is named here and nowhere else, because this is where a window is shown. A
-// window with no end on a recording that is over is one whose step of the stop failed (every later step still
-// runs), so it is "not timed" there and not something still to come; the row's own note says why.
+// A window as it may be read: from `at`, which is at most `lead_s` before the submission was sent, to its end,
+// which only the stop knows. The lead is a bound and not a measurement: net_record clamps the start to the
+// recording's own (max(started, at - LEAD_S)), so a sample sent inside the first `lead_s` of a recording has less
+// lead than that, or none at all when it was sent at the press, and nothing afterwards corrects it - the clamp is
+// no reason in `incomplete`. So the pill and its title say "up to", and the row's own SENT (UTC) beside this is
+// what the lead a window really had is read off. A window with no end on a recording that is over is one whose
+// step of the stop failed (every later step still runs), so it is "not timed" there and not something still to
+// come; the row's own note says why.
 function networkRecordWindowHtml(sub, status) {
     const lead = Number(status.lead_s);
     const until = sub.until === null || sub.until === undefined ? '' : networkTime(sub.until);
     const end = until || (networkRecordEnded(status) ? 'not timed' : NETWORK_RECORD_NOT_YET);
-    const words = Number.isFinite(lead) ? `${lead} s of lead` : 'the lead is not known';
+    const words = Number.isFinite(lead) ? `up to ${lead} s of lead` : 'the lead is not known';
     const why = Number.isFinite(lead)
-        ? `A window begins ${lead} s before its submission was sent, so the SYN of a connection that began just `
-          + 'before it is in the file: it is not the submission\u2019s own span.'
+        ? `A window begins up to ${lead} s before its submission was sent, so the SYN of a connection that began `
+          + 'just before it is in the file. Never before the recording itself: a submission sent in the first '
+          + `${lead} s of it has less lead than that, or none. It is not the submission\u2019s own span, and `
+          + 'SENT (UTC) on this row is the moment it is counted back from.'
         : 'How much lead a window begins with was not said, so it is not the submission\u2019s own span either.';
     return `<span class="net-record-window"><b>WINDOW (UTC)</b> ${escapeHtml(networkTime(sub.at) || 'not known')}`
         + ` &rarr; ${escapeHtml(end)}</span>`

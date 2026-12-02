@@ -82,6 +82,12 @@ STARTING = dict(IDLE, phase="starting", id="rec-ab12", dir=None, started=1000.0,
 STOPPING = dict(RUNNING, phase="stopping")
 RECOVERING = dict(IDLE, phase="recovering", message=None,
                   recovery={"ran": False, "at": None, "taken_back": [], "failed": []})
+# A sample sent inside the first `lead_s` of a recording: net_record clamps the window's start to the recording's
+# own (`max(state["started"], at - LEAD_S)`), so this one begins at 1000.0 with 1 s of lead and not 2 - the case
+# the lead reading must name as a bound rather than state as a measurement
+EARLY = dict(RUNNING, submissions=[{"id": "sub-0", "sha256": SHA_ONE, "filename": "early.exe",
+                                    "submitted_at": 1001.0, "at": 1000.0, "until": None, "file": None,
+                                    "packets": None, "note": ""}])
 ADAPTER_FILE = DIR + "\\adapter.pcapng"
 WINDOW_FILE = DIR + "\\submission-sub-1-abababababababab.pcap"
 # The stop in the middle of its work, which is most of the phase and what the operator polls into: net_record's
@@ -311,8 +317,28 @@ def test_a_window_names_the_lead_it_begins_with_and_the_clock_it_is_on():
         "the window begins the 2 s of lead before the submission was sent"
     lead = re.search(r'<span class="net-record-lead" title="([^"]*)">([^<]*)</span>', row)
     assert lead, row
-    assert "2 s of lead" in lead.group(2)
+    assert lead.group(2) == "up to 2 s of lead"
     assert "2" in lead.group(1) and "before" in lead.group(1)
+
+
+@needs_node
+def test_the_lead_a_window_begins_with_is_named_as_the_bound_it_is():
+    """net_record clamps a window's start to the recording's own (``max(state["started"], at - LEAD_S)``), so a
+    sample sent inside the first ``lead_s`` of a recording has less lead than that - 1 s of 2 here, and none at
+    all for one sent at the press. Neither "begins 2 s before its submission was sent" nor "the SYN of a
+    connection that began just before it is in the file" is true of such a window, and nothing corrects it: the
+    clamp is no reason in ``incomplete``. So the pill and its title name the bound, and the row's own SENT (UTC)
+    beside the window is what the lead really was."""
+    row = _rows(_part(_html(EARLY), "panel"))[0]
+    lead = re.search(r'<span class="net-record-lead" title="([^"]*)">([^<]*)</span>', row)
+    assert lead, row
+    assert lead.group(2) == "up to 2 s of lead"
+    assert "up to 2 s before its submission was sent" in lead.group(1)
+    assert "Never before the recording itself" in lead.group(1)
+    sent = re.search(r'<span class="net-record-sub-sent"><b>SENT \(UTC\)</b> ([^<]*)</span>', row)
+    window = re.search(r'<span class="net-record-window"><b>WINDOW \(UTC\)</b> ([^ ]*) ', row)
+    assert sent and window, row
+    assert (sent.group(1), window.group(1)) == ("00:16:41.000", "00:16:40.000"), "1 s of lead here, not 2"
 
 
 @needs_node
@@ -891,11 +917,15 @@ def test_the_tab_guide_says_the_button_exists_and_names_the_files_it_leaves():
 
 
 def test_the_record_button_raised_the_asset_versions():
-    """Task 6 changed app.js (the panel), style.css (the button) and index.html (the markup and the help), and
-    its fix round changed app.js and style.css again: a changed asset gets a new version, or a browser that
-    already has the page keeps the file it cached - here, the very readings the fix round removed."""
+    """A floor per asset, and what it holds is that the page names *at least* this task's versions - not that any
+    particular round changed the file. Task 6 changed app.js (the panel), style.css (the button) and index.html
+    (the markup and the help), and every fix round since has raised both query strings, style.css included in a
+    round that did not change it: the VM is serving these files to the browser check this task still depends on,
+    and a browser that already has the page keeps whatever it cached under a version it has already seen. So the
+    floor rises with each round, whether the asset changed or its version was raised to be sure the VM serves a
+    fresh file, and a round that lowers one is the regression this catches."""
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
-    assert got.get("app.js", 0) >= 182, got
-    assert got.get("style.css", 0) >= 105, got
+    assert got.get("app.js", 0) >= 183, got
+    assert got.get("style.css", 0) >= 106, got
