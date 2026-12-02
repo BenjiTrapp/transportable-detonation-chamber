@@ -919,13 +919,14 @@ def test_the_tab_guide_says_the_button_exists_and_names_the_files_it_leaves():
 def test_the_record_button_raised_the_asset_versions():
     """A floor per asset, and what it holds is that the page names *at least* this task's versions - not that any
     particular round changed the file. Task 6 changed app.js (the panel), style.css (the button) and index.html
-    (the markup and the help), and every fix round since has raised both query strings, style.css included in a
-    round that did not change it: the VM is serving these files to the browser check this task still depends on,
-    and a browser that already has the page keeps whatever it cached under a version it has already seen. So the
-    floor rises with each round, whether the asset changed or its version was raised to be sure the VM serves a
-    fresh file, and a round that lowers one is the regression this catches."""
+    (the markup and the help); fix round 1 raised neither query string, which was fix round 2's own finding
+    against it, and every round since has raised both, style.css included in rounds 3, 4 and 5, which did not
+    change it: the VM is serving these files to the browser check this task still depends on, and a browser that
+    already has the page keeps whatever it cached under a version it has already seen. So the floor rises with
+    each round, whether the asset changed or its version was raised to be sure the VM serves a fresh file, and a
+    round that lowers one is the regression this catches."""
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
-    assert got.get("app.js", 0) >= 183, got
-    assert got.get("style.css", 0) >= 106, got
+    assert got.get("app.js", 0) >= 184, got
+    assert got.get("style.css", 0) >= 107, got

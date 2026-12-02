@@ -2942,7 +2942,12 @@ def test_a_window_report_claims_no_count_and_no_list_of_the_recordings_own_windo
     or all of them"; ``tests/test_net_record.py`` holds the server to exactly that). So a count of those rows put
     beside RECORDING and RAN states a number the recording did not have on every window report of a recording
     with more than one submission, and the reason of *another* window that ``incomplete`` deliberately carries
-    sits above a list of one."""
+    sits above a list of one.
+
+    The sibling named here is the state ``test_two_submissions_in_the_same_instant_do_not_read_as_one_quiet_one``
+    proves: submission ``bbb``'s window held no packet, so it kept no file (``_cut_submissions``) and got no
+    report at all (``_reports`` takes only submissions with a file). The block may say nothing of it beyond its
+    absence from this list, because this report holds not one reading of it."""
     report = _window_report(incomplete=[
         "the window of submission bbb (00:17:00.000 to 00:17:00.000) ends before the moment that submission was "
         "sent (00:17:02.000), so none of its own traffic can be in it"])
@@ -2952,8 +2957,26 @@ def test_a_window_report_claims_no_count_and_no_list_of_the_recordings_own_windo
     assert not re.search(r"<b>WINDOWS</b>", block), "a count of these rows is no reading of the recording"
     assert "WINDOWS OF THIS RECORDING" not in block, "this list is this report's one window"
     assert "THE WINDOW OF THIS REPORT" in block
-    assert "Any other window of it has a file and a report of its own" in block
-    assert "submission bbb" in block and "Every reason the recording has is here" in block
+    assert "no other window of it is listed here" in block
+    assert "a file and a report of its own" not in block, \
+        "a sibling that kept no file has no report, and this report holds no reading of it either way"
+    assert "submission bbb" in block and "A reason here can be another window" in block
+    assert "Every reason the recording has is here" not in block, \
+        "the list is capped at 50 and two kinds of reason can never reach it (_marks)"
+
+
+@needs_node
+def test_a_capped_reason_list_is_not_also_called_every_reason_the_recording_has():
+    """networkItemsHtml shows the first NETWORK_SESSION_LISTED = 50 and says how many more are not listed, and one
+    CUT_FAILED per submission on a full disk is net_record's own named case for a list that long. The block said
+    "N more are not listed" and "Every reason the recording has is here" in the same breath; it now claims no
+    completeness at all, so the cap contradicts nothing."""
+    report = _window_report(incomplete=["reason number %d" % n for n in range(55)])
+    block = _pane(_render(report), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "5 more are not listed" in block, "50 shown of 55"
+    assert "Every reason the recording has is here" not in block
+    assert "reason number 49" in block and "reason number 50" not in block
 
 
 @needs_node
