@@ -66,7 +66,7 @@ def test_api_page_documents_each_network_route_exactly_once():
     for route in sorted(r for r in ROUTES if r.startswith("/api/network/")):
         rows = [line for line in lines if re.match(r"\|\s*[A-Z /]+\s*\|\s*`" + re.escape(route) + "`", line)]
         assert len(rows) == 1, (route, rows)
-    assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 7
+    assert len([r for r in ROUTES if r.startswith("/api/network/")]) == 9
 
 
 def _h2_section(text, title):
@@ -1276,6 +1276,25 @@ QUOTED_NUMBERS = [
     ("webui/dashboards.py", "MAX_PANELS", lambda v: "%d" % v,
      [("docs/logs.md", "**%s** tiles per dashboard"),
       ("docs/api.md", "%s tiles each")]),
+    # The lead of a submission's window, which no page may write as a constant:
+    # net_record clamps the start to the recording's own, so the number is the
+    # bound and the pages say "up to".
+    ("webui/net_record.py", "LEAD_S", lambda v: "%d" % v,
+     [("docs/web-ui.md", "up to %s s of lead"),
+      ("docs/api.md", "first %s s of one has less lead")]),
+    # The space a recording may take, which Measurement 1 set and two pages
+    # write out by hand. ``BUDGET_BYTES`` is not here: it reads
+    # ``24 * 1024 * MB``, and ``_constant`` evaluates the right-hand side with
+    # no names at all, so ``MB`` would be a NameError. Reshaping the constant to
+    # suit this test would be the tail wagging the dog - it is written in the
+    # unit its comment reasons in - so the budget's two spellings (24 GiB in
+    # docs/web-ui.md and docs/troubleshooting.md) are unguarded, and this note
+    # is the record of that.
+    ("webui/net_record.py", "SIZE_MB", lambda v: "%d" % v,
+     [("docs/web-ui.md", "`SIZE_MB = %s`")]),
+    ("webui/net_record.py", "KEEP", lambda v: "%d" % v,
+     [("docs/web-ui.md", "`KEEP = %s` folders"),
+      ("docs/troubleshooting.md", "the newest %s, and no more than")]),
 ]
 
 

@@ -1,11 +1,11 @@
 """The seam between the fake internet and the operating system.
 
 Everything the fake internet does to the machine it runs on - addresses on the adapter, the adapter's own
-configuration, a firewall rule, a certificate in the machine store, and the question "which process owns this
-connection" - goes through ``SystemOps``. ``FakeSystemOps`` records what it was asked and answers from what it was
-given, so every other module of the fake internet is tested on a developer's machine; ``WindowsSystemOps`` is the
-real thing and the only class that can only run on Windows. Importing this module needs no Windows: only
-constructing ``WindowsSystemOps`` does.
+configuration, a firewall rule, a certificate in the machine store, the packet capture of the adapter, and the
+question "which process owns this connection" - goes through ``SystemOps``. ``FakeSystemOps`` records what it was
+asked and answers from what it was given, so every other module of the fake internet is tested on a developer's
+machine; ``WindowsSystemOps`` is the real thing and the only class that can only run on Windows. Importing this
+module needs no Windows: only constructing ``WindowsSystemOps`` does.
 
 How it shells out. No value is ever part of a command line as text. ``netsh`` and ``certutil`` get their values as
 list items (no shell: ``run_powershell`` of ``firewall_rules`` is the runner, it runs any program). What needs
@@ -60,6 +60,7 @@ NETSH = ntpath.join(_SYSTEM32, "netsh.exe")
 CERTUTIL = ntpath.join(_SYSTEM32, "certutil.exe")
 IPCONFIG = ntpath.join(_SYSTEM32, "ipconfig.exe")
 AUDITPOL = ntpath.join(_SYSTEM32, "auditpol.exe")
+PKTMON = ntpath.join(_SYSTEM32, "PktMon.exe")
 
 CA_STORE = "Root"          # the machine's Trusted Root Certification Authorities
 
@@ -70,6 +71,27 @@ RULE_NAMESPACE = "TDC-"
 FIREWALL_TAB_PREFIX = "TDC-FW-"
 _RULE_NAME = re.compile(r"TDC-[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
 _THUMBPRINT = re.compile(r"[0-9A-Fa-f]{40}")
+
+# The packet capture. pktmon has one session: one ``start``, one ``stop``, one ``status`` (measured on the project's
+# VM, where PktMon.exe is in System32 and ``etl2pcap`` writes pcapng).
+#
+# ``--comp nics`` stays, and now by measurement rather than by assumption (Measurement 3 of
+# docs/superpowers/specs/2026-12-01-packet-capture-design.md, run on 2026-12-02 by scripts/measure-recording.py).
+# The open question was whether the network cards also see a packet whose two ends are both this machine - what an
+# isolated session's traffic is, because the fake internet puts its servers on this machine's own addresses.
+# Measured, twice for each selector, with an off-machine control in the same capture: **neither ``nics`` nor ``all``
+# sees it**. A conversation to this machine's own address (``http://192.168.64.4:9000/...`` from the guest) and a
+# datagram to it are in neither capture, while a lookup that leaves the machine is in both. So ``all`` buys nothing
+# here, and it costs: it logs every packet **four times** (one datagram, four frames) and writes frames without
+# their Ethernet header into a file whose one interface says LINKTYPE_ETHERNET, which ``net_flows`` then reads 14
+# bytes out of place. What that measurement means for the recording's worth is in the spec, under Measurement 3.
+CAPTURE_COMPONENTS = "nics"     # --comp: the network cards, and not ``all`` - see above
+# The one thing read of ``pktmon status``: the line that says no capture is under way. Its words are the machine's
+# language. Measured on the project's VM (German): "Paketmonitor wird nicht ausgef" + u-umlaut + "hrt." - whole, as
+# UTF-8, because that is what pktmon writes and what the runner decodes (the two outputs, as the runner hands them
+# over, are in tests/test_net_system.py). "not running" is the English form of the same message, admitted without
+# having been measured. Anything else counts as *running* (``capture_running``).
+_CAPTURE_NOT_RUNNING = re.compile(r"not running|nicht ausgef", re.IGNORECASE)
 
 ERROR_INSUFFICIENT_BUFFER = 122
 AF_INET = 2
@@ -265,6 +287,35 @@ class SystemOps:
         """Put every value and key back as ``state`` (what ``read_proxy`` returned) says, byte for byte: a value that
         was absent is removed, a key that did not exist is removed once empty. Every value is attempted; one that does
         not read back as the original is a ``SystemOpsError`` that names it."""
+        raise NotImplementedError
+
+    def capture_start(self, path, size_mb):
+        """Start the machine's one packet capture: whole packets of the network cards into the ``.etl`` file ``path``,
+        with ``size_mb`` megabytes given to pktmon as its ``--file-size``.
+
+        **What that limit does was measured and is not what this contract used to promise** (Measurement 1 of
+        docs/superpowers/specs/2026-12-01-packet-capture-design.md): pktmon's log mode is circular unless
+        ``--log-mode`` says otherwise, and not passing it is what selects circular - ``pktmon start`` prints
+        "Protokollierungsmodus: Circular" on every start. So the oldest packets are what goes, not the newest, and
+        an implementation may not claim otherwise. Neither is ``size_mb`` a bound on the file: ``--file-size 4``
+        left 7,327,450 bytes and ``--file-size 1`` left 1,837,886, about 1.8 times the limit in both. A caller that
+        needs a recording's beginning sets a limit the recording cannot reach and reads
+        ``net_record.ETL_AT_LIMIT``, which says what the reading is worth.
+        """
+        raise NotImplementedError
+
+    def capture_stop(self):
+        """Stop the capture and close its file. A capture that is not running is not an error: a sample with admin
+        rights can have stopped it, and the way out of a recording must run all the same."""
+        raise NotImplementedError
+
+    def capture_running(self):
+        """Whether a capture is under way. An answer that cannot be read counts as running, never as stopped: the
+        safe direction is to attempt a stop."""
+        raise NotImplementedError
+
+    def capture_to_pcapng(self, etl_path, out_path):
+        """Convert the capture file ``etl_path`` to the pcapng file ``out_path``, which the analysis reads."""
         raise NotImplementedError
 
 
@@ -739,13 +790,16 @@ class FakeSystemOps(SystemOps):
     ``default_routes()`` answers (by default one route on adapter 7), kept as ``default_routes_rows``. ``rules`` (name to spec) and ``cas`` (thumbprint to pem) hold what was written and
     not yet removed. ``registry`` (a ``MemoryRegistry``) is the machine's registry as far as the system proxy goes:
     ``read_proxy``, ``set_proxy`` and ``restore_proxy`` work on it through the functions the Windows class uses, and
-    ``set_proxy`` writes WinHTTP's value where ``netsh winhttp set proxy`` would.
+    ``set_proxy`` writes WinHTTP's value where ``netsh winhttp set proxy`` would. ``capture_is_running`` is what
+    ``capture_running()`` answers, a bool a test changes between polls; starting or stopping a capture does not touch
+    it, so a test says for itself what the machine reports.
 
     **It refuses what ``WindowsSystemOps`` refuses**, with the same ``ValueError`` and by the same functions: an
     adapter index that is not a positive integer, an address that is not IPv4 or (for ``add_address``) not in
     198.18.0.0/15, a rule name or prefix outside ``TDC-`` or inside ``TDC-FW-``, a spec that is not understood, a
     state that is not what ``read_addressing`` returned, something that is not a PEM certificate, a thumbprint that is
-    not 40 hex digits. The call is recorded first, so a test can still see what was attempted. A fake that accepted
+    not 40 hex digits, a capture file pktmon would read as an option of its own, a capture size that is not a positive
+    number of megabytes. The call is recorded first, so a test can still see what was attempted. A fake that accepted
     what Windows refuses would let a caller's mistake pass every test and fail in the guest.
     """
 
@@ -761,7 +815,8 @@ class FakeSystemOps(SystemOps):
                  audit: Optional[Dict[str, int]] = None,
                  wfp_events: Optional[List[Dict[str, Any]]] = None,
                  registry: Optional[MemoryRegistry] = None,
-                 processes: Optional[Dict[int, Dict[str, Any]]] = None):
+                 processes: Optional[Dict[int, Dict[str, Any]]] = None,
+                 capture_is_running: bool = False):
         self.calls: List[tuple] = []
         self.processes = {_pid(k): dict(v) for k, v in (processes or {}).items()}
         self.registry = registry if registry is not None else _default_proxy_registry()
@@ -770,6 +825,7 @@ class FakeSystemOps(SystemOps):
         self.security = {k: dict(v) for k, v in (security or {}).items()}
         self.roots = {_thumbprint(k): v for k, v in (roots or {}).items()}
         self.secured: List[List[str]] = []
+        self.capture_is_running = bool(capture_is_running)
         self.default_routes_rows = [dict(r) for r in (_FAKE_ROUTES if default_routes is None else default_routes)]
         self.tcp_owners = dict(tcp_owners or {})
         self.images = dict(images or {})
@@ -1007,6 +1063,25 @@ class FakeSystemOps(SystemOps):
     def restore_proxy(self, state):
         self._did("restore_proxy", state)
         _restore_proxy(self.registry, state)
+
+    def capture_start(self, path, size_mb):
+        self._did("capture_start", path, size_mb)
+        _capture_file(path, "capture file"), _capture_size(size_mb)
+
+    def capture_stop(self):
+        self._did("capture_stop")
+
+    def capture_running(self):
+        # Not recorded, like syn_sent: it is polled. ``capture_is_running`` is what the machine reports, a bool a
+        # test changes between polls - a sample with admin rights can stop the capture.
+        failure = self.fail.get("capture_running")
+        if failure is not None:
+            raise failure
+        return bool(self.capture_is_running)
+
+    def capture_to_pcapng(self, etl_path, out_path):
+        self._did("capture_to_pcapng", etl_path, out_path)
+        _capture_file(etl_path, "capture file"), _capture_file(out_path, "pcapng file")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1533,6 +1608,24 @@ def thumbprint_of(pem: Any) -> str:
     if not der:
         raise ValueError("not a PEM certificate")
     return hashlib.sha1(der).hexdigest().upper()
+
+
+def _capture_file(value: Any, what: str) -> str:
+    """A file the capture is given on a command line: text, no NUL, and nothing pktmon would read as an option of
+    its own (``--file-name --out`` would make the next argument the file name). Checked before anything is run, like
+    every other value that reaches a command line here."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value or len(value) > MAX_PATH_CHARS \
+            or value.strip().startswith("-"):
+        raise ValueError(f"not a path of the {what}: {str(value)[:60]!r}")
+    return value
+
+
+def _capture_size(value: Any) -> int:
+    """The megabytes of the capture file's limit: a positive integer. Anything else would reach pktmon as a word it
+    does not read as a number, or as no limit at all."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"not a size of the capture file in MB: {str(value)[:20]!r}")
+    return value
 
 
 _DIRECTIONS = {"in": "Inbound", "inbound": "Inbound", "out": "Outbound", "outbound": "Outbound"}
@@ -2134,7 +2227,8 @@ def _checked_state(index: int, state: Any) -> Dict[str, Any]:
 
 
 class WindowsSystemOps(SystemOps):
-    """The real operations: ``netsh``, ``certutil``, one PowerShell script, and ``iphlpapi`` through ctypes.
+    """The real operations: ``netsh``, ``certutil``, ``pktmon``, one PowerShell script, and ``iphlpapi`` through
+    ctypes.
 
     ``run`` is the runner, ``run(args: list[str]) -> (returncode, stdout, stderr)`` (``firewall_rules.run_powershell``
     by default); ``read_tcp_table`` returns the raw table (``read_tcp_table`` by default), ``read_process_image(pid)``
@@ -2593,3 +2687,51 @@ class WindowsSystemOps(SystemOps):
         return [_syn_sent_row(laddr, lport, raddr, rport, pid)
                 for state, laddr, lport, raddr, rport, pid in parse_tcp_table(self._read_table())
                 if state == MIB_TCP_STATE_SYN_SENT]
+
+    # -- the packet capture --
+
+    def capture_start(self, path, size_mb):
+        # The arguments as the VM's own usage names them. ``--pkt-size 0`` logs the whole packet (the default is
+        # 128 bytes) and ``--comp`` restricts it to the network cards (see ``CAPTURE_COMPONENTS``).
+        #
+        # ``--log-mode`` is never passed, and the measurement took away the reason this comment used to give.
+        # Omitting it does not avoid the circular mode: it *selects* it, which ``pktmon start`` prints back
+        # ("Protokollierungsmodus: Circular"). It stays unpassed all the same - writing ``circular`` would be the
+        # same choice spelled out, and the only other modes pktmon offers are not this recorder's (``multi-file``
+        # writes a second and a third ``.etl`` that nothing here looks for, ``memory`` and ``real-time`` write no
+        # log at all). What the circular mode costs is said where a reader of a recording looks for it
+        # (``net_record.ETL_AT_LIMIT``) and the size limit is set so that a recording does not reach it
+        # (``net_record.SIZE_MB``); choosing a different mode is a decision of its own and not this measurement's.
+        self._checked([PKTMON, "start", "--capture", "--comp", CAPTURE_COMPONENTS, "--pkt-size", "0",
+                       "--file-name", _capture_file(path, "capture file"),
+                       "--file-size", str(_capture_size(size_mb))], "pktmon start")
+
+    def capture_stop(self):
+        rc, out, err = self._call([PKTMON, "stop"])
+        if rc == 0:
+            return
+        # pktmon's exit code and message are localised and a capture that is not running is one of its failures, so
+        # absence is judged by looking, as remove_ca does: one that still runs is the error, one that does not is
+        # done.
+        try:
+            running = self.capture_running()
+        except SystemOpsError:
+            running = True      # the status cannot be read either: then the stop's own reason is the one to report
+        if running:
+            raise SystemOpsError(f"pktmon stop failed ({rc}): {_first_line(err, out) or 'no message'}")
+
+    def capture_running(self):
+        rc, out, err = self._call([PKTMON, "status"])
+        if rc != 0:
+            raise SystemOpsError(f"pktmon status failed ({rc}): {_first_line(err, out) or 'no message'}")
+        # Only the "not running" line is read (``_CAPTURE_NOT_RUNNING``): everything else pktmon prints about its
+        # session is in the machine's language. Measured on the VM, both outputs came on **stdout** with an empty
+        # stderr and exit code 0 (the two of them are in tests/test_net_system.py); both streams are read all the
+        # same, because one measured machine does not say where every build and locale writes that line. An output
+        # this cannot read counts as running, never as stopped: the safe direction is to attempt a stop.
+        return not _CAPTURE_NOT_RUNNING.search(f"{out}\n{err}")
+
+    def capture_to_pcapng(self, etl_path, out_path):
+        # Measured on the VM: etl2pcap writes pcapng, which net_flows' own block reader reads.
+        self._checked([PKTMON, "etl2pcap", _capture_file(etl_path, "capture file"),
+                       "--out", _capture_file(out_path, "pcapng file")], "pktmon etl2pcap")

@@ -64,6 +64,8 @@ FILES = {
     "webui/net_listen.py": r"C:\DetonationChamberUI\net_listen.py",
     "webui/net_system.py": r"C:\DetonationChamberUI\net_system.py",
     "webui/net_tls.py": r"C:\DetonationChamberUI\net_tls.py",
+    "webui/net_cut.py": r"C:\DetonationChamberUI\net_cut.py",
+    "webui/net_record.py": r"C:\DetonationChamberUI\net_record.py",
     "webui/syscall_baseline.py": r"C:\DetonationChamberUI\syscall_baseline.py",
     "webui/syscall_scan.py": r"C:\DetonationChamberUI\syscall_scan.py",
     "webui/syscall_rules.py": r"C:\DetonationChamberUI\syscall_rules.py",

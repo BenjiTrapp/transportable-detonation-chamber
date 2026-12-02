@@ -490,6 +490,8 @@ transportable-detonation-chamber/
 │   ├── net_baseline.py            # NETWORK tab: what a clean machine does on the wire
 │   ├── net_ca.py                  # Fake internet: a CA for one session and a certificate per faked name
 │   ├── net_system.py              # Fake internet: addresses, firewall rule, CA and TCP table behind one seam
+│   ├── net_cut.py                 # Packet capture: one time window of a recording cut into a pcap of its own
+│   ├── net_record.py              # Packet capture: one recording of every network card, its submissions' windows and its files
 │   ├── driver_policy.py           # DRIVERS tab: Microsoft's Code Integrity policy XML read into deny rules (the vulnerable-driver blocklist)
 │   ├── driver_catalog.py          # DRIVERS tab: the LOLDrivers catalog, and the blocked/allowed/unknown verdict against the deny rules
 │   ├── driver_inventory.py        # DRIVERS tab: the drivers on the box from four sources, and whether a file is a driver at all
@@ -566,7 +568,8 @@ C:\tools\Aether\                        Memory forensics scanner + rules\
 C:\tools\ProcessDump\                   pd64.exe + clean-hash database
 C:\tools\zig\                           Zig 0.16 (only when Aether was built in the VM)
 C:\dumps\                               Process Dump output; exit\ holds exit-time dumps
-C:\dumps\network\                       One folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
+C:\dumps\network\                       Network artifacts; one folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
+C:\dumps\network\rec-<time>\            One folder per recording of the network cards (adapter.etl, adapter.pcapng, submission-<id>-<sha256[:16]>.pcap, recording.json; the newest 5, and no more than 24 GiB in all of them together - the five folders measured ran from 1.6 MB for a quiet 12.25 s to 105 MB for a loud minute through the button)
 C:\tools\theZoo-WebUI\                  theZoo malware sample browser (:8888)
 C:\tools\detection-rules\               Sigma + YARA + IOC rules
 C:\ProgramData\chocolatey\lib\die\      Detect It Easy (DiE 3.21)

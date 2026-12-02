@@ -430,6 +430,8 @@ switch ($Target) {
             Copy-Item 'webui\net_listen.py' -Destination 'C:\DetonationChamberUI\net_listen.py' -ToSession $s -Force
             Copy-Item 'webui\net_system.py' -Destination 'C:\DetonationChamberUI\net_system.py' -ToSession $s -Force
             Copy-Item 'webui\net_tls.py' -Destination 'C:\DetonationChamberUI\net_tls.py' -ToSession $s -Force
+            Copy-Item 'webui\net_cut.py' -Destination 'C:\DetonationChamberUI\net_cut.py' -ToSession $s -Force
+            Copy-Item 'webui\net_record.py' -Destination 'C:\DetonationChamberUI\net_record.py' -ToSession $s -Force
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\rules\network' -Force | Out-Null }
             Copy-Item 'rules\network\default.yaml' -Destination 'C:\DetonationChamberUI\rules\network\default.yaml' -ToSession $s -Force
             Copy-Item 'webui\syscall_baseline.py' -Destination 'C:\DetonationChamberUI\syscall_baseline.py' -ToSession $s -Force
@@ -524,6 +526,8 @@ switch ($Target) {
             Copy-Item 'webui\net_listen.py' -Destination 'C:\DetonationChamberUI\net_listen.py' -ToSession $s -Force
             Copy-Item 'webui\net_system.py' -Destination 'C:\DetonationChamberUI\net_system.py' -ToSession $s -Force
             Copy-Item 'webui\net_tls.py' -Destination 'C:\DetonationChamberUI\net_tls.py' -ToSession $s -Force
+            Copy-Item 'webui\net_cut.py' -Destination 'C:\DetonationChamberUI\net_cut.py' -ToSession $s -Force
+            Copy-Item 'webui\net_record.py' -Destination 'C:\DetonationChamberUI\net_record.py' -ToSession $s -Force
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\rules\network' -Force | Out-Null }
             Copy-Item 'rules\network\default.yaml' -Destination 'C:\DetonationChamberUI\rules\network\default.yaml' -ToSession $s -Force
             Copy-Item 'webui\syscall_baseline.py' -Destination 'C:\DetonationChamberUI\syscall_baseline.py' -ToSession $s -Force

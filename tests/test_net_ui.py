@@ -58,6 +58,7 @@ REPORT_FNS = [
     "networkList", "networkItemsHtml", "networkWho", "networkSessionBlockedHtml", "networkSessionTrafficHtml",
     "networkSessionNamesHtml", "networkSessionPortsHtml", "networkSessionCleanupHtml", "networkSessionHtml",
     "networkSessionClock", "networkSessionSeconds", "networkSessionSampleHtml",
+    "networkRecordingOf", "networkRecordingHtml", "networkRecordingWindows", "networkRecordFileName",
 ]
 RACE_FNS = ["networkOpenReport", "networkTabShown", "networkRefreshReports", "networkSelectReport",
             "networkRefreshBaseline", "networkFillSelect", "networkText", "networkJson", "networkShowReport",
@@ -340,6 +341,27 @@ UNDECIDED = {
     "dns answers capped": ({"dns_answers_capped": True, "max_dns_answers": 10000}, ["DNS answers were not kept", "10000"]),
     "truncated": ({"truncated": True}, ["capture was cut"]),
     "errors": ({"errors": ["net_decode on a http event to a.example: ValueError"]}, ["net_decode on a http event"]),
+    # A recording of the adapter (Task 6): what only the recording knows reaches the page through
+    # report["recording"]["incomplete"], as memory_evidence.network_incomplete reads it server-side. Measured on
+    # the VM: a recording whose events could not be attributed at all read "NOTHING FOUND" while its own report
+    # said 307 events were set aside and the detonation results said CLEAN with incomplete: True.
+    "recording of the whole adapter": (
+        {"recording": {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0, "submissions": [],
+                       "incomplete": ["279 event(s) of this recording could not be attributed to any process and "
+                                      "were not scored. Whose they are is not decided here either"]}},
+        ["The recording this capture came out of is incomplete for 1 reason(s)", "RECORDING",
+         "279 event(s) of this recording could not be attributed"]),
+    "recording window of a submission": (
+        {"sample_sha256": "ab" * 32,
+         "recording": {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0,
+                       "submissions": [{"id": "sub-1", "sha256": "ab" * 32, "filename": "dropper.exe",
+                                        "submitted_at": 1020.0, "at": 1018.0, "until": 1300.0,
+                                        "file": "C:\\dumps\\network\\rec-1\\submission-sub-1-abab.pcap",
+                                        "packets": 1045, "note": ""}],
+                       "incomplete": ["133 event(s) could not be attributed to any process and were not scored: "
+                                      "they may be the sample's"]}},
+        ["The recording this capture came out of is incomplete for 1 reason(s)",
+         "133 event(s) could not be attributed", "dropper.exe", "1045"]),
 }
 
 
@@ -682,7 +704,8 @@ def test_an_error_body_that_is_no_json_reads_as_its_status():
 def test_every_fetch_of_the_tab_reads_its_answer_through_networkjson():
     block = "\n".join(_function_source(n) for n in re.findall(r"^(?:async )?function (network\w+)\(", SOURCE, re.M)
                       if n != "networkJson")
-    assert "resp.json()" not in block and block.count("networkJson(resp)") == 6
+    # the seventh is networkRecordCall, the one fetch of the red record button (Task 6)
+    assert "resp.json()" not in block and block.count("networkJson(resp)") == 7
 
 
 @needs_node
@@ -2850,3 +2873,202 @@ def test_the_online_error_fix_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=178"' not in html, "app.js changed, its version did not"
+
+
+# --- what a recording of the adapter's report holds beyond the capture (report.recording) -----------------------
+#
+# Found by the controller's browser check of Task 6, on the VM: the OVERVIEW banner of a real recording's report
+# said NOTHING FOUND over a capture in which nothing could be attributed at all, while the same report's note
+# said 307 events were set aside and /api/detonation/results said CLEAN with incomplete: True. networkUndecided
+# had a branch for report.session's reasons and none for report.recording's - the same hole Task 4's fix round
+# closed in memory_evidence.network_incomplete, on the client this time. The conditions themselves are in
+# UNDECIDED above, where the house keeps everything that must never read as "nothing found".
+
+def _recording_report(**over):
+    recording = {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0, "incomplete": [],
+                 "submissions": [{"id": "sub-1", "sha256": "ab" * 32, "filename": "dropper.exe",
+                                  "submitted_at": 1020.0, "at": 1018.0, "until": 1300.0,
+                                  "file": "C:\\dumps\\network\\rec-ab12\\submission-sub-1-abababababababab.pcap",
+                                  "packets": 1045, "note": ""}],
+                 "traffic": {"scored": 0, "set_aside": {"unattributed": 307}, "note": "the session's own words",
+                             "unattributed": {"without_process": 307, "reasons": [], "processes": []}}}
+    recording.update(over)
+    return _empty_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}], event_summary={"dns": 1},
+                         recording=recording)
+
+
+def _window_report(**over):
+    """The report of one submission's window, as ``net_record._report_of`` makes it: ``recording["submissions"]``
+    narrowed to that one row and ``report["sample_sha256"]`` set to its hash, where the whole adapter's report has
+    none ("only a window belongs to a sample"). ``recording["incomplete"]`` is untouched by the narrowing: it is
+    every reason the whole recording has, a reason of another window of it included (``_marks``)."""
+    report = _recording_report(**over)
+    report["sample_sha256"] = report["recording"]["submissions"][0]["sha256"]
+    return report
+
+
+@needs_node
+def test_the_recording_block_lists_the_reasons_the_undecided_banner_points_at():
+    report = _recording_report(incomplete=["the capture file reached its size limit of 512 MB",
+                                           "279 event(s) could not be attributed to any process"])
+    overview = _pane(_render(report), "overview")
+    assert "COULD NOT DECIDE" in overview and "NOTHING FOUND" not in overview
+    assert "the RECORDING block of OVERVIEW lists" in overview
+    block = overview[overview.index('>RECORDING<'):]
+    items = re.findall(r"<li>(.*?)</li>", block, re.S)
+    assert [i for i in items if "size limit" in i] and [i for i in items if "could not be attributed" in i]
+    assert "INCOMPLETE" in block
+
+
+@needs_node
+def test_the_recording_block_names_the_window_of_each_submission_with_its_lead():
+    overview = _pane(_render(_recording_report()), "overview")
+    block = overview[overview.index('>RECORDING<'):]
+    assert "dropper.exe" in block and "abababababababab" in block
+    assert "00:16:58.000" in block and "00:21:40.000" in block, "the window, from its lead to its end"
+    assert "submission-sub-1-abababababababab.pcap" in block and "C:\\dumps" not in block, "the name, not the path"
+    assert re.search(r"<b>PACKETS</b>\s*1045", block)
+    assert "up to 2 s before its submission was sent" in block, "a window is not its submission's own span"
+    assert "RECORDING</b> rec-ab12" in block and "RAN</b> 5:00" in block
+    # nothing proves whose list this is: one row, and no sample_sha256 to say the report is a window's
+    assert "WINDOWS IN THIS REPORT (1)" in block
+    assert "WINDOWS OF THIS RECORDING" not in block and "THE WINDOW OF THIS REPORT" not in block
+
+
+@needs_node
+def test_a_window_report_claims_no_count_and_no_list_of_the_recordings_own_windows():
+    """``_report_of`` narrows ``recording["submissions"]`` to the single row of a window's report while ``id``,
+    ``started``, ``stopped`` and ``incomplete`` stay the recording's (``_marks``: "the windows it names - its own,
+    or all of them"; ``tests/test_net_record.py`` holds the server to exactly that). So a count of those rows put
+    beside RECORDING and RAN states a number the recording did not have on every window report of a recording
+    with more than one submission, and the reason of *another* window that ``incomplete`` deliberately carries
+    sits above a list of one.
+
+    The sibling named here is the state ``test_two_submissions_in_the_same_instant_do_not_read_as_one_quiet_one``
+    proves: submission ``bbb``'s window held no packet, so it kept no file (``_cut_submissions``) and got no
+    report at all (``_reports`` takes only submissions with a file). The block may say nothing of it beyond its
+    absence from this list, because this report holds not one reading of it."""
+    report = _window_report(incomplete=[
+        "the window of submission bbb (00:17:00.000 to 00:17:00.000) ends before the moment that submission was "
+        "sent (00:17:02.000), so none of its own traffic can be in it"])
+    block = _pane(_render(report), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "RECORDING</b> rec-ab12" in block and "RAN</b> 5:00" in block, "both are the recording's own"
+    assert not re.search(r"<b>WINDOWS</b>", block), "a count of these rows is no reading of the recording"
+    assert "WINDOWS OF THIS RECORDING" not in block, "this list is this report's one window"
+    assert "THE WINDOW OF THIS REPORT" in block
+    assert "no other window of it is listed here" in block
+    assert "a file and a report of its own" not in block, \
+        "a sibling that kept no file has no report, and this report holds no reading of it either way"
+    assert "submission bbb" in block and "A reason here can be another window" in block
+    assert "Every reason the recording has is here" not in block, \
+        "the list is capped at 50 and two kinds of reason can never reach it (_marks)"
+
+
+@needs_node
+def test_a_capped_reason_list_is_not_also_called_every_reason_the_recording_has():
+    """networkItemsHtml shows the first NETWORK_SESSION_LISTED = 50 and says how many more are not listed, and one
+    CUT_FAILED per submission on a full disk is net_record's own named case for a list that long. The block said
+    "N more are not listed" and "Every reason the recording has is here" in the same breath; it now claims no
+    completeness at all, so the cap contradicts nothing."""
+    report = _window_report(incomplete=["reason number %d" % n for n in range(55)])
+    block = _pane(_render(report), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "5 more are not listed" in block, "50 shown of 55"
+    assert "Every reason the recording has is here" not in block
+    assert "reason number 49" in block and "reason number 50" not in block
+
+
+@needs_node
+def test_the_whole_adapters_report_names_the_windows_as_the_recordings_own():
+    """More than one row can only be the whole recording's list - a window report carries exactly one - so that is
+    the one case where "of this recording" is proven, and there the count stays. It stays in the list's own title,
+    where the SESSION block puts EXTENSIONS (n), and not beside RECORDING and RAN."""
+    two = _recording_report()
+    first = two["recording"]["submissions"][0]
+    two["recording"]["submissions"] = [dict(first), dict(first, id="sub-2", filename="second.dll",
+                                                         sha256="cd" * 32, submitted_at=1100.0, at=1098.0,
+                                                         file="C:\\dumps\\network\\rec-ab12\\"
+                                                              "submission-sub-2-cdcdcdcdcdcdcdcd.pcap",
+                                                         packets=7)]
+    block = _pane(_render(two), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "WINDOWS OF THIS RECORDING (2)" in block
+    assert not re.search(r"<b>WINDOWS</b>", block), "not beside RECORDING and RAN, which are the recording's"
+    assert "THE WINDOW OF THIS REPORT" not in block and "WINDOWS IN THIS REPORT" not in block
+    assert "second.dll" in block and "dropper.exe" in block
+
+
+@needs_node
+def test_the_lead_of_a_window_is_a_bound_and_the_moment_it_is_taken_from_is_on_the_row():
+    """``net_record`` clamps a window's start to the recording's own (``max(state["started"], at - LEAD_S)``), so a
+    sample sent inside the first ``lead_s`` of a recording has less lead than that - here 1 s of 2 - and neither
+    "begins 2 s before its submission" nor "the start of a connection made just before it is in the file" is true
+    of such a window. Nothing corrects it afterwards: the clamp is no reason in ``incomplete``. So the sentence
+    names the bound, and every row carries SENT (UTC) beside WINDOW (UTC), as the live panel's rows do, so the
+    lead a window really had is read off the two and never believed from the sentence."""
+    early = _recording_report(started=1019.0)
+    early["recording"]["submissions"] = [dict(early["recording"]["submissions"][0],
+                                              submitted_at=1020.0, at=1019.0)]
+    block = _pane(_render(early), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "up to 2 s before its submission was sent" in block
+    assert "Never before the recording itself" in block
+    sent = re.search(r'<span class="net-record-sub-sent"><b>SENT \(UTC\)</b> ([^<]*)</span>', block)
+    window = re.search(r'<span class="net-record-window"><b>WINDOW \(UTC\)</b> ([^ ]*) ', block)
+    assert sent and window, block
+    assert (sent.group(1), window.group(1)) == ("00:17:00.000", "00:16:59.000"), "1 s of lead here, not 2"
+
+
+@needs_node
+def test_a_window_the_stop_could_not_close_or_cut_is_named_as_what_it_is():
+    report = _recording_report(submissions=[{"id": "sub-1", "sha256": "", "filename": "late.exe",
+                                             "submitted_at": 1020.0, "at": 1018.0, "until": None, "file": None,
+                                             "packets": None, "note": "the step windows of the stop failed"}])
+    block = _pane(_render(report), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "not timed" in block and "none of its own" in block and "not cut" in block
+    assert "not yet known" not in block, "a stored report is of a recording that is over"
+    assert "the step windows of the stop failed" in block
+
+
+@needs_node
+def test_a_report_without_a_recording_draws_no_recording_block():
+    """The shared path of every network report: a plain import and a session's report read as they did."""
+    plain = _pane(_render(_empty_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}],
+                                        event_summary={"dns": 1})), "overview")
+    assert ">RECORDING<" not in plain and "NOTHING FOUND" in plain and "COULD NOT DECIDE" not in plain
+    session = _pane(_render(_session_report()), "overview")
+    assert ">RECORDING<" not in session
+
+
+@needs_node
+def test_a_recordings_report_does_not_borrow_the_sessions_words_for_whose_the_events_were():
+    """net_record._traffic_words keeps the session's sentence out of the whole adapter's report on purpose (it
+    speaks of "the sample's", and that report names no sample), and report.recording.traffic carries it all the
+    same. The page must not put it back: what was scored and what was set aside is report["note"], in the words
+    net_record chose."""
+    overview = _pane(_render(_recording_report()), "overview")
+    assert "the session's own words" not in overview
+    assert "WHOSE THE EVENTS WERE" not in overview
+
+
+@needs_node
+def test_every_value_of_a_recordings_report_is_drawn_as_text():
+    """A guard and no evidence of a fix: the block was already clean here, and this round added one more server
+    value to its rows (``submitted_at``) and made its title and its notes turn on two more (``sample_sha256``,
+    ``lead_s``). A lead that is no number falls back to the sentence that claims no bound."""
+    evil = HOSTILE
+    report = _window_report(id=evil, lead_s=evil, incomplete=[evil])
+    report["recording"]["submissions"] = [{"id": evil, "sha256": evil, "filename": evil, "submitted_at": evil,
+                                           "at": evil, "until": evil, "file": evil, "packets": evil,
+                                           "note": evil}]
+    html = _render(report)
+    seen = _Elements()
+    seen.feed(html)
+    assert "img" not in seen.tags and "onerror" not in seen.handlers
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+    block = _pane(html, "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "How much lead a window begins with was not said" in block, "no bound is claimed from a non-number"
+    assert "up to" not in block and not re.search(r"undefined|NaN", block)
