@@ -25,6 +25,7 @@ import glob
 import ntpath
 import platform
 import re
+import shutil
 import stat
 import tempfile
 import time
@@ -104,6 +105,7 @@ import geoip
 # machine and the record that joins the three. None of them knows Windows or Flask; what
 # this file adds around them is in the "Drivers (DRIVERS tab)" section.
 import driver_catalog
+import driver_code
 import driver_inventory
 import driver_policy
 import driver_record
@@ -7315,6 +7317,10 @@ _net_baseline = net_baseline.NetBaseline(NET_BASELINE_FILE)
 # the ~400 drivers of this box plus what samples bring. See the Drivers section below.
 DRIVER_RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_results")
 _driver_records = _ResultStore(DRIVER_RESULTS_DIR, limit=600)
+# The code pass of a driver, kept beside its record and never in it (see _driver_with_code)
+DRIVER_CODE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_code")
+DRIVER_RIZIN_PROJECTS = os.path.join(DRIVER_CODE_DIR, "rizin-projects")
+_driver_code = _ResultStore(DRIVER_CODE_DIR, limit=600)
 
 
 # --- Exit capture (dump-on-exit via Windows Silent Process Exit) -----------
@@ -16861,6 +16867,13 @@ DRIVER_VERIFY_TIMEOUT = 180      # s for the one Get-AuthenticodeSignature run o
 DRIVER_READ_MAX = 64 * 1024 * 1024    # a "driver" larger than this is not read into memory
 POSTURE_TTL = 15                 # s a read posture is reused; the banner of the tab polls it
 _DRIVER_KEY = "driver"           # the store's tool name, so a record is "driver_<sha256>"
+_DRIVER_CODE_KEY = "drvcode"     # ... and a code pass is "drvcode_<sha256>" in _driver_code
+DRIVER_ANALYZE_TIMEOUT = 300     # s a code pass may take before the request gives up on it
+DRIVER_RIZIN_TAB = "drivers-code-pass"     # the "tab" the private rizin manager opens a copy for
+DRIVER_ANALYSIS_POLL = 0.05      # s between two looks at whether rizin's own analysis has ended
+DRIVER_RIZIN_WAIT = 30.0         # s one command waits for the session's pipe
+DRIVER_CHANGED = ("the driver's file changed or is gone since its record was made: "
+                  "run the inventory again")
 _DRIVER_SEVERITIES = ("high", "medium", "low")        # the loudest finding first in the list
 DRIVER_BLOCKLIST_STATES = ("blocked", "allowed", "unknown")
 DRIVER_ENUMERATIONS = ("kernel_modules", "kernel_services", "driver_files")
@@ -16918,6 +16931,10 @@ _driver_inventory_lock = threading.Lock()
 _driver_inventory_running = False
 _driver_run_lock = threading.Lock()
 _driver_last_run = None          # what the last run of the inventory said about itself
+_driver_rizin_lock = threading.Lock()
+_driver_rizin_manager = None     # the code pass's own rizin sessions, never _get_rizin()'s
+_driver_analyze_lock = threading.Lock()
+_driver_analyzing = None         # the SHA-256 of the driver whose code pass runs now
 
 
 def _driver_stamp(epoch=None):
@@ -18005,6 +18022,270 @@ def _driver_stored():
     return out
 
 
+# What of a stored code pass goes into `record["static"]["code"]`: the pass state, and the
+# depth rizin's own analysis reached (`aaa`, or `aa` over a big file)
+_DRIVER_CODE_PASS = ("state", "detail", "limits", "analyzed_at", "posture", "level")
+# What ends a code pass without an answer worth keeping: rizin itself gave up on the copy
+_DRIVER_RIZIN_BROKE = (rizin_sessions.RizinTimeout, rizin_sessions.RizinDied,
+                       rizin_sessions.RizinTooLarge)
+
+
+class _DriverChanged(Exception):
+    """No path of a record has the bytes the record was made of any more."""
+
+
+class _DriverRizinFailed(Exception):
+    """rizin's own analysis of the copy failed: there is nothing to read the code from."""
+
+
+class _DriverAnswer(Exception):
+    """An answer of the analyze route that its job decided on: `status` and `body`."""
+
+    def __init__(self, status, body):
+        super().__init__(body.get("error"))
+        self.status, self.body = status, body
+
+
+def _driver_with_code(record):
+    """`record` with its code pass joined in: `static.code` the stored pass (`not_run`
+    where there is none) and `flags` the record's and the pass's, loudest first.
+
+    The code pass is never written into a record (Entscheidung 4): it hangs on the bytes,
+    under `drvcode_<sha256>`, so an inventory that replaces the record of the same bytes
+    keeps it and a file whose bytes changed (another SHA-256) inherits nothing. Every read
+    of a record goes through here; the stored record is not touched.
+    """
+    out = copy.deepcopy(record)
+    sha = out.get("sha256")
+    code = _driver_code.lookup(_DRIVER_CODE_KEY, sha256=sha) if sha else None
+    static = out.get("static") if isinstance(out.get("static"), dict) else {}
+    if isinstance(code, dict) and code.get("sha256") == sha:
+        static["code"] = {key: copy.deepcopy(code.get(key)) for key in _DRIVER_CODE_PASS}
+        flags = [flag for flag in (out.get("flags") or []) + (code.get("flags") or [])
+                 if isinstance(flag, dict)]
+        out["flags"] = driver_static.sorted_flags(copy.deepcopy(flags))
+    else:
+        static["code"] = copy.deepcopy(driver_record.NOT_RUN)
+    out["static"] = static
+    return out
+
+
+def _driver_rizin():
+    """The rizin sessions of the code pass: its own manager, one session at a time.
+
+    Never `_get_rizin()`: that one holds the user's sessions, evicts the oldest past three,
+    and a second "tab" of the same file would move the user's session away. This one is
+    created on first use with the `RIZIN_EXE` of that moment (a new one where it changed),
+    reaped on every use and shut down at exit.
+    """
+    global _driver_rizin_manager
+    exe = rizin_sessions.RIZIN_EXE
+    retired = None
+    with _driver_rizin_lock:
+        manager = _driver_rizin_manager
+        if manager is not None and manager.exe != exe:
+            retired, manager = manager, None
+        if manager is None:
+            manager = rizin_sessions.RizinSessions(exe=exe, max_sessions=1,
+                                                   projects_dir=DRIVER_RIZIN_PROJECTS)
+            atexit.register(manager.shutdown)
+            _driver_rizin_manager = manager
+    if retired is not None:
+        retired.shutdown()
+    manager.reap()
+    return manager
+
+
+def _driver_rizin_missing():
+    """The rizin the code pass would start, where it is not there; None where it is."""
+    exe = rizin_sessions.RIZIN_EXE
+    return None if os.path.isfile(exe) or shutil.which(exe) else exe
+
+
+def _driver_file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _driver_read_local(path):
+    """The bytes of a file this process may read, refused over DRIVER_READ_MAX."""
+    if os.stat(path).st_size > DRIVER_READ_MAX:
+        raise OSError("larger than the %d bytes a driver is read up to" % DRIVER_READ_MAX)
+    with open(path, "rb") as fh:
+        return fh.read(DRIVER_READ_MAX)
+
+
+def _driver_rizin_copy(path, sha256, read=None):
+    """The path of a copy of the driver at `path` in RIZIN_UPLOAD_DIR, which rizin may open:
+    `<sha256[:16]>_<stem>.sys`. Rizin never opens the original, and `_readable_roots()`
+    is not widened for it (Entscheidung 7).
+
+    A copy that is there and hashes to `sha256` is answered as it is; otherwise the bytes
+    are read (`read`, a plain read by default), held against `sha256` - `_DriverChanged`
+    where they differ - and written as `_rizin_export` writes: a temporary file in the
+    folder, hashed again, then `os.replace`. Nobody owns the copy, so the upload pruning
+    may take it; the next call simply makes it again.
+    """
+    stem = secure_filename(os.path.splitext(ntpath.basename(path))[0]) or "driver"
+    dest = os.path.join(RIZIN_UPLOAD_DIR, f"{sha256[:16]}_{stem[:80]}.sys")
+    if os.path.isfile(dest) and _driver_file_sha256(dest) == sha256:
+        return dest
+    data = (read or _driver_read_local)(path)
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise _DriverChanged(DRIVER_CHANGED)
+    os.makedirs(RIZIN_UPLOAD_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=RIZIN_UPLOAD_DIR, prefix=".driver-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        if _driver_file_sha256(tmp) != sha256:
+            raise OSError("the copy written to %s does not hash to the record" % RIZIN_UPLOAD_DIR)
+        os.replace(tmp, dest)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    _rizin_prune_uploads(keep=(dest, path))
+    return dest
+
+
+def _driver_reread(record):
+    """`(path, bytes)` of the first path of `record` whose bytes still have its SHA-256,
+    `(None, None)` where none has. Read through the inventory's own reader and its path
+    guard (`_DriverSources.read_file` -> `_driver_openable`): a record's paths came out of
+    a registry a detonated sample can write. Raises OSError where this is not Windows."""
+    reader = _DriverSources(_win32_system_reader())
+    for path in record.get("paths") or []:
+        try:
+            data = reader.read_file(path)
+        except OSError:
+            continue
+        if hashlib.sha256(data).hexdigest() == record.get("sha256"):
+            return path, data
+    return None, None
+
+
+def _driver_image(data):
+    """What `driver_code.analyze` is told about the image: ImageBase, SizeOfImage and the
+    entry point as a virtual address."""
+    import pefile
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+    except pefile.PEFormatError as exc:
+        raise _DriverAnswer(422, {"error": f"not a PE image, so it has no code to read: {exc}"})
+    try:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        return {"image_base": base, "size_of_image": pe.OPTIONAL_HEADER.SizeOfImage,
+                "entry": base + pe.OPTIONAL_HEADER.AddressOfEntryPoint}
+    finally:
+        pe.close()
+
+
+def _driver_uploaded(path, data):
+    """The record of a file someone handed the analyze route: one row, `uploaded`, built,
+    stored and logged as an inventory stores and logs its own."""
+    analyzed_at = _driver_stamp()
+    catalog, _ = _driver_catalog_state()
+    policy, _ = _driver_policy_state()
+    read = lambda _path: data                                  # noqa: E731 - read once already
+    verify, _ = _driver_verifier([path], read=read)
+    found = [driver_inventory.Found(path, "uploaded", None, None, None, "ok", None)]
+    record = driver_record.build(found, read=read, verify=verify, catalog=catalog, policy=policy,
+                                 posture=_posture(), now=analyzed_at)[0]
+    _driver_store(record, _driver_records)
+    _driver_log(record)
+    return record
+
+
+def _driver_code_pass(record, copy_path, image):
+    """The code pass over the copy at `copy_path` in a session of the private manager: wait
+    for rizin's own analysis, ask what `driver_code.analyze` asks, and close the session
+    whatever happened. The pass as it is stored."""
+    manager = _driver_rizin()
+    sid = manager.open(copy_path, DRIVER_RIZIN_TAB)["session"]
+    try:
+        session = manager.get(sid)
+        while session.analysis["state"] == "running":
+            time.sleep(DRIVER_ANALYSIS_POLL)
+        analysis = session.analysis
+        if analysis.get("state") == "failed":
+            raise _DriverRizinFailed(analysis.get("note") or "rizin's analysis of the copy failed")
+        broke = []
+
+        def ask(cmd):
+            try:
+                return session.json(cmd, wait=DRIVER_RIZIN_WAIT)
+            except _DRIVER_RIZIN_BROKE as exc:
+                broke.append(exc)
+                raise
+
+        result = driver_code.analyze(ask, arch=record.get("arch"), kind=record.get("kind"), **image)
+        if broke:
+            raise broke[0]
+    finally:
+        try:
+            manager.close(sid)
+        except Exception:
+            _log_logger.debug("the code pass's rizin session did not close", exc_info=True)
+    limits = list(result.get("limits") or [])
+    if analysis.get("state") == "stopped" and analysis.get("note"):
+        limits.append(analysis["note"])
+    return dict(result, limits=limits, sha256=record["sha256"], analyzed_at=_driver_stamp(),
+                posture=_posture(), level=analysis.get("level"))
+
+
+def _driver_code_store(record, result):
+    """Keep `result` under `drvcode_<sha256>` and put its findings into LOGS. A pass that
+    failed never replaces one that is done."""
+    sha = record["sha256"]
+    previous = _driver_code.lookup(_DRIVER_CODE_KEY, sha256=sha)
+    if result.get("state") == "failed" and isinstance(previous, dict) and previous.get("state") == "done":
+        return
+    _driver_code.put(_DRIVER_CODE_KEY, result, sha256=sha)
+    try:
+        for event in driver_record.flag_events(record, result.get("flags") or [],
+                                               _driver_log_time(result["analyzed_at"])):
+            _logs.add("drivers", event["time"], event["message"], event["fields"])
+    except Exception:
+        _log_logger.debug("a code finding could not be logged", exc_info=True)
+
+
+def _driver_analyze_job(prepare):
+    """One code pass, on a thread of its own: the record and the bytes (`prepare()`), the
+    copy, the session, the store. The record the answer is made of."""
+    record, path, data = prepare()
+    image = _driver_image(data)
+    copy_path = _driver_rizin_copy(path, record["sha256"], read=lambda _path: data)
+    _driver_code_store(record, _driver_code_pass(record, copy_path, image))
+    return record
+
+
+def _driver_analyze_release():
+    global _driver_analyzing
+    with _driver_analyze_lock:
+        _driver_analyzing = None
+
+
+def _driver_analyze_error(exc):
+    """The HTTP answer for what ended a code pass."""
+    if isinstance(exc, _DriverAnswer):
+        return jsonify(exc.body), exc.status
+    if isinstance(exc, _DriverChanged):
+        return jsonify({"error": DRIVER_CHANGED}), 409
+    if isinstance(exc, _DriverRizinFailed):
+        return jsonify({"error": f"rizin's analysis of the copy failed: {exc}"}), 502
+    if isinstance(exc, (*_DRIVER_RIZIN_BROKE, rizin_sessions.RizinBusy, rizin_sessions.RizinRefused,
+                        rizin_sessions.SessionMoved, rizin_sessions.SessionEnded)):
+        return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 502
+    if isinstance(exc, OSError):
+        return jsonify({"error": f"a file could not be read or written: {exc}"}), 500
+    return jsonify({"error": f"the code pass failed: {type(exc).__name__}: {exc}"}), 500
+
+
 def _driver_counters(rows):
     """What a run found, in the numbers the history entry and the tab count."""
     states = [(row.get("blocklist") or {}).get("state") for row in rows]
@@ -18069,7 +18350,7 @@ def _driver_inventory_job(reader, store):
         for record in records:
             _driver_store(record, store)
             _driver_log(record)
-        rows = _driver_rows(records)
+        rows = _driver_rows([_driver_with_code(record) for record in records])
     except BaseException as exc:
         _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
                                         sources=sources.report, signatures=signatures,
@@ -18154,7 +18435,7 @@ def api_drivers():
         return jsonify({"error": "source must be one of " + ", ".join(driver_inventory.SOURCES)}), 400
     if state and state not in DRIVER_BLOCKLIST_STATES:
         return jsonify({"error": "blocklist must be one of " + ", ".join(DRIVER_BLOCKLIST_STATES)}), 400
-    rows = _driver_rows(_driver_stored())
+    rows = _driver_rows([_driver_with_code(record) for record in _driver_stored()])
     if source:
         rows = [row for row in rows if source in row["sources"]]
     if state:
@@ -18258,7 +18539,123 @@ def api_driver(sha256):
     record = _driver_records.lookup(_DRIVER_KEY, sha256=digest)
     if not isinstance(record, dict):
         return jsonify({"error": f"no driver record for {digest}"}), 404
-    return jsonify({"driver": record})
+    return jsonify({"driver": _driver_with_code(record)})
+
+
+def _driver_digest(value):
+    """`(digest, None)` for a SHA-256 as a record is addressed by, else `(None, answer)`."""
+    digest = (value or "").strip().lower() if isinstance(value, str) else ""
+    if not _SHA256_RE.fullmatch(digest):
+        return None, (jsonify({"error": "a driver record is addressed by its SHA-256 "
+                                        "(64 hexadecimal characters)"}), 400)
+    return digest, None
+
+
+@app.route("/api/drivers/analyze", methods=["POST"])
+def api_drivers_analyze():
+    """The code pass of one driver: DriverEntry, its IOCTL handler and the codes it answers,
+    read by rizin from a copy in RIZIN_UPLOAD_DIR, in a session of this pass's own.
+
+    Body `{"sha256": hex}` for a stored record - its bytes are read again from the first of
+    its paths that still has them, through the inventory's path guard, and `409` where none
+    has - or `{"path": str}` for a file inside the readable roots (`403` outside), which
+    becomes a record of its own with `source: "uploaded"`. The pass is kept beside the
+    record (`drvcode_<sha256>`) and joined into it on every read; it never replaces a pass
+    that is done with one that failed.
+
+    One pass at a time: a second is `409 {"busy": true, "sha256": <the running one>}`. The
+    pass runs on a thread of its own and the request gives up after DRIVER_ANALYZE_TIMEOUT
+    with `504 {"running": true}`; the thread still stores what it read. `503` where rizin is
+    not installed, `502` where rizin's analysis failed or rizin itself gave up (named).
+    """
+    global _driver_analyzing
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or ("sha256" in body) == ("path" in body):
+        return jsonify({"error": 'the body is {"sha256": <hex>} or {"path": <file>}'}), 400
+    if "sha256" in body:
+        sha, error = _driver_digest(body["sha256"])
+        if error:
+            return error
+        record = _driver_records.lookup(_DRIVER_KEY, sha256=sha)
+        if not isinstance(record, dict):
+            return jsonify({"error": f"no driver record for {sha}"}), 404
+
+        def prepare():
+            try:
+                path, data = _driver_reread(record)
+            except OSError as exc:
+                raise _DriverAnswer(501, {"error": str(exc)})
+            if path is None:
+                raise _DriverChanged(DRIVER_CHANGED)
+            return record, path, data
+    else:
+        real = _readable_path(body["path"])
+        if real is None:
+            return jsonify({"error": "path is outside the readable folders"}), 403
+        try:
+            data = _driver_read_local(real)
+        except OSError as exc:
+            return jsonify({"error": f"the file could not be read: {exc}"}), 404
+        sha = hashlib.sha256(data).hexdigest()
+
+        def prepare():
+            return _driver_uploaded(real, data), real, data
+    missing = _driver_rizin_missing()
+    if missing:
+        return jsonify({"error": f"rizin is not installed at {missing}", "path": missing}), 503
+    with _driver_analyze_lock:
+        if _driver_analyzing is not None:
+            return jsonify({"busy": True, "sha256": _driver_analyzing}), 409
+        _driver_analyzing = sha
+    box = {}
+    released = False
+    try:
+        def job():
+            try:
+                box["record"] = _driver_analyze_job(prepare)
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                _driver_analyze_release()
+
+        # From here the thread owns the release, as the inventory's does.
+        thread = threading.Thread(target=job, name="driver-code-pass", daemon=True)
+        thread.start()
+        released = True
+    finally:
+        if not released:
+            _driver_analyze_release()
+    thread.join(DRIVER_ANALYZE_TIMEOUT)
+    if "error" in box:
+        return _driver_analyze_error(box["error"])
+    if "record" not in box:
+        return jsonify({"running": True}), 504
+    driver = _driver_with_code(box["record"])
+    return jsonify({"ok": True, "driver": driver, "row": _driver_row(driver)})
+
+
+@app.route("/api/drivers/<sha256>/rizin-copy", methods=["POST"])
+def api_driver_rizin_copy(sha256):
+    """A copy of a driver in RIZIN_UPLOAD_DIR, which the RIZIN tab may open: `{"path"}`.
+
+    The bytes are read again as the analyze route reads them and the copy is held against
+    the record's SHA-256: `409` where no path of the record still has them.
+    """
+    digest, error = _driver_digest(sha256)
+    if error:
+        return error
+    record = _driver_records.lookup(_DRIVER_KEY, sha256=digest)
+    if not isinstance(record, dict):
+        return jsonify({"error": f"no driver record for {digest}"}), 404
+    try:
+        path, data = _driver_reread(record)
+        if path is None:
+            raise _DriverChanged(DRIVER_CHANGED)
+        return jsonify({"path": _driver_rizin_copy(path, digest, read=lambda _path: data)})
+    except _DriverChanged:
+        return jsonify({"error": DRIVER_CHANGED}), 409
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 501 if str(exc) == DRIVER_WINDOWS_ONLY else 500
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------

@@ -15,6 +15,7 @@ out of them and tested on its own: the `ImagePath` shapes in
 decoding of a module buffer.
 """
 
+import copy
 import ctypes
 import hashlib
 import json
@@ -1351,3 +1352,304 @@ def test_a_count_larger_than_the_buffer_reads_only_the_buffer_and_counts_the_res
     ctypes.memmove(buffer, ctypes.byref(ctypes.c_ulong(4096)), ctypes.sizeof(ctypes.c_ulong))
     rows, left_out = tdc._driver_modules(buffer)
     assert [row["path"] for row in rows] == [r"C:\a.sys"] and left_out == 4095
+
+
+# --- the code pass: a rizin session of its own, on a copy -----------------------------------------
+#
+# The real rizin is not asked here: FakeDriverRizin stands in for `_driver_rizin()` and answers
+# every command out of code_x64.answers.json, which test_driver_code.py holds to what rizin says.
+# What is tested is the wiring around `driver_code.analyze`: which file rizin opens, that the
+# session always ends, the one-at-a-time rule, and that the pass is kept beside the record and
+# joined into it on every read rather than written into it.
+
+import shutil                                                       # noqa: E402
+import sys                                                          # noqa: E402
+import threading                                                    # noqa: E402
+
+import app as app_module                                            # noqa: E402
+import rizin_sessions                                               # noqa: E402
+
+with open(os.path.join(SAMPLES, "code_x64.answers.json"), encoding="utf-8") as _fh:
+    CODE_X64_ANSWERS = json.load(_fh)
+DRIVERS_DIR = "C:\\Windows\\System32\\drivers\\"
+_BOX = {}
+
+
+class FakeDriverSession:
+    def __init__(self, owner):
+        self.owner = owner
+
+    @property
+    def analysis(self):
+        owner = self.owner
+        if owner.held and not owner.released.is_set():
+            return {"state": "running", "step": "aaa", "level": "aaa", "note": None}
+        note = "the analysis was stopped after 600 s" if owner.state == "stopped" else None
+        return {"state": owner.state, "step": None, "level": "aaa", "note": note}
+
+    def json(self, cmd, wait=2.0):
+        self.owner.asked.append(cmd)
+        if any(cmd.startswith(prefix) for prefix in self.owner.failing):
+            raise rizin_sessions.RizinDied("rizin is not running (any more)")
+        return copy.deepcopy(CODE_X64_ANSWERS.get(cmd))
+
+
+class FakeDriverRizin:
+    """The private rizin manager of the code pass, as data: `open` remembers the path,
+    the session answers from the frozen answers of code_x64.sys, and both ends are counted."""
+
+    def __init__(self):
+        self.paths, self.asked, self.failing = [], [], []
+        self.opened = self.closed = 0
+        self.state, self.held, self.released = "done", False, threading.Event()
+
+    def fail_on(self, cmd):
+        self.failing.append(cmd)
+
+    def analysis_state(self, state):
+        self.state = state
+
+    def hold_open(self):
+        self.held = True
+        self.released.clear()
+
+    def release(self):
+        self.released.set()
+
+    def open(self, path, tab):
+        self.paths.append(path)
+        self.opened += 1
+        return {"session": "s%d" % self.opened, "file": {"path": path}, "analysis": None}
+
+    def get(self, sid):
+        return FakeDriverSession(self)
+
+    def close(self, sid):
+        self.closed += 1
+
+
+@pytest.fixture(autouse=True)
+def _driver_box(monkeypatch, tmp_path):
+    """What the helpers below patch through, and an upload directory of the test's own."""
+    monkeypatch.setattr(app_module, "RIZIN_UPLOAD_DIR", str(tmp_path / "rizin_uploads"))
+    _BOX.clear()
+    _BOX.update(monkeypatch=monkeypatch)
+    yield
+    _BOX.clear()
+
+
+@pytest.fixture
+def fake_rizin_for(tdc, monkeypatch):
+    fake = FakeDriverRizin()
+    monkeypatch.setattr(tdc, "_driver_rizin", lambda: fake)
+    monkeypatch.setattr(rizin_sessions, "RIZIN_EXE", sys.executable)    # a file that is there
+    return fake
+
+
+def inventory_with(name):
+    """An inventory of a box that has the sample `name` loaded from System32\\drivers; its SHA-256."""
+    data = read_bytes(name)
+    path = DRIVERS_DIR + name
+    box = FakeMachine(files={path: data}, modules=[path], services=[path], disk=[path])
+    _BOX["machine"] = box
+    _BOX["monkeypatch"].setattr(app_module, "_win32_system_reader", lambda: box)
+    _BOX["monkeypatch"].setattr(app_module, "_save_scan_history", lambda history: None)
+    assert app_module.app.test_client().post("/api/drivers/inventory").status_code == 200
+    return hashlib.sha256(data).hexdigest()
+
+
+def overwrite_on_disk(name, data):
+    _BOX["machine"].files[(DRIVERS_DIR + name).lower()] = data
+
+
+def uploaded(name):
+    os.makedirs(app_module.RIZIN_UPLOAD_DIR, exist_ok=True)
+    path = os.path.join(app_module.RIZIN_UPLOAD_DIR, name)
+    shutil.copy(os.path.join(SAMPLES, name), path)
+    return path
+
+
+def start_in_thread(request):
+    """`request` on a thread of its own, returned once its analysis holds the box."""
+    thread = threading.Thread(target=request, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while app_module._driver_analyzing is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return thread
+
+
+def sha256_of(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def has(record, kind):
+    return any(flag["type"] == kind for flag in record.get("flags") or [])
+
+
+def test_analyze_adds_the_code_findings_to_the_record(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    d = client.post("/api/drivers/analyze", json={"sha256": sha}).get_json()
+    assert {"driver_entry", "ioctl_dispatch", "ioctl_code"} <= {f["type"] for f in d["driver"]["flags"]}
+    assert d["row"]["static"] == "code"
+
+
+def test_analyze_never_uses_the_shared_rizin_manager(tdc, client, fake_rizin_for, monkeypatch):
+    monkeypatch.setattr(app_module, "_get_rizin", lambda: pytest.fail("the user's sessions were touched"))
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+
+
+def test_the_session_is_closed_even_when_the_pass_fails(tdc, client, fake_rizin_for):
+    fake_rizin_for.fail_on("pdfj")
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert fake_rizin_for.closed == fake_rizin_for.opened == 1
+
+
+def test_rizin_opens_a_copy_in_the_upload_dir_not_the_original(tdc, client, fake_rizin_for):
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert os.path.dirname(fake_rizin_for.paths[0]) == app_module.RIZIN_UPLOAD_DIR
+
+
+def test_an_inventory_after_a_code_pass_keeps_both(tdc, client, fake_rizin_for):   # Review Focus 4
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    client.post("/api/drivers/inventory")
+    before = client.get(f"/api/drivers/{sha}").get_json()["driver"]["static"]["code"]["analyzed_at"]
+    client.post("/api/drivers/inventory")
+    d = client.get(f"/api/drivers/{sha}").get_json()["driver"]
+    assert d["static"]["code"]["state"] == "done" and d["static"]["code"]["analyzed_at"] == before
+    assert d["analyzed_at"] and has(d, "ioctl_dispatch")
+
+
+def test_a_file_that_changed_since_the_record_is_refused(tdc, client, fake_rizin_for):   # Review Focus 4
+    sha = inventory_with("code_x64.sys")
+    overwrite_on_disk("code_x64.sys", b"MZ changed")
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 409
+
+
+def test_a_path_outside_the_readable_roots_is_403(tdc, client):
+    assert client.post("/api/drivers/analyze", json={"path": r"C:\Windows\System32\drivers\x.sys"}).status_code == 403
+
+
+def test_a_path_inside_the_upload_dir_becomes_an_uploaded_record(tdc, client, fake_rizin_for):
+    d = client.post("/api/drivers/analyze", json={"path": uploaded("code_x64.sys")}).get_json()
+    assert d["driver"]["source"] == "uploaded"
+
+
+def test_a_second_analysis_while_one_runs_is_busy(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.hold_open()                       # die erste Sitzung meldet "running", bis release()
+    first = start_in_thread(lambda: client.post("/api/drivers/analyze", json={"sha256": sha}))
+    second = client.post("/api/drivers/analyze", json={"sha256": sha})
+    fake_rizin_for.release(); first.join()
+    assert second.status_code == 409 and second.get_json() == {"busy": True, "sha256": sha}
+
+
+def test_without_rizin_the_answer_is_503_and_nothing_is_stored(tdc, client, monkeypatch):
+    monkeypatch.setattr(rizin_sessions, "RIZIN_EXE", "/nonexistent/rizin")
+    sha = inventory_with("code_x64.sys")
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 503
+    assert client.get(f"/api/drivers/{sha}").get_json()["driver"]["static"]["code"]["state"] == "not_run"
+
+
+def test_a_failure_does_not_overwrite_a_done_pass(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    fake_rizin_for.analysis_state("failed")
+    assert client.post("/api/drivers/analyze", json={"sha256": sha}).status_code == 502
+    assert client.get(f"/api/drivers/{sha}").get_json()["driver"]["static"]["code"]["state"] == "done"
+
+
+def test_the_code_findings_are_searchable(tdc, client, fake_rizin_for):
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert client.get("/api/logs/search?q=finding%3Dioctl_code").get_json()["count"] >= 2
+
+
+def test_rizin_copy_answers_a_path_that_hashes_to_the_record(tdc, client):
+    sha = inventory_with("code_x64.sys")
+    path = client.post(f"/api/drivers/{sha}/rizin-copy").get_json()["path"]
+    assert sha256_of(path) == sha
+
+
+# --- beyond the brief's list: the other answers of the route, and the join -----------------------
+
+
+def test_a_rizin_that_died_is_a_502_with_its_name_and_nothing_is_stored(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.fail_on("pdfj")
+    r = client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert r.status_code == 502 and "RizinDied" in r.get_json()["error"]
+    assert client.get(f"/api/drivers/{sha}").get_json()["driver"]["static"]["code"]["state"] == "not_run"
+
+
+def test_a_stopped_analysis_names_its_note_in_the_limits(tdc, client, fake_rizin_for):
+    fake_rizin_for.analysis_state("stopped")
+    d = client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")}).get_json()
+    assert "the analysis was stopped after 600 s" in d["driver"]["static"]["code"]["limits"]
+
+
+def test_the_stored_pass_has_its_own_time_posture_and_level(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    code = client.post("/api/drivers/analyze", json={"sha256": sha}).get_json()["driver"]["static"]["code"]
+    assert code["analyzed_at"] and isinstance(code["posture"], dict) and code["level"] == "aaa"
+    stored = tdc._driver_code.lookup(tdc._DRIVER_CODE_KEY, sha256=sha)
+    assert stored["sha256"] == sha and {"flags", "commands", "limits"} <= set(stored)
+
+
+def test_the_join_writes_nothing_into_the_stored_record(tdc, client, fake_rizin_for):     # Entscheidung 4
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    stored = tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha)
+    assert stored["static"]["code"]["state"] == "not_run" and not has(stored, "ioctl_code")
+    assert has(tdc._driver_with_code(stored), "ioctl_code")
+    assert tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha)["static"]["code"]["state"] == "not_run"
+
+
+def test_the_list_reads_the_code_pass_through_the_join(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["static"] == "code" and row["flag_count"] >= 3
+
+
+def test_an_overrun_analysis_is_a_504_and_its_pass_is_still_stored(tdc, client, fake_rizin_for, monkeypatch):
+    monkeypatch.setattr(tdc, "DRIVER_ANALYZE_TIMEOUT", 0.05)
+    sha = inventory_with("code_x64.sys")
+    fake_rizin_for.hold_open()
+    r = client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert r.status_code == 504 and r.get_json() == {"running": True}
+    fake_rizin_for.release()
+    deadline = time.monotonic() + 5
+    while tdc._driver_analyzing is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tdc._driver_with_code(tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha))[
+        "static"]["code"]["state"] == "done"
+
+
+def test_an_unknown_record_is_404_and_a_body_without_either_key_is_400(tdc, client):
+    assert client.post("/api/drivers/analyze", json={"sha256": "ff" * 32}).status_code == 404
+    assert client.post("/api/drivers/analyze", json={}).status_code == 400
+    assert client.post("/api/drivers/analyze", json={"sha256": "nope"}).status_code == 400
+    assert client.post(f"/api/drivers/{'ff' * 32}/rizin-copy").status_code == 404
+    assert client.post("/api/drivers/nope/rizin-copy").status_code == 400
+
+
+def test_rizin_copy_of_a_file_that_changed_is_409(tdc, client):
+    sha = inventory_with("code_x64.sys")
+    overwrite_on_disk("code_x64.sys", b"MZ changed")
+    assert client.post(f"/api/drivers/{sha}/rizin-copy").status_code == 409
+
+
+@pytest.mark.skipif(not shutil.which("rizin"), reason="no rizin on PATH")
+def test_the_real_rizin_reads_code_x64_end_to_end(tdc, client, monkeypatch):
+    monkeypatch.setattr(rizin_sessions, "RIZIN_EXE", shutil.which("rizin"))
+    sha = inventory_with("code_x64.sys")
+    try:
+        r = client.post("/api/drivers/analyze", json={"sha256": sha})
+        assert r.status_code == 200, r.get_json()
+        d = r.get_json()
+        assert {"driver_entry", "ioctl_dispatch", "ioctl_code"} <= {f["type"] for f in d["driver"]["flags"]}
+    finally:
+        if tdc._driver_rizin_manager is not None:
+            tdc._driver_rizin_manager.shutdown()
