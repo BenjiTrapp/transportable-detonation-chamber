@@ -38,7 +38,14 @@ Exact values from the spec. Every task's requirements implicitly include this se
 Five things the spec implies that no task's tests exercise on their own. Each line's test is added to the task that owns the code.
 
 1. **The sample stops the capture.** A sample with admin rights can run `pktmon stop`. The recording must *notice* that its capture is gone and mark the report incomplete with that reason, rather than claim it recorded the whole window. Test in Task 3.
-2. **The `.etl` hit its size limit.** Not circular, so the end is missing, not the start — but the report must say the recording was cut and from when, or a submission late in the window reads as having been quiet. Test in Task 3.
+2. **The `.etl` hit its size limit.** ~~Not circular, so the end is missing, not the start~~ — **corrected by
+   Task 8's measurement (02.12.2026): `pktmon`'s log mode is circular by default and `pktmon start` prints
+   `Protokollierungsmodus: Circular` on every start, including the recorder's, so what goes at the limit is the
+   **oldest** of the recording, and `--file-size` is neither an upper bound (4 MB left 7.3 MB) nor a predictor of
+   the span (two runs at 32 and 64 MB were far below their limit and still missing their oldest 12 s). The
+   requirement stands and is stronger for it: the report must say the recording was cut, which end went, and
+   that how much is missing cannot be told from there — or a submission anywhere in the recording reads as
+   having been quiet. Test in Task 3.
 3. **A submission whose window holds no packet.** An empty cut must produce *no* file and say so, not a 24-byte pcapng that reads as "nothing happened on the wire". Test in Task 4.
 4. **Two submissions in the same second.** The windows must stay disjoint and ordered; neither may swallow the other's packets. Test in Task 4.
 5. **`etl2pcap` fails or writes nothing.** The `.etl` is kept, the report says the conversion failed with its reason, and the submission files are not invented from an absent capture. Test in Task 5.
