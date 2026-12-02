@@ -1,0 +1,192 @@
+{
+ "iej": [
+  {
+   "vaddr": 5368713664,
+   "paddr": 960,
+   "baddr": 5368709120,
+   "laddr": 0,
+   "haddr": 104,
+   "type": "program"
+  }
+ ],
+ "aflj": [
+  {
+   "offset": 5368713664,
+   "name": "entry0",
+   "size": 6,
+   "is-pure": true,
+   "realsz": 6,
+   "noreturn": false,
+   "stackframe": 0,
+   "calltype": "ms",
+   "cost": 5,
+   "cc": 1,
+   "loops": 0,
+   "bits": 64,
+   "type": "fcn",
+   "nbbs": 1,
+   "edges": 0,
+   "ebbs": 1,
+   "signature": "entry0(int64_t arg1);",
+   "minbound": 5368713664,
+   "maxbound": 5368713670,
+   "indegree": 0,
+   "outdegree": 0,
+   "nlocals": 0,
+   "nargs": 1,
+   "stackvars": [],
+   "regvars": [
+    {
+     "name": "arg1",
+     "arg": true,
+     "type": "int64_t",
+     "storage": {
+      "type": "reg",
+      "reg": "rcx"
+     }
+    }
+   ]
+  },
+  {
+   "offset": 5368713720,
+   "name": "sym.imp.wdfldr.sys_WdfVersionBind",
+   "size": 3593,
+   "is-pure": true,
+   "realsz": 6959,
+   "noreturn": false,
+   "stackframe": 0,
+   "calltype": "ms",
+   "cost": 3483,
+   "cc": 7,
+   "loops": 0,
+   "bits": 64,
+   "type": "sym",
+   "nbbs": 11,
+   "edges": 14,
+   "ebbs": 2,
+   "signature": "sym.imp.wdfldr.sys_WdfVersionBind(int64_t arg1, int64_t arg2);",
+   "minbound": 5368713720,
+   "maxbound": 5368717313,
+   "indegree": 0,
+   "outdegree": 0,
+   "nlocals": 0,
+   "nargs": 2,
+   "stackvars": [],
+   "regvars": [
+    {
+     "name": "arg1",
+     "arg": true,
+     "type": "int64_t",
+     "storage": {
+      "type": "reg",
+      "reg": "rcx"
+     }
+    },
+    {
+     "name": "arg2",
+     "arg": true,
+     "type": "int64_t",
+     "storage": {
+      "type": "reg",
+      "reg": "rdx"
+     }
+    }
+   ]
+  },
+  {
+   "offset": 5368713808,
+   "name": "sym.imp.ntoskrnl.exe_IofCompleteRequest",
+   "size": 48,
+   "is-pure": true,
+   "realsz": 48,
+   "noreturn": false,
+   "stackframe": 0,
+   "calltype": "ms",
+   "cost": 24,
+   "cc": 0,
+   "loops": 0,
+   "bits": 64,
+   "type": "sym",
+   "nbbs": 1,
+   "edges": 1,
+   "ebbs": 0,
+   "signature": "sym.imp.ntoskrnl.exe_IofCompleteRequest(int64_t arg2);",
+   "minbound": 5368713808,
+   "maxbound": 5368713856,
+   "indegree": 0,
+   "outdegree": 0,
+   "nlocals": 0,
+   "nargs": 1,
+   "stackvars": [],
+   "regvars": [
+    {
+     "name": "arg2",
+     "arg": true,
+     "type": "int64_t",
+     "storage": {
+      "type": "reg",
+      "reg": "rdx"
+     }
+    }
+   ]
+  }
+ ],
+ "pdfj @ 0x1400011c0": {
+  "name": "entry0",
+  "size": 6,
+  "addr": 5368713664,
+  "ops": [
+   {
+    "offset": 5368713664,
+    "esil": "rcx,rbx,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713667,
+    "size": 3,
+    "opcode": "mov rbx, rcx",
+    "disasm": "mov rbx, rcx",
+    "bytes": "4889cb",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0,
+    "flags": [
+     "entry0"
+    ]
+   },
+   {
+    "offset": 5368713667,
+    "esil": "eax,rax,^,0xffffffff,&,rax,=,$z,zf,:=,$p,pf,:=,31,$s,sf,:=,0,cf,:=,0,of,:=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713668,
+    "size": 2,
+    "opcode": "xor eax, eax",
+    "disasm": "xor eax, eax",
+    "bytes": "31c0",
+    "family": "cpu",
+    "type": "xor",
+    "reloc": false,
+    "type_num": 28,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713669,
+    "esil": "rsp,[8],rip,=,8,rsp,+=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713669,
+    "size": 1,
+    "opcode": "ret",
+    "disasm": "ret",
+    "bytes": "c3",
+    "family": "cpu",
+    "type": "ret",
+    "reloc": false,
+    "type_num": 5,
+    "type2_num": 0
+   }
+  ]
+ }
+}

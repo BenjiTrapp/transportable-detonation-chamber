@@ -9,11 +9,14 @@ were made.
 
 import ntpath
 import os
+import sys
 
 from conftest import make_pe
 from driver_inventory import collect, identify
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
+sys.path.insert(0, SAMPLES)
+import make_driver_samples                                          # noqa: E402 - after sys.path
 
 
 def read_bytes(name):
@@ -149,6 +152,11 @@ def test_the_fixtures_are_the_pe_files_the_refusal_rests_on():
 
 
 # --- collect: the four sources -------------------------------------------------------------
+
+def test_make_pe_defaults_still_write_the_committed_samples():
+    for name, how in make_driver_samples.SAMPLES.items():
+        assert make_pe(**how) == read_bytes(name)
+
 
 def test_an_empty_machine_yields_no_rows():
     assert collect(FakeReader()) == []

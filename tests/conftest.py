@@ -154,7 +154,7 @@ def make_alert(i, pid, ts, image, ppid=None, parent_name="", engine="sigma",
 
 def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
             export_rva=None, machine=0x8664, sections=(), nameless=(), ordinal_base=1, dll=False,
-            subsystem=3) -> bytes:
+            subsystem=3, entry=0, executable=False) -> bytes:
     """A minimal PE whose directories pefile parses.
 
     imports, delay: (module, (function, ...)) pairs — several modules, not one; an int function is an ordinal
@@ -166,6 +166,9 @@ def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
     nameless:       (ordinal, "MODULE.Function" or None) pairs: exports without a name, a forwarder or a definition
     ordinal_base:   the export directory's Base; the named exports, then the forwarders, take Base, Base + 1, ...
     dll:            sets IMAGE_FILE_DLL in the COFF characteristics (0x2022 instead of 0x22)
+    entry:          AddressOfEntryPoint, an RVA (0x11C0 is where `code` starts)
+    executable:     marks the sections code, executable and readable (0x60000020) instead of initialised
+                    data (0x40000040), so that a disassembler analyses `code` as code
 
     A PE32+ whose first section starts at RVA 0x1000, file offset 0x200. `code` sits at RVA 0x11C0, file offset
     0x3C0, where the exports point unless `export_rva` says otherwise (without code, at 0x1000); the tables follow
@@ -242,10 +245,11 @@ def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
     headers, rva, offset = b"", base, 0x200
     for name, data in layout:
         raw = len(data) + (-len(data) % 0x200)
-        headers += struct.pack("<8sIIIIIIHHI", name, len(data), rva, raw, offset, 0, 0, 0, 0, 0x40000040)
+        headers += struct.pack("<8sIIIIIIHHI", name, len(data), rva, raw, offset, 0, 0, 0, 0,
+                               0x60000020 if executable else 0x40000040)
         rva += len(data) + (-len(data) % 0x1000)
         offset += raw
-    optional = struct.pack("<HBBIIIII", 0x20B, 14, 0, 0, 0x200, 0, 0, 0x1000)
+    optional = struct.pack("<HBBIIIII", 0x20B, 14, 0, 0, 0x200, 0, entry, 0x1000)
     optional += struct.pack("<QIIHHHHHHIIIIHH", 0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, rva, 0x200, 0, subsystem, 0)
     optional += struct.pack("<QQQQII", 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     directories = bytearray(128)

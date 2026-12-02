@@ -1,0 +1,380 @@
+{
+ "iej": [
+  {
+   "vaddr": 5368713664,
+   "paddr": 960,
+   "baddr": 5368709120,
+   "laddr": 0,
+   "haddr": 104,
+   "type": "program"
+  }
+ ],
+ "aflj": [
+  {
+   "offset": 5368713664,
+   "name": "entry0",
+   "size": 28,
+   "is-pure": false,
+   "realsz": 28,
+   "noreturn": false,
+   "stackframe": 0,
+   "calltype": "arm64",
+   "cost": 2,
+   "cc": 1,
+   "loops": 0,
+   "bits": 64,
+   "type": "fcn",
+   "nbbs": 1,
+   "edges": 0,
+   "ebbs": 1,
+   "signature": "entry0(int64_t arg1);",
+   "minbound": 5368713664,
+   "maxbound": 5368713692,
+   "callrefs": [],
+   "datarefs": [
+    {
+     "from": 5368713668,
+     "to": 5368713696,
+     "type": "DATA"
+    },
+    {
+     "from": 5368713676,
+     "to": 5368713712,
+     "type": "DATA"
+    }
+   ],
+   "indegree": 0,
+   "outdegree": 0,
+   "nlocals": 0,
+   "nargs": 1,
+   "stackvars": [],
+   "regvars": [
+    {
+     "name": "arg1",
+     "arg": true,
+     "type": "int64_t",
+     "storage": {
+      "type": "reg",
+      "reg": "x0"
+     }
+    }
+   ]
+  },
+  {
+   "offset": 5368713800,
+   "name": "sym.imp.ntoskrnl.exe_IoCreateDevice",
+   "size": 3512,
+   "is-pure": true,
+   "realsz": 3512,
+   "noreturn": false,
+   "stackframe": 0,
+   "calltype": "arm64",
+   "cost": 0,
+   "cc": 1,
+   "loops": 0,
+   "bits": 64,
+   "type": "sym",
+   "nbbs": 1,
+   "edges": 0,
+   "ebbs": 1,
+   "signature": "sym.imp.ntoskrnl.exe_IoCreateDevice();",
+   "minbound": 5368713800,
+   "maxbound": 5368717312,
+   "indegree": 0,
+   "outdegree": 0,
+   "nlocals": 0,
+   "nargs": 0,
+   "stackvars": [],
+   "regvars": []
+  }
+ ],
+ "pdfj @ 0x1400011c0": {
+  "name": "entry0",
+  "size": 28,
+  "addr": 5368713664,
+  "ops": [
+   {
+    "offset": 5368713664,
+    "esil": "x0,x19,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "mov x19, x0",
+    "disasm": "mov x19, x0",
+    "bytes": "f30300aa",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0,
+    "flags": [
+     "entry0",
+     "pc"
+    ]
+   },
+   {
+    "offset": 5368713668,
+    "ptr": 5368713696,
+    "esil": "5368713696,x8,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "adr x8, 0x1400011e0",
+    "disasm": "adr x8, data.1400011e0",
+    "bytes": "e8000010",
+    "family": "cpu",
+    "type": "lea",
+    "reloc": false,
+    "type_num": 33,
+    "type2_num": 0,
+    "xrefs_from": [
+     {
+      "addr": 5368713696,
+      "type": "DATA"
+     }
+    ]
+   },
+   {
+    "offset": 5368713672,
+    "esil": "x8,112,x19,+,DUP,tmp,=,=[8]",
+    "refptr": true,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "str x8, [x19, 0x70]",
+    "disasm": "str x8, [x19, 0x70]",
+    "bytes": "683a00f9",
+    "family": "cpu",
+    "type": "store",
+    "reloc": false,
+    "type_num": 31,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713676,
+    "ptr": 5368713712,
+    "esil": "5368713712,x8,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "adr x8, 0x1400011f0",
+    "disasm": "adr x8, 0x1400011f0",
+    "bytes": "28010010",
+    "family": "cpu",
+    "type": "lea",
+    "reloc": false,
+    "type_num": 33,
+    "type2_num": 0,
+    "xrefs_from": [
+     {
+      "addr": 5368713712,
+      "type": "DATA"
+     }
+    ]
+   },
+   {
+    "offset": 5368713680,
+    "esil": "x8,224,x19,+,DUP,tmp,=,=[8]",
+    "refptr": true,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "str x8, [x19, 0xe0]",
+    "disasm": "str x8, [x19, 0xe0]",
+    "bytes": "687200f9",
+    "family": "cpu",
+    "type": "store",
+    "reloc": false,
+    "type_num": 31,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713684,
+    "val": 0,
+    "esil": "0,w0,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "mov w0, 0",
+    "disasm": "mov w0, 0",
+    "bytes": "00008052",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713688,
+    "esil": "lr,pc,=",
+    "refptr": false,
+    "fcn_addr": 5368713664,
+    "fcn_last": 5368713688,
+    "size": 4,
+    "opcode": "ret",
+    "disasm": "ret",
+    "bytes": "c0035fd6",
+    "family": "cpu",
+    "type": "ret",
+    "reloc": false,
+    "type_num": 5,
+    "type2_num": 0
+   }
+  ]
+ },
+ "af @ 0x1400011f0": null,
+ "pdfj @ 0x1400011f0": {
+  "name": "data.1400011f0",
+  "size": 32,
+  "addr": 5368713712,
+  "ops": [
+   {
+    "offset": 5368713712,
+    "ptr": 184,
+    "esil": "184,x1,+,DUP,tmp,=,[8],x8,=",
+    "refptr": true,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "ldr x8, [x1, 0xb8]",
+    "disasm": "ldr x8, [x1, 0xb8]",
+    "bytes": "285c40f9",
+    "family": "cpu",
+    "type": "load",
+    "reloc": false,
+    "type_num": 32,
+    "type2_num": 0,
+    "flags": [
+     "data.1400011f0"
+    ],
+    "xrefs_to": [
+     {
+      "addr": 5368713676,
+      "type": "DATA"
+     }
+    ]
+   },
+   {
+    "offset": 5368713716,
+    "ptr": 24,
+    "esil": "24,x8,+,DUP,tmp,=,[4],w8,=",
+    "refptr": true,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "ldr w8, [x8, 0x18]",
+    "disasm": "ldr w8, [x8, 0x18]",
+    "bytes": "081940b9",
+    "family": "cpu",
+    "type": "load",
+    "reloc": false,
+    "type_num": 32,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713720,
+    "val": 8196,
+    "esil": "8196,w9,=",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "mov w9, 0x2004",
+    "disasm": "mov w9, 0x2004",
+    "bytes": "89008452",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713724,
+    "esil": "0xffffffff0000ffff,w9,&,2228224,|,w9,=",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "movk w9, 0x22, lsl 16",
+    "disasm": "movk w9, 0x22, lsl 16",
+    "bytes": "4904a072",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713728,
+    "esil": "w9,w8,==,$z,zf,:=,31,$s,nf,:=,32,$b,!,cf,:=,31,$o,vf,:=",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "cmp w8, w9",
+    "disasm": "cmp w8, w9",
+    "bytes": "1f01096b",
+    "family": "cpu",
+    "type": "cmp",
+    "reloc": false,
+    "type_num": 15,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713732,
+    "esil": "zf,?{,5368713736,pc,=,}",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "b.eq 0x140001208",
+    "disasm": "b.eq 0x140001208",
+    "bytes": "20000054",
+    "family": "cpu",
+    "type": "cjmp",
+    "reloc": false,
+    "type_num": 2147483649,
+    "type2_num": 0,
+    "jump": 5368713736,
+    "fail": 5368713736
+   },
+   {
+    "offset": 5368713736,
+    "val": 0,
+    "esil": "0,w0,=",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "mov w0, 0",
+    "disasm": "mov w0, 0",
+    "bytes": "00008052",
+    "family": "cpu",
+    "type": "mov",
+    "reloc": false,
+    "type_num": 9,
+    "type2_num": 0
+   },
+   {
+    "offset": 5368713740,
+    "esil": "lr,pc,=",
+    "refptr": false,
+    "fcn_addr": 5368713712,
+    "fcn_last": 5368713740,
+    "size": 4,
+    "opcode": "ret",
+    "disasm": "ret",
+    "bytes": "c0035fd6",
+    "family": "cpu",
+    "type": "ret",
+    "reloc": false,
+    "type_num": 5,
+    "type2_num": 0
+   }
+  ]
+ }
+}
