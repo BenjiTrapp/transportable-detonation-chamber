@@ -9944,6 +9944,12 @@ def _net_run_stop(runner, source=None):
 _NET_NO_RECORDING = "no recording of the adapter is running"
 _NET_RECORD_NOT_RUNNING = ("the recorder of the adapter is %s: a recording can only be stopped while it runs. "
                            "Follow GET /api/network/recording; nothing was changed")
+_NET_RECORD_NO_STOP = ("the background work of the stop could not be started (%s: %s); nothing was changed and the "
+                       "recording runs on - stop it again")
+_NET_RECORD_RECOVERING = ("the recovery of what a recording of a killed web UI left behind is running (the web UI has "
+                          "just started): a recording cannot be started until it has finished, because the capture it "
+                          "may still have to stop is the one capture pktmon has. Follow GET "
+                          "/api/network/recording; nothing was changed")
 _NET_RECORD_NO_WINDOWS = ("the recording of the adapter is not available on this machine (%s): it records with the "
                           "pktmon of the Windows this chamber runs on, and nothing else here can take its place")
 _NET_RECORD_NO_FILE = ("this recording has no file by that name; GET /api/network/recording names the files of the "
@@ -9952,6 +9958,8 @@ _NET_RECORD_WATCH_S = 5.0           # how often the watchdog asks whether the re
 _net_recorder = None
 _net_recorder_lock = threading.Lock()
 _net_recorder_error = None          # why the recorder could not be made here, for the 503 that says so
+_net_record_recovery_pending = False    # the recovery of what a recording left is under way: from before its thread
+                                        # runs until ``recover()`` has returned
 
 
 def _net_new_recorder():
@@ -10006,9 +10014,10 @@ def _net_record_session_status():
 
 def _net_record_unavailable():
     """The 503 that names the fix when the recording cannot work here, else None: the packages are missing (the
-    shape `_net_session_unavailable` answers) or the recorder cannot be made on this machine."""
+    shape `_net_session_unavailable` answers, and `net_record` is None only from the one import block that always
+    sets `NET_SESSION_ERROR`) or the recorder cannot be made on this machine."""
     if net_record is None:
-        return jsonify({"error": NET_SESSION_ERROR or NET_ANALYZE_ERROR}), 503
+        return jsonify({"error": NET_SESSION_ERROR}), 503
     if _net_record_recorder() is None:
         return jsonify({"error": _NET_RECORD_NO_WINDOWS % _net_recorder_error}), 503
     return None
@@ -10025,14 +10034,18 @@ def _net_record_busy(exc, recorder):
 def _net_run_recording_start(recorder):
     """The claimed start, run, with the watchdog of its time limit behind it.
 
-    What the machine raises is already the recorder's `last_start_error` and in the web UI's log, with nothing of
-    the recording left (`net_record.Recorder.run_start`), so it is absorbed here: this runs in the background
-    thread of a 202 and has nobody to raise to. A watchdog that could not be started is said too, because a
-    recording without one runs until it is stopped by hand.
+    Nothing raises: this runs in the background thread of a 202 and has nobody to raise to. Both ways the start can
+    fail are said in the web UI's log, and only one of them is said by the recorder: a machine failure inside
+    `_begin` is its `last_start_error` and its own line (`net_record.Recorder.run_start`), while the claim being
+    gone between the two halves (`NoRecording` from its guard) sets no `last_start_error` and writes nothing - so
+    without the line below the operator would get a 202 and then an idle recorder with the reason nowhere at all.
+    A machine failure is therefore said twice, which is the price of never losing the other. A watchdog that could
+    not be started is said too, because a recording without one runs until it is stopped by hand.
     """
     try:
         status = recorder.run_start()
-    except Exception:                   # noqa: BLE001 - said in status()["last_start_error"] by the recorder
+    except Exception as e:              # noqa: BLE001 - also the recorder's `last_start_error`, when it got that far
+        net_runner._say(f"[network] the recording could not be started: {type(e).__name__}: {e}")
         return None
     try:
         _net_record_watch_spawn(recorder, status["id"])
@@ -10182,38 +10195,62 @@ def _start_net_record_recovery(windows=None):
     may hold a detonation's traffic. In a background thread, so that the UI is up at once; only on Windows
     (``windows``: None asks ``os.name``), where pktmon is. Returns the thread, or None when nothing was started.
 
+    `_net_record_recovery_pending` is set before the thread runs and cleared once `recover()` has returned, and a
+    start is refused while it is set (`api_network_recording_start`). The flag and not the recorder's own phase,
+    because `recover()` claims `RECOVERING` itself, a moment after this function returns: a start in that moment
+    would claim first, the recorder would then refuse the recovery, and the capture the dead web UI left running -
+    the one capture pktmon has - would stay unowned, so every start of this process would fail. The flag is
+    broader than that moment by the whole duration of the recovery and says nothing false: a recovery is under way
+    for all of it. (The session closes its own window differently, by making its runner and claiming under
+    `_net_runner_lock` in one block; `net_record.recover()` claims its phase itself, so the flag is the half of
+    that mechanism which applies here - and the session has it too, `_net_recovery_pending`.)
+
     Beside the session's recovery (`_start_net_recovery`) and not inside it: the two take back different things on
     different objects, and one that cannot run must not keep the other from running. They need no order between
     them - the recorder touches pktmon and the folders named `rec-*`, the session the adapter, the rules, the CA
-    and its own folders - and both are started before this process serves a request, so no start can get in
-    before the recovery has claimed its phase.
+    and its own folders.
     """
     if windows is None:
         windows = os.name == "nt"
     if net_record is None or not windows:
         return None
+    global _net_record_recovery_pending
 
     def run():
+        global _net_record_recovery_pending
         try:
             recorder = _net_record_recorder()
-            if recorder is None:
-                return                  # no machine to take anything back from; the routes say so
-            recorder.recover()
+            if recorder is not None:    # no machine to take anything back from; the routes say so
+                recorder.recover()
         except Exception as e:          # noqa: BLE001 - the web UI comes up whatever a recovery does
             net_runner._say(f"[network] the recovery of what a recording left could not run: {type(e).__name__}: {e}")
+        finally:
+            _net_record_recovery_pending = False
 
-    thread = threading.Thread(target=run, name="net-record-recovery", daemon=True)
-    thread.start()
+    # pending before the thread runs, so no start can get in before the recovery owns the recorder
+    _net_record_recovery_pending = True
+    try:
+        thread = threading.Thread(target=run, name="net-record-recovery", daemon=True)
+        thread.start()
+    except BaseException:
+        _net_record_recovery_pending = False
+        raise
     return thread
 
 
 @app.route("/api/network/recording", methods=["POST"])
 def api_network_recording_start():
     """Start the recording of every network card of this machine (the red record button). No body. Answers 202 with
-    the status (phase starting) and starts it in the background: follow GET. 409 while one is under way"""
+    the status (phase starting) and starts it in the background: follow GET. 409 while one is under way or while
+    the recovery at the web UI's start runs"""
     unavailable = _net_record_unavailable()
     if unavailable:
         return unavailable
+    if _net_record_recovery_pending:
+        # before the recorder's own phase says it: `recover()` claims that a moment after its thread starts, and a
+        # start that claimed first would leave the dead web UI's capture unowned (`_start_net_record_recovery`)
+        return _net_session_json({"error": _NET_RECORD_RECOVERING, "busy": True,
+                                  "recording": {"phase": net_record.RECOVERING}}), 409
     recorder = _net_record_recorder()
     try:
         status = recorder.claim_start()
@@ -10240,9 +10277,13 @@ def api_network_recording_status():
 @app.route("/api/network/recording", methods=["DELETE"])
 def api_network_recording_stop():
     """Stop the recording, convert the capture, cut one file per submission out of it and keep a report of every
-    file. Answers 202 with the status and `recording_id` and stops it in the background; once GET says idle its
-    `reports` name the reports (fetch them from /api/network/report) and its files can be fetched from
-    /api/network/recording/file. 404 without a recording, 409 while one is starting, stopping or being recovered"""
+    file. Answers 202 with `accepted` ("stop": the stop was taken on and nothing of it has run yet),
+    `recording_id` and the status **as it stood before** the work was handed to the background - so its `phase`
+    still reads `running`, because net_record has one `stop()` and there is no claim to take between the answer and
+    the work. A poll of GET is what shows `stopping`, and then `idle` with `reports` naming the reports (fetch them
+    from /api/network/report) and the files to fetch from /api/network/recording/file. 404 without a recording, 409
+    while one is starting, stopping or being recovered, 500 when the background work could not be started (the
+    recording runs on)"""
     unavailable = _net_record_unavailable()
     if unavailable:
         return unavailable
@@ -10254,10 +10295,15 @@ def api_network_recording_stop():
         recording = {k: status.get(k) for k in ("id", "dir", "started", "phase")}
         return _net_session_json({"error": _NET_RECORD_NOT_RUNNING % status["phase"], "busy": True,
                                   "recording": recording}), 409
-    # the phase is still `running` in this answer: the stop is claimed by the work itself (net_record has one
-    # `stop()`, not two halves), and GET says `stopping` from the moment it is under way
-    return _net_accepted_or_release(recorder, dict(status, recording_id=status.get("id")),
-                                    lambda: _net_run_recording_stop(recorder, net_record.BY_OPERATOR))
+    # `_net_accepted`, and never `_net_accepted_or_release`: a stop takes no claim of its own, so there is nothing
+    # of its own to give back - and `release_claim()` would give back whatever claim is there, which in the
+    # interleaving "this recording stops, another request claims the next start" is that other request's.
+    body = dict(status, recording_id=status.get("id"), accepted="stop")
+    try:
+        return _net_accepted(body, lambda: _net_run_recording_stop(recorder, net_record.BY_OPERATOR))
+    except Exception as e:              # noqa: BLE001 - the recording is untouched; the operator stops it again
+        net_runner._say(f"[network] the stop of the recording could not be started: {type(e).__name__}: {e}")
+        return jsonify({"error": _NET_RECORD_NO_STOP % (type(e).__name__, e)}), 500
 
 
 @app.route("/api/network/recording/file", methods=["GET"])

@@ -34,6 +34,7 @@ recorder's own tests do (``_plant_pcapng``, ``_plant_etl``).
 
 import os
 import sys
+import threading
 import types
 
 import pytest
@@ -125,8 +126,14 @@ def _traffic(at, host="drop.top"):
 
 def _stop(client, recorder, at, packets=None, etl_bytes=4096):
     """The recording stopped through the route at ``at``, with the capture pktmon would have left planted first
-    (the fake writes none): the status of the recording that ended."""
-    directory = client.get(RECORDING).get_json()["dir"]
+    (the fake writes none): the status of the recording that ended.
+
+    The 202 is asserted here, and with it what it says it took on: there is one ``stop()`` and no claim to take
+    between the answer and the work, so the status in that answer is the reading from *before* the stop was handed
+    over and its ``phase`` still says ``running`` - which is why ``accepted`` says what was accepted.
+    """
+    recording = client.get(RECORDING).get_json()
+    directory = recording["dir"]
     recorder.clock_.at(at)
     if etl_bytes is not None:
         _plant_etl(directory, etl_bytes)
@@ -134,6 +141,9 @@ def _stop(client, recorder, at, packets=None, etl_bytes=4096):
         _plant_pcapng(directory, packets)
     r = client.delete(RECORDING)
     assert r.status_code == 202, r.get_json()
+    answer = r.get_json()
+    assert answer["accepted"] == "stop" and answer["recording_id"] == recording["id"]
+    assert answer["phase"] == "running" and r.headers["Connection"] == "close"
     _settle()
     return client.get(RECORDING).get_json()
 
@@ -186,7 +196,6 @@ def test_the_routes_start_a_recording_note_a_submission_and_report_every_file_of
 
     done = _stop(client, recorder, STARTED + 20.0, packets=_traffic(STARTED + 12.0))
     assert done["phase"] == "idle" and done["reason"] == net_record.BY_OPERATOR
-    assert done["cleanup"]["capture_stopped"] is True and ("capture_stop",) in recorder.ops_.calls
     window = done["submissions"][0]
     assert window["until"] == STARTED + 20.0 and window["packets"] > 0
     # one report per file the recording left: the whole adapter and the one window that came out of it
@@ -260,9 +269,54 @@ def test_a_failure_before_the_background_work_started_gives_the_claim_back(clien
     started = _started(client)                          # what a claim nobody gave back would have refused
     monkeypatch.setattr(tdc, "_net_background", no_thread)
     r = client.delete(RECORDING)
-    assert r.status_code == 500 and "nothing was changed" in r.get_json()["error"]
+    assert r.status_code == 500 and "can't start new thread" in r.get_json()["error"]
+    assert "the recording runs on" in r.get_json()["error"]
     assert recorder.status()["phase"] == "running" and recorder.status()["id"] == started["id"]
     monkeypatch.setattr(tdc, "_net_background", real)
+
+
+def test_a_stop_whose_answer_fails_gives_no_other_requests_claim_back(client, tdc, recorder, monkeypatch):
+    """A stop takes no claim of its own, so it must give none back. The interleaving that makes the difference: the
+    stop is accepted from a status read a moment earlier, and before its answer is made that recording ends and
+    another request claims the next start. ``_net_accepted_or_release`` would hand *that* request's claim back -
+    and its ``run_start()`` would then raise ``NoRecording`` - so the stop path uses ``_net_accepted`` and a 500 of
+    its own."""
+    _started(client)
+    claimed = []
+
+    def between(work):
+        claimed.append(recorder.stop())                 # the recording the DELETE was about ends here
+        claimed.append(recorder.claim_start())          # and another request claims the next start
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(tdc, "_net_background", between)
+    r = client.delete(RECORDING)
+    assert r.status_code == 500
+    assert len(claimed) == 2 and claimed[1]["phase"] == "starting"
+    # the other request's claim is still there, which is the whole point: it is theirs to run or to give back
+    status = recorder.status()
+    assert status["phase"] == "starting" and status["id"] == claimed[1]["id"]
+    assert recorder.release_claim() is True
+
+
+def test_a_claimed_start_that_cannot_be_run_says_so_in_the_log(client, tdc, recorder, capsys):
+    """The one way a start can fail that the recorder records nowhere: ``run_start`` raises ``NoRecording`` from its
+    guard when the claim is gone between the two halves, and unlike a machine failure that sets no
+    ``last_start_error`` and writes no line of its own. Without the line the operator would get a 202 and then an
+    idle recorder with the reason nowhere at all."""
+    def gone():
+        assert recorder.release_claim() is True         # the claim is given back between the halves...
+        raise net_record.NoRecording("there is no claimed start to run (claim_start first); the recorder is idle")
+
+    recorder.run_start = gone
+    r = client.post(RECORDING)
+    assert r.status_code == 202 and r.get_json()["phase"] == "starting"
+    _settle()
+    status = client.get(RECORDING).get_json()
+    assert status["phase"] == "idle" and status["last_start_error"] is None     # the recorder recorded nothing
+    said = capsys.readouterr().out
+    assert "the recording could not be started: NoRecording: there is no claimed start to run" in said
+    assert recorder.ops_.calls == []
 
 
 def test_the_download_serves_only_the_names_that_recording_lists(client, tdc, recorder, tmp_path):
@@ -309,6 +363,11 @@ def test_the_download_serves_only_the_names_that_recording_lists(client, tdc, re
         assert client.get(FILE, query_string={"id": earlier["id"], "name": name}).status_code == 404, name
     assert client.get(FILE, query_string={"id": "", "name": net_record.PCAPNG_NAME}).status_code == 404
     assert client.get(FILE).status_code == 404
+    # a name the status does list whose file is gone - pruned, or removed by hand - is the route's other refusal,
+    # and it is this route's own 404 and not the one send_from_directory would raise
+    os.remove(os.path.join(now["dir"], net_record.PCAPNG_NAME))
+    r = client.get(FILE, query_string={"id": now["id"], "name": net_record.PCAPNG_NAME})
+    assert r.status_code == 404 and r.get_json()["error"] == tdc._NET_RECORD_NO_FILE
     # nothing of this reached the repository, and C:\dumps\network became no readable root
     assert os.path.isfile(os.path.join(ROOT, "webui", "app.py"))
     assert str(net_record.ARTIFACT_ROOT) not in [os.path.normpath(p) for p in tdc._readable_roots()]
@@ -514,7 +573,63 @@ def test_the_recorder_is_recovered_at_the_web_uis_start_beside_the_sessions(tdc,
     assert [taken["step"] for taken in recovery["taken_back"]] == ["capture"]
     assert "pktmon" in recovery["taken_back"][0]["what"]
     assert recorder.status()["phase"] == "idle"
+    assert tdc._net_record_recovery_pending is False        # and a start is free again
     assert tdc._start_net_record_recovery(windows=False) is None
+
+
+def test_a_start_while_the_recovery_is_still_claiming_is_refused_with_409_naming_it(client, tdc, recorder,
+                                                                                   monkeypatch):
+    """The window the recorder's own phase cannot close: ``recover()`` claims ``recovering`` itself, a moment after
+    its thread is started, and a start that claimed first would make the recorder refuse the recovery - leaving the
+    dead web UI's capture unowned, which is the one capture pktmon has, so every start of this process would then
+    fail. ``_net_record_recovery_pending`` is set before the thread runs, and the start is refused while it is."""
+    recorder.ops_.capture_is_running = True
+    reading, release = threading.Event(), threading.Event()
+    real = recorder.recover
+
+    def slow_recover():
+        reading.set()
+        release.wait(10)
+        return real()
+
+    recorder.recover = slow_recover
+    thread = tdc._start_net_record_recovery(windows=True)
+    try:
+        assert reading.wait(10)
+        # the recovery is under way and has claimed nothing yet: the recorder itself still says idle
+        assert tdc._net_record_recovery_pending is True
+        assert recorder.status()["phase"] == net_record.IDLE
+        r = client.post(RECORDING)
+        assert r.status_code == 409 and r.get_json()["busy"] is True
+        assert "recovery" in r.get_json()["error"] and "pktmon has" in r.get_json()["error"]
+        assert r.get_json()["recording"]["phase"] == "recovering"
+        assert recorder.status()["phase"] == net_record.IDLE        # that start claimed nothing
+    finally:
+        release.set()
+        thread.join(10)
+    # so the recovery got the recorder after all, and only then is a start free
+    assert recorder.ops_.calls == [("capture_stop",)]
+    assert tdc._net_record_recovery_pending is False
+    assert _started(client)["phase"] == "running"
+
+
+def test_the_watchdog_runs_in_a_daemon_thread_of_its_own_and_dies_in_no_other_way(tdc, recorder, capsys):
+    """The spawn the start really uses, which every other test here replaces by a list: a daemon thread (the web UI
+    must be able to exit while a recording runs), named for itself in a process full of threads, and whatever it
+    raises said rather than taken anywhere."""
+    thread = tdc._net_record_watch_thread(recorder, "a recording that is not the one this recorder holds")
+    thread.join(10)
+    assert thread.daemon and thread.name == "net-recording-watch"
+    assert not thread.is_alive()                # another recording's id: it has nothing to watch and ends
+
+    def boom():
+        raise RuntimeError("the status cannot be read")
+
+    recorder.status = boom
+    thread = tdc._net_record_watch_thread(recorder, "x")
+    thread.join(10)
+    assert not thread.is_alive()
+    assert "the watchdog of recording x failed: RuntimeError: the status cannot be read" in capsys.readouterr().out
 
 
 def test_the_web_uis_start_runs_that_recovery_beside_the_sessions(tdc):
