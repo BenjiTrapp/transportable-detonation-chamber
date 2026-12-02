@@ -512,18 +512,33 @@ def _relative_names(subject: str) -> list[tuple[str, str]]:
     published blocklist carry a comma - `CAPCOM Co.,Ltd.` and
     `Open Source Developer, Benjamin Delpy` among the 20 rules this can answer at all -
     so a subject split on commas would cut exactly those names in half and compare
-    `CN="CAPCOM Co.` against nothing. A backslash before a character is read as that
-    character, which is how a tool that escapes instead of quoting writes the same name.
+    `CN="CAPCOM Co.` against nothing.
+
+    Two things follow from the producer quoting rather than escaping, and both are the
+    quotation marks being taken at their word:
+
+      * a backslash is a character of a name and never an escape. `CertNameToStr` quotes
+        what would otherwise need escaping and writes no backslash of its own, so reading
+        `\\,` as a comma would be reading a format this field is never written in - and it
+        turned `CN=PC\\ Tools` into `PC Tools`, which is a live rule publisher and would
+        have blocked a file Code Integrity loads. 0 of 2102 real leaf subjects of the
+        LOLDrivers corpus carry a backslash, so nothing measurable rests on it either way.
+      * a quoted value is returned as it stands, unstripped. Leading and trailing space is
+        one of the things the quotation marks are there for, so `CN=" Acme "` is the name
+        ` Acme ` and not `Acme`. Only an unquoted value is stripped, where the space is the
+        subject's own layout - the one before the `+ ` of a multi-valued relative name -
+        and no part of the name.
 
     A string this does not come out of cleanly yields nothing rather than its halves: an
     unquoted comma inside a value leaves the rest of the subject as one relative name
-    whose key is `Inc., O`, and a subject in another format altogether (OpenSSL's
-    slashes) leaves one whose key is `/CN`. Neither is an attribute type
-    (`_ATTRIBUTE_TYPE`), and a value read off either is a name the certificate does not
-    carry.
+    whose key is `Inc., O`, a subject in another format altogether (OpenSSL's slashes)
+    leaves one whose key is `/CN`. Neither is an attribute type (`_ATTRIBUTE_TYPE`), and a
+    value read off either is a name the certificate does not carry. Text behind a value
+    that was quoted is the same kind of nothing: what stands in the quotation marks is the
+    value, so anything after them means this is not the format it is being read as.
     """
     out: list[tuple[str, str]] = []
-    key, value, quoted, at = "", [], False, 0
+    key, value, quoted, closed, at = "", [], False, False, 0
     while at < len(subject):
         char = subject[at]
         if quoted:
@@ -533,26 +548,34 @@ def _relative_names(subject: str) -> list[tuple[str, str]]:
                 value.append('"')
                 at += 1
             else:
-                quoted = False
+                quoted, closed = False, True
+        elif char in ",;+" and key:
+            out.append((key, _rdn_value(value, closed)))
+            key, value, closed = "", [], False
+        elif closed and not char.isspace():
+            return []              # text behind what was quoted: not the value, nor this format
+        elif closed:
+            pass                   # the space before a `+ ` separator is none of the value
         elif char == '"' and not "".join(value).strip():
             quoted, value = True, []               # a quotation mark opens a value, not a name
         elif char == "=" and not key:
             key, value = "".join(value).strip().upper(), []
-        elif char in ",;+" and key:
-            out.append((key, "".join(value).strip()))
-            key, value = "", []
-        elif char == "\\" and at + 1 < len(subject):
-            value.append(subject[at + 1])
-            at += 1
         else:
             value.append(char)
         at += 1
     if key:
-        out.append((key, "".join(value).strip()))
+        out.append((key, _rdn_value(value, closed)))
     elif "".join(value).strip():
         return []              # text behind the last relative name: `CN=Acme, Ltd` is a
                                # name with an unquoted comma and not the name `Acme`
     return out if all(_ATTRIBUTE_TYPE.fullmatch(key) for key, _ in out) else []
+
+
+def _rdn_value(value: list[str], quoted: bool) -> str:
+    """The value of one relative name: as it stands where the producer put it in quotation
+    marks, stripped where it did not. Stripping a quoted value would undo the one thing the
+    quotation marks are written for."""
+    return "".join(value) if quoted else "".join(value).strip()
 
 
 def _sample_hashes(samples: list, key: str, size: int) -> frozenset[str]:

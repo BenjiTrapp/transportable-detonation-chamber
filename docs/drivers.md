@@ -59,8 +59,12 @@ them apart because conflating them makes both useless:
 - **About this file** — the API's `complete: false`. A rule kind the policy
   carries that nothing *of this file* could be given for: an Authenticode digest
   that could not be computed because the image is not a readable PE, a signature
-  nobody could ask about, a driver with no embedded signature at all. It means
-  "no rule matched among what could be compared", never "no rule matches".
+  nobody could ask about, a driver with no embedded signature at all, or a
+  signature that was read and whose subject names no publisher this could take
+  out of it — a subject with no common name, or one that does not come apart
+  into relative names cleanly, which a publisher rule then has nothing to be
+  held against. It means "no rule matched among what could be compared", never
+  "no rule matches".
 - **About the policy** — the API's `uncompared`. A kind of rule that **no**
   record could answer, so it is the same on every row of a run and is said once,
   with the verdict, rather than marked on each row:

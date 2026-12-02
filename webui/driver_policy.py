@@ -63,8 +63,12 @@ Three limits of this model, which whoever matches against it inherits:
     outright and 198 are narrowed - 164 by a publisher, 167 by a file-attribute
     reference, 16 by an OEM id, none by an EKU - and 144 carry a publisher *and* a
     file-attribute reference. So 20 rules are answerable by root and publisher,
-    178 remain answerable by nothing, and the roots that appear in narrowed rules
-    only fall from 56 of 75 to 54. The 20 are not a random fifth of the list:
+    178 remain answerable by nothing, and of its 75 distinct roots 33 are now
+    reached by a rule that is compared (19 outright, 14 under a publisher rule)
+    while 42 are reached by none - where before this 19 were reached and 56 were
+    not. `narrowed_signers` names 54 roots of the 75, which is not that figure:
+    12 of them carry an unanswerable rule *and* a publisher rule that is
+    compared. The 20 are not a random fifth of the list:
     Microsoft denies a one-off tool by its publisher alone and a vendor with a
     product line by file attributes, so they are the rules over the kernel driver
     of mimikatz, Cheat Engine, RWEverything, CAPCOM.sys, VirtualBox, SpeedFan and
@@ -293,12 +297,14 @@ def narrowed_signers(policy: Policy) -> frozenset[str]:
     (`DriverPolicy_Enforced.xml`, 10.0.29545.0) 198 carry a narrowing, and 178 of those
     carry one no record can answer - 167 a `<FileAttribRef>`, 16 a `<CertOemID>`, and 144
     of them a `<CertPublisher>` as well, which is the half of such a rule that *could* be
-    answered while the other half cannot. 54 of its 75 distinct roots appear in such rules
-    only, among them `Microsoft Windows Third Party Component CA 2014`, the CA an attested
-    third-party driver chains to. A record carries no file-attribute set, no OEM id and no
-    EKU to answer such a rule with, so these are the roots of the rules nothing here can
-    compare: a caller holds `signers` and `publisher_signers` against a driver and reports
-    *these* as a comparison it could not make.
+    answered while the other half cannot. Those 178 rules stand on 54 of its 75 distinct
+    roots - which is not the same as 54 roots that can be answered by nothing: 12 of the 54
+    also carry a publisher rule that *is* compared, so **42** of the 75 are reached by no
+    compared rule at all. Among them `Microsoft Windows Third Party Component CA 2014`, the
+    CA an attested third-party driver chains to. A record carries no file-attribute set, no
+    OEM id and no EKU to answer such a rule with, so these are the roots of the rules
+    nothing here can compare: a caller holds `signers` and `publisher_signers` against a
+    driver and reports *these* as a comparison it could not make.
 
     The 20 rules narrowed to a publisher alone are not here: both of their conditions can
     be answered, so they are compared (`publisher_signers`) and naming them as a gap would

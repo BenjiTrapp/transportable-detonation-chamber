@@ -32672,7 +32672,8 @@ function driversSignatureHtml(record) {
     if (signature.tbs) html += driversFieldHtml('Signer TBS hash', `<code>${escapeHtml(signature.tbs)}</code>`,
         'The TBS hash of the topmost certificate the embedded signature carries - which is the CA under the '
         + 'root on the machine, not the root itself. Every certificate of the signature was held against the '
-        + 'signer rules that deny a root outright.');
+        + 'signer rules that deny a root outright, and is the root half of the rules that deny a root for one '
+        + 'publisher - those match only where the publisher below matches as well.');
     return html;
 }
 

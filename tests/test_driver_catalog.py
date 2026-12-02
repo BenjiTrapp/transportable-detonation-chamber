@@ -278,10 +278,12 @@ def test_the_publisher_is_read_out_of_the_subject_as_windows_spells_it(entry):
             ("Open Source Developer, Benjamin Delpy",
              'CN="Open Source Developer, Benjamin Delpy", O=Open Source Developer, C=FR'),
             ("Benjamin Delpy", "CN=Benjamin Delpy, O=Benjamin Delpy, C=FR"),
-            # a backslash where another tool escaped instead of quoting, and a subject
-            # whose common name is the whole of it
-            ("Acme, Inc.", r"CN=Acme\, Inc., O=Acme, C=US"),
+            # a subject whose common name is the whole of it
             ("Acme Ltd", "CN=Acme Ltd"),
+            # a backslash is a character of the name and no escape: `CertNameToStr` quotes
+            # what would need escaping and never writes one, so `PC\ Tools` is a publisher
+            # whose name carries a backslash - and not the live rule publisher `PC Tools`
+            (r"PC\ Tools", r"CN=PC\ Tools, O=Acme, C=US"),
             # a quote inside the name is written twice inside the quotes
             ('Acme "Drivers" Ltd', 'CN="Acme ""Drivers"" Ltd", C=US')):
         s = blocklist_state(entry, publisher_signer_policy("bb" * 20, publisher),
@@ -340,12 +342,22 @@ def test_a_subject_this_cannot_read_is_not_a_publisher_it_guesses_at(entry):
     vendor's name. What gives it away is the relative name `Inc., O` that falls out of it:
     no attribute type looks like that. The same for a subject in another format
     altogether (OpenSSL's slashes), and for one that names two different publishers.
+
+    A backslash is in this list and not in the reading: `CertNameToStr` quotes a value that
+    carries a comma and **never** escapes one, so reading `\\,` as a comma would be reading
+    a producer that does not write this field - and it turned `CN=PC\\ Tools` into
+    `PC Tools`, a live rule publisher, which is a `blocked` for a file Code Integrity
+    loads. With the backslash left as the character it is, such a subject either reads as
+    itself (above) or falls apart here. 0 of 2102 real leaf subjects of the LOLDrivers
+    corpus carry one, so nothing measurable is given up.
     """
     policy = publisher_signer_policy("bb" * 20, "Acme")
     for subject in ("CN=Acme, Inc., O=Acme, C=US",          # a comma nobody quoted
                     "CN=Acme, Ltd",                         # the same, with nothing behind it
+                    r"CN=Acme\, Inc., O=Acme, C=US",        # a comma somebody escaped
                     "/CN=Acme/O=Acme",                      # OpenSSL's format, not Windows'
                     "CN=Acme + Sons, O=Acme, C=US",         # a plus nobody quoted
+                    'CN="Acme" Ltd, O=Acme',                # text behind what was quoted
                     "CN=Acme, CN=Another Vendor Ltd"):      # two publishers, neither decided
         s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
                             tbs="bb" * 20, publisher=subject)
@@ -366,6 +378,28 @@ def test_a_subject_this_cannot_read_is_not_a_publisher_it_guesses_at(entry):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
                         tbs="bb" * 20, publisher="CN=Acme, CN=Acme, C=US")
     assert s["state"] == "blocked"
+
+
+def test_a_quoted_publisher_keeps_the_space_it_was_quoted_for(entry):
+    """Leading and trailing space is one of the things `CertNameToStr` puts quotation marks
+    around, so a quoted value must come back exactly as it was quoted - stripping it is
+    undoing the one thing the quotation marks were there for.
+
+    ` Acme ` is therefore not `Acme`: the rule for `Acme` is compared and does not match,
+    and the row says so rather than reading as a block. Only an unquoted value is stripped,
+    which is where the space is the subject's own layout (`CN=Acme , O=X`) and no part of
+    the name.
+    """
+    policy = publisher_signer_policy("bb" * 20, "Acme")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20, publisher='CN=" Acme ", O=Acme, C=US')
+    assert s["state"] == "allowed" and s["basis"] == ["signer_publisher"]
+    assert s["rule_id"] is None and s["complete"] is True
+    # the space of the subject's own layout is not part of a name, quoted or not
+    for subject in ("CN=Acme , O=Acme, C=US", 'CN="Acme" , O=Acme, C=US'):
+        s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                            tbs="bb" * 20, publisher=subject)
+        assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_N", subject
 
 
 def test_a_cited_rule_id_of_a_publisher_hit_is_the_rule_that_took_part(entry):
