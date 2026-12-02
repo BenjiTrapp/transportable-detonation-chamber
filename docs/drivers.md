@@ -267,11 +267,11 @@ What the findings are:
 | Finding | Pass | Rests on |
 |---|---|---|
 | `memory_primitive`, `process_primitive`, `model_primitive` | imports | an imported name (`MmMapIoSpace`, `ZwTerminateProcess`, `ZwOpenKey`, …); `ZwMapViewOfSection` only together with the string `\Device\PhysicalMemory` |
-| `permissive_device` | imports | an SDDL string in the image that grants Everyone access, or `IoCreateDevice` imported with no SDDL string (a lead, flagged *needs corroboration*) |
+| `permissive_device` | imports | an SDDL string in the image that grants any local user access — Everyone, Users, Authenticated Users or Interactive, named in the finding: **high** for write or full access, **medium** for read access (enough to open the device for every IOCTL whose access is `FILE_ANY_ACCESS` or `FILE_READ_ACCESS`) — or `IoCreateDevice` imported with no SDDL string (a lead, flagged *needs corroboration*) |
 | `no_access_check` | imports | a primitive imported and none of the access checks — always *needs corroboration* |
 | `driver_entry` | code | the entry point, followed once through a tail jump, and the `MajorFunction` stores in it |
 | `ioctl_dispatch` | code | the store into `MajorFunction[IRP_MJ_DEVICE_CONTROL]` |
-| `ioctl_code` | code | each constant the handler compares, decoded as a `CTL_CODE`: **high** for `METHOD_NEITHER` with `FILE_ANY_ACCESS`, **medium** for `METHOD_NEITHER` alone, **low** otherwise |
+| `ioctl_code` | code | each constant the handler compares with the request's control code — traced from the IRP to `Parameters.DeviceIoControl.IoControlCode`, so an NTSTATUS compare is not one — decoded as a `CTL_CODE`: **high** for `METHOD_NEITHER` with `FILE_ANY_ACCESS`, **medium** for `METHOD_NEITHER` alone, **low** otherwise; a code read in a function the handler calls is flagged *needs corroboration* |
 
 Every finding has an **address** inside the image (the IAT slot of an import,
 the string, or the instruction) and **Open in Rizin** takes a copy of the
@@ -307,9 +307,12 @@ neither is the statement that the driver is clean.
 section, so it has no address. What is read out of it extends the signature in
 IDENTITY — the chain, the validity window of the signer, whether it held when
 the driver was signed and whether it has expired since, whether every
-certificate was signed with SHA-1 — and revocation is always *not checked*,
-because a file does not say. Whether Windows accepts the signature is a
-different statement, the verifier's.
+certificate of the outer signature was signed with SHA-1 (*not known* where the
+signature carries a nested signature or a timestamp, which are not read) — and
+revocation is always *not checked*, because a file does not say. The
+certificates are read from the file and not verified, and IDENTITY says so under
+the list: any file can carry any certificate. Whether Windows accepts the
+signature is a different statement, the verifier's.
 
 **STATIC** shows both passes with their state and limits, the **Analyse code**
 button, and every finding with its evidence, its address and *Open in Rizin*;
@@ -331,7 +334,15 @@ source=drivers finding=driver_load | table time, name, signer, signature_status
 
 `finding=driver_found` is the file, `finding=known_vulnerable_driver` the BYOVD
 answer about it, and `finding=driver_load` a driver load Sysmon reported (EID
-6) — the one way to see that a sample loaded a driver at all. The provenance is
+6) — the one way to see that a sample loaded a driver at all. A static finding
+of severity medium or high is an event of its own, `finding=` its type
+(`memory_primitive`, `permissive_device`, `ioctl_code`, …) with `severity` its
+own, `address`, `api` where there is one and `needs_corroboration` where it is
+true; the low ones of a record are one `finding=static_findings` event that
+counts them (`flags_high`, `flags_medium`, `flags_low`, and `flags_<type>` per
+type), so the loads Sysmon reports are not pushed out of the source. The record
+keeps every finding whole. A code pass that found what the stored one found is
+not logged again. The provenance is
 `driver_source`, not `source`, because every event of the store has a `source`
 already. The fields are scalars: `blocklist` is the state alone and `posture`
 the switches that were on, while the record the `sha256` names keeps the whole
@@ -341,7 +352,8 @@ of both.
 
 Three tools, wired to the routes above:
 `tdc_drivers_list(state, source, limit)` lists the records with the BYOVD
-answer, the loudest first, capped, with the last run's report beside the head
+answer, the loudest first, capped, with the last run's report and how the last
+code analysis ended beside the head
 and "N static findings" on a row only where a pass measured it;
 `tdc_driver_report(sha256)` is the dossier of one record in text, with its
 static findings (address, severity, *needs corroboration*) and the limits of

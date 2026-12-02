@@ -198,7 +198,10 @@ root to one publisher blocks only where the root matches **and** that name does,
 and where the subject is absent the rule is uncomparable for this file —
 `complete` false, never "the publisher differs"), `flags`, `static` and the
 `posture` it was built under. The signature, the static findings and the
-code pass are described below.
+code pass are described below. The answer is `{"driver": record, "analysis":
+…}`: `analysis` is how the last code pass of this web UI process ended (the
+shape of the `analysis` of `GET /api/drivers`) where it was this record's, and
+`null` otherwise.
 
 `400` for an id that is not 64 hexadecimal characters, `404` when no record is
 stored under it. A record whose bytes could not be read has no digest and is
@@ -243,16 +246,25 @@ driver. Static findings do **not** reach the BYOVD verdict or `severity`; the
 | `memory_primitive` | imports | an import name; `ZwMapViewOfSection` only together with the string `\Device\PhysicalMemory` | the IAT slot, or the string for `ZwMapViewOfSection` |
 | `process_primitive` | imports | an import name | the IAT slot |
 | `model_primitive` | imports | an import name | the IAT slot |
-| `permissive_device` | imports | an SDDL string in the image that grants Everyone access; or `IoCreateDevice` imported with no SDDL string, which is `needs_corroboration` | the string, or the IAT slot of `IoCreateDevice` |
+| `permissive_device` | imports | an SDDL string in the image whose allow ACE grants any local user access - Everyone (`WD`, `S-1-1-0`), Users (`BU`, `S-1-5-32-545`), Authenticated Users (`AU`, `S-1-5-11`) or Interactive (`IU`, `S-1-5-4`), named in `evidence.trustee`: `high` for a write or full grant, `medium` for a read grant (enough to open the device for every IOCTL whose access is `FILE_ANY_ACCESS` or `FILE_READ_ACCESS`); or `IoCreateDevice` imported with no SDDL string, `medium` and `needs_corroboration` | the string, or the IAT slot of `IoCreateDevice` |
 | `no_access_check` | imports | a primitive imported and none of the access checks (`SeAccessCheck`, `SeSinglePrivilegeCheck`, `SePrivilegeCheck`, `SeTokenIsAdmin`, `IoIsSystemThread`) - always `needs_corroboration` | the IAT slot of the first primitive |
 | `driver_entry` | code | the entry point, followed once through a tail `jmp`; the `MajorFunction` stores in it | the function `DriverEntry` |
 | `ioctl_dispatch` | code | the store into `MajorFunction[IRP_MJ_DEVICE_CONTROL]` | the handler |
-| `ioctl_code` | code | the constants the handler (or a function it calls directly) compares, decoded as a `CTL_CODE`; only in the handler, never a byte scan of the image | the comparing instruction |
+| `ioctl_code` | code | the constants the handler compares with the request's control code, decoded as a `CTL_CODE`: the register is traced from the IRP (`rdx` / `x1`) through `CurrentStackLocation` (`+0xB8`) to `Parameters.DeviceIoControl.IoControlCode` (`+0x18`), and a `sub` chain starts only on that register. A function the handler calls is read where it is handed the code (or the IRP) in an argument register, and its codes are `needs_corroboration`. Only in the handler, never a byte scan of the image | the comparing instruction |
 
 `ioctl_code` keys its severity on the decoded method and access of the code:
 `high` for `METHOD_NEITHER` with `FILE_ANY_ACCESS`, `medium` for `METHOD_NEITHER`
 alone, `low` otherwise. The evidence carries the decoded fields (`code`,
-`device_type`, `function`, `method`, `access`).
+`device_type`, `function`, `method`, `access`). A constant compared with any
+other register - an NTSTATUS a callee returned looks like a `CTL_CODE` - is not
+a finding; how many there were is a line in `limits`.
+
+**A pass is bounded**, because the bytes are a file off a machine under
+analysis: one finding per distinct SDDL text, however often the image holds it,
+with at most 16 further addresses in `evidence.also_at` and their number in
+`evidence.also_count` (the same for `\Device\PhysicalMemory`); at most 4 limit
+lines of one kind, then one *… and N more <kind>*; and at most 256 findings per
+pass, the loudest first, with a line in `limits` saying how many were left out.
 
 **`IoCreateDeviceSecure` is never in an import table**: it comes from
 `wdmsec.lib` and is linked statically, so a device made securely imports
@@ -277,17 +289,22 @@ are templates:
   not the whole list of what it calls* (and where a primitive is imported and no
   access check is, that the absence of an access check proves nothing and
   `no_access_check` is not reported; the same for `FltGetRoutineAddress`). A
-  string with no address (outside every section), an SDDL string longer than 1024
-  characters and one that holds a deny ACE for Everyone each have a sentence of
-  their own.
+  string with no address (outside every section), an import whose IAT slot lies
+  outside the image (named; an access check imported that way still counts as
+  imported), an SDDL string longer than 1024 characters and one that holds a deny
+  ACE for any local user each have a sentence of their own.
 - Code: *KMDF: the framework dispatches; EvtIoDeviceControl is registered through
   WdfIoQueueCreate and is not followed*; *minifilter: the callbacks are in the
   FLT_REGISTRATION and are not followed*; *DriverEntry stores no MajorFunction
   entry this pass recognises; a loop or a helper may fill the table*;
   *DriverEntry stores no IRP_MJ_DEVICE_CONTROL entry this pass recognises; a loop
   or a helper may fill it*; *the handler compares no constant this pass reads as
-  an IOCTL code; a jump table is not read*; *the handler calls N functions
-  directly; the first 8 are read*; and for any other architecture, *no
+  an IOCTL code; a jump table is not read*; *the handler's control code was not
+  traced: no load of Parameters.DeviceIoControl.IoControlCode … was read, so no
+  constant it compares is read as an IOCTL code*; *N constant(s) the handler
+  compares have the shape of a CTL_CODE but are not compared with the traced
+  control code …*; *the handler calls N functions directly; the first 8 are
+  read*; and for any other architecture, *no
   MajorFunction pattern for `<arch>` in this release; driver_entry is the entry
   point only*. A rizin command that gave no answer, or one in a shape the pass
   does not read, is a line that names the command.
@@ -302,9 +319,10 @@ so it has no address). What is read from it extends `signature`:
 | `certificates` | one per certificate in the table: `role` (`signer`, `chain` or `timestamp`), `subject`, `issuer`, `not_before`, `not_after` (ISO-8601 UTC) and `hash_algorithm` the certificate itself was signed with |
 | `valid_at_signing` | the signer's validity window holds `signed_at`; `null` without a `signed_at` |
 | `expired_now` | the signer's `not_after` is past; `null` without a signer |
-| `sha1_only` | every certificate was signed with SHA-1; `null` without certificates |
+| `sha1_only` | every certificate of the outer signature was signed with SHA-1; `null` without certificates, and `null` where the outer SignerInfo carries unsigned attributes (a nested signature or a timestamp may hold a SHA-256 signature, and neither is read) or the SignerInfos could not be walked |
 | `revocation` | always `not_checked`: a file does not say whether a certificate was revoked, and nothing here asks |
 | `facts_detail` | why a fact is missing, `null` where none is |
+| `facts_scope` | what the facts rest on, always: the certificates were read from the file's bytes and not verified (any file can carry any certificate); only the certificate set of the outer SignedData was read; nested signatures (`1.3.6.1.4.1.311.2.4.1`) and RFC 3161 timestamp tokens were not. It adds that the PKCS#7 was read through cryptography's BER fallback where it was |
 
 These are facts about the bytes of the file. Whether Windows accepts the
 signature is `status`, from the verifier, and is a different statement.
@@ -332,8 +350,10 @@ sessions of the RIZIN tab, which a second "tab" of the same file would move.
   joined into every read of the record (`static.code` and `flags` of
   `/api/drivers`, `/api/drivers/<sha256>` and the inventory). A later inventory
   of the same bytes therefore keeps it, a changed file (another SHA-256) inherits
-  nothing, and a failed pass never replaces one that is done. Its findings go to
-  LOGS (`finding=ioctl_code`).
+  nothing, and a failed pass never replaces one that is done. Its medium and
+  high findings go to LOGS one by one (`finding=ioctl_code`), its low ones as one
+  `finding=static_findings`; a pass that found what the stored one found is not
+  logged again.
 - **One at a time.** `409 {"busy": true, "sha256": <the one that runs>}`.
 
 | Status | Body | When |
@@ -342,9 +362,10 @@ sessions of the RIZIN tab, which a second "tab" of the same file would move.
 | `400` | `{error}` | the body is neither `{"sha256"}` nor `{"path"}`, or the digest is no 64 hexadecimal characters |
 | `403` | `{error}` | `path` is outside the readable folders |
 | `404` | `{error}` | no record for that digest, or the `path` could not be read |
+| `413` | `{error, limit}` | the `path` is larger than the 64 MiB a driver is read up to (`limit`, in bytes) |
 | `409` | `{busy: true, sha256}` | another pass is running |
 | `409` | `{error}` | no path of the record has those bytes any more ("changed or is gone"), or the copy changed before rizin opened it |
-| `422` | `{error}` | a `path` that is no PE the pass can read |
+| `422` | `{error}` | a `path` that is no PE the pass can read (whatever pefile raised over it, named) |
 | `501` | `{error}` | for a stored record, off Windows: its bytes cannot be read again |
 | `500` | `{error}` | a file could not be read or written (an `OSError`), or the pass failed with an unexpected exception (`the code pass failed: <type>: <message>`) |
 | `502` | `{error}` | rizin's analysis failed, did not end within its limit plus 30 s, or rizin gave up (`RizinTimeout`, `RizinDied`, `RizinTooLarge`, `RizinBusy`, `SessionEnded`, named) |
