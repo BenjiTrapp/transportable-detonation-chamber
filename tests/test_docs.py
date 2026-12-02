@@ -1284,6 +1284,12 @@ QUOTED_NUMBERS = [
     ("webui/dashboards.py", "MAX_PANELS", lambda v: "%d" % v,
      [("docs/logs.md", "**%s** tiles per dashboard"),
       ("docs/api.md", "%s tiles each")]),
+    # The lead of a submission's window, which no page may write as a constant:
+    # net_record clamps the start to the recording's own, so the number is the
+    # bound and the pages say "up to".
+    ("webui/net_record.py", "LEAD_S", lambda v: "%d" % v,
+     [("docs/web-ui.md", "up to %s s of lead"),
+      ("docs/api.md", "first %s s of one has less lead")]),
 ]
 
 
