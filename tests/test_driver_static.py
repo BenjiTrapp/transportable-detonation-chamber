@@ -235,9 +235,9 @@ def test_every_write_right_to_everyone_is_high(sddl):
 @pytest.mark.parametrize("sddl", ["D:(A;;GR;;;WD)", "D:(A;;FR;;;WD)", "D:(A;;GRGX;;;S-1-1-0)", "D:(A;;0x120089;;;WD)",
                                   "D:(A;;GX;;;WD)", "D:(A;;FX;;;WD)", "D:(A;;RC;;;WD)", "D:(A;;SD;;;WD)",
                                   "D:(A;;RP;;;WD)", "D:(A;;CC;;;WD)"])
-def test_read_only_to_everyone_is_a_low_permissive_device(sddl):
+def test_read_only_to_everyone_is_a_medium_permissive_device(sddl):
     f = only(import_pass(driver(imports=("IoCreateDevice",), strings=[sddl]))["flags"], "permissive_device")
-    assert f["severity"] == "low" and "needs_corroboration" not in f, sddl
+    assert f["severity"] == "medium" and "needs_corroboration" not in f, sddl
 
 
 def test_the_wording_says_what_the_string_says_not_what_the_device_does():
@@ -261,7 +261,7 @@ def test_a_deny_ace_for_everyone_keeps_the_finding_but_asks_for_corroboration():
 def test_a_deny_ace_by_the_everyone_sid_is_named_too_and_a_read_grant_keeps_its_severity():
     data = driver(imports=("IoCreateDevice",), strings=["D:(D;;GW;;;S-1-1-0)(A;;GR;;;WD)"])
     f = only(import_pass(data)["flags"], "permissive_device")
-    assert f["severity"] == "low" and f["needs_corroboration"] is True and f["evidence"]["deny_ace"] == "(D;;GW;;;S-1-1-0)"
+    assert f["severity"] == "medium" and f["needs_corroboration"] is True and f["evidence"]["deny_ace"] == "(D;;GW;;;S-1-1-0)"
 
 
 def test_a_deny_ace_for_somebody_else_is_no_reason_to_doubt():
@@ -277,7 +277,7 @@ def test_a_restrictive_sddl_is_no_permissive_device():           # Review Focus 
 
 def test_a_write_right_for_somebody_else_does_not_count_for_everyone():
     data = driver(imports=("IoCreateDevice",), strings=["D:(A;;GA;;;BA)(A;;GR;;;WD)"])
-    assert only(import_pass(data)["flags"], "permissive_device")["severity"] == "low"
+    assert only(import_pass(data)["flags"], "permissive_device")["severity"] == "medium"
 
 
 def test_a_deny_ace_for_everyone_is_not_an_allow_and_is_said_to_be_unevaluated():
@@ -400,6 +400,114 @@ def test_import_names_are_matched_without_regard_to_the_module_and_it_says_so():
     assert has(out, "memory_primitive")
     assert any("without regard to the module" in line for line in out["limits"])
     assert not any("without regard to the module" in line for line in import_pass(driver(imports=("KeBugCheckEx",)))["limits"])
+
+
+# --- a hostile file is bounded -------------------------------------------------------------------
+
+REPEATED_SDDL = b"D:(A;;GA;;;WD)\0" * 200_000          # 3 MB of the same grant to Everyone
+
+
+def test_three_megabytes_of_one_sddl_are_one_finding_and_a_small_answer():
+    import json
+    data = make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("IoCreateDevice",)),),
+                   sections=((".rdata", REPEATED_SDDL),))
+    out = import_pass(data)
+    devices = [f for f in out["flags"] if f["type"] == "permissive_device"]
+    assert len(devices) == 1 and devices[0]["severity"] == "high"
+    assert len(devices[0]["evidence"]["also_at"]) == 16 and devices[0]["evidence"]["also_count"] == 199_999
+    assert len(out["flags"]) <= 256 and len(out["limits"]) <= 20
+    assert len(json.dumps(out)) < 100_000
+
+
+def test_three_megabytes_of_one_sddl_in_the_overlay_are_a_few_limit_lines():
+    import json
+    data = driver(imports=("IoCreateDevice",)) + REPEATED_SDDL
+    out = import_pass(data)
+    outside = [line for line in out["limits"] if line.startswith("An SDDL string")]
+    assert len(outside) == 4
+    assert any(line.startswith("… and 199996 more") for line in out["limits"])
+    assert len(out["limits"]) <= 20 and len(json.dumps(out)) < 100_000
+
+
+def test_many_physical_memory_strings_are_capped_too():
+    data = driver(imports=("ZwMapViewOfSection",), strings=[PHYS_MEM] * 40,
+                  overlay=PHYS_MEM * 40)
+    out = import_pass(data)
+    f = only(out["flags"], "memory_primitive")
+    assert len(f["evidence"]["also_at"]) == 16 and f["evidence"]["also_count"] == 39
+    assert len([line for line in out["limits"] if line.startswith("The string") and "PhysicalMemory" in line]) == 4
+    assert any(line.startswith("… and 36 more") for line in out["limits"])
+
+
+def test_distinct_sddl_texts_past_the_cap_are_cut_and_the_cut_is_said():
+    texts = [f"D:(A;;GA;;;WD)(A;;GA;;;S-1-5-21-{n})" for n in range(400)]
+    out = import_pass(driver(imports=("KeBugCheckEx",), ascii_strings=texts))
+    assert len(out["flags"]) == 256
+    assert any("144" in line and "256" in line for line in out["limits"])
+
+
+def test_two_strings_with_the_same_text_and_verdict_are_one_finding():
+    data = driver(imports=("KeBugCheckEx",), strings=[SDDL_EVERYONE], ascii_strings=[SDDL_EVERYONE])
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert f["evidence"]["also_count"] == 1 and len(f["evidence"]["also_at"]) == 1
+
+
+# --- any local user ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trustee", ["BU", "AU", "IU", "S-1-5-32-545", "S-1-5-11", "S-1-5-4"])
+def test_a_write_grant_to_any_local_user_is_high_and_names_the_trustee(trustee):
+    data = driver(imports=("IoCreateDevice",), strings=[f"D:P(A;;GA;;;SY)(A;;GA;;;{trustee})"])
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert f["severity"] == "high" and f["evidence"]["trustee"] == trustee and trustee in f["detail"]
+
+
+def test_a_read_grant_to_users_is_medium():
+    f = only(import_pass(driver(imports=("IoCreateDevice",), strings=["D:(A;;GR;;;BU)"]))["flags"],
+             "permissive_device")
+    assert f["severity"] == "medium" and f["evidence"]["trustee"] == "BU"
+
+
+def test_a_read_grant_to_everyone_says_what_it_reaches():
+    f = only(import_pass(driver(imports=("IoCreateDevice",), strings=["D:(A;;GR;;;WD)"]))["flags"],
+             "permissive_device")
+    assert f["severity"] == "medium"
+    assert ("can open the device for reading, which is enough for every IOCTL whose access is FILE_ANY_ACCESS "
+            "or FILE_READ_ACCESS") in f["evidence"]["why"]
+    assert "limited" not in f["evidence"]["why"]
+
+
+# --- an IAT slot outside the image ---------------------------------------------------------------
+
+
+def out_of_image(modules, which):
+    """A driver importing `modules`, with the FirstThunk of module number `which` moved past SizeOfImage."""
+    data = bytearray(make_pe(subsystem=1, imports=modules))
+    pe = pefile.PE(data=bytes(data))
+    descriptor = pe.DIRECTORY_ENTRY_IMPORT[which].struct.get_file_offset()
+    struct.pack_into("<I", data, descriptor + 16, 0x00F00000)
+    return bytes(data)
+
+
+def test_an_import_whose_iat_slot_lies_outside_the_image_is_a_limit_that_names_it():
+    data = out_of_image((("ntoskrnl.exe", ("KeBugCheckEx",)), ("hal.dll", ("MmMapIoSpace",))), 1)
+    out = import_pass(data)
+    assert not has(out, "memory_primitive")
+    assert any("MmMapIoSpace" in line and "outside the image" in line for line in out["limits"])
+
+
+def test_an_access_check_outside_the_image_still_counts_as_imported():
+    data = out_of_image((("ntoskrnl.exe", ("MmMapIoSpace",)), ("hal.dll", ("SeAccessCheck",))), 1)
+    out = import_pass(data)
+    assert has(out, "memory_primitive") and not has(out, "no_access_check")
+    assert any("SeAccessCheck" in line for line in out["limits"])
+
+
+def test_many_imports_outside_the_image_are_capped():
+    names = tuple(f"Fn{n}" for n in range(30))
+    out = import_pass(out_of_image((("ntoskrnl.exe", ("KeBugCheckEx",)), ("x.sys", names)), 1))
+    assert len([line for line in out["limits"] if "is imported, but its IAT slot" in line]) == 4
+    assert any(line.startswith("… and 26 more") for line in out["limits"])
 
 
 # --- the state -----------------------------------------------------------------------------------

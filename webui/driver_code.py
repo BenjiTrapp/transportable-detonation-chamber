@@ -44,7 +44,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from driver_static import make_flag, sorted_flags
+from driver_static import Limits, capped, make_flag
 
 IRP_MJ: tuple[str, ...] = (
     "IRP_MJ_CREATE",
@@ -87,6 +87,14 @@ MAX_CALLEES = 8
 
 # the register a driver's entry point gets its DRIVER_OBJECT in
 _DRIVER_OBJECT = {"x64": "rcx", "arm64": "x0"}
+# the register a dispatch routine gets its IRP in, its second argument
+_IRP = {"x64": "rdx", "arm64": "x1"}
+# where the control code is: IRP.Tail.Overlay.CurrentStackLocation, then IO_STACK_LOCATION.Parameters.
+# DeviceIoControl.IoControlCode - the same offsets on x64 and ARM64
+CURRENT_STACK_LOCATION = 0xB8
+IO_CONTROL_CODE = 0x18
+# the registers a function gets its arguments in: what a callee is handed of the control code
+_ARGUMENTS = {"x64": ("rcx", "rdx", "r8", "r9"), "arm64": tuple(f"x{n}" for n in range(8))}
 
 LIMIT_KMDF = ("KMDF: the framework dispatches; EvtIoDeviceControl is registered through WdfIoQueueCreate "
               "and is not followed")
@@ -96,19 +104,26 @@ LIMIT_NO_STORE = ("DriverEntry stores no MajorFunction entry this pass recognise
 LIMIT_NO_DEVICE_CONTROL = ("DriverEntry stores no IRP_MJ_DEVICE_CONTROL entry this pass recognises; a loop or a "
                            "helper may fill it")
 LIMIT_NO_CODES = "the handler compares no constant this pass reads as an IOCTL code; a jump table is not read"
+LIMIT_NOT_TRACED = ("the handler's control code was not traced: no load of Parameters.DeviceIoControl.IoControlCode "
+                    "(the dword at +0x18 of the IO_STACK_LOCATION at +0xB8 of the IRP) was read, so no constant it "
+                    "compares is read as an IOCTL code")
 TAIL_JUMP = "followed the entry point's tail jump"
 
 # a call may overwrite every register the calling convention does not make the callee preserve
 _CALLS = ("call", "ucall", "rcall", "icall", "ircall", "ccall", "uccall")
 _CALLER_SAVED = {"x64": frozenset({"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"}),
                  "arm64": frozenset({f"x{n}" for n in range(19)} | {"x30", "lr"})}
+_TRACED = ("the request's control code, traced from Parameters.DeviceIoControl.IoControlCode of the IRP's "
+           "current stack location")
 _WHY_CODE = {
-    "compare": "the IOCTL handler compares this constant: a DeviceIoControl code the driver answers",
-    "subtract": "the IOCTL handler subtracts it from the control code it switches on: a DeviceIoControl code the "
-                "driver answers",
-    "chain-compare": "the IOCTL handler compares the control code it switches on, less what it subtracted before, "
-                     "with this value: a DeviceIoControl code the driver answers",
+    "compare": f"the IOCTL handler compares this constant with {_TRACED}: a control code the handler tests for",
+    "subtract": f"the IOCTL handler subtracts it from {_TRACED}, and tests the rest: a control code the handler "
+                "tests for",
+    "chain-compare": f"the IOCTL handler tests {_TRACED}, less what it subtracted before, against this value: a "
+                     "control code the handler tests for",
 }
+_WHY_CALLEE = ("read in a function the handler calls, which is handed the control code in {reg}; whether every "
+               "caller of that function hands it the control code was not read")
 _ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="}
 _X64_REG = re.compile(r"^(?:r(?:[abcd]x|[sd]i|[bs]p|ip|\d{1,2}[dwb]?)|e(?:[abcd]x|[sd]i|[bs]p|ip)|[abcd]l)$")
 _ARM_REG = re.compile(r"^(?:[xw](?:\d{1,2}|zr)|sp|lr|fp)$")
@@ -143,8 +158,10 @@ def analyze(ask: Callable[[str], object], *, arch: str | None, kind: str,
 
 
 def _state(state, detail, limits, flags, asked) -> dict:
-    return {"state": state, "detail": detail, "limits": list(limits), "analyzed_at": None, "posture": None,
-            "flags": sorted_flags(flags), "commands": list(asked)}
+    limits = limits if isinstance(limits, Limits) else Limits(limits)
+    flags = capped(flags, limits)
+    return {"state": state, "detail": detail, "limits": limits.finish(), "analyzed_at": None, "posture": None,
+            "flags": flags, "commands": list(asked)}
 
 
 def _number(token):
@@ -158,9 +175,10 @@ class _Pass:
     def __init__(self, ask, arch, kind, image_base, size_of_image, entry):
         self.ask_fn, self.arch, self.kind = ask, arch, kind
         self.base, self.size, self.entry = image_base, size_of_image, entry
-        self.limits, self.flags, self.asked = [], [], []
+        self.limits, self.flags, self.asked = Limits(), [], []
         self.starts, self.imports = set(), set()
         self.codes = set()
+        self.handler_at = None
 
     # --- asking ---------------------------------------------------------------------------------
 
@@ -182,8 +200,9 @@ class _Pass:
 
     def flag(self, type, severity, detail, address, **kw):
         if not self.inside(address):
-            self.limits.append(f"{type} at {hex(address) if isinstance(address, int) else address!r} "
-                               f"lies outside the image; no finding is made")
+            self.limits.note(f"{type} findings outside the image",
+                             f"{type} at {hex(address) if isinstance(address, int) else address!r} "
+                             f"lies outside the image; no finding is made")
             return
         self.flags.append(make_flag(type, severity, detail, address, basis="code", **kw))
 
@@ -257,8 +276,9 @@ class _Pass:
             self.limits.append(LIMIT_NO_DEVICE_CONTROL)
         for index, handler, at in scan.stores:
             if handler is None:
-                self.limits.append(f"MajorFunction[{IRP_MJ[index]}] is stored at {hex(at)} from a register "
-                                   f"no lea this pass read loaded")
+                self.limits.note("MajorFunction stores from an unread register",
+                                 f"MajorFunction[{IRP_MJ[index]}] is stored at {hex(at)} from a register "
+                                 f"no lea this pass read loaded")
         dispatch = [(handler, at) for index, handler, at in scan.stores
                     if index == IRP_MJ_DEVICE_CONTROL and handler is not None]
         if dispatch:
@@ -271,6 +291,7 @@ class _Pass:
                           why="DriverEntry stores this function into MajorFunction[IRP_MJ_DEVICE_CONTROL]: it "
                               "receives every DeviceIoControl a caller sends to the driver's devices",
                           store_at=hex(at), driver_entry=hex(driver_entry))
+                self.handler_at = handler
                 self.handler(handler)
         return _state("done", None, self.limits, self.flags, self.asked)
 
@@ -312,29 +333,40 @@ class _Pass:
         ops = self.function_ops(handler)
         if ops is None:
             return
-        found = self.read_codes(ops, handler)
-        callees = []
-        for op in ops:
-            jump = op.get("jump")
-            if op.get("type") == "call" and self.inside(jump) and jump != handler and jump not in self.imports \
-                    and jump not in callees:
-                callees.append(jump)
+        scan = self.read_codes(ops, handler, {_IRP[self.arch]: "irp"})
+        found, traced, untraced = scan.found, scan.traced, scan.untraced
+        callees, handed = [], {}
+        for jump, arguments in scan.calls:
+            if self.inside(jump) and jump != handler and jump not in self.imports:
+                if jump not in callees:
+                    callees.append(jump)
+                handed.setdefault(jump, {}).update(arguments)
         if len(callees) > MAX_CALLEES:
             self.limits.append(f"the handler calls {len(callees)} functions directly; the first "
                                f"{MAX_CALLEES} are read")
         for callee in callees[:MAX_CALLEES]:
+            if not handed.get(callee):
+                continue                      # handed nothing of the request: nothing it compares is the code
             callee_ops = self.function_ops(callee)
             if callee_ops is not None:
-                found += self.read_codes(callee_ops, callee)
+                inner = self.read_codes(callee_ops, callee, handed[callee])
+                found, traced, untraced = found + inner.found, traced or inner.traced, untraced + inner.untraced
+        if not traced:
+            self.limits.append(LIMIT_NOT_TRACED)
+        if untraced:
+            self.limits.append(f"{untraced} constant(s) the handler compares have the shape of a CTL_CODE but are "
+                               "not compared with the traced control code, so they are not read as IOCTL codes "
+                               "(an NTSTATUS a callee returned looks the same)")
         if not found:
             self.limits.append(LIMIT_NO_CODES)
 
-    def read_codes(self, ops, function):
-        scan = _Scan(self.arch, set())
+    def read_codes(self, ops, function, seeds):
+        scan = _Scan(self.arch, set(), seeds)
         scan.run(ops)
-        found = 0
-        for code, at, how in scan.codes:
-            found += 1
+        scan.found = 0
+        callee = function != self.handler_at
+        for code, at, how, reg in scan.codes:
+            scan.found += 1
             if code in self.codes:
                 continue
             self.codes.add(code)
@@ -344,33 +376,51 @@ class _Pass:
             # 0x222004, METHOD_BUFFERED with FILE_ANY_ACCESS, is low); METHOD_NEITHER alone is medium
             severity = "high" if neither and any_access else "medium" if neither else "low"
             why = [_WHY_CODE[how]]
+            if callee:
+                why.append(_WHY_CALLEE.format(reg=seeds_reg(seeds)))
             if neither:
                 why.append("METHOD_NEITHER hands the handler the caller's raw user-mode pointers")
             if any_access:
                 why.append("FILE_ANY_ACCESS lets any handle to the device send it")
             self.flag("ioctl_code", severity, f"IOCTL {decoded['code']}: device {hex(decoded['device_type'])}, "
                       f"function {hex(decoded['function'])}, {decoded['method']}, {decoded['access']}", at,
-                      why="; ".join(why), **decoded, function_at=hex(function))
-        return found
+                      why="; ".join(why), needs_corroboration=callee, **decoded, function_at=hex(function))
+        return scan
+
+
+def seeds_reg(seeds):
+    """The argument register a callee was handed the control code in, for its `why`."""
+    return next((reg for reg, what in seeds.items() if what == "code"), None) or \
+        next(iter(seeds), "an argument register")
 
 
 class _Scan:
-    """One linear walk over a function's instructions: MajorFunction stores and compared constants."""
+    """One linear walk over a function's instructions: MajorFunction stores and compared constants.
 
-    def __init__(self, arch, driver_object):
+    `seeds` names what the function is handed, `{register: "irp" | "stack" | "code"}`: the IRP, its current
+    stack location, the request's control code. The walk follows them through loads and copies - a load of
+    [irp + 0xB8] is the stack location, a dword load of [stack + 0x18] the control code - and only a constant
+    compared with the control code (or with what is left of it after a subtraction) is a code. Every other
+    constant of a CTL_CODE's shape it compares is counted in `untraced`."""
+
+    def __init__(self, arch, driver_object, seeds=None):
         self.arch = arch
         self.driver_object = set(driver_object)
         self.lea, self.const, self.chain = {}, {}, {}
-        self.stores, self.codes = [], []
+        self.taint = dict(seeds or {})
+        self.traced = "code" in self.taint.values()
+        self.stores, self.codes, self.calls = [], [], []
+        self.untraced = 0
+        self.found = 0
 
     def run(self, ops):
         for op in ops:
             self.step(op)
 
-    def emit(self, value, at, how):
+    def emit(self, value, at, how, reg):
         value &= 0xFFFFFFFF
         if (value >> 16) & 0xFFFF:
-            self.codes.append((value, at, how))
+            self.codes.append((value, at, how, reg))
 
     def step(self, op):
         esil, at, kind = op.get("esil"), op["offset"], op.get("type")
@@ -382,26 +432,42 @@ class _Scan:
                     MAJOR_FUNCTION_OFFSET + len(IRP_MJ) * POINTER_SIZE and \
                     (off - MAJOR_FUNCTION_OFFSET) % POINTER_SIZE == 0:
                 self.stores.append(((off - MAJOR_FUNCTION_OFFSET) // POINTER_SIZE, self.lea.get(src), at))
+        if effect[0] == "load":
+            _, off, base, width, dst = effect
+            if self.taint.get(base) == "irp" and off == CURRENT_STACK_LOCATION and width == 8:
+                new["taint"] = (dst, "stack")
+            elif self.taint.get(base) == "stack" and off == IO_CONTROL_CODE and width == 4:
+                new["taint"] = (dst, "code")
+                self.traced = True
         if kind == "cmp":
             compared = _compared(esil, self.arch)
             value, source = (op["val"], None) if isinstance(op.get("val"), int) else (None, None)
             if value is None:
                 source = next((r for r in compared if r in self.const), None)
                 value = self.const.get(source)
+            code = next((r for r in compared if r != source and self.taint.get(r) == "code"), None)
             chained = next((r for r in compared if r != source and r in self.chain), None)
-            if value is not None and chained is not None:      # sub eax, X; cmp eax, Y tests the code X + Y
-                self.emit(self.chain[chained] + value, at, "chain-compare")
-            elif value is not None:
-                self.emit(value, at, "compare")
+            if value is not None and code is not None:
+                self.emit(value, at, "compare", code)
+            elif value is not None and chained is not None:      # sub eax, X; cmp eax, Y tests the code X + Y
+                self.emit(self.chain[chained] + value, at, "chain-compare", chained)
+            elif value is not None and (value >> 16) & 0xFFFF:
+                self.untraced += 1
         if effect[0] in ("sub", "add", "sub3"):
             amount, dst, width = effect[1], effect[-2], effect[-1]
+            src = effect[2] if effect[0] == "sub3" else dst
             if effect[0] == "add":
                 amount = (1 << width) - amount if amount >= 1 << (width - 1) else None
-            if amount is not None:
-                start = self.chain.get(effect[2] if effect[0] == "sub3" else dst, 0)
+            # a chain starts on the control code itself and goes on from what is left of it, never from a
+            # register some other value was loaded into
+            start = self.chain.get(src, 0 if self.taint.get(src) == "code" else None)
+            if amount is not None and start is not None:
                 value = (start + amount) & 0xFFFFFFFF
-                self.emit(value, at, "subtract")
+                self.emit(value, at, "subtract", src)
                 new["chain"] = (dst, value)
+        if kind in _CALLS and isinstance(op.get("jump"), int):
+            self.calls.append((op["jump"], {reg: self.taint[reg] for reg in _ARGUMENTS.get(self.arch, ())
+                                            if reg in self.taint}))
         if kind == "lea" and isinstance(op.get("ptr"), int):
             written = _written(esil, self.arch)
             if written:
@@ -416,23 +482,22 @@ class _Scan:
         if "copy" in new:
             src = new["copy"][0]
             copied = {"lea": self.lea.get(src), "const": self.const.get(src), "chain": self.chain.get(src),
-                      "dobj": src in self.driver_object}
+                      "taint": self.taint.get(src), "dobj": src in self.driver_object}
         clobbered = set(_written(esil, self.arch))
         if kind in _CALLS:
             clobbered |= _CALLER_SAVED.get(self.arch, frozenset())
         for reg in clobbered:
-            self.lea.pop(reg, None)
-            self.const.pop(reg, None)
-            self.chain.pop(reg, None)
+            for table in (self.lea, self.const, self.chain, self.taint):
+                table.pop(reg, None)
             self.driver_object.discard(reg)
         if "copy" in new:
             dst = new["copy"][1]
-            for table in ("lea", "const", "chain"):
+            for table in ("lea", "const", "chain", "taint"):
                 if copied[table] is not None:
                     getattr(self, table)[dst] = copied[table]
             if copied["dobj"]:
                 self.driver_object.add(dst)
-        for table in ("lea", "const", "chain"):
+        for table in ("lea", "const", "chain", "taint"):
             if table in new:
                 reg, value = new[table]
                 getattr(self, table)[reg] = value
@@ -484,6 +549,9 @@ def _effect(esil, arch):
     if len(t) >= 5 and t[-1] == "=[8]" and reg[0] and num[1] is not None and reg[2] and t[3] == "+" \
             and (len(t) == 5 or t[4:] == ["DUP", "tmp", "=", "=[8]"]):
         return ("store", reg[0][0], num[1], reg[2][0])
+    load = _load(t, reg, num)
+    if load:
+        return load
     if len(t) == 3 and t[2] == "=" and reg[0] and reg[1]:
         return ("copy", reg[0][0], reg[1][0])
     if len(t) == 3 and t[2] == "=" and num[0] is not None and reg[1]:
@@ -496,3 +564,29 @@ def _effect(esil, arch):
     if len(t) >= 5 and t[2] == "-" and t[4] == "=" and num[0] is not None and reg[1] and reg[3]:
         return ("sub3", num[0], reg[1][0], reg[3][0], reg[3][1])
     return ("other",)
+
+
+_LOAD_WIDTH = {"[1]": 1, "[2]": 2, "[4]": 4, "[8]": 8}
+
+
+def _load(t, reg, num):
+    """`("load", offset, base, width, dst)` for `dst = [base + offset]`: x64 `0xb8,rdx,+,[8],rax,=`, ARM64
+    `184,x1,+,DUP,tmp,=,[8],x8,=`; None for anything else."""
+    if len(t) == 6:
+        head, tail = t[:3], t[3:]
+    elif len(t) == 9 and t[3:6] == ["DUP", "tmp", "="]:
+        head, tail = t[:3], t[6:]
+    else:
+        return None
+    if head[2] != "+" or tail[0] not in _LOAD_WIDTH or tail[2] != "=":
+        return None
+    dst = reg[len(t) - 2]
+    if not dst:
+        return None
+    if num[0] is not None and reg[1]:
+        offset, base = num[0], reg[1][0]
+    elif reg[0] and num[1] is not None:
+        offset, base = num[1], reg[0][0]
+    else:
+        return None
+    return ("load", offset, base, _LOAD_WIDTH[tail[0]], dst[0])

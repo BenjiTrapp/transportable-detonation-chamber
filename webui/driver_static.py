@@ -94,6 +94,54 @@ RUNTIME_RESOLVERS = (
 SEVERITIES = ("high", "medium", "low")
 _RANK = {severity: rank for rank, severity in enumerate(SEVERITIES)}
 
+# What one pass may say at most. The bytes are a file off a machine under analysis, and every flag and every
+# limit line is stored, logged and shown: a file packed with one string must not become a hundred megabytes of
+# record. One flag per distinct fact, at most MAX_ALSO_AT further addresses of it (`also_count` counts them all),
+# at most MAX_LIMITS_PER_KIND lines of one kind of limit and then one line for the rest, at most MAX_FLAGS flags.
+MAX_FLAGS = 256
+MAX_ALSO_AT = 16
+MAX_LIMITS_PER_KIND = 4
+
+
+class Limits(list):
+    """The `limits` of a pass: a list of sentences, with `note(kind, line)` for a line that may come once per
+    hit. At most MAX_LIMITS_PER_KIND of one kind are kept; `finish()` adds "… and N more <kind>" for the rest."""
+
+    def __init__(self, lines=()):
+        super().__init__(lines)
+        self._kinds: dict[str, int] = {}
+
+    def note(self, kind: str, line: str) -> None:
+        count = self._kinds.get(kind, 0)
+        self._kinds[kind] = count + 1
+        if count < MAX_LIMITS_PER_KIND:
+            self.append(line)
+
+    def finish(self) -> list[str]:
+        for kind, count in self._kinds.items():
+            if count > MAX_LIMITS_PER_KIND:
+                self.append(f"… and {count - MAX_LIMITS_PER_KIND} more {kind}.")
+        self._kinds = {}
+        return list(self)
+
+
+def also_at(addresses: list[int]) -> dict:
+    """`evidence.also_at` and `evidence.also_count` for the further addresses of one fact: the first
+    MAX_ALSO_AT of them, and how many there are. Nothing where there are none."""
+    if not addresses:
+        return {}
+    return {"also_at": [hex(va) for va in addresses[:MAX_ALSO_AT]], "also_count": len(addresses)}
+
+
+def capped(flags: list[dict], limits: list[str]) -> list[dict]:
+    """`flags` loudest first, at most MAX_FLAGS of them; a line in `limits` says how many were left out."""
+    flags = sorted_flags(flags)
+    if len(flags) > MAX_FLAGS:
+        limits.append(f"{len(flags) - MAX_FLAGS} further findings were left out: a pass reports at most "
+                      f"{MAX_FLAGS}, the loudest first.")
+        flags = flags[:MAX_FLAGS]
+    return flags
+
 # The three primitive tables, in the order "the first primitive" is meant: the table order of the brief.
 _PRIMITIVES = (
     ("memory_primitive", MEMORY_PRIMITIVES),
@@ -131,7 +179,13 @@ _WHY = {
 _PHYSICAL_MEMORY = "\\Device\\PhysicalMemory"
 _SECTION_MAPPER = "ZwMapViewOfSection"
 _DEVICE_CREATOR = "IoCreateDevice"
-_EVERYONE = ("WD", "S-1-1-0")
+# The trustees any local user is, or is in: an allow ACE for one of them lets every local account open the device.
+_ANY_LOCAL_USER = {
+    "WD": "Everyone (WD)", "S-1-1-0": "Everyone (S-1-1-0)",
+    "BU": "Users (BU)", "S-1-5-32-545": "Users (S-1-5-32-545)",
+    "AU": "Authenticated Users (AU)", "S-1-5-11": "Authenticated Users (S-1-5-11)",
+    "IU": "Interactive (IU)", "S-1-5-4": "Interactive (S-1-5-4)",
+}
 
 # GA, GW, FA, FW: generic and file all/write. WD, WO: WRITE_DAC and WRITE_OWNER as symbolic rights - whoever can
 # rewrite a device's DACL or take it over owns the device, so they are as good as write.
@@ -228,16 +282,20 @@ _MATCHED = frozenset([*MEMORY_PRIMITIVES, *PROCESS_PRIMITIVES, *MODEL_PRIMITIVES
 
 def _read(pe, data: bytes) -> dict:
     image = _Image(pe)
-    limits = ["Only the import table and the strings in the image's sections were read; no code was decoded, so "
-              "what a driver does with an import, and for whom, is not shown."]
-    imports, by_ordinal = _imports(pe, image)
+    limits = Limits(["Only the import table and the strings in the image's sections were read; no code was "
+                     "decoded, so what a driver does with an import, and for whom, is not shown."])
+    imports, by_ordinal, outside = _imports(pe, image)
     if by_ordinal:
         limits.append(f"{by_ordinal} import(s) are by ordinal and carry no name, so they are not matched against "
                       "any list.")
+    for name in sorted(outside, key=lambda name: (name not in _MATCHED, name)):
+        limits.note("imports whose IAT slot lies outside the image",
+                    f"{name} is imported, but its IAT slot lies outside the image, so it has no address and no "
+                    "finding is made from it.")
     if _delay_imports(pe):
         limits.append("The delay-load import directory is not empty and was not read, so a function imported that "
                       "way is not matched against any list.")
-    if imports.keys() & _MATCHED:
+    if (imports.keys() | outside) & _MATCHED:
         limits.append("Import names are matched without regard to the module they are imported from, so a listed "
                       "name that another module exports counts as the kernel's.")
     flags, primitives = [], []
@@ -247,14 +305,15 @@ def _read(pe, data: bytes) -> dict:
             if api in imports:
                 flags.append(_primitive(kind, api, severity, imports[api]))
                 primitives.append((api, imports[api], "import"))
-        if kind == "memory_primitive" and _SECTION_MAPPER in imports:
+        if kind == "memory_primitive" and (_SECTION_MAPPER in imports or _SECTION_MAPPER in outside):
             physical = _physical_memory(data, image, limits)
             if physical:
                 flags.append(physical)
                 primitives.append((_SECTION_MAPPER, int(physical["address"], 16), "string"))
     flags += _devices(data, image, imports, limits)
-    flags += _no_access_check(primitives, imports, limits)
-    return _state("done", None, limits, sorted_flags(flags))
+    flags += _no_access_check(primitives, imports.keys() | outside, limits)
+    flags = capped(flags, limits)
+    return _state("done", None, limits.finish(), flags)
 
 
 def _delay_imports(pe) -> bool:
@@ -289,19 +348,24 @@ class _Image:
         return None
 
 
-def _imports(pe, image: _Image) -> tuple[dict[str, int], int]:
-    """`{function name: the address of its IAT slot}` for the first import of each name, and the
-    number of imports by ordinal."""
-    found, by_ordinal = {}, 0
+def _imports(pe, image: _Image) -> tuple[dict[str, int], int, set[str]]:
+    """`{function name: the address of its IAT slot}` for the first import of each name, the number of
+    imports by ordinal, and the names whose IAT slot lies outside the image - imported, with no address."""
+    found, by_ordinal, outside = {}, 0, set()
     for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", None) or ():
         for imp in entry.imports:
             if not imp.name:
                 by_ordinal += 1
                 continue
             name = imp.name.decode("ascii", "replace")
-            if name not in found and imp.address is not None and image.inside(imp.address):
+            if name in found:
+                continue
+            if imp.address is not None and image.inside(imp.address):
                 found[name] = imp.address
-    return found, by_ordinal
+                outside.discard(name)
+            else:
+                outside.add(name)
+    return found, by_ordinal, outside
 
 
 def _primitive(kind: str, api: str, severity: str, address: int) -> dict:
@@ -325,20 +389,21 @@ def _physical_memory(data: bytes, image: _Image, limits: list[str]) -> dict | No
     is no finding.
 
     One finding however many times the string is there - UTF-16 and ASCII, a repeat - at the first address,
-    with the others in `evidence.also_at`: the same fact said twice is not two."""
+    with the next ones in `evidence.also_at` and their number in `also_count`: the same fact said twice is not two."""
     found = []
     for wide in (True, False):
         for match in _literal(_PHYSICAL_MEMORY, wide).finditer(data):
             va = image.va(match.start())
             if va is None:
-                limits.append(f"The string {_PHYSICAL_MEMORY} lies at file offset {hex(match.start())}, outside "
-                              "every section of the image, so it has no address and is not reported.")
+                limits.note(f"copies of {_PHYSICAL_MEMORY} outside every section",
+                            f"The string {_PHYSICAL_MEMORY} lies at file offset {hex(match.start())}, outside "
+                            "every section of the image, so it has no address and is not reported.")
             else:
                 found.append(va)
     if not found:
         return None
     found.sort()
-    extra = {"also_at": [hex(va) for va in found[1:]]} if found[1:] else {}
+    extra = also_at(found[1:])
     return make_flag(
         "memory_primitive", "high",
         f"{_SECTION_MAPPER} is imported and the string {_PHYSICAL_MEMORY} is in the image: the driver can "
@@ -406,50 +471,48 @@ def _grant(rights: str) -> str:
     return "write" if any(token in _WRITE_RIGHTS for token in tokens) else "read"
 
 
-def _devices(data: bytes, image: _Image, imports: dict[str, int], limits: list[str]) -> list[dict]:
+def _local(ace: list[str]) -> bool:
+    return ace[5].strip().upper() in _ANY_LOCAL_USER
+
+
+def _who(aces: list[list[str]]) -> str:
+    names = []
+    for ace in aces:
+        name = _ANY_LOCAL_USER[ace[5].strip().upper()]
+        if name not in names:
+            names.append(name)
+    return ", ".join(names)
+
+
+def _devices(data: bytes, image: _Image, imports: dict[str, int], limits: Limits) -> list[dict]:
     """What the SDDL strings in the image say about who may open a device, and the lead where there are none.
 
     The wording is the string's, not the device's: this pass sees that a string is in the image and not which
-    call, if any, hands it to the device it creates."""
-    flags, seen = [], 0
+    call, if any, hands it to the device it creates. Everyone, Users, Authenticated Users and Interactive are
+    each any local user, so a grant to any of them is read the same way, and the detail names which.
+
+    One finding per distinct text, however often the image holds it: the first address, the next ones in
+    `evidence.also_at`."""
+    texts: dict[str, list] = {}           # sddl -> [aces, [addresses]], in the order first seen
+    seen = 0
     for offset, sddl, aces, cut in _sddl_strings(data):
         va = image.va(offset)
         if va is None:
-            limits.append(f"An SDDL string ({sddl}) lies at file offset {hex(offset)}, outside every section of "
-                          "the image, so it has no address and is not reported.")
+            limits.note("SDDL strings outside every section",
+                        f"An SDDL string ({sddl[:200]}) lies at file offset {hex(offset)}, outside every section "
+                        "of the image, so it has no address and is not reported.")
             continue
         seen += 1
         if cut:
-            limits.append(f"The SDDL string at file offset {hex(offset)} is longer than {_SDDL_CHARS} characters; "
-                          "only the ACEs within that were read.")
-        grants = [(_grant(ace[2]), ace) for ace in aces if ace[0].upper() == "A" and ace[5].upper() in _EVERYONE]
-        level = "write" if any(g == "write" for g, _ in grants) else ("read" if any(g == "read" for g, _ in grants)
-                                                                        else "")
-        denied = [f"({';'.join(ace)})" for ace in aces if ace[0].upper() == "D" and ace[5].upper() in _EVERYONE]
-        if not level:
-            if denied:
-                limits.append(f"The SDDL string {sddl} holds a deny ACE for Everyone; the order of its ACEs and "
-                              "the rights it denies were not evaluated.")
-            continue
-        ace = next(";".join(a) for g, a in grants if g == level)
-        if level == "write":
-            detail = f"An SDDL string in the image grants Everyone (WD) write or full access: {sddl}."
-            why = ("An SDDL string in the image grants Everyone write rights in an allow ACE. If the driver "
-                   "applies it to the device it creates, any local user can open the device and send it requests, "
-                   "whatever those requests then do.")
-        else:
-            detail = f"An SDDL string in the image grants Everyone (WD) read access: {sddl}."
-            why = ("An SDDL string in the image grants Everyone read rights only, in an allow ACE. If the "
-                   "driver applies it to the device it creates, any local user can open the device; what it can do "
-                   "with it is limited.")
-        why += " This pass did not see which call uses the string."
-        extra = {}
-        if denied:
-            extra = {"needs_corroboration": True, "deny_ace": " ".join(denied)}
-            detail += (f" The string also holds a deny ACE for Everyone, {' '.join(denied)}; the order of its ACEs "
-                       "and the rights it denies were not evaluated, so the grant may not take effect.")
-        flags.append(make_flag("permissive_device", "high" if level == "write" else "low", detail, va, why=why,
-                               basis="string", sddl=sddl, ace=ace, **extra))
+            limits.note("SDDL strings longer than what is read",
+                        f"The SDDL string at file offset {hex(offset)} is longer than {_SDDL_CHARS} characters; "
+                        "only the ACEs within that were read.")
+        texts.setdefault(sddl, [aces, []])[1].append(va)
+    flags = []
+    for sddl, (aces, addresses) in texts.items():
+        flag = _device(sddl, aces, sorted(addresses), limits)
+        if flag:
+            flags.append(flag)
     if _DEVICE_CREATOR in imports and not seen:
         flags.append(make_flag(
             "permissive_device", "medium",
@@ -463,9 +526,45 @@ def _devices(data: bytes, image: _Image, imports: dict[str, int], limits: list[s
     return flags
 
 
-def _no_access_check(primitives: list[tuple[str, int, str]], imports: dict[str, int], limits: list[str]) -> list[dict]:
+def _device(sddl: str, aces: list[list[str]], addresses: list[int], limits: Limits) -> dict | None:
+    """The finding of one SDDL text at its addresses, None where it grants any local user nothing."""
+    grants = [(_grant(ace[2]), ace) for ace in aces if ace[0].upper() == "A" and _local(ace)]
+    level = "write" if any(g == "write" for g, _ in grants) else ("read" if any(g == "read" for g, _ in grants)
+                                                                    else "")
+    deny_aces = [ace for ace in aces if ace[0].upper() == "D" and _local(ace)]
+    denied = [f"({';'.join(ace)})" for ace in deny_aces]
+    if not level:
+        if denied:
+            limits.note("SDDL strings with a deny ACE only",
+                        f"The SDDL string {sddl[:200]} holds a deny ACE for {_who(deny_aces)}; the order of its "
+                        "ACEs and the rights it denies were not evaluated.")
+        return None
+    granted = [a for g, a in grants if g == level]
+    ace, who = ";".join(granted[0]), _who(granted)
+    if level == "write":
+        detail = f"An SDDL string in the image grants {who} write or full access: {sddl}."
+        why = (f"An SDDL string in the image grants {who} write rights in an allow ACE. If the driver "
+               "applies it to the device it creates, any local user can open the device and send it requests, "
+               "whatever those requests then do.")
+    else:
+        detail = f"An SDDL string in the image grants {who} read access: {sddl}."
+        why = (f"An SDDL string in the image grants {who} read rights only, in an allow ACE. If the driver "
+               "applies it to the device it creates, any local user can open the device for reading, which is "
+               "enough for every IOCTL whose access is FILE_ANY_ACCESS or FILE_READ_ACCESS.")
+    why += " This pass did not see which call uses the string."
+    extra = also_at(addresses[1:])
+    if denied:
+        extra.update(needs_corroboration=True, deny_ace=" ".join(denied))
+        detail += (f" The string also holds a deny ACE for {_who(deny_aces)}, {' '.join(denied)}; the order of its "
+                   "ACEs and the rights it denies were not evaluated, so the grant may not take effect.")
+    return make_flag("permissive_device", "high" if level == "write" else "medium", detail, addresses[0],
+                     why=why, basis="string", sddl=sddl, ace=ace, trustee=granted[0][5].strip().upper(), **extra)
+
+
+def _no_access_check(primitives: list[tuple[str, int, str]], imports, limits: list[str]) -> list[dict]:
     """`primitives` are `(name, address, basis)` in table order, the physical memory mapping after the memory
-    table: the first one is where the finding points."""
+    table: the first one is where the finding points. `imports` is every name imported, an import whose IAT slot
+    lies outside the image included: an access check imported that way is still imported."""
     checked = any(check in imports for check in ACCESS_CHECKS)
     resolvers = [name for name in RUNTIME_RESOLVERS if name in imports]
     for name in resolvers:

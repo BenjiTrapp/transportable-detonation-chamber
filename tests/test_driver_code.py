@@ -351,6 +351,8 @@ def test_a_code_from_a_sub_chain_says_it_is_subtracted_not_compared():
 def test_a_cmp_after_a_sub_chain_compares_against_the_chain_plus_its_immediate():
     answers = copy.deepcopy(frozen_answers("code_x64.sys"))
     answers[f"pdfj @ {hex(HANDLER_X64)}"]["ops"] = [
+        op(0x1400011e9, "mov", "0xb8,rdx,+,[8],rax,="),                               # mov rax, [rdx+0xb8]
+        op(0x1400011ed, "mov", "0x18,rax,+,[4],rcx,="),                               # mov ecx, [rax+0x18]
         op(0x1400011f0, "mov", "ecx,rax,="),                                           # mov eax, ecx
         op(0x1400011f2, "sub", "2236416,eax,-=,$z,zf,:=", val=2236416, ptr=2236416),  # sub eax, 0x222000
         op(0x1400011f7, "cmp", "8,eax,==,$z,zf,:=", val=8, ptr=8),                    # cmp eax, 8
@@ -435,3 +437,103 @@ def test_a_callee_saved_register_survives_a_call(arch, ops):
 @pytest.mark.skipif(not shutil.which("rizin"), reason="rizin is not installed here")
 def test_the_frozen_answers_are_still_what_rizin_says():
     assert live_answers("code_x64.sys") == {cmd: reads(a) for cmd, a in frozen_answers("code_x64.sys").items()}
+
+
+# --- what counts as a control code ----------------------------------------------------------------
+#
+# A constant is an IOCTL code only where it is compared with the request's control code: the register that
+# holds Parameters.DeviceIoControl.IoControlCode, the dword at +0x18 of the IRP's current stack location, which
+# is the pointer at +0xB8 of the IRP the handler gets as its second argument (rdx, x1).
+
+HANDLER = 0x140001300
+IRP_LOADS = [op(HANDLER, "mov", "0xb8,rdx,+,[8],rax,="),                    # mov rax, [rdx+0xb8]
+             op(HANDLER + 7, "mov", "0x18,rax,+,[4],rcx,=")]                # mov ecx, [rax+0x18]
+
+
+def handler_answers(handler_ops, extra=None):
+    """A DriverEntry that stores HANDLER into MajorFunction[IRP_MJ_DEVICE_CONTROL], and HANDLER's `ops`."""
+    answers = {"iej": [{"vaddr": ENTRY, "type": "program"}],
+               "aflj": [{"offset": ENTRY, "name": "entry0", "size": 16},
+                        {"offset": HANDLER, "name": "fcn.handler", "size": 64},
+                        {"offset": 0x140001400, "name": "fcn.helper", "size": 16}],
+               f"pdfj @ {hex(ENTRY)}": {"addr": ENTRY, "ops": [
+                   op(ENTRY, "lea", "0x139,rip,+,rax,=", ptr=HANDLER),
+                   op(ENTRY + 7, "mov", "rax,0xe0,rcx,+,=[8]"),
+                   op(ENTRY + 14, "ret", "rsp,[8],rip,=,8,rsp,+=")]},
+               f"pdfj @ {hex(HANDLER)}": {"addr": HANDLER, "ops": handler_ops}}
+    answers.update(extra or {})
+    return answers
+
+
+def run_handler(handler_ops, extra=None):
+    return driver_code.analyze(ask_from(None, handler_answers(handler_ops, extra)), arch="x64", kind="wdm",
+                               **image("code_x64.sys"))
+
+
+def cmp(offset, reg, value):
+    return op(offset, "cmp", f"{value},{reg},==,$z,zf,:=", val=value)
+
+
+def test_an_ntstatus_compare_is_no_ioctl_code():
+    out = run_handler(IRP_LOADS + [
+        op(HANDLER + 10, "call", "5368714240,rip,8,rsp,-=,rsp,=[],rip,=", jump=0x140001400),
+        cmp(HANDLER + 15, "eax", 0xC0000023),                                  # cmp eax, STATUS_BUFFER_TOO_SMALL
+        op(HANDLER + 20, "ret", "rsp,[8],rip,=,8,rsp,+=")],
+        {f"pdfj @ {hex(0x140001400)}": {"addr": 0x140001400, "ops": [op(0x140001400, "ret", "rsp,[8],rip,=")]}})
+    assert not has(out, "ioctl_code")
+    assert any("not compared with the traced control code" in line for line in out["limits"])
+
+
+def test_a_compare_of_the_traced_control_code_is_one():
+    out = run_handler(IRP_LOADS + [cmp(HANDLER + 10, "ecx", 0x22200F),
+                                   op(HANDLER + 16, "ret", "rsp,[8],rip,=,8,rsp,+=")])
+    f = only(out["flags"], "ioctl_code")
+    assert f["evidence"]["code"] == "0x22200f" and f["severity"] == "high"
+    assert "needs_corroboration" not in f
+    assert "IoControlCode" in f["evidence"]["why"]
+
+
+def test_a_compare_without_the_irp_loads_is_not_read_as_an_ioctl_and_says_so():
+    out = run_handler([cmp(HANDLER, "ecx", 0x22200F), op(HANDLER + 6, "ret", "rsp,[8],rip,=,8,rsp,+=")])
+    assert not has(out, "ioctl_code")
+    assert any("control code was not traced" in line for line in out["limits"])
+
+
+def test_a_sub_chain_starts_only_on_the_traced_control_code():
+    out = run_handler(IRP_LOADS + [
+        op(HANDLER + 10, "const", "0x140002000,rax,="),                         # mov rax, <something>
+        op(HANDLER + 17, "sub", "2236432,eax,-=", val=2236432),                 # sub eax, 0x222010
+        op(HANDLER + 22, "ret", "rsp,[8],rip,=,8,rsp,+=")])
+    assert not has(out, "ioctl_code")
+    out = run_handler(IRP_LOADS + [
+        op(HANDLER + 10, "mov", "ecx,rax,="),
+        op(HANDLER + 12, "sub", "2236432,eax,-=", val=2236432),
+        op(HANDLER + 17, "ret", "rsp,[8],rip,=,8,rsp,+=")])
+    assert codes_of(out) == {"0x222010"}
+
+
+def test_a_code_read_in_a_callee_needs_corroboration():
+    flags = {f["evidence"]["code"]: f for f in run("code_x64.sys")["flags"] if f["type"] == "ioctl_code"}
+    assert flags["0x226003"]["needs_corroboration"] is True
+    assert flags["0x222004"].get("needs_corroboration") is None
+
+
+def test_the_why_says_what_was_traced():
+    flags = {f["evidence"]["code"]: f for f in run("code_x64.sys")["flags"] if f["type"] == "ioctl_code"}
+    for f in flags.values():
+        assert "a DeviceIoControl code the driver answers" not in f["evidence"]["why"]
+
+
+def test_the_arm64_handler_traces_the_control_code_from_x1():
+    code = only(run("code_arm64.sys")["flags"], "ioctl_code")
+    assert code["evidence"]["code"] == "0x222004" and "IoControlCode" in code["evidence"]["why"]
+
+
+def test_a_handler_comparing_thousands_of_codes_keeps_256_findings_and_says_how_many_it_left_out():
+    ops = list(IRP_LOADS)
+    for n in range(300):
+        ops.append(cmp(HANDLER + 10 + 6 * n, "ecx", 0x220000 | (n << 2)))
+    ops.append(op(HANDLER + 10 + 6 * 300, "ret", "rsp,[8],rip,=,8,rsp,+="))
+    out = run_handler(ops)
+    assert len(out["flags"]) == 256
+    assert any("further findings were left out" in line for line in out["limits"])
