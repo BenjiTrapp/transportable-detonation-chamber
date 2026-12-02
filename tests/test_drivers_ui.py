@@ -59,7 +59,7 @@ HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "driversHasNumb
            "driversMeasured", "driversFlagSeverity", "driversSortedFlags", "driversFlagLineHtml",
            "driversNoFindingsHtml", "driversTriWord", "driversSignatureFactsHtml", "driversRowFlagsWord",
            "driversPassHtml", "driversFlagHtml", "driversFlagEvidenceHtml", "driversEvidenceValueHtml",
-           "driversAnalysisHtml"]
+           "driversAnalysisHtml", "driversCodeStamp", "driversNotice", "driversNoticeFor", "driversNoticeSettle"]
 STATES = ("blocked", "allowed", "unknown")
 # Every element of #tab-drivers the block writes into; the prelude builds them.
 ELEMENT_IDS = ["drivers-subtitle", "drivers-posture", "drivers-run", "drivers-notice", "drivers-filter",
@@ -1133,7 +1133,7 @@ def test_hostile_text_in_a_flag_is_escaped():
                            "major_functions": [{"index": 1, "name": HOSTILE, "handler": HOSTILE, "store_at": HOSTILE}]})
     pass_ = _pass(limits=[HOSTILE], detail=HOSTILE)
     html = _static(_whole(flag, imports=pass_, code=pass_), analysis={"sha256": SHA, "state": "failed",
-                                                                      "detail": HOSTILE}, staticNotice=HOSTILE)
+                                                                      "detail": HOSTILE}, staticNotice={"sha256": SHA, "text": HOSTILE, "code": ""})
     assert HOSTILE not in html and "&lt;img" in html
     assert HOSTILE not in _findings(_whole(flag, imports=pass_))
 
@@ -1308,3 +1308,96 @@ def test_the_known_series_come_first_whatever_the_bins_hold():
       out(logsSourceKeys([{ counts: { drivers: 1, zzz: 2, powershell: 3 } }, { counts: { dns: 1 } }]));""",
                   _const_source("LOGS_SOURCE_COLORS"))
     assert r == ["powershell", "dns", "drivers", "zzz"], r
+
+
+OTHER = "b" * 64
+
+
+def _after_504(then):
+    """Press Analyse code on A (answered 504), then run `then` (JS); out() whatever it says."""
+    return _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s, { ...%s, id: %s, sha256: %s, name: 'other.sys' }];
+      driversState.selected = %s; driversState.record = %s;
+      answers['/api/drivers/analyze'] = { ok: false, status: 504, json: async () => ({ running: true }) };
+      await driversAnalyzeCode(%s);
+      const staticHtml = () => els['drivers-static-body'].innerHTML;
+      const first = staticHtml();
+      %s
+    """ % (json.dumps(_row()), json.dumps(_row()), json.dumps(OTHER), json.dumps(OTHER), json.dumps(SHA),
+           json.dumps(_whole()), json.dumps(SHA), then), PRELUDE)
+
+
+@needs_node
+def test_a_504_notice_goes_once_the_reopened_record_has_the_result():
+    done = _whole(code=_pass())
+    r = _after_504("""
+      answers['/api/drivers/%s'] = { ok: true, status: 200, json: async () => ({ driver: %s }) };
+      await driverOpenDetail(%s);
+      out({ first, after: staticHtml() });
+    """ % (SHA, json.dumps(done), json.dumps(SHA)))
+    assert "still running" in r["first"]
+    assert "still running" not in r["after"] and "Analyse again" in r["after"], r["after"]
+
+
+@needs_node
+def test_a_504_notice_stays_while_the_reopened_record_has_not_moved_on():
+    r = _after_504("""
+      answers['/api/drivers/%s'] = { ok: true, status: 200, json: async () => ({ driver: %s }) };
+      await driverOpenDetail(%s);
+      out({ after: staticHtml() });
+    """ % (SHA, json.dumps(_whole()), json.dumps(SHA)))
+    assert "still running" in r["after"], "the pass has not ended: the notice is still true"
+
+
+@needs_node
+def test_the_notice_of_one_driver_is_not_shown_over_another():
+    r = _after_504("""
+      const a = %s, b = { ...%s, sha256: %s, id: %s };
+      out({ first, forA: driversStaticHtml(a), forB: driversStaticHtml(b) });
+    """ % (json.dumps(_whole()), json.dumps(_whole()), json.dumps(OTHER), json.dumps(OTHER)))
+    assert "still running" in r["forA"] and "still running" not in r["forB"], r["forB"]
+    # and opening the other driver lets the notice go, so it is not back on a return
+    r = _after_504("""
+      answers['/api/drivers/%s'] = { ok: true, status: 200, json: async () => ({ driver: { ...%s, sha256: %s, id: %s } }) };
+      await driverOpenDetail(%s);
+      const onB = staticHtml();
+      answers['/api/drivers/%s'] = { ok: true, status: 200, json: async () => ({ driver: %s }) };
+      await driverOpenDetail(%s);
+      out({ onB, onA: staticHtml() });
+    """ % (OTHER, json.dumps(_whole()), json.dumps(OTHER), json.dumps(OTHER), json.dumps(OTHER), SHA,
+           json.dumps(_whole()), json.dumps(SHA)))
+    assert "still running" not in r["onB"] and "still running" not in r["onA"], r
+
+
+@needs_node
+def test_a_refresh_lets_the_notice_go():
+    r = _after_504("""
+      await driversRefresh();
+      out({ after: staticHtml() });
+    """)
+    assert "still running" not in r["after"]
+
+
+@needs_node
+def test_the_analysis_of_the_server_is_visible_with_no_driver_chosen():
+    running = {"sha256": SHA, "state": "running", "detail": None, "started_at": "2026-12-02T10:00:00+00:00",
+               "finished_at": None}
+    failed = dict(running, state="failed", detail="rizin died: signal 11")
+    for analysis, word in ((running, "was running when the list was last read"), (failed, "rizin died: signal 11")):
+        html = _static(None, analysis=analysis, rows=[_row()])
+        assert word in html and "rtcore64.sys" in html, html
+        assert "Choose a driver" in html
+    nodigest = _static(_row(id=r"path:c:\x.sys", sha256=None), analysis=failed, rows=[_row()])
+    assert "rizin died: signal 11" in nodigest
+
+
+@needs_node
+def test_an_answer_without_a_record_says_so_and_not_the_status():
+    r = _run_async(DRIVERS_FUNCTIONS, """
+      driversState.rows = [%s]; driversState.selected = %s; driversState.record = %s;
+      answers['/api/drivers/analyze'] = { ok: true, status: 200, json: async () => ({ ok: true }) };
+      const ok = await driversAnalyzeCode(%s);
+      out({ ok, html: els['drivers-static-body'].innerHTML, toasts: toasts.length });
+    """ % (json.dumps(_row()), json.dumps(SHA), json.dumps(_whole()), json.dumps(SHA)), PRELUDE)
+    assert r["ok"] is False and "carried no record" in r["html"] and "status 200" not in r["html"], r
+    assert r["toasts"] == 1

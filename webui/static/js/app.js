@@ -32310,7 +32310,7 @@ let driversState = {
     query: '', stateFilter: '', sourceFilter: '',
     run: null, posture: null, postureError: '', catalog: null, catalogError: '',
     runNotice: '', error: '', loaded: false, busy: false, lowerFolded: false,
-    analysis: null, analyzing: '', staticNotice: '',
+    analysis: null, analyzing: '', staticNotice: '',     // staticNotice: '' or { sha256, text, code }
 };
 
 async function driversApi(url, options) {
@@ -32939,7 +32939,7 @@ function driversAnalysisHtml(analysis, rows) {
     const row = (Array.isArray(rows) ? rows : []).find(item => item && sha && item.sha256 === sha);
     const who = row && row.name ? String(row.name) : sha ? sha.slice(0, 16) : 'a driver';
     const said = analysis.state === 'running'
-        ? `An analysis of the code of ${who} is running on the server; the result is stored when it ends.`
+        ? `An analysis of the code of ${who} was running when the list was last read; the result is stored when it ends.`
         : `The last code analysis, of ${who}, failed${analysis.detail ? `: ${analysis.detail}` : ''}.`;
     return `<p class="drivers-finding-partial" role="status">${escapeHtml(said)}</p>`;
 }
@@ -32968,22 +32968,56 @@ function driversNoFindingsHtml(record, withLimits) {
     return html;
 }
 
+// What the last press of a button of STATIC said belongs to the driver it was pressed on and is only shown there:
+// `{ sha256, text, code }`, where `code` is the state of that driver's code pass when it was said. A notice that
+// outlived the driver, or the pass it speaks of, would stand over a record that already shows the answer.
+function driversCodeStamp(record) {
+    const code = record && typeof record === 'object' && record.static && typeof record.static === 'object'
+        ? record.static.code : null;
+    return code && typeof code === 'object' ? `${code.state || ''}|${code.analyzed_at || ''}` : '';
+}
+
+function driversNotice(sha256, text) {
+    const sha = String(sha256 || '');
+    const record = driversState.record;
+    return { sha256: sha, text: String(text), code: record && record.sha256 === sha ? driversCodeStamp(record) : '' };
+}
+
+function driversNoticeFor(sha256) {
+    const notice = driversState.staticNotice;
+    return notice && typeof notice === 'object' && notice.sha256 === String(sha256 || '') ? String(notice.text || '') : '';
+}
+
+// A record was opened or read again: the notice goes if it is another driver's, or if the code pass it speaks of has
+// moved on. A driver that is being analysed keeps its notice, which is not shown over any other driver anyway.
+function driversNoticeSettle(record) {
+    const notice = driversState.staticNotice;
+    if (!notice || typeof notice !== 'object') { driversState.staticNotice = ''; return; }
+    if (driversState.analyzing && driversState.analyzing === notice.sha256) return;
+    const sha = record && typeof record === 'object' ? String(record.sha256 || '') : '';
+    const moved = record && record.static && typeof record.static === 'object' && driversCodeStamp(record) !== notice.code;
+    if (sha !== notice.sha256 || moved) driversState.staticNotice = '';
+}
+
 // The STATIC section: both passes, the button that reads the code, then every finding with its evidence.
 function driversStaticHtml(record) {
+    // What the server says of the last analysis is of the process, not of the chosen driver: it stands over the
+    // section whether or not a driver is chosen.
+    const head = driversAnalysisHtml(driversState.analysis, driversState.rows);
     if (!record || typeof record !== 'object') {
-        return '<p class="drivers-muted">Choose a driver in the list to see what reading its file found.</p>';
+        return head + '<p class="drivers-muted">Choose a driver in the list to see what reading its file found.</p>';
     }
     const sha = String(record.sha256 || '');
     if (!/^[0-9a-f]{64}$/.test(sha)) {
-        return '<p class="drivers-note">This record has no digest, so its bytes were never read and there is nothing '
+        return head + '<p class="drivers-note">This record has no digest, so its bytes were never read and there is nothing '
             + 'to analyse: the passes work on the file and address a record by its SHA-256.</p>';
     }
     const passes = record.static && typeof record.static === 'object' ? record.static : null;
     const analyzing = driversState.analyzing === sha;
     const done = driversMeasured(record) === 'code';
-    let html = '';
-    if (driversState.staticNotice) html += `<p class="drivers-finding-partial" role="status">${escapeHtml(String(driversState.staticNotice))}</p>`;
-    html += driversAnalysisHtml(driversState.analysis, driversState.rows);
+    let html = head;
+    const notice = driversNoticeFor(sha);
+    if (notice) html += `<p class="drivers-finding-partial" role="status">${escapeHtml(notice)}</p>`;
     html += passes
         ? driversPassHtml('Imports and strings', passes.imports) + driversPassHtml('Code', passes.code)
         : '<p class="drivers-note">The passes are in the whole record, which has not been read yet.</p>';
@@ -33010,7 +33044,7 @@ async function driversAnalyzeCode(sha256) {
     const sha = String(sha256 || '');
     if (!/^[0-9a-f]{64}$/.test(sha) || driversState.analyzing) return false;
     driversState.analyzing = sha;
-    driversState.staticNotice = 'The code is being analysed: rizin reads a copy of the file in a session of its own. This can take minutes.';
+    driversState.staticNotice = driversNotice(sha, 'The code is being analysed: rizin reads a copy of the file in a session of its own. This can take minutes.');
     driversRenderStatic();
     const r = await driversApi('/api/drivers/analyze', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: sha }),
@@ -33030,7 +33064,9 @@ async function driversAnalyzeCode(sha256) {
         return true;
     }
     let said;
-    if (r.status === 504) {
+    if (r.ok) {
+        said = 'The server answered, but the answer carried no record. Open the driver again to see what it stored.';
+    } else if (r.status === 504) {
         said = 'The analysis is still running, the result is stored when it ends. Refresh or open the driver again to see it.';
     } else if (r.status === 409 && r.data.busy) {
         const other = driversState.rows.find(item => item.sha256 && item.sha256 === r.data.sha256);
@@ -33039,7 +33075,7 @@ async function driversAnalyzeCode(sha256) {
     } else {
         said = driversErrorText(r) + (r.status === 503 && typeof r.data.path === 'string' && r.data.path ? ` (${r.data.path})` : '');
     }
-    driversState.staticNotice = said;
+    driversState.staticNotice = driversNotice(sha, said);
     driversRenderStatic();
     showToast(r.status === 504 ? 'info' : 'error', r.status === 504 ? 'The code analysis goes on' : 'The code was not analysed', said);
     return false;
@@ -33051,7 +33087,7 @@ async function driversAnalyzeCode(sha256) {
 async function driversOpenRizin(sha256, address) {
     const sha = String(sha256 || ''), at = String(address || '');
     const fail = said => {
-        driversState.staticNotice = said;
+        driversState.staticNotice = driversNotice(sha, said);
         driversRenderStatic();
         showToast('error', 'The driver was not opened in Rizin', said);
         return false;
@@ -33339,12 +33375,14 @@ async function driverOpenDetail(id) {
     driversState.selected = key;
     driversState.recordError = '';
     driversState.record = row;
+    driversNoticeSettle(row);
     renderDrivers();
     if (!row || !/^[0-9a-f]{64}$/.test(String(row.sha256 || ''))) return !!row;
     const r = await driversApi(`/api/drivers/${encodeURIComponent(row.sha256)}`);
     if (driversState.selected !== key) return false;      // another row was opened meanwhile
     if (r.ok && r.data.driver && typeof r.data.driver === 'object') {
         driversState.record = r.data.driver;
+        driversNoticeSettle(r.data.driver);
     } else if (!r.ok) {
         driversState.recordError = `The whole record could not be read, so this is the row: ${driversErrorText(r)}`;
     }
@@ -33356,6 +33394,7 @@ async function driverOpenDetail(id) {
 // and the state of the two files the recognition rests on.
 async function driversRefresh() {
     const answers = await Promise.all([driversLoadRecords(), driversLoadPosture(), driversLoadCatalog()]);
+    if (!driversState.analyzing) driversState.staticNotice = '';
     const selected = driversState.selected;
     const row = driversState.rows.find(item => item.id === selected) || null;
     if (selected && !row) {
