@@ -273,25 +273,26 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    `.etl`, die gewandelte `adapter.pcapng` und die Dateien der Einreichungen, von
    einer Größe, die noch niemand gemessen hat. Die Zahl setzt Messung 1.
 13. **Die Dateien verlassen die VM über eine enge Route**, die nur die Dateien
-   *einer* Aufnahme an ihrer Id ausliefert — nicht über das Aufnehmen von
-   `C:\dumps\network` in `_readable_roots()`. Grund: dieser Ordner hält auch,
-   was eine Session geschrieben hat, auf einer Maschine, die Malware ausführt;
-   ein Pfad vom Client dorthin ist eine Tür, die niemand braucht. Ohne die Route
-   wäre die zweite Datei ein Versprechen, das auf dem Detonationsrechner
-   liegenbleibt — und sie ist dafür gedacht, in Wireshark geöffnet zu werden.
+   *einer* Aufnahme an ihrer Id ausliefert — und keinen Pfad annimmt, den der
+   Client schickt. Grund: so wird kein Text des Clients hier zu einem Pfad. Die
+   Route kennt allein die Namen, die diese Aufnahme selbst geschrieben hat, und
+   setzt keinen davon an einen Ordner; das ist der ganze Wert ihrer Enge, und er
+   hängt nicht davon ab, was auf dieser Maschine sonst über einen Pfad lesbar
+   ist (siehe den Nachtrag). Ohne die Route wäre die zweite Datei ein
+   Versprechen, das auf dem Detonationsrechner liegenbleibt — und sie ist dafür
+   gedacht, in Wireshark geöffnet zu werden.
 
-   **Nachtrag (Task 7, auf der VM nachgemessen).** Die Tür ist schon offen, und
-   diese Entscheidung schließt sie nicht: `_readable_roots()` hält
-   `PROCESSDUMP_DIR` (`C:\dumps`), und `C:\dumps\network` liegt darin, also
-   liefert `/api/file/download?path=…` die Dateien einer Aufnahme — und die
-   einer Session — längst über ihren Pfad aus (gemessen: HTTP 200 und die ganze
-   `adapter.pcapng`). Was die enge Route wert ist, ist genau eines: kein Text
-   des Clients wird hier zu einem Pfad. Der Satz oben spricht vom *Aufnehmen*
-   des Ordners in die Liste, das niemand getan hat, und darf nicht als
-   geschlossene Tür gelesen werden. Ob `C:\dumps` auf einer Maschine, die
-   Malware ausführt, überhaupt lesbar sein soll, ist eine Frage von
-   `_readable_roots()` und keiner Route dieses Branches; sie liegt beim Review
-   des ganzen Branches.
+   **Nachtrag (Task 7, auf der VM nachgemessen).** Der Ordner ist über seinen
+   Pfad längst lesbar:
+   `GET /api/file/download?path=C:\dumps\network\rec-…\adapter.pcapng` antwortet
+   mit HTTP 200 und der ganzen `adapter.pcapng` (1.134.840 Bytes). Denn
+   `_readable_roots()` hält `PROCESSDUMP_DIR` (`C:\dumps`), und
+   `C:\dumps\network` liegt darin — die Dateien einer Aufnahme und die einer
+   Session also ebenso. Die Route oben nimmt `C:\dumps\network` nicht in diese
+   Liste auf, wie entschieden; eine Tür schließt sie damit nicht. Ob `C:\dumps`
+   auf einer Maschine, die Malware ausführt, überhaupt lesbar sein soll, ist
+   eine Frage von `_readable_roots()` und keiner Route dieses Branches; sie
+   liegt beim Review des ganzen Branches.
 
 ## Was offen bleibt und zum Builder gehört
 

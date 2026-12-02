@@ -283,9 +283,11 @@ a verdict built on such a report carries `Network analysis incomplete (...) -
 not everything the sample did is in this verdict`. A CLEAN beside a recording
 therefore does not say that nothing happened; it says that nothing could be
 shown to be this sample's. "Whose traffic was this?" is asked in the report of a
-submission's window and, today, cannot be answered there either. The one thing
-scored without a process is a lookup through Windows' DNS Client service, which
-is scored whoever asked it, so that a sample's DGA lookups do not vanish.
+submission's window and, today, cannot be answered there either. The one kind of
+event scored without a process is a lookup through Windows' DNS Client service
+to a name that is neither housekeeping nor one TDC itself contacts — those are
+set aside first — which is scored whoever asked it, so that a sample's DGA
+lookups do not vanish.
 
 **A recording's report never displaces a session's.** A window's report carries
 its sample's hash, so it is kept in that sample's index as an imported capture's
@@ -346,10 +348,14 @@ under it, so a capture can be fetched by its path as well.
   every window out of it and makes every report before the recorder is idle
   again.
 - It **stops itself** 60 min after its start, twice a session's hard cap of
-  30 min, so that a recording never ends in the middle of a session.
+  30 min: room enough for a whole session, including one that started after the
+  recording did. It is no promise that a recording never ends in the middle of
+  a session — one begun 50 min into a recording is still cut at the cap.
 - **A sample with administrator rights can run `pktmon stop`.** The recording
   notices that its capture is gone, says so in INCOMPLETE and names the last
-  moment it really holds, instead of claiming it recorded up to its own stop.
+  moment it really holds — or says that how far it got cannot be told, when the
+  capture holds no packet that can be read and dated — instead of claiming it
+  recorded up to its own stop.
 - **A stop is not told from whose it was.** These routes have no login, as the
   session's have none, and nothing of a recording notes where a request came
   from: the reason of a stop reads "the operator stopped it" whoever asked for
@@ -358,12 +364,16 @@ under it, so a capture can be fetched by its path as well.
 - The capture file has a size limit, and pktmon **stops logging** there rather
   than overwriting the oldest packets, so a recording that reaches it is cut at
   its **end**. INCOMPLETE says so and names the last moment the recording holds,
-  because a submission late in such a recording would otherwise read as having
-  been quiet.
+  or says that how far it got cannot be told, because a submission late in such
+  a recording would otherwise read as having been quiet.
 - **Nothing is invented.** A window with no packet in it gets no file (an empty
-  capture reads to every tool as "nothing happened on the wire"), a conversion
-  that failed leaves the `.etl` and cuts no window, and a file whose analysis
-  failed gets no report — each with its reason on the row or in INCOMPLETE.
+  capture reads to every tool as "nothing happened on the wire"), and a file
+  whose analysis failed gets no report — each with its reason on the row or in
+  INCOMPLETE. A conversion that failed leaves the `.etl` and is said in both
+  shapes it comes in: with no converted capture there is nothing to cut from, so
+  no window is cut and no report is stored; where the conversion began and broke
+  off part-way, the windows *are* cut out of as much of it as was written, and
+  every report of that recording says the recording is not a whole one.
 - A submission the clock could not time gets no window, and one that was sent
   inside a recording but reached the recorder only after that recording had
   stopped has a window in no recording at all: the panel lists it as sent while
