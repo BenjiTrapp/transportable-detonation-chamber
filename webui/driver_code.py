@@ -7,8 +7,14 @@ the JSON rizin answers, never the disassembly text. Three findings come out of i
   driver_entry    the function the entry point leads to, with the `MajorFunction`
                   entries it stores into the DRIVER_OBJECT it is called with
   ioctl_dispatch  the function stored into `MajorFunction[IRP_MJ_DEVICE_CONTROL]`
-  ioctl_code      each constant that handler (or a function it calls directly)
-                  compares, decoded as a CTL_CODE
+  ioctl_code      each constant that handler (or a function it calls directly and
+                  hands the request) compares with the request's control code,
+                  decoded as a CTL_CODE. The control code is traced: the IRP is the
+                  handler's second argument (rdx, x1), [IRP + 0xB8] its current
+                  stack location, the dword at [stack location + 0x18]
+                  Parameters.DeviceIoControl.IoControlCode. A constant compared with
+                  any other register - an NTSTATUS a callee returned has the shape
+                  of a CTL_CODE - is counted in `limits`, never a finding
 
 What it reads, per instruction, is the shape rizin 0.9.1 gives in `pdfj`:
 
@@ -16,6 +22,7 @@ What it reads, per instruction, is the shape rizin 0.9.1 gives in `pdfj`:
   mov qword [rcx+0xe0], rax         esil `rax,0xe0,rcx,+,=[8]`
   str x8, [x0, 0xe0]                esil `x8,224,x0,+,DUP,tmp,=,=[8]`
   cmp ecx, X / sub eax, X           `val` the immediate
+  mov rax, [rdx+0xb8] / ldr x8, [x1, 0xb8]   esil `0xb8,rdx,+,[8],rax,=` / `184,x1,+,DUP,tmp,=,[8],x8,=`
   movz w9, X ; movk w9, Y, lsl 16   esil `X,w9,=` ; `mask,w9,&,Y<<16,|,w9,=`
 
 A store to `[<DriverObject> + off]` with `0x70 <= off < 0x70 + 28*8` on an 8-byte
