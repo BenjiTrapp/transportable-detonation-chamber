@@ -268,7 +268,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 106), ("theme-cyberpunk.css", 43), ("app.js", 186)):
+    for asset, minimum in (("style.css", 107), ("theme-cyberpunk.css", 43), ("app.js", 187)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in

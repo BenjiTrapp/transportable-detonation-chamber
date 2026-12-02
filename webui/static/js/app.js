@@ -22812,6 +22812,13 @@ const rizinState = {
         imports: { q: '', offset: 0, total: 0, items: null, truncated: false, at: '', seq: 0, stale: false, problem: '', shown: '', shownAt: '', timer: null },
     },
     menu: null,         // the right-click menu: addr, source, name (of the function), comment, action, saving
+    // FINDINGS: the driver record of the file open (/api/drivers/<sha256>, null when the file is no known
+    // driver), the address the first jump after the analysis goes to instead of main (driver_entry; null when
+    // the OPEN is not to preset), the request for the record, and the newest one (a late answer is dropped)
+    driver: null,
+    driverPreset: null,
+    driverAsk: null,
+    driverSeq: 0,
     // DECOMPILER: the C shown (session, addr asked for, function, available, reason, lines, gen; or ended: why
     // the session ended), its newest copy, the request out (session, addr, func, force), what it waits for
     // while hidden (null, or whether forced), what it shows, the function it was scrolled for, the jump it
@@ -23154,7 +23161,10 @@ function rizinReset(described) {
         decompiler: null, decompilerAsk: null, decompilerPending: null, decompilerShown: '', decompilerAt: '',
         decompilerClick: null, hex: null, hexAsk: null, hexPending: null, hexShown: '', backTo: null,
         emu: null, emuWait: '', emuNote: '', emuShown: {}, emuPaneShown: '',
+        driver: null, driverPreset: null, driverAsk: null,
     });
+    rizinState.driverSeq++;         // the old file's dossier is dropped when it comes
+    rizinRenderDriverFindings();
     rizinState.emuSeq++;            // an answer of the old session's emulation is dropped
     Object.assign(rizinState.emuPane, { at: '', patches: null, waiting: null, restore: null, breakpoints: null, problem: '', stale: false,
                                         notice: null, exported: null, busy: '' });
@@ -23186,8 +23196,9 @@ function rizinReset(described) {
 // the old session goes on. back (Reopen, Take it back): the place the tab
 // showed, to land there instead of at main (rizinLand). The file the tab has
 // open already (a Rizin button for it) comes back as the same session: the
-// place, the history and the views stay.
-async function rizinOpen(path, back) {
+// place, the history and the views stay. options.preset === false keeps the first jump at main: a caller that
+// seeks itself (the DRIVERS tab) asks for it; Reopen and Take it back do too, they land where the tab was.
+async function rizinOpen(path, back, options) {
     const target = String(path ?? '').trim();
     if (!target) return false;
     const seq = ++rizinState.openSeq;
@@ -23217,6 +23228,10 @@ async function rizinOpen(path, back) {
     // Reopen, Take it back: the history is back at once, so that a jump made while the tab lands goes on from it
     rizinState.backTo = back && back.seek ? back : null;
     if (rizinState.backTo) Object.assign(rizinState, { history: back.history.slice(), historyAt: back.at });
+    // A driver's dossier: FINDINGS shows it, and the first jump after the analysis goes to its DriverEntry (once
+    // per OPEN of the file: not after Reopen, nor when the caller said not to)
+    const sha = rizinState.file && typeof rizinState.file.sha256 === 'string' ? rizinState.file.sha256 : '';
+    rizinState.driverAsk = rizinLoadDriverFindings(sha, !back && !(options && options.preset === false));
     await rizinRefreshViews();
     if (rizinState.analysis && rizinState.analysis.state === 'running') {
         // Between two steps rizin answers; else the list is busy, and the poll asks again.
@@ -23230,8 +23245,8 @@ async function rizinOpen(path, back) {
 
 // Opens a file of the VM in the RIZIN tab; the "Rizin" buttons of other tabs call it. The OPEN goes out
 // first, so that showing the tab does not ask for the session it replaces (rizinCheckSession)
-function openInRizin(path) {
-    const opened = rizinOpen(path);
+function openInRizin(path, options) {
+    const opened = rizinOpen(path, null, options);
     switchTab('rizin');
     return opened;
 }
@@ -23401,13 +23416,19 @@ async function rizinLand() {
         if (sid !== rizinState.session || rizinState.landed) return false;
         if (!loaded && !rizinState.functionsError) return false;
     }
+    // The driver's dossier decides where the first jump goes (DriverEntry), so it is waited for
+    if (rizinState.driverAsk) {
+        await rizinState.driverAsk;
+        if (sid !== rizinState.session || rizinState.landed) return false;
+    }
     const back = rizinState.backTo;
     // A jump the user made before stays: after Reopen or Take it back one in this session (the history is back
     // since the file opened, rizinOpen)
     const stay = back ? !!rizinState.seek : rizinState.history.length > 0;
     const funcs = rizinState.functions || [];
     const main = funcs.find(fn => fn.name === 'main') || funcs.find(fn => fn.name === 'sym.main');
-    const target = stay ? null : rizinHex(main ? main.offset : rizinState.serverSeek);
+    const preset = back ? null : rizinHex(rizinState.driverPreset);
+    const target = stay ? null : preset || rizinHex(main ? main.offset : rizinState.serverSeek);
     // The jump draws every view at the new place: back where the tab was, else (or if that failed and no jump
     // came meanwhile) main
     if (!stay && back) {
@@ -23417,11 +23438,12 @@ async function rizinLand() {
         if (!moved && !rizinState.seek && target && !(await rizinSeek(target, 'open')) && rizinState.ui.state === 'busy') {
             return false;
         }
-    } else if (target && !(await rizinSeek(target, 'open')) && rizinState.ui.state === 'busy') {
+    } else if (target && !(await rizinSeek(target, preset ? 'driver' : 'open')) && rizinState.ui.state === 'busy') {
         return false;
     }
     if (sid !== rizinState.session) return false;
     rizinState.backTo = null;
+    rizinState.driverPreset = null;
     rizinState.landed = true;
     if (stay) await rizinReloadViews(['functions']);
     else if (!target && !rizinState.seek) await rizinRefreshViews();
@@ -25660,6 +25682,78 @@ function rizinOnDockClick(event, kind) {
     return rizinSeek(addr, 'imports').then(moved => (moved ? rizinShowDock('xrefs') : false));
 }
 
+// A driver's findings (FINDINGS): what the file is, as the dossier of /api/drivers/<sha256> says. The pane is
+// display; a click jumps (rizinSeek) and no other route of rizin is asked. 404, the file is no known driver: the
+// tab stays hidden. A late answer for a file that is not the open one is dropped; with preset, a driver_entry
+// finding becomes the place the first jump after the analysis goes to (rizinLand), the rizin side learns nothing.
+async function rizinLoadDriverFindings(sha256, preset) {
+    const sha = String(sha256 ?? '');
+    const seq = ++rizinState.driverSeq;
+    rizinState.driver = null;
+    rizinState.driverPreset = null;
+    if (!/^[0-9a-f]{64}$/i.test(sha)) {
+        rizinRenderDriverFindings();
+        return null;
+    }
+    const r = await rizinApi(`/api/drivers/${encodeURIComponent(sha)}`);
+    const file = rizinState.file;
+    if (seq !== rizinState.driverSeq || !file || file.sha256 !== sha) return null;
+    const record = r.ok && r.data && r.data.driver && typeof r.data.driver === 'object' ? r.data.driver : null;
+    rizinState.driver = record;
+    if (record && preset) {
+        const entry = (Array.isArray(record.flags) ? record.flags : [])
+            .find(flag => flag && flag.type === 'driver_entry' && /^0x[0-9a-fA-F]+$/.test(String(flag.address)));
+        rizinState.driverPreset = entry ? entry.address : null;
+    }
+    rizinRenderDriverFindings();
+    return record;
+}
+
+// The rows of FINDINGS, in the server's order (loudest first): address, severity, type and what was found; a row
+// without a "0x…" address takes no click. Before the code pass the pane says where DriverEntry comes from.
+function rizinDriverFindingsHtml(record) {
+    const one = record && typeof record === 'object' ? record : {};
+    const flags = (Array.isArray(one.flags) ? one.flags : []).filter(flag => flag && typeof flag === 'object');
+    const code = one.static && typeof one.static === 'object' ? one.static.code : null;
+    let html = '';
+    if (!code || code.state !== 'done') {
+        html += '<div class="rizin-empty rizin-finding-note">DriverEntry and the IOCTLs appear here after “Analyse code” in the DRIVERS tab.</div>';
+    }
+    for (const flag of flags) {
+        const address = typeof flag.address === 'string' ? flag.address : '';
+        const valid = /^0x[0-9a-fA-F]+$/.test(address);
+        const why = flag.evidence && typeof flag.evidence === 'object' && flag.evidence.why ? ` · ${flag.evidence.why}` : '';
+        const title = `${address || 'no address'} · ${flag.type ?? ''} · ${flag.detail ?? ''}${why}${flag.needs_corroboration ? ' · needs corroboration' : ''}`;
+        html += `<div class="rizin-row rizin-finding${valid ? '' : ' rizin-row-none'}"${valid ? ` data-addr="${escapeHtml(address)}"` : ''} `
+            + `title="${escapeHtml(title)}"><span class="rz-addr">${escapeHtml(address || '—')}</span>`
+            + `<span class="rizin-row-meta">${escapeHtml(flag.severity ?? '')}</span>`
+            + `<span class="rizin-finding-type">${escapeHtml(flag.type ?? '')}</span>`
+            + `<span class="rizin-row-text">${escapeHtml(flag.detail ?? '')}</span></div>`;
+    }
+    if (!flags.length) html += '<div class="rizin-empty">No findings for this driver.</div>';
+    return html;
+}
+
+// FINDINGS drawn from rizinState.driver: the tab shows only while there is a dossier (and the dock goes back to
+// the console if it showed the pane that is gone)
+function rizinRenderDriverFindings() {
+    const tab = document.getElementById('rizin-dock-findings');
+    const pane = document.getElementById('rizin-findings');
+    const record = rizinState.driver;
+    if (tab) tab.hidden = !record;
+    if (pane) pane.innerHTML = record ? rizinDriverFindingsHtml(record) : '';
+    if (!record && rizinState.views.dock === 'findings') rizinShowDock('console');
+}
+
+// A click on a finding jumps to its address (only a "0x…" one is sent); not when it ends a selection
+function rizinOnDriverFindingClick(event) {
+    if (typeof window.getSelection === 'function' && String(window.getSelection())) return false;
+    const el = event.target && event.target.closest ? event.target.closest('[data-addr]') : null;
+    const addr = el ? String(el.getAttribute('data-addr') ?? '') : '';
+    if (!/^0x[0-9a-fA-F]+$/.test(addr)) return false;
+    return rizinSeek(addr, 'findings');
+}
+
 // Shows a pane of the dock (console, xrefs, strings or imports)
 function rizinShowDock(name) {
     const dock = document.getElementById('rizin-dock');
@@ -26612,7 +26706,7 @@ function rizinReopen() {
     const path = rizinState.file && typeof rizinState.file.path === 'string' ? rizinState.file.path : '';
     if (!path || rizinState.opening) return Promise.resolve(false);
     const back = rizinState.seek ? { seek: rizinState.seek, history: rizinState.history.slice(), at: rizinState.historyAt } : null;
-    return rizinOpen(path, back);
+    return rizinOpen(path, back, { preset: false });
 }
 
 // The browser tab is in sight again: whether its session is still its own (another tab may have taken the

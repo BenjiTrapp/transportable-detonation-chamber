@@ -163,6 +163,8 @@ RIZIN_FUNCTIONS = [
     "rizinPatchOp", "rizinPatchBytes", "rizinRunToHere", "rizinMenuEntries", "rizinMenuAct", "rizinMenuFinish",
     # The gutter in DECOMPILER: the address a click on a line of C acts on
     "rizinDecompilerStops",
+    # A driver's findings in the dock and the jump to DriverEntry on open (Plan B, Task 7)
+    "rizinLoadDriverFindings", "rizinDriverFindingsHtml", "rizinRenderDriverFindings", "rizinOnDriverFindingClick",
 ]
 RIZIN_CONSTS = ["rizinState", "RIZIN_POLL_MS", "RIZIN_HISTORY_MAX", "RIZIN_TAB_KEY", "RIZIN_VIEWS", "RIZIN_GRAPH",
                 "RIZIN_GRAPH_OVERVIEW", "RIZIN_NARROW_PX", "RIZIN_ANSI", "RIZIN_CONSOLE", "RIZIN_CONSOLE_COMMANDS",
@@ -424,7 +426,7 @@ function route(method, url, body) {
     const params = new URLSearchParams(query || '');
     if (method === 'POST' && path === '/api/rizin/open')
         return answer(200, { session: 'S1', analysis: { state: 'running', step: 'aaa', done_steps: [], level: 'aaa', elapsed: 0.1, note: null },
-                             file: { path: body.path, sha256: '40bdb0cb' + '0'.repeat(48) + 'bc034c74', size: 155350,
+                             file: { path: body.path, sha256: server.shaFor ? server.shaFor(body.path) : '40bdb0cb' + '0'.repeat(48) + 'bc034c74', size: 155350,
                                      format: 'pe64', arch: 'x86', bits: 64 } });
     if (path === '/api/rizin/S1/status') {
         server.statusCalls++;
@@ -451,6 +453,8 @@ function route(method, url, body) {
                              : { function: null, ops: [op(a, 1, 'nop', 'nop')], more: true });
     }
     if (path === '/api/rizin/S1/graph') return answer(200, graphAt(parseInt(params.get('addr'), 16)));
+    // The driver dossier (Task 7): a test that defines driversRoute(sha256) answers it, else there is no record
+    if (path.startsWith('/api/drivers/') && typeof driversRoute === 'function') return driversRoute(path.slice('/api/drivers/'.length));
     return answer(404, { error: 'not found: ' + url });
 }
 globalThis.fetch = (url, init = {}) => {
@@ -858,9 +862,10 @@ def test_rizin_tab_layout_and_themes():
     assert re.findall(r'data-rizin-act="(\w+)"', tab) == ["gotopc", "stop"]
     assert not re.search(r'>\s*(BACK|UNTIL)\s*<', tab, re.I)
     assert re.findall(r'data-rizin-tab="(\w+)"', tab) == ["disasm", "decompiler", "hex", "graph", "console", "xrefs",
-                                                          "strings", "imports", "emulation"]
+                                                          "strings", "imports", "findings", "emulation"]
     assert re.findall(r'data-rizin-tab="\w+"[^>]*>([^<]+)<', tab) == ["DISASSEMBLY", "DECOMPILER", "HEX", "GRAPH",
-                                                                     "CONSOLE", "XREFS", "STRINGS", "IMPORTS", "EMULATION"]
+                                                                     "CONSOLE", "XREFS", "STRINGS", "IMPORTS", "FINDINGS",
+                                                                     "EMULATION"]
     assert re.search(r'<h2 data-info="[^"]+">Rizin</h2>', tab)
     for handler in ('onclick="rizinOnFunctionClick(event)"', 'onclick="rizinOnDisasmClick(event)"'):
         assert handler in tab, "clicks in the lists go to one delegated handler"
@@ -9472,3 +9477,266 @@ def test_rizin_help_and_the_pane_name_the_toolbars_button_and_the_assets_are_rai
                   "at most 2000 bytes (4000 digits)", "4 KB of slack", "To the Submit tab", "nothing is submitted until you press Detonate there"):
         assert words in help_text, f"the in-tab help does not say {words!r}"
     assert "START in the toolbar" not in _read(os.path.join(ROOT, "webui", "static", "js", "app.js"))
+
+
+# --- Plan B, Task 7: a driver's findings in the dock, and the jump to DriverEntry on open ----------------------------
+
+DRIVER_ENTRY = "0x140001004"          # inside entry0 of FAKE_DATA, so a jump there is no jump to main
+DRIVER_FLAG_ADDR = "0x140001494"      # inside sym.watchdog
+DRIVER_MAIN = "0x1400014b7"           # where the tab lands when nothing sends it elsewhere
+DRIVER_SHA = "40bdb0cb" + "0" * 48 + "bc034c74"
+
+
+def _driver_flag(kind, severity, detail, address, **extra):
+    return {"type": kind, "severity": severity, "detail": detail, "address": address,
+            "evidence": {"why": f"why {kind}", "basis": "code"}, **extra}
+
+
+REC_WITH_CODE = {
+    "sha256": DRIVER_SHA, "path": "C:\\Drivers\\pipesim.sys",
+    "flags": [_driver_flag("dangerous_import", "high", "imports MmMapIoSpace", DRIVER_FLAG_ADDR),
+              _driver_flag("driver_entry", "low", "DriverEntry of the image", DRIVER_ENTRY),
+              _driver_flag("ioctl_handler", "medium", "handles IOCTL 0x22201c", "0x140001490", needs_corroboration=True)],
+    "static": {"imports": {"state": "done"}, "code": {"state": "done"}},
+}
+REC_IMPORTS_ONLY = {
+    "sha256": DRIVER_SHA, "path": "C:\\Drivers\\pipesim.sys",
+    "flags": [_driver_flag("dangerous_import", "high", "imports MmMapIoSpace", DRIVER_FLAG_ADDR)],
+    "static": {"imports": {"state": "done"}, "code": {"state": "not_run"}},
+}
+
+
+def _driver_run(body, record=None, status=None, setup=""):
+    """The RIZIN tab open on a file the fake server calls pipesim.sys; /api/drivers/<sha256> answers `record`
+    (a 200 {driver: record}), or `status` (404: no driver) when there is none."""
+    answer = (f"answer(200, {{ driver: {json.dumps(record)} }})" if record is not None
+              else f"answer({status or 404}, {{ error: 'no such driver' }})")
+    return _run(r"""
+        (async () => {
+            document.body.innerHTML = __MARKUP__;
+            initRizinTab();
+            const PATH = 'C:\\Drivers\\pipesim.sys';
+            const SHA = __SHA__;
+            globalThis.driversRoute = sha => (sha === SHA ? __ANSWER__ : answer(404, { error: 'no such driver' }));
+            __SETUP__
+            const tabHidden = () => $('rizin-dock-findings').hidden;
+            const rows = () => $('rizin-findings').querySelectorAll('.rizin-finding');
+            const landed = async () => { await until(() => rizinState.landed, 'landed'); await quiet(); };
+            const r = {};
+            __BODY__
+            r.seeks = seeks();
+            console.log(JSON.stringify(r));
+        })().catch(e => { console.log(JSON.stringify({ error: e.stack })); });
+    """.replace("__MARKUP__", json.dumps(_tab_markup("rizin"))).replace("__SHA__", json.dumps(DRIVER_SHA))
+       .replace("__ANSWER__", answer).replace("__SETUP__", setup).replace("__BODY__", body),
+                SORT_DOM + _rizin_prelude(poll_ms=5) + FAKE_SERVER)
+
+
+@needs_node
+def test_a_file_without_a_driver_record_hides_the_findings_tab():
+    r = _driver_run("""
+        await openInRizin(PATH); await landed();
+        r.hidden = tabHidden(); r.driver = rizinState.driver; r.pane = $('rizin-findings').childNodes.length;
+        r.asked = calls.filter(c => c[0] === 'GET' && c[1].startsWith('/api/drivers/')).map(c => c[1]);
+        r.dock = rizinState.views.dock;
+    """, status=404)
+    assert "error" not in r, r.get("error")
+    assert r["hidden"] is True and r["driver"] is None and r["pane"] == 0
+    assert r["asked"] == [f"/api/drivers/{DRIVER_SHA}"], "the tab asks for the file's dossier once"
+    assert r["seeks"] == [DRIVER_MAIN], "no driver: the tab lands where it always did, and no jump is added"
+    assert r["dock"] == "console"
+
+
+@needs_node
+def test_a_driver_lists_its_findings_and_a_click_seeks():
+    r = _driver_run("""
+        await openInRizin(PATH); await landed();
+        r.hidden = tabHidden();
+        r.rows = rows().map(e => [e.getAttribute('data-addr'), e.querySelectorAll('span').map(s => s.textContent)]);
+        r.note = $('rizin-findings').querySelectorAll('.rizin-finding-note').length;
+        const before = seeks().length;
+        click(rows()[0].querySelector('.rz-addr')); await quiet();
+        r.clicked = seeks().slice(before);
+        r.func = rizinState.func;
+        // The tab shows the pane, and only it
+        const tab = $('rizin-dock-findings');
+        click(tab);
+        r.shown = [rizinState.views.dock, tab.getAttribute('aria-selected'), $('rizin-findings').hidden, $('rizin-console').hidden];
+        // an address that is no address takes no click
+        $('rizin-findings').innerHTML = '<div class="rizin-finding" id="bad" data-addr="0x1&quot;; drop">x</div>'
+            + '<div class="rizin-finding" data-addr="0xzz">y</div><div class="rizin-finding">z</div>';
+        const after = seeks().length;
+        for (const el of $('rizin-findings').querySelectorAll('.rizin-finding')) click(el);
+        await quiet();
+        r.bad = seeks().length - after;
+        r.posts = calls.filter(c => c[0] === 'POST').map(c => c[1]);
+    """, record=REC_WITH_CODE)
+    assert "error" not in r, r.get("error")
+    assert r["hidden"] is False
+    assert [row[0] for row in r["rows"]] == [DRIVER_FLAG_ADDR, DRIVER_ENTRY, "0x140001490"], "the flags in the server's order"
+    assert r["rows"][0][1] == [DRIVER_FLAG_ADDR, "high", "dangerous_import", "imports MmMapIoSpace"]
+    assert r["rows"][2][1][1:3] == ["medium", "ioctl_handler"]
+    assert r["note"] == 0, "the code pass ran: no line about Analyse code"
+    assert r["clicked"] == [DRIVER_FLAG_ADDR] and r["func"] == "sym.watchdog", "a click seeks to the finding's address"
+    assert r["shown"] == ["findings", "true", False, True]
+    assert r["bad"] == 0, "a data-addr that is no 0x… address was sent to rizin"
+    assert set(r["posts"]) == {"/api/rizin/open", "/api/rizin/S1/seek"}, "the pane is display: it posts to no route of rizin but seek"
+
+
+@needs_node
+def test_a_driver_without_a_code_pass_says_where_the_entry_point_comes_from():
+    r = _driver_run("""
+        await openInRizin(PATH); await landed();
+        r.note = $('rizin-findings').querySelectorAll('.rizin-finding-note').map(e => e.textContent);
+        r.rows = rows().length;
+    """, record=REC_IMPORTS_ONLY)
+    assert "error" not in r, r.get("error")
+    assert r["rows"] == 1 and len(r["note"]) == 1
+    assert "DriverEntry" in r["note"][0] and "IOCTL" in r["note"][0]
+    assert "Analyse code" in r["note"][0] and "DRIVERS" in r["note"][0]
+
+
+@needs_node
+def test_the_preset_jumps_to_driver_entry_once():
+    r = _driver_run("""
+        await openInRizin(PATH); await landed();
+        r.opened = seeks();
+        r.view = [rizinState.seek, rizinState.history.slice()];
+        // The user goes elsewhere, then Reopen: it lands where the user was, not at DriverEntry again
+        click($('rizin-fn-list').querySelector('[data-addr="0x140001490"]'));
+        await until(() => rizinState.seek === '0x140001490', 'a function'); await quiet();
+        const before = seeks().length;
+        await rizinReopen(); await landed();
+        r.reopen = seeks().slice(before);
+        // Reopen before the tab had a place: it lands at main, the preset is for an OPEN
+        await openInRizin(PATH, { preset: false }); await rizinReopen(); await landed();
+        r.fresh = seeks().slice(before + r.reopen.length);
+    """, record=REC_WITH_CODE)
+    assert "error" not in r, r.get("error")
+    assert r["opened"] == [DRIVER_ENTRY], "an OPEN of a driver jumps to DriverEntry once, and not to main first"
+    assert r["view"] == [DRIVER_ENTRY, [DRIVER_ENTRY]]
+    assert r["reopen"] == ["0x140001490"], "Reopen goes back to the place the tab showed, not to DriverEntry"
+    assert DRIVER_ENTRY not in r["fresh"] and DRIVER_ENTRY not in r["seeks"][len(r["opened"]):]
+
+
+@needs_node
+def test_reopen_before_the_tab_had_a_place_does_not_run_the_preset():
+    """Reopen with no place to go back to (`back` is null) is still no OPEN of the file: the preset stays out."""
+    r = _driver_run("""
+        await openInRizin(PATH);
+        rizinState.session = 'S0';       // the session ended: the server answers the reopen with a session of its own
+        rizinState.ui = { state: 'ended', step: null, reason: null, path: null };
+        const gone = rizinState.seek;
+        r.place = gone;
+        await rizinReopen();
+        await landed();
+        r.driver = !!rizinState.driver;
+    """, record=REC_WITH_CODE)
+    assert "error" not in r, r.get("error")
+    assert r["place"] is None and r["driver"] is True, "the findings are there again after Reopen"
+    assert DRIVER_ENTRY not in r["seeks"], r["seeks"]
+    assert r["seeks"] == [DRIVER_MAIN]
+
+
+@needs_node
+def test_no_driver_entry_flag_no_preset():
+    r = _driver_run("""
+        await openInRizin(PATH); await landed();
+        r.hidden = tabHidden();
+    """, record=REC_IMPORTS_ONLY)
+    assert "error" not in r, r.get("error")
+    assert r["hidden"] is False
+    assert r["seeks"] == [DRIVER_MAIN] and DRIVER_ENTRY not in r["seeks"]
+
+
+@needs_node
+def test_a_jump_from_drivers_is_not_overridden_by_the_preset():
+    r = _driver_run("""
+        await openInRizin(PATH, { preset: false });
+        await rizinSeek(DRIVER_FLAG, 'drivers');
+        await landed();
+        r.driver = !!rizinState.driver; r.preset = rizinState.driverPreset;
+    """.replace("DRIVER_FLAG", json.dumps(DRIVER_FLAG_ADDR)), record=REC_WITH_CODE)
+    assert "error" not in r, r.get("error")
+    assert r["seeks"] == [DRIVER_FLAG_ADDR], r["seeks"]
+    assert r["driver"] is True and r["preset"] is None, "the findings still load; only the jump is left out"
+
+
+@needs_node
+def test_a_jump_the_user_made_before_the_analysis_ended_stays():
+    r = _driver_run("""
+        await openInRizin(PATH);
+        await rizinSeek('0x140001490', 'seek');
+        await landed();
+    """, record=REC_WITH_CODE)
+    assert "error" not in r, r.get("error")
+    assert r["seeks"] == ["0x140001490"], r["seeks"]
+
+
+@needs_node
+def test_a_late_dossier_of_a_file_no_longer_open_is_dropped():
+    sha_b = "b" * 64
+    r = _driver_run("""
+        const first = openInRizin('C:\\\\Drivers\\\\a.sys');
+        await until(() => rizinState.file && rizinState.file.sha256 === SHA, 'file A');
+        await tick(10);
+        // another file is opened while A's dossier is on its way
+        await rizinOpen('C:\\\\Drivers\\\\b.sys', { seek: DRIVER_MAIN, history: [DRIVER_MAIN], at: 0 }, { preset: false });
+        await tick(150); await landed();
+        r.answered = globalThis.ANSWERED;
+        r.driver = rizinState.driver; r.hidden = tabHidden(); r.pane = $('rizin-findings').childNodes.length;
+        r.file = rizinState.file.sha256;
+        r.preset = rizinState.driverPreset;
+    """.replace("DRIVER_MAIN", json.dumps(DRIVER_MAIN)), record=REC_WITH_CODE,
+        setup=f"""
+            server.shaFor = p => (p.includes('b.sys') ? '{sha_b}' : SHA);
+            globalThis.ANSWERED = false;
+            globalThis.driversRoute = sha => (sha === SHA
+                ? new Promise(resolve => setTimeout(() => {{ globalThis.ANSWERED = true; resolve(answer(200, {{ driver: {json.dumps(REC_WITH_CODE)} }})); }}, 80))
+                : answer(404, {{ error: 'no such driver' }}));
+        """)
+    assert "error" not in r, r.get("error")
+    assert r["answered"] is True, "the late answer of the first file did arrive"
+    assert r["file"] == sha_b
+    assert r["driver"] is None and r["hidden"] is True and r["pane"] == 0, "A's dossier was drawn over B"
+    assert r["preset"] is None and DRIVER_ENTRY not in r["seeks"], "A's DriverEntry was sought in B"
+
+
+@needs_node
+def test_hostile_text_in_a_rizin_finding_is_escaped():
+    r = _run(r"""
+        const HOSTILE = HOSTILE_JSON;
+        const box = html => { const el = document.createElement('div'); el.innerHTML = html; return el; };
+        const attrs = el => [...el.walk()].flatMap(e => Object.keys(e.attrs));
+        const flag = (extra) => ({ type: 'x', severity: 'high', detail: 'd', address: '0x140001010', evidence: { why: 'w' }, ...extra });
+        const record = { flags: [flag({ detail: HOSTILE, type: HOSTILE, severity: HOSTILE, evidence: { why: HOSTILE } }),
+                                 flag({ address: '0x1" onmouseover="alert(1)' }), flag({ address: HOSTILE }), flag({ address: null }),
+                                 flag({ address: '0x140001020', detail: '"><b>' })],
+                         static: { code: { state: 'not_run' } } };
+        const el = box(rizinDriverFindingsHtml(record));
+        console.log(JSON.stringify({
+            tags: [...el.walk()].map(e => e.tagName).filter(t => !['DIV', 'SPAN'].includes(t)),
+            handlers: attrs(el).filter(a => a.startsWith('on')),
+            addrs: el.querySelectorAll('.rizin-finding').map(e => e.getAttribute('data-addr')),
+            text: el.textContent.includes(HOSTILE),
+            html: rizinDriverFindingsHtml(record).includes(HOSTILE),
+            none: rizinDriverFindingsHtml(null), junk: rizinDriverFindingsHtml({ flags: [null, 7, 'x'] }),
+        }));
+    """.replace("HOSTILE_JSON", json.dumps(HOSTILE)), SORT_DOM + _rizin_prelude())
+    assert r["tags"] == [] and r["handlers"] == [], "a finding became markup"
+    assert r["addrs"] == ["0x140001010", None, None, None, "0x140001020"], "only an address that is 0x… takes a click"
+    assert r["text"] is True and r["html"] is False
+    assert "Analyse code" in r["none"] and "Analyse code" in r["junk"]
+
+
+def test_the_findings_tab_and_pane_follow_the_dock_pattern():
+    tab = _tab_markup("rizin")
+    button = re.search(r'<button[^>]*data-rizin-tab="findings"[^>]*>', tab).group(0)
+    assert 'id="rizin-dock-findings"' in button and re.search(r"\shidden[\s>]", button), "hidden until a dossier exists"
+    assert 'role="tab"' in button and 'aria-selected="false"' in button and 'aria-controls="rizin-findings"' in button
+    pane = re.search(r'<div[^>]*id="rizin-findings"[^>]*>', tab).group(0)
+    assert 'data-rizin-pane="findings"' in pane and 'role="tabpanel"' in pane and re.search(r"\shidden[\s>]", pane)
+    assert 'onclick="rizinOnDriverFindingClick(event)"' in pane
+    assert tab.index('data-rizin-tab="imports"') < tab.index('data-rizin-tab="findings"') < tab.index('data-rizin-tab="emulation"')
+    assert tab.index('id="rizin-imports"') < tab.index('id="rizin-findings"') < tab.index('id="rizin-emulation"')
+    assert 'data-rizin-tools="findings"' not in tab

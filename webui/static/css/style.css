@@ -10484,6 +10484,13 @@ table[data-sortable] > thead > tr > th:focus-visible {
 .rizin-import {
     grid-template-columns: 13ch minmax(4ch, 7ch) minmax(10ch, 22ch) minmax(0, 1fr);
 }
+/* FINDINGS: address, severity, type and what was found */
+.rizin-finding {
+    grid-template-columns: 13ch minmax(4ch, 7ch) minmax(10ch, 22ch) minmax(0, 1fr);
+}
+.rizin-finding-type {
+    color: var(--text-primary);
+}
 .rizin-row-none {
     cursor: default;
     opacity: .6;
