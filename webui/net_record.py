@@ -61,7 +61,10 @@ by the same patterns:
     ``report["recording"]["incomplete"]`` (``memory_evidence.network_incomplete``), because that list is
     recomputed by its readers and not carried. **In whose words** is ``_traffic_words``: a session's own
     sentences for the report of one submission's window, where they are exact, and this module's own for the
-    report of the whole adapter, which names no sample and may not say that anything in it is a sample's.
+    report of the whole adapter, which names no sample and may not say that anything in it is a sample's. A
+    classification that failed is a branch of its own in both, because it scores every event and sets nothing
+    aside: an all-zero breakdown nothing decided may not print as three absences, and the rule the ordinary
+    sentence names for a scored event is not why these were scored.
   * **Every step of the stop runs whatever the one before it did**, each failure named in ``cleanup["failed"]``, in
     ``incomplete`` and in the web UI's log; nothing raises into a route, not even the caller's own clock, which
     every public method here reads through ``_now`` and none of them passes on (``_stop_time``, ``CLOCK_UNREADABLE``,
@@ -152,12 +155,16 @@ MB = 1024 * 1024
 #     ``.etl``** - measured 2.39x, 3.21x, 3.92x, 4.12x and 5.43x over the five recordings - and the top of that
 #     range comes from the cut, which is a second copy of the part of the recording its window covers: in Task 7's
 #     second recording the window was 473,772 of 1,134,840 bytes, **24.0% of the folder**, where the first minute
-#     through the button had a window of 582 packets of 16,163 (0.8%) and the second 8,994,355 bytes (8.5%). Those
-#     five figures are read from each folder's own bytes. The other two of Measurement 1's seven folder rates
-#     come from a **raw** pktmon capture and have no folder to read: ~128 MB a minute with four of this host's
-#     threads pulling the web UI's page (47.2 of ``.etl`` plus 81.2 of conversion), and the 287.7 of the
-#     operator's panel above. Both are the sum of the ``.etl`` and its conversion, which is a **floor** for
-#     what a folder of that wire would be, because a folder adds ``recording.json`` and a cut per submission.
+#     through the button had a window of 238,525 bytes (0.8%) and the second one of 8,994,355 (8.5%). Those five
+#     figures are read from each folder's own bytes, and so is each of these three shares - but only Task 7's
+#     473,772 is a cut file's own size: both windows through the button are what their folder holds beyond its two
+#     captures, so each of the two carries a ``recording.json`` of about a kilobyte with it. (The first of them
+#     holds 582 of that recording's 16,163 packets, which is 3.6% - a share of the packets, of none of these
+#     bytes.) The other two of Measurement 1's seven folder rates come from a **raw** pktmon capture and have no
+#     folder to read: ~128 MB a minute with four of this host's threads pulling the web UI's page (47.2 of
+#     ``.etl`` plus 81.2 of conversion), and the 287.7 of the operator's panel above. Both are the sum of the
+#     ``.etl`` and its conversion, which is a **floor** for what a folder of that wire would be, because a folder
+#     adds ``recording.json`` and a cut per submission.
 #   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
 #     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
 #     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes
@@ -325,10 +332,37 @@ ADAPTER_TRAFFIC = ("this is the recording of the whole adapter and it names no o
                    "is scored whoever asked it, Ruling 164) and %d were set aside - %d of TDC's own, %d "
                    "housekeeping of Windows, %d that no process could be named for. Whose an event is, is asked "
                    "in the report of a submission's window and only there")
+# The same for a classification that failed, which is the branch ``net_session._traffic_note`` has had all along
+# and this one had none of. ``net_analyze`` catches a ``classify`` that raises, strips ``origin`` from **every**
+# event and says so in ``report["errors"]``, so ``summarise(classify_missing=False)`` counts all of them as scored
+# and as ``unclassified`` and ``set_aside`` stays all-zero. ``ADAPTER_TRAFFIC`` would then make two false
+# statements at once: it names one rule (Ruling 164) as the reason every event was scored, where the reason is
+# that the classification failed and no rule was reached; and its three counts print as three measured absences,
+# "0 of TDC's own" the worst of them - the operator's browser talks to the guest over the very adapter being
+# recorded, and Measurement 1 found that panel to be the heaviest wire on this chamber, so TDC's own traffic is
+# the one thing a recording of it certainly holds. What is said instead is that of those events nothing could be
+# set aside, which is the honest reading of an all-zero breakdown nothing decided. The sentences speak of the
+# unclassified events alone, so they stay true of a summary that holds classified events beside them - which this
+# module's own path never produces, every event losing its ``origin`` together, while ``Traffic.summarise`` is
+# anyone's to call and its ``set_aside`` carries whatever was decided.
+ADAPTER_TRAFFIC_UNCLASSIFIED = ("this is the recording of the whole adapter and it names no one sample, so nothing "
+                                "in it is scored as a sample's doing: %d event(s) were not classified (see errors) "
+                                "and were all scored, whoever's they are. Of those nothing could be set aside: how "
+                                "many of them are TDC's own traffic - which crosses this adapter whenever the "
+                                "operator's browser talks to this web UI - how many are housekeeping of Windows "
+                                "and how many no process could be named for is not decided here, and none of the "
+                                "three is absent for not having been counted. Whose an event is, is asked in the "
+                                "report of a submission's window and only there")
 ADAPTER_UNATTRIBUTED = ("%d event(s) of this recording could not be attributed to any process and were not "
                         "scored. Whose they are is not decided here either: this report names no sample, and the "
                         "report of a submission's window is where that question is asked (see "
                         "recording.traffic.unattributed.reasons)")
+ADAPTER_UNCLASSIFIED = ("%d event(s) of this recording were not classified and were all scored, whoever's they are "
+                        "(the classification failed, see errors): none of them could be set aside, so TDC's own "
+                        "traffic is among these findings like anything else - the operator's browser talks to this "
+                        "web UI over the very adapter being recorded, and measured on this chamber that is the "
+                        "heaviest wire there is - and nothing here says how much of this recording is whose (see "
+                        "recording.traffic.unclassified)")
 
 # A recording's own words for the two sentences ``net_session`` writes about a session's attribution, which would
 # otherwise be carried into ``recording.traffic`` verbatim: NO_READER names "the session" and NOT_ASKED "the fake
@@ -1313,7 +1347,8 @@ class Recorder:
                                           mode=REPORT_MODE, attribute=attribution.apply,
                                           classify=traffic.classify_events)
         # classify_missing False: a classification that failed inside the analysis left its events scored, and the
-        # summary counts them as scored and as ``unclassified`` rather than deciding them a second time
+        # summary counts them as scored and as ``unclassified`` rather than deciding them a second time (what the
+        # report then says of them is ``_traffic_words``' own branch, not the counts of the ordinary sentence)
         summary = traffic.summarise(report.get("events") or [], classify_missing=False)
         summary.pop("events", None)
         said, reasons = self._traffic_words(summary, submission)
@@ -1344,6 +1379,12 @@ class Recorder:
         report of the whole adapter, which names no sample at all (``ADAPTER_TRAFFIC``, ``ADAPTER_UNATTRIBUTED``).
         The reasons of the window's report point at their own section (``section="recording"``).
 
+        **A classification that failed has its own branch in both**, the session's inside ``_traffic_note`` and
+        this module's as ``ADAPTER_TRAFFIC_UNCLASSIFIED`` and ``ADAPTER_UNCLASSIFIED``: every event is then scored
+        and ``set_aside`` is all-zero because nothing was decided, so the counts of the ordinary sentence would
+        read as three absences this recording never measured and its one named rule as the reason they were
+        scored. The window's report of the same run says it in the session's words, which are exact for it.
+
         The reasons the attribution gave for the events it could name no process for are replaced by this
         module's (``NO_PROCESS_HERE``) in both: they are written about a session, and a reader of a report that
         has just named a session in ``SESSION_RAN`` would read them as statements about *that* session, of which
@@ -1353,11 +1394,15 @@ class Recorder:
         summary["unattributed"]["reasons"] = [{"reason": NO_PROCESS_HERE, "events": without}] if without else []
         if submission is not None:
             return summary["note"], net_session.traffic_incomplete(summary, section="recording")
+        reasons = [ADAPTER_UNATTRIBUTED % without] if without else []
+        unclassified = summary.get("unclassified") or 0
+        if unclassified:
+            return ADAPTER_TRAFFIC_UNCLASSIFIED % unclassified, [ADAPTER_UNCLASSIFIED % unclassified] + reasons
         set_aside = summary["set_aside"]
         note = ADAPTER_TRAFFIC % (summary["scored"], sum(set_aside.values()), set_aside.get(net_session.OWN, 0),
                                   set_aside.get(net_session.HOUSEKEEPING, 0),
                                   set_aside.get(net_session.UNATTRIBUTED_TRAFFIC, 0))
-        return note, [ADAPTER_UNATTRIBUTED % without] if without else []
+        return note, reasons
 
     def _write_state(self, state):
         """``recording.json``: the recording as it ended, so its folder says for itself what it holds."""

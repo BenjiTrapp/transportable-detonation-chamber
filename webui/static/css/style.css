@@ -12928,11 +12928,15 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
    The button is the UPDATE ALL / NETWORK CUT skull in shape (.btn-skull), with a record dot for its art: a
    recording destroys nothing, so it wears no skull. Its stage is in its own label, the band beside it says what
    it cannot do, and the panel below holds the recording.
-   Two rules below are written for outcomes nobody has looked at in a browser yet, and they are intentions, not
-   observations: the band sits in a row that wraps and breaks its words, so that a long sentence should not push
-   the button out of its row at a narrow width; and each of the four lists this panel draws has a height and
-   scrolls, so that the recording should not push the SESSION section below it off the first screen. Both are to
-   be checked by looking (1920 px and 1280 px, both themes). */
+   Two rules below were written as intentions for outcomes nobody had looked at, and the browser check of Task 6
+   has since looked at exactly those two, in Chrome against the live VM in both themes at 1920 px and 1280 px:
+   the band sits in a row that wraps and breaks its words, so that a long sentence does not push the button out
+   of its row at a narrow width - the band never overflowed, scrollWidth == clientWidth in all eight readings;
+   and each of the four lists this panel draws has a height and scrolls, so that the recording does not push the
+   SESSION section below it off the first screen - SESSION stayed on it in every stage of a recording.
+   What that check did **not** see, so that the next editor does not read it as covering them: a panel carrying
+   many orphan rows, and the lead tooltip of the live window, which is four sentences inside a title attribute.
+   Neither was among the states looked at, and both are still unobserved. */
 .net-record {
     padding: 4px 14px 8px;
     border-bottom: 1px solid var(--border-primary);
@@ -13123,8 +13127,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 }
 /* The rows the recorder itself keeps - up to net_record's MAX_ORPHANS of them, each a whole sentence, and drawn
    while a recording runs - and the reasons the recording is incomplete, whose <ul> is the report pane's shared
-   one and so is bounded inside this panel only. Both are given a height for the same unobserved reason as the
-   other two lists, and like them it is to be checked by looking. */
+   one and so is bounded inside this panel only. Both are given a height for the same reason as the other two
+   lists, and that reason is what the browser check above measured: SESSION stayed on the first screen in every
+   stage, at both widths and in both themes. What it did not read is either of these two lists long enough to
+   scroll - a panel with many orphan rows was not among the states it saw - so that much is still unobserved. */
 .net-record-note ul,
 .net-record-panel .net-banner ul {
     max-height: 120px;

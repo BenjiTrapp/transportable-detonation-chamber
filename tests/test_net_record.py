@@ -489,6 +489,58 @@ def test_the_adapter_report_counts_what_it_set_aside_without_claiming_a_sample(t
         assert net_record.NO_TREE_HERE in said["tree"]["note"]
 
 
+def test_a_classification_that_failed_leaves_the_adapters_note_with_no_zeros_and_a_reason(tmp_path, monkeypatch):
+    """``net_analyze`` catches a ``classify`` that raises and then strips ``origin`` from **every** event, so the
+    summary counts all of them as scored and as ``unclassified`` and ``set_aside`` stays all-zero. The ordinary
+    sentence of the whole adapter would then state three absences nothing measured - "0 of TDC's own", on a
+    capture of the adapter TDC's own traffic crosses whenever the operator's browser talks to this web UI, and
+    with the same fixture counting 3 housekeeping events in the test above - and it would name one rule as the
+    reason every event was scored, where the reason is that the classification failed. The window's report has
+    said it right all along (``net_session._traffic_note`` has the branch); the whole adapter's says it in this
+    module's own words, and the recording carries a reason of its own, so what reaches the verdict is not the
+    analysis error alone.
+    """
+    def raises(self, events, ends):
+        raise RuntimeError("the classification cannot be made")
+
+    monkeypatch.setattr(net_session.Traffic, "classify_events", raises)
+    clock = _Clock(1000.0)
+    rec, _ops = _running(tmp_path, clock=clock, own_hosts=(OWN_HOST,))
+    clock.at(1010.0)
+    rec.note_submission("aaa", "11" * 32, "a.exe")
+    clock.at(1030.0)
+    directory = rec.status()["dir"]
+    _plant_etl(directory, 4096)
+    _plant_pcapng(directory, _own_and_sample_traffic())
+    status = rec.stop()
+    adapter, window = [r["report"] for r in status["reports"]]
+
+    # what the note is written from: every event scored, every one unclassified, and nothing decided
+    traffic = adapter["recording"]["traffic"]
+    assert (traffic["scored"], traffic["unclassified"]) == (7, 7)
+    assert traffic["set_aside"] == {"own": 0, "housekeeping": 0, "unattributed": 0}
+    assert [e for e in adapter["errors"] if e.startswith("classification: ")], adapter["errors"]
+
+    # the note names the failure, and names no rule as the reason those events were scored
+    assert "7 event(s) were not classified (see errors) and were all scored, whoever's they are" in adapter["note"]
+    assert "Ruling 164" not in adapter["note"]
+    # and it claims none of the three zeros, because nothing of this recording was decided either way
+    assert "nothing could be set aside" in adapter["note"] and "is not decided here" in adapter["note"]
+    for zero in ("0 of TDC's own", "0 housekeeping of Windows", "0 that no process could be named for",
+                 "were set aside -"):
+        assert zero not in adapter["note"], adapter["note"]
+
+    # the recording carries its own reason, and it survives the recompute every reader of a report makes
+    reason = [r for r in adapter["recording"]["incomplete"] if "were not classified" in r]
+    assert len(reason) == 1, adapter["recording"]["incomplete"]
+    assert "recording.traffic.unclassified" in reason[0] and "none of them could be set aside" in reason[0]
+    assert reason[0] in adapter["incomplete"]
+    assert reason[0] in memory_evidence.network_incomplete(adapter)
+
+    # the window's report names a sample, so the session's own sentence is exact there and is what it says
+    assert window["note"] == "7 event(s) were not classified (see errors) and were all scored, whoever's they are"
+
+
 def test_two_submissions_timed_out_of_order_keep_the_order_of_the_clock(tmp_path):
     """A submission's moment is read before the lock is taken, so the later of two can reach the list first: the
     session hook of the earlier one is the caller's and may take as long as it likes. Appended in that order, the

@@ -338,7 +338,21 @@ which no tool off Windows reads, and nothing of a recording the recorder no
 longer holds. The files are not locked behind those links, though: `C:\dumps` is
 one of the folders `/api/file/download` serves
 ([Opening a file](rizin.md#opening-a-file) names them), and the recordings sit
-under it, so a capture can be fetched by its path as well.
+under it, so a capture can be fetched by its path as well. **And by whoever
+reaches the web UI, a detonated sample included.** This is a property of the
+machine and not of the red button — the recording adds no readable folder,
+`C:\dumps` was one already — but what it puts into that folder is the wire:
+these routes have no login, and a request from inside the guest reaches them (a
+`DELETE /api/network/session` from the loopback, the guest's own address or
+`198.18.0.0/15` is carried out, and a sample without administrator rights can
+make one). So a sample running in the guest can ask `/api/file/download` for a
+recording's `adapter.pcapng` by path and read it — and what a recording holds is
+the operator's own traffic too: the browser on the host talks to this web UI
+over the very adapter being recorded, and that is the heaviest wire measured on
+this chamber (the FIREWALL tab polling its connections, 288 MB a minute, below).
+A sample that fetches the file reads the operator's own session with the web UI.
+Serving fewer folders would not change it while `C:\Users` is one of them; a
+login on `/api/file/download` would, and that is a question of that route.
 
 **What to keep in mind:**
 

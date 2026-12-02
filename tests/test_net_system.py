@@ -2048,8 +2048,12 @@ def test_the_measured_status_of_a_running_capture_reads_as_running(win):
     assert ops.capture_running() is True
 
 
-@pytest.mark.parametrize("out", ["", STATUS_RUNNING, "Packet Monitor is running", "garbage that is no status at all"])
+@pytest.mark.parametrize("out", ["", "Packet Monitor is running", "garbage that is no status at all"])
 def test_a_status_that_cannot_be_read_counts_as_running_so_that_a_stop_is_attempted(win, out):
+    """Every input here is one this module cannot read: nothing, a line none of its patterns knows, and noise.
+    ``STATUS_RUNNING`` is not among them - it is the measured output of a capture that runs, so it *can* be read
+    and the test above is the one that reads it; as a case of this test its name would be false of its own input.
+    """
     ops, _ = _ops({"pktmon.exe": [(0, out, "")]})
     assert ops.capture_running() is True
 
