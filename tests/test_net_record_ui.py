@@ -122,11 +122,13 @@ def _record(script, fns=RECORD_FNS):
         globalThis.document = { getElementById: id => els[id] || null, hidden: false };
         globalThis.state = { activeTab: 'network' };
         const calls = [], timers = [], extra = [];
-        let answers = [], gate = null;
+        let answers = [], gate = null, gateFor = null;
         globalThis.fetch = async (url, opts) => {
-            calls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body });
-            if (gate) await gate;
+            const method = (opts && opts.method) || 'GET';
+            calls.push({ url, method, body: opts && opts.body });
+            // taken when the call is made and not when it lands, so a gated call keeps the answer of its turn
             const a = answers.length > 1 ? answers.shift() : answers[0];
+            if (gate && (!gateFor || gateFor === method)) await gate;
             if (a.reject) throw new Error(a.reject);
             return { ok: a.status < 400, status: a.status, json: async () => a.body };
         };
@@ -536,6 +538,67 @@ def test_a_stop_that_was_accepted_holds_the_button_until_the_recorder_has_it():
 
 
 @needs_node
+def test_a_stop_the_hand_over_was_only_slow_about_is_not_called_lost():
+    """Fix round 2, Important 1: the give-up sentence is a claim about the server, so it may not be reached by
+    answers that say nothing about this stop, and it may not stand once the recorder says it has the stop. Both
+    were wrong: the looks already on their way when the DELETE went out were counted (networkRecordFollow exists
+    because such an answer is never the last word), and nothing retracted the sentence afterwards - so a
+    hand-over that was merely slow was called lost, under a stage sentence saying the stop was running, beside a
+    button too disabled to follow the "press again" it asked for."""
+    stop_answer = dict(RUNNING, recording_id="rec-ab12", accepted="stop")
+    out = _record("""
+        answers = [ok(%s)];
+        await networkRecordPoll();
+        let release; gate = new Promise(r => { release = r; }); gateFor = 'GET';
+        answers = [ok(%s), say(202, %s), ok(%s)];
+        const stale = networkRecordPoll();                  // on its way before the press, and says `running`
+        await networkRecordPress();
+        release(); await stale;
+        gate = null; gateFor = null;
+        const afterStale = { waited: networkRecordState.stopWaited, id: networkRecordState.stopping,
+                             button: button() };
+        answers = [ok(%s)];
+        await fire(); await fire(); await fire();
+        const givenUp = { button: button(), band: band(), note: networkRecordState.note };
+        answers = [ok(%s)];
+        await fire();
+        console.log(JSON.stringify({ afterStale, givenUp, slow: { button: button(), band: band(),
+                                     note: networkRecordState.note } }));
+    """ % tuple(json.dumps(s) for s in (RUNNING, RUNNING, stop_answer, RUNNING, RUNNING, STOPPING)))
+    assert out["afterStale"]["id"] == "rec-ab12"
+    assert out["afterStale"]["waited"] == 1, \
+        "only a look taken after the stop was accepted counts, never the one already on its way"
+    assert _label(out["afterStale"]["button"]) == "STOPPING\u2026"
+    assert _label(out["givenUp"]["button"]) == "RECORDING"
+    assert "did not reach the recorder" in _tags_removed(out["givenUp"]["band"])
+    assert _label(out["slow"]["button"]) == "STOPPING\u2026", "the recorder has the stop after all"
+    assert out["slow"]["note"] is None, "nothing was lost, so nothing says it was"
+    band = _tags_removed(out["slow"]["band"])
+    assert "did not reach the recorder" not in band and "Press again" not in band
+    assert "the capture is converted" in band
+
+
+@needs_node
+def test_a_stop_that_was_refused_is_not_still_said_while_a_stop_runs():
+    """Fix round 2, Important 1, the other half: a 409 or a 500 of the stop leaves a reading on screen, and it
+    must not stand under a stage sentence saying the stop is running."""
+    out = _record("""
+        answers = [ok(%s)];
+        await networkRecordPoll();
+        answers = [say(409, { error: 'the recorder of the adapter is starting' }), ok(%s)];
+        await networkRecordStop();
+        const refused = band();
+        answers = [ok(%s)];
+        await fire();
+        console.log(JSON.stringify({ refused, after: band(), note: networkRecordState.note }));
+    """ % tuple(json.dumps(s) for s in (RUNNING, RUNNING, STOPPING)))
+    assert "the recorder of the adapter is starting" in _tags_removed(out["refused"])
+    assert out["note"] is None
+    assert "the recorder of the adapter is starting" not in out["after"]
+    assert "the capture is converted" in _tags_removed(out["after"])
+
+
+@needs_node
 def test_the_panel_is_no_live_region_and_a_refused_press_is_said_in_the_band():
     """Fix 7 (review Minor 7): the panel is rewritten on every answer (its elapsed time changes), so a role of
     status in it would be read out again every 2 s. The band is the one live host and is written only when it
@@ -776,9 +839,11 @@ def test_the_rules_that_bound_the_band_and_the_lists_are_in_the_style_sheet():
     assert "flex-wrap: wrap" in _rule(css, ".net-record-row")
     band = _rule(css, ".net-record-band")
     assert "min-width: 0" in band and "overflow-wrap: anywhere" in band
-    # every list the panel draws, the orphan rows of the recorder among them (up to MAX_ORPHANS = 16 sentences,
-    # under a running recording): the one that is not bounded is the one that pushes SESSION down
-    for name in (".net-record-subs", ".net-record-reports", ".net-record-note ul"):
+    # every list this panel draws, and there are four: the submissions, the files and reports, the rows the
+    # recorder keeps (up to MAX_ORPHANS = 16 sentences, under a running recording) and the INCOMPLETE reasons,
+    # whose <ul> is the report pane's shared one and so is bounded inside this panel only
+    for name in (".net-record-subs", ".net-record-reports", ".net-record-note ul",
+                 ".net-record-panel .net-banner ul"):
         rule = _rule(css, name)
         assert "max-height" in rule and "overflow-y: auto" in rule, name
 
@@ -826,9 +891,11 @@ def test_the_tab_guide_says_the_button_exists_and_names_the_files_it_leaves():
 
 
 def test_the_record_button_raised_the_asset_versions():
-    """Task 6 changed app.js (the panel), style.css (the button) and index.html (the markup and the help)."""
+    """Task 6 changed app.js (the panel), style.css (the button) and index.html (the markup and the help), and
+    its fix round changed app.js and style.css again: a changed asset gets a new version, or a browser that
+    already has the page keeps the file it cached - here, the very readings the fix round removed."""
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
-    assert got.get("app.js", 0) >= 180, got
-    assert got.get("style.css", 0) >= 103, got
+    assert got.get("app.js", 0) >= 181, got
+    assert got.get("style.css", 0) >= 104, got

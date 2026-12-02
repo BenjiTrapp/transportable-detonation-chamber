@@ -16866,7 +16866,8 @@ const NETWORK_RECORD_BUSY = ['starting', 'running', 'stopping', 'recovering'];
 const NETWORK_RECORD_STOP_POLLS = 3;
 const NETWORK_RECORD_NOT_YET = 'not yet known';
 const networkRecordState = { status: null, error: '', unavailable: '', timer: null, inFlight: false, again: false,
-                             sending: '', note: null, stopping: '', stopWaited: 0, button: '', band: '' };
+                             sending: '', note: null, stopping: '', stopWaited: 0, reads: 0, stopRead: 0,
+                             button: '', band: '' };
 
 // Whether the recorder has anything under way: the phases that are followed by a poll
 function networkRecordBusyPhase(status) {
@@ -17198,17 +17199,19 @@ async function networkRecordCall(method, url) {
     return networkJson(resp);
 }
 
-function networkRecordApply(data) {
+function networkRecordApply(data, read) {
     const s = networkRecordState;
     const was = s.status;
     s.status = data;
     s.error = '';
     s.unavailable = '';
-    networkRecordFollowStop(data);
-    // a reading of a press this answer has made moot: a start that failed, once something is under way; a stop
-    // that could not be started, once nothing runs any more
+    networkRecordFollowStop(data, read);
+    // A reading of a press this answer has made moot. A start that failed, once something is under way. A stop
+    // that was refused, or that was given up on as lost, once the recorder itself says it is stopping - the
+    // sentence is a claim about the server, and the server has just contradicted it - or once nothing runs.
     if (s.note && s.note.about === 'start' && networkRecordBusyPhase(data)) s.note = null;
-    if (s.note && s.note.about === 'stop' && !networkRecordBusyPhase(data)) s.note = null;
+    if (s.note && s.note.about === 'stop'
+        && (!networkRecordBusyPhase(data) || networkText(data && data.phase) === 'stopping')) s.note = null;
     // a recording that ended kept a report of every file it left: list them in the tab's own select
     if (networkRecordBusyPhase(was) && !networkRecordBusyPhase(data)) networkRefreshReports();
     networkRecordDraw();
@@ -17216,10 +17219,11 @@ function networkRecordApply(data) {
 
 // The stop that was accepted, held against the answers that follow it (networkRecordStage reads it). The
 // recorder has it as soon as a phase says `stopping`, and from there the phase alone tells the stage. A
-// recording that still reads `running` after NETWORK_RECORD_STOP_POLLS answers is one whose stop never reached
-// the recorder - its background work died - so the intent is dropped and said: a button wedged at STOPPING for
-// ever, over a recording that is in fact running, would be worse than the truth.
-function networkRecordFollowStop(data) {
+// recording that still reads `running` after NETWORK_RECORD_STOP_POLLS answers of its own is one whose stop
+// never reached the recorder - its background work died - so the intent is dropped and said: a button wedged at
+// STOPPING for ever, over a recording that is in fact running, would be worse than the truth. `read` is that
+// answer's own number among the reads (networkRecordPoll).
+function networkRecordFollowStop(data, read) {
     const s = networkRecordState;
     if (!s.stopping) return;
     if (!networkRecordBusyPhase(data) || networkText(data && data.id) !== s.stopping) {
@@ -17231,6 +17235,10 @@ function networkRecordFollowStop(data) {
         s.stopWaited = 0;                   // the recorder has it, and says so itself
         return;
     }
+    // Only a read that began after the stop was accepted says anything about that stop: one already on its way
+    // when the DELETE went out saw the recording before it, which is why networkRecordFollow runs another look
+    // behind it rather than trusting that answer. Counting those would reach the give-up in the first instant.
+    if (!(read > s.stopRead)) return;
     s.stopWaited += 1;
     if (s.stopWaited > NETWORK_RECORD_STOP_POLLS) {
         s.stopping = '';
@@ -17251,8 +17259,9 @@ async function networkRecordPoll() {
     const s = networkRecordState;
     if (s.inFlight) return;
     s.inFlight = true;
+    const read = s.reads += 1;          // this look's own number, for a stop that is being followed
     try {
-        networkRecordApply(await networkRecordCall('GET', '/api/network/recording'));
+        networkRecordApply(await networkRecordCall('GET', '/api/network/recording'), read);
     } catch (e) {
         // 503: this machine cannot record at all - no pktmon, or the network packages are missing. It is said as
         // what it is and asked no more; anything else is a read that failed, and a recording under way is polled on
@@ -17316,9 +17325,11 @@ async function networkRecordStop() {
         // The 202 carries the status as it stood **before** the work was handed to the background, so its phase
         // still reads running: it is never drawn. The recording this stop was taken on is held instead
         // (networkRecordStage, networkRecordFollowStop), so the button says STOPPING from here and no second
-        // DELETE can be sent; a poll of GET then shows stopping, and then what the stop left.
+        // DELETE can be sent; a poll of GET then shows stopping, and then what the stop left. `stopRead` is the
+        // look this stop was accepted after: only the looks behind it say anything about it.
         s.stopping = networkText(data.recording_id) || id;
         s.stopWaited = 0;
+        s.stopRead = s.reads;
     } catch (e) {
         s.note = { text: `The recording could not be stopped: ${e.message}`, error: true, about: 'stop' };
     } finally {

@@ -12930,9 +12930,9 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
    it cannot do, and the panel below holds the recording.
    Two rules below are written for outcomes nobody has looked at in a browser yet, and they are intentions, not
    observations: the band sits in a row that wraps and breaks its words, so that a long sentence should not push
-   the button out of its row at a narrow width; and every list of the panel has a height and scrolls, so that the
-   recording should not push the SESSION section below it off the first screen. Both are to be checked by looking
-   (1920 px and 1280 px, both themes). */
+   the button out of its row at a narrow width; and each of the four lists this panel draws has a height and
+   scrolls, so that the recording should not push the SESSION section below it off the first screen. Both are to
+   be checked by looking (1920 px and 1280 px, both themes). */
 .net-record {
     padding: 4px 14px 8px;
     border-bottom: 1px solid var(--border-primary);
@@ -13122,8 +13122,11 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     border-left-color: var(--net-session-capped);
 }
 /* The rows the recorder itself keeps - up to net_record's MAX_ORPHANS of them, each a whole sentence, and drawn
-   while a recording runs: bounded like the other two lists, or they are what pushes SESSION down. */
-.net-record-note ul {
+   while a recording runs - and the reasons the recording is incomplete, whose <ul> is the report pane's shared
+   one and so is bounded inside this panel only. Both are given a height for the same unobserved reason as the
+   other two lists, and like them it is to be checked by looking. */
+.net-record-note ul,
+.net-record-panel .net-banner ul {
     max-height: 120px;
     margin: 4px 0 0 18px;
     padding: 0;
