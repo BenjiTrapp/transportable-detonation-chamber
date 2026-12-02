@@ -698,7 +698,7 @@ def test_a_file_with_no_bytes_still_has_the_signature_keys_and_says_why():
     sig = built([found(r"C:\gone.sys", state="missing", detail="no file at this path")])[0]["signature"]
     assert sig["certificates"] == [] and sig["revocation"] == "not_checked"
     assert (sig["valid_at_signing"], sig["expired_now"], sig["sha1_only"]) == (None, None, None)
-    assert "no bytes" in sig["facts_detail"]
+    assert "no bytes" in sig["facts_detail"] and "not verified" in sig["facts_scope"]
 
 
 def test_a_signature_fact_that_raises_is_a_detail_and_not_the_run(monkeypatch):
@@ -706,7 +706,7 @@ def test_a_signature_fact_that_raises_is_a_detail_and_not_the_run(monkeypatch):
         raise ValueError("boom")
     monkeypatch.setattr(driver_static, "signature_facts", facts)
     sig = built([found()])[0]["signature"]
-    assert sig["certificates"] == [] and "boom" in sig["facts_detail"]
+    assert sig["certificates"] == [] and "boom" in sig["facts_detail"] and "not verified" in sig["facts_scope"]
 
 
 def test_an_import_pass_that_raises_is_a_failed_pass_and_not_the_run(monkeypatch):

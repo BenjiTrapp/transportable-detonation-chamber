@@ -268,7 +268,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 107), ("theme-cyberpunk.css", 43), ("app.js", 187)):
+    for asset, minimum in (("style.css", 107), ("theme-cyberpunk.css", 43), ("app.js", 188)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -1155,11 +1155,25 @@ def test_identity_shows_the_chain_the_window_and_the_facts_with_not_known_for_no
     fact = lambda html, name: re.search(
         r'drivers-field-name">%s</span><span class="drivers-field-value"[^>]*>([^<]*)<' % re.escape(name), html).group(1)
     assert fact(known, "Valid at signing") == "yes" and fact(known, "Expired now") == "yes"
-    assert fact(known, "SHA-1 only") == "no"
-    for name in ("Valid at signing", "Expired now", "SHA-1 only"):
+    assert fact(known, "Outer signature SHA-1 only") == "no"
+    for name in ("Valid at signing", "Expired now", "Outer signature SHA-1 only"):
         assert fact(unknown, name) == "not known", name
     assert fact(unknown, "Revocation") == "not checked" and "the signing time is not known" in unknown
     assert "Revocation" not in r["plain"], "a record without the facts claims none"
+
+
+@needs_node
+def test_identity_says_the_certificates_are_read_from_the_file_and_not_verified():
+    scope = ("The certificates were read from the file's bytes and not verified: any file can carry any "
+             "certificate.")
+    r = _run_node(["driversIdentityHtml", "driversWholeRecord", "driversDigestsHtml", "driversSignatureHtml",
+                   "driversCatalogEntryHtml", "driversRecordPostureHtml"], """
+      out({ scoped: driversIdentityHtml(%s), bare: driversIdentityHtml(%s) });""" % (
+        json.dumps(_whole(signature=dict(_whole()["signature"], facts_scope=scope + " " + HOSTILE))),
+        json.dumps(_whole())))
+    for html in (r["scoped"], r["bare"]):
+        assert "read from the file, not verified — any file can carry any certificate" in html
+    assert "not verified: any file can carry any certificate." in r["scoped"] and HOSTILE not in r["scoped"]
 
 
 @needs_node

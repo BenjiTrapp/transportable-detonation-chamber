@@ -9740,3 +9740,23 @@ def test_the_findings_tab_and_pane_follow_the_dock_pattern():
     assert tab.index('data-rizin-tab="imports"') < tab.index('data-rizin-tab="findings"') < tab.index('data-rizin-tab="emulation"')
     assert tab.index('id="rizin-imports"') < tab.index('id="rizin-findings"') < tab.index('id="rizin-emulation"')
     assert 'data-rizin-tools="findings"' not in tab
+
+
+@needs_node
+def test_the_findings_pane_tells_unmeasured_from_nothing_found():
+    r = _run(r"""
+        const box = html => { const el = document.createElement('div'); el.innerHTML = html; return el; };
+        const text = record => box(rizinDriverFindingsHtml(record)).textContent;
+        console.log(JSON.stringify({
+            old: text({ flags: [] }),
+            none: text({ flags: [], static: { imports: { state: 'failed' }, code: { state: 'not_run' } } }),
+            imports: text({ flags: [], static: { imports: { state: 'done' }, code: { state: 'not_run' } } }),
+            code: text({ flags: [], static: { imports: { state: 'done' }, code: { state: 'done' } } }),
+        }));
+    """, SORT_DOM + _rizin_prelude())
+    for key in ("old", "none"):
+        assert "not analysed" in r[key] and "No findings" not in r[key], r[key]
+        assert "no static findings" not in r[key]
+    assert "no static findings in what was read (imports and strings)" in r["imports"]
+    assert "no static findings in what was read (imports, strings and code)" in r["code"]
+    assert "No findings for this driver" not in r["code"]

@@ -45,6 +45,7 @@ from __future__ import annotations
 import datetime
 import re
 import struct
+import warnings
 
 import pefile
 
@@ -595,6 +596,12 @@ def _no_access_check(primitives: list[tuple[str, int, str]], imports, limits: li
 # about the chain, and they extend `record["signature"]`. They are facts about the file's bytes: nothing here asks
 # Windows whether the signature verifies, and nothing asks anybody whether a certificate was revoked.
 
+# What every set of signature facts rests on, said with them: they are the file's bytes, which anybody can write.
+SIGNATURE_SCOPE = ("The certificates were read from the file's bytes and not verified: any file can carry any "
+                   "certificate. Only the certificate set of the outer SignedData was read; nested signatures "
+                   "(1.3.6.1.4.1.311.2.4.1) and RFC 3161 timestamp tokens were not read.")
+_BER_SCOPE = (" The PKCS#7 is not DER, so it was read through cryptography's BER fallback.")
+
 _WIN_CERTIFICATE = struct.Struct("<IHH")        # dwLength, wRevision, wCertificateType - then the PKCS#7
 _PKCS_SIGNED_DATA = 0x0002
 _CERTIFICATE_TABLE = 4                           # IMAGE_DIRECTORY_ENTRY_SECURITY, a file offset and a size, not an RVA
@@ -613,16 +620,20 @@ def signature_facts(data: bytes, *, signed_at: str | None, now: str) -> dict:
       valid_at_signing  the signer's `not_before <= signed_at <= not_after`; None without `signed_at`, because
                         the verifier gives it only on Windows and a guess would be a claim
       expired_now       the signer's `not_after < now`; None without a signer
-      sha1_only         True when every certificate was signed with SHA-1; None without certificates
+      sha1_only         True when every certificate of the outer SignedData was signed with SHA-1; None without
+                        certificates, and None where an outer SignerInfo carries unsigned attributes or the
+                        SignerInfos could not be walked: a nested SHA-256 signature may be there, and it is not read
       revocation        always "not_checked": a file does not say whether a certificate was revoked
       facts_detail      why a fact is missing, None when nothing is
+      facts_scope       what the facts rest on (SIGNATURE_SCOPE): the bytes, unverified, the outer SignedData only;
+                        and that the BER fallback read it, where it did
 
     The signer is the first certificate of role `signer` in the table. A driver signed twice has two and only the
     first is read for the dates. Nothing here raises: bytes that are not a PE, a table that overruns the file and a
     PKCS#7 that does not parse are a `facts_detail` and no certificates.
     """
     facts = {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
-             "revocation": "not_checked", "facts_detail": None}
+             "revocation": "not_checked", "facts_detail": None, "facts_scope": SIGNATURE_SCOPE}
     if x509 is None:
         facts["facts_detail"] = "The cryptography package is not installed, so no certificate was read."
         return facts
@@ -631,20 +642,35 @@ def signature_facts(data: bytes, *, signed_at: str | None, now: str) -> dict:
         facts["facts_detail"] = detail
         return facts
     certificates: list[x509.Certificate] = []
+    ber = False
     try:
         for blob in blobs:
-            for certificate in pkcs7.load_der_pkcs7_certificates(blob):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                loaded = pkcs7.load_der_pkcs7_certificates(blob)
+            ber = ber or any("BER" in str(w.message) for w in caught)
+            for certificate in loaded:
                 if certificate not in certificates:
                     certificates.append(certificate)
     except Exception as e:
         facts["facts_detail"] = f"The certificate table does not hold a PKCS#7 that could be read ({type(e).__name__})."
         return facts
+    if ber:
+        facts["facts_scope"] = SIGNATURE_SCOPE + _BER_SCOPE
     if not certificates:
         facts["facts_detail"] = "The certificate table holds no certificates."
         return facts
     facts["certificates"] = [_certificate(c) for c in certificates]
-    facts["sha1_only"] = all(c["hash_algorithm"] == "sha1" for c in facts["certificates"])
     details = []
+    unsigned = [_unsigned_attributes(blob) for blob in blobs]
+    if None in unsigned:
+        details.append("The SignerInfos of the signature could not be walked, so whether it carries a nested "
+                       "signature or a timestamp is not known and sha1_only is not claimed.")
+    elif any(unsigned):
+        details.append("The outer SignerInfo carries unsigned attributes - a nested signature or a timestamp, "
+                       "neither of which was read - so sha1_only is not claimed.")
+    else:
+        facts["sha1_only"] = all(c["hash_algorithm"] == "sha1" for c in facts["certificates"])
     signer = next((c for c, row in zip(certificates, facts["certificates"]) if row["role"] == "signer"), None)
     if signer is None:
         details.append("The table holds no signer certificate, so no validity window is read.")
@@ -700,6 +726,86 @@ def _certificate_table(data: bytes) -> tuple[list[bytes], str | None]:
     if not blobs:
         return [], "The certificate table holds no PKCS#7 signature (wCertificateType 0x0002)."
     return blobs, None
+
+
+_DEPTH = 32
+
+
+def _element(data: bytes, at: int, end: int, depth: int = 0):
+    """`(tag, content start, content end, next)` of the BER element at `at`, None where there is none. An
+    indefinite length runs to its end-of-contents octets, past every element inside it."""
+    if depth > _DEPTH or at + 2 > end:
+        return None
+    tag, pos = data[at], at + 1
+    if tag & 0x1F == 0x1F:                               # a tag number of several octets
+        while pos < end and data[pos] & 0x80:
+            pos += 1
+        pos += 1
+    if pos >= end:
+        return None
+    first, pos = data[pos], pos + 1
+    if first == 0x80:
+        if not tag & 0x20:
+            return None
+        inner = pos
+        while inner + 2 <= end and data[inner:inner + 2] != b"\0\0":
+            child = _element(data, inner, end, depth + 1)
+            if child is None:
+                return None
+            inner = child[3]
+        if inner + 2 > end:
+            return None
+        return tag, pos, inner, inner + 2
+    if first & 0x80:
+        k = first & 0x7F
+        if not k or k > 4 or pos + k > end:
+            return None
+        length, pos = int.from_bytes(data[pos:pos + k], "big"), pos + k
+    else:
+        length = first
+    if pos + length > end:
+        return None
+    return tag, pos, pos + length, pos + length
+
+
+def _children(data: bytes, start: int, end: int, depth: int = 0):
+    out, at = [], start
+    while at < end:
+        child = _element(data, at, end, depth)
+        if child is None:
+            return None
+        out.append(child)
+        at = child[3]
+    return out
+
+
+def _unsigned_attributes(blob: bytes) -> bool | None:
+    """Whether a SignerInfo of the ContentInfo `blob` carries unsigned attributes (`[1]`), where a nested
+    signature and a timestamp token live. None where the walk could not get to the SignerInfos."""
+    top = _element(blob, 0, len(blob))
+    if top is None or top[0] != 0x30:
+        return None
+    info = _children(blob, top[1], top[2])
+    if not info or len(info) < 2 or info[0][0] != 0x06 or info[1][0] != 0xA0:
+        return None
+    explicit = _children(blob, info[1][1], info[1][2])
+    if not explicit or explicit[0][0] != 0x30:
+        return None
+    signed = _children(blob, explicit[0][1], explicit[0][2])
+    if not signed or len(signed) < 4 or signed[-1][0] != 0x31:
+        return None
+    signers = _children(blob, signed[-1][1], signed[-1][2])
+    if signers is None:
+        return None
+    for signer in signers:
+        if signer[0] != 0x30:
+            return None
+        parts = _children(blob, signer[1], signer[2])
+        if parts is None:
+            return None
+        if any(part[0] == 0xA1 for part in parts):
+            return True
+    return False
 
 
 def _certificate(certificate: x509.Certificate) -> dict:

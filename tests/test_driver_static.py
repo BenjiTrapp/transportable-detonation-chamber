@@ -660,7 +660,8 @@ def test_an_unsigned_driver_has_no_certificates_and_says_so():
 
 
 def test_every_key_is_there_whatever_was_found():
-    keys = {"certificates", "valid_at_signing", "expired_now", "sha1_only", "revocation", "facts_detail"}
+    keys = {"certificates", "valid_at_signing", "expired_now", "sha1_only", "revocation", "facts_detail",
+            "facts_scope"}
     assert set(signature_facts(read_bytes("tiny.sys"), signed_at=None, now=NOW)) == keys
     assert set(signature_facts(signed_driver(), signed_at=None, now=NOW)) == keys
     assert set(signature_facts(b"not a pe at all", signed_at=None, now=NOW)) == keys
@@ -776,3 +777,97 @@ def test_bytes_that_are_not_a_pe_are_a_detail_not_an_exception():
     for data in (b"", b"MZ", b"not a pe at all" * 100):
         f = signature_facts(data, signed_at=None, now=NOW)
         assert f["certificates"] == [] and f["facts_detail"]
+
+
+# --- what the signature facts rest on --------------------------------------------------------------
+#
+# A real Authenticode signature is a SignedData with one SignerInfo, whose unsigned attributes may carry a nested
+# signature (1.3.6.1.4.1.311.2.4.1, the SHA-256 one of a dual-signed driver) and an RFC 3161 timestamp token. Those
+# are built here by hand: cryptography's builder signs, then a tiny DER rewrite adds the unsigned attribute.
+
+NESTED_SIGNATURE = bytes.fromhex("2b0601040182370204 01".replace(" ", ""))   # 1.3.6.1.4.1.311.2.4.1
+
+
+def tlv(tag, body):
+    n = len(body)
+    if n < 0x80:
+        return bytes([tag, n]) + body
+    size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + body
+
+
+def children(body):
+    out, at = [], 0
+    while at < len(body):
+        tag, first = body[at], body[at + 1]
+        if first < 0x80:
+            start, n = at + 2, first
+        else:
+            k = first & 0x7F
+            start, n = at + 2 + k, int.from_bytes(body[at + 2:at + 2 + k], "big")
+        out.append((tag, body[start:start + n]))
+        at = start + n
+    return out
+
+
+def signed_data(unsigned=None):
+    """A SignedData over b"x", signed by a generated SHA-256 leaf; `unsigned` the OID of an unsigned attribute
+    added to its SignerInfo."""
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    key = rsa.generate_private_key(65537, 2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "TDC Signer")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(9).not_valid_before(utc("2012-01-01")).not_valid_after(utc("2030-01-01"))
+            .sign(key, hashes.SHA256()))
+    der = pkcs7.PKCS7SignatureBuilder().set_data(b"x").add_signer(cert, key, hashes.SHA256()).sign(
+        serialization.Encoding.DER, [pkcs7.PKCS7Options.NoAttributes])
+    if unsigned is None:
+        return der
+    (_, info), = children(der)
+    oid, (_, explicit) = children(info)
+    (_, sd), = children(explicit)
+    parts = children(sd)
+    infos = children(parts[-1][1])
+    si = infos[0][1] + tlv(0xA1, tlv(0x30, tlv(0x06, unsigned) + tlv(0x31, tlv(0x04, b"nested"))))
+    parts[-1] = (0x31, tlv(0x30, si))
+    sd = b"".join(tlv(t, b) for t, b in parts)
+    return tlv(0x30, tlv(oid[0], oid[1]) + tlv(0xA0, tlv(0x30, sd)))
+
+
+def signed_with(der):
+    image = make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("IoCreateDevice",)),))
+    entry = struct.pack("<IHH", 8 + len(der), 0x0200, 0x0002) + der
+    entry += bytes(-len(entry) % 8)
+    out = bytearray(image + entry)
+    out[DIRECTORY_4:DIRECTORY_4 + 8] = struct.pack("<II", len(image), len(entry))
+    return bytes(out)
+
+
+def test_the_facts_say_what_they_rest_on():
+    for data in (signed_driver(), read_bytes("tiny.sys")):
+        scope = signature_facts(data, signed_at=None, now=NOW)["facts_scope"]
+        assert "not verified" in scope and "outer SignedData" in scope
+        assert "1.3.6.1.4.1.311.2.4.1" in scope and "RFC 3161" in scope
+
+
+def test_a_signer_with_unsigned_attributes_claims_no_sha1_only():
+    f = signature_facts(signed_with(signed_data(unsigned=NESTED_SIGNATURE)), signed_at=None, now=NOW)
+    assert f["certificates"] and f["sha1_only"] is None
+    assert "unsigned attributes" in f["facts_detail"]
+
+
+def test_a_signer_without_unsigned_attributes_keeps_its_sha1_only():
+    f = signature_facts(signed_with(signed_data()), signed_at=None, now=NOW)
+    assert f["certificates"] and f["sha1_only"] is False
+
+
+def test_a_ber_signature_is_read_without_a_warning_and_says_so():
+    import warnings
+    der = signed_data()
+    (_, body), = children(der)
+    ber = b"\x30\x80" + body + b"\x00\x00"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        f = signature_facts(signed_with(ber), signed_at=None, now=NOW)
+    assert f["certificates"] and "BER" in f["facts_scope"]
+    assert f["sha1_only"] is False                         # the walk reads BER too

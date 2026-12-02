@@ -25730,7 +25730,15 @@ function rizinDriverFindingsHtml(record) {
             + `<span class="rizin-finding-type">${escapeHtml(flag.type ?? '')}</span>`
             + `<span class="rizin-row-text">${escapeHtml(flag.detail ?? '')}</span></div>`;
     }
-    if (!flags.length) html += '<div class="rizin-empty">No findings for this driver.</div>';
+    if (!flags.length) {
+        // what was read, never guessed from `flags`: the same reading as driversMeasured in the DRIVERS block
+        const passes = one.static && typeof one.static === 'object' ? one.static : {};
+        const done = key => passes[key] && typeof passes[key] === 'object' && passes[key].state === 'done';
+        const read = done('code') ? 'imports, strings and code' : done('imports') ? 'imports and strings' : '';
+        html += read
+            ? `<div class="rizin-empty">This driver has no static findings in what was read (${read}). That is a statement about what was read, not about the driver.</div>`
+            : '<div class="rizin-empty">This driver is not analysed statically: nothing of its file has been read, which is not the same as nothing being there.</div>';
+    }
     return html;
 }
 
@@ -32394,8 +32402,8 @@ const DRIVER_FLAG_SEVERITIES = ['high', 'medium', 'low'];
 // The keys of an `evidence` the server writes, in words. A key not listed is shown under its own name.
 const DRIVER_EVIDENCE_LABELS = {
     why: 'Why', basis: 'Based on', basis_detail: 'Basis in detail', api: 'API', string: 'String', sddl: 'SDDL',
-    deny_ace: 'Deny ACE', also_at: 'Also at', checks_looked_for: 'Checks looked for',
-    major_functions: 'MajorFunction stores', store_at: 'Stored at', code: 'IOCTL code', device_type: 'Device type',
+    deny_ace: 'Deny ACE', also_at: 'Also at', also_count: 'Further addresses', trustee: 'Trustee',
+    checks_looked_for: 'Checks looked for', major_functions: 'MajorFunction stores', store_at: 'Stored at', code: 'IOCTL code', device_type: 'Device type',
     function: 'CTL function', method: 'Method', access: 'Access', function_at: 'Read in the function at',
 };
 
@@ -32784,9 +32792,10 @@ function driversSignatureHtml(record) {
 // What the certificates of the file say, read from the bytes and not from the verifier: the chain with each
 // certificate's role and window, and the facts drawn from it. A fact that could not be drawn is "not known" and
 // never "no" - a driver whose signing time is unknown is not one that was invalid at signing - and revocation is
-// "not checked", because nothing here asked a revocation list.
+// "not checked", because nothing here asked a revocation list. The list says, always, that it was not verified:
+// any file can carry any certificate.
 function driversSignatureFactsHtml(signature) {
-    const keys = ['certificates', 'valid_at_signing', 'expired_now', 'sha1_only', 'revocation', 'facts_detail'];
+    const keys = ['certificates', 'valid_at_signing', 'expired_now', 'sha1_only', 'revocation', 'facts_detail', 'facts_scope'];
     if (!signature || typeof signature !== 'object' || !keys.some(key => key in signature)) return '';
     const certificates = Array.isArray(signature.certificates) ? signature.certificates : [];
     let html = driversFieldHtml('Certificates', certificates.length
@@ -32798,16 +32807,19 @@ function driversSignatureFactsHtml(signature) {
                 + `valid ${escapeHtml(String(one.not_before || 'not known'))} to ${escapeHtml(String(one.not_after || 'not known'))}, `
                 + `signed with ${escapeHtml(String(one.hash_algorithm || 'not known'))}</span></li>`;
         }).join('') + '</ul>'
+          + '<p class="drivers-note">read from the file, not verified — any file can carry any certificate</p>'
         : 'none read');
     html += driversTextField('Valid at signing', driversTriWord(signature.valid_at_signing),
         'The signer certificate was inside its window at the time the signature says it was made.');
     html += driversTextField('Expired now', driversTriWord(signature.expired_now),
         'The signer certificate has ended today. A driver signed while it was valid still loads.');
-    html += driversTextField('SHA-1 only', driversTriWord(signature.sha1_only),
-        'Every certificate of the file was signed with SHA-1.');
+    html += driversTextField('Outer signature SHA-1 only', driversTriWord(signature.sha1_only),
+        'Every certificate of the outer signature was signed with SHA-1. Not known where the signature carries a '
+        + 'nested signature or a timestamp, which are not read.');
     html += driversTextField('Revocation', String(signature.revocation || 'not_checked').replace(/_/g, ' '),
         'A file does not say whether a certificate was revoked, and nothing here asked a revocation list.');
     if (signature.facts_detail) html += driversTextField('Certificates read', String(signature.facts_detail));
+    if (signature.facts_scope) html += driversTextField('What this rests on', String(signature.facts_scope));
     return html;
 }
 

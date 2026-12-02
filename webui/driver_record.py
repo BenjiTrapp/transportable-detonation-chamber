@@ -304,13 +304,15 @@ def _signature_facts(data: bytes | None, signed_at: str | None, now: str) -> dic
     """
     if data is None:
         return {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
-                "revocation": "not_checked", "facts_detail": "there are no bytes to read a certificate from"}
+                "revocation": "not_checked", "facts_detail": "there are no bytes to read a certificate from",
+                "facts_scope": driver_static.SIGNATURE_SCOPE}
     try:
         return driver_static.signature_facts(data, signed_at=signed_at, now=now)
     except Exception as exc:
         return {"certificates": [], "valid_at_signing": None, "expired_now": None, "sha1_only": None,
                 "revocation": "not_checked",
-                "facts_detail": f"the certificates could not be read: {type(exc).__name__}: {exc}"}
+                "facts_detail": f"the certificates could not be read: {type(exc).__name__}: {exc}",
+                "facts_scope": driver_static.SIGNATURE_SCOPE}
 
 
 def _contents(read, row: driver_inventory.Found) -> tuple[bytes | None, str, str | None]:
