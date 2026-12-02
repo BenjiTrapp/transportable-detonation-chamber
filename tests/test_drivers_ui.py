@@ -485,12 +485,15 @@ def test_a_signature_nobody_could_ask_about_is_not_a_driver_without_one():
 def test_the_basis_keys_are_spelled_out():
     r = _run_node([], """
       out({ all: driverBasisWords(['sha256', 'sha1', 'md5', 'authenticode_sha256', 'authenticode_sha1',
-                                   'signer_tbs', 'filename']),
+                                   'signer_tbs', 'signer_publisher', 'filename']),
             unknownKey: driverBasisWords(['<img src=x>']), empty: driverBasisWords([]),
             uncompared: driverUncomparedWords(['signer_narrowed', 'filename_narrowed', 'unenforced']),
             uncomparedUnknown: driverUncomparedWords(['<img src=x>']) });""")
-    assert len(r["all"]) == 7 and len(set(r["all"])) == 7, r["all"]
+    assert len(r["all"]) == 8 and len(set(r["all"])) == 8, r["all"]
     assert any("Authenticode" in word for word in r["all"])
+    # the publisher comparison has a word of its own: a rule it answered is not one the
+    # root alone answered, and a reader has to be able to tell them apart
+    assert any("publisher" in word for word in r["all"]), r["all"]
     assert r["empty"] == []
     # a key the policy grew that this does not know comes through as it came, not guessed
     # and not dropped; the panel that writes it is what escapes it

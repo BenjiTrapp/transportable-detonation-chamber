@@ -17550,7 +17550,9 @@ def _driver_signatures(done):
             continue
         subject = (answer.get("subject") or "").strip()
         # `signer` is the name a person reads, `publisher` the subject as the certificate
-        # spells it - a policy's CertPublisher carries that, so none of it is thrown away.
+        # spells it. A policy's `CertPublisher` is the common name of that subject, so the
+        # whole of it is carried and `driver_catalog` reads the name it compares out of it -
+        # 20 of the 217 signer rules of Microsoft's list are answered by this field.
         # `signed_at` stays None: when a file was signed is in the counter-signature,
         # which Get-AuthenticodeSignature does not publish, and a certificate's NotBefore
         # is when it was issued and not when it signed.
@@ -17599,8 +17601,11 @@ def _signer_tbs(data):
     the vendor's own certificate. So every certificate of the signature is a candidate,
     each under all three lengths, and the comparison is `driver_catalog`'s - as with the
     hash rules, whose digest a policy does not name either (Ruling 5). What is compared
-    there is narrower than what is computed here: a rule that narrows its root to a
-    publisher is compared with nothing (`driver_policy.narrowed_signers`).
+    there is narrower than what is computed here, and in two steps: a rule that denies a
+    root outright is answered by these hashes alone, a rule that narrows its root to a
+    publisher by them **and** by the subject the batch reported (20 of the 217 live signer
+    rules), and a rule narrowed to file attributes, to an OEM id or to an EKU is compared
+    with nothing at all (`driver_policy.narrowed_signers`).
 
     The first value is the one the record shows: the topmost certificate the signature
     carries - for a driver the CA under the root on the machine, which is what a rule's

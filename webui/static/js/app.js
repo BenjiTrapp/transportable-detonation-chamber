@@ -32208,12 +32208,12 @@ function binaryGraphMetricGo(id) {
 //   * `blocked`  a deny rule of the policy matched this file. The quiet state.
 //   * `allowed`  a comparison was made and no rule matched. Never "proven not
 //     blocked": a policy hash may be a page hash, which nothing here computes,
-//     and a signer rule that narrows its root to a publisher is compared with
-//     nothing, which is most of them. `basis`, `complete` and `uncompared` of
-//     the row are the honest signal - what was compared, what of *this file*
-//     could not be, and which kinds of rule *this policy* carries that nothing
-//     could answer - so the word on screen is "no rule matched" and the findings
-//     panel says all three.
+//     and a signer rule that narrows its root to file attributes or to an OEM id
+//     is compared with nothing, which is most of them. `basis`, `complete` and
+//     `uncompared` of the row are the honest signal - what was compared, what of
+//     *this file* could not be, and which kinds of rule *this policy* carries that
+//     nothing could answer - so the word on screen is "no rule matched" and the
+//     findings panel says all three.
 //   * `unknown`  nothing was said - the normal state of almost every Windows
 //     driver. It has three causes the API keeps apart, and collapsing them would
 //     show "nothing is known" as "nothing is wrong": no policy was read
@@ -32254,7 +32254,8 @@ const DRIVER_BASIS_WORDS = {
     sha256: "the file's SHA-256", sha1: "the file's SHA-1", md5: "the file's MD5",
     authenticode_sha256: "the image's Authenticode SHA-256",
     authenticode_sha1: "the image's Authenticode SHA-1",
-    signer_tbs: "the signer's TBS hash", filename: 'the file name',
+    signer_tbs: "the signer's TBS hash", signer_publisher: "the signer's root and publisher",
+    filename: 'the file name',
 };
 // What `uncompared` of a verdict names: a kind of rule *this policy* carries that
 // nothing of any record could be held against. It is a statement about the policy,
@@ -32262,9 +32263,10 @@ const DRIVER_BASIS_WORDS = {
 // is about the values this file could bring (Ruling 21, as corrected). Each entry
 // says what the rule is and what would be needed to answer it.
 const DRIVER_UNCOMPARED_WORDS = {
-    signer_narrowed: 'signer deny rules that narrow their certificate root to a publisher, to file '
-        + 'attributes, to an OEM id or to an EKU. A record carries none of those, and matching the root '
-        + 'alone would read "blocked" for every other vendor under the same CA.',
+    signer_narrowed: 'signer deny rules that narrow their certificate root to file attributes, to an '
+        + 'OEM id or to an EKU. A record carries none of those, and matching the root alone would read '
+        + '"blocked" for every other vendor under the same CA. A rule narrowed to a publisher as well '
+        + 'is one of these: only one of its two conditions can be answered.',
     filename_narrowed: 'file-name deny rules scoped to a window of file versions. Code Integrity holds '
         + "those against the file's own version resource, and a record carries no file version - so such "
         + 'a rule was left out rather than answered with the base name of the path.',
@@ -32281,11 +32283,13 @@ const DRIVER_BLIND_SPOTS = [
     'A hash rule of a policy may be a page hash, and nothing in the policy says which it is. A page hash is '
     + 'never computed here, so such a rule is compared with nothing and matches nothing. No field can say '
     + 'that it was one.',
-    'A signer deny rule that narrows its certificate root to a publisher, to file attributes or to an OEM id '
-    + 'is compared with nothing: only the root is a TBS hash a driver can be held against, and matching that '
-    + 'alone would read "blocked" for every other vendor under the same CA. 198 of the 217 signer rules of '
-    + 'Microsoft\'s published list are narrowed that way, so they match nothing here; the 19 that deny a root '
-    + 'outright are compared. A policy that carries such rules has them listed with the verdict above.',
+    'A signer deny rule that narrows its certificate root to file attributes, to an OEM id or to an EKU is '
+    + 'compared with nothing: a record carries none of those, so only the root is left - a TBS hash - and '
+    + 'matching that alone would read "blocked" for every other vendor under the same CA. 178 of the 217 '
+    + 'signer rules of Microsoft\'s published list are narrowed that way, so they match nothing here. '
+    + 'Compared are the 19 that deny a root outright and the 20 that narrow it to a publisher alone, the '
+    + 'second by its root and its publisher together, out of the subject the signature reports. A policy '
+    + 'that carries such rules has them listed with the verdict above.',
 ];
 const DRIVER_ROWS_MAX = 600;        // a box carries some 400 drivers; a list this long still scrolls
 
@@ -32668,7 +32672,8 @@ function driversSignatureHtml(record) {
     if (signature.tbs) html += driversFieldHtml('Signer TBS hash', `<code>${escapeHtml(signature.tbs)}</code>`,
         'The TBS hash of the topmost certificate the embedded signature carries - which is the CA under the '
         + 'root on the machine, not the root itself. Every certificate of the signature was held against the '
-        + 'signer rules that deny a root outright.');
+        + 'signer rules that deny a root outright, and is the root half of the rules that deny a root for one '
+        + 'publisher - those match only where the publisher below matches as well.');
     return html;
 }
 

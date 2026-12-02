@@ -49,9 +49,9 @@ its cause instead of the bare state so that they cannot be read as one:
 **FINDINGS**, under the list, says in words what the comparison rested on:
 which digests and which names were held against the rules (the file's SHA-256
 and SHA-1, the image's Authenticode SHA-256 and SHA-1, the signer's TBS hash,
-the file name). The file's MD5 is never among them: a policy's hash rules are
-20 or 32 bytes long and never 16, so the MD5 serves the catalog lookup and has
-no rule it could be compared with.
+the signer's root and publisher together, the file name). The file's MD5 is
+never among them: a policy's hash rules are 20 or 32 bytes long and never 16, so
+the MD5 serves the catalog lookup and has no rule it could be compared with.
 
 What could **not** be reached is two different statements, and the panel keeps
 them apart because conflating them makes both useless:
@@ -59,15 +59,19 @@ them apart because conflating them makes both useless:
 - **About this file** — the API's `complete: false`. A rule kind the policy
   carries that nothing *of this file* could be given for: an Authenticode digest
   that could not be computed because the image is not a readable PE, a signature
-  nobody could ask about, a driver with no embedded signature at all. It means
-  "no rule matched among what could be compared", never "no rule matches".
+  nobody could ask about, a driver with no embedded signature at all, or a
+  signature that was read and whose subject names no publisher this could take
+  out of it — a subject with no common name, or one that does not come apart
+  into relative names cleanly, which a publisher rule then has nothing to be
+  held against. It means "no rule matched among what could be compared", never
+  "no rule matches".
 - **About the policy** — the API's `uncompared`. A kind of rule that **no**
   record could answer, so it is the same on every row of a run and is said once,
   with the verdict, rather than marked on each row:
 
 | In `uncompared` | What the rule is, and why nothing here can answer it |
 |---|---|
-| `signer_narrowed` | A signer deny rule narrowed below its certificate root — to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. Only the root is a TBS hash a driver can be held against, and matching that alone would read *blocked* for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way; the 19 that deny a root outright are compared |
+| `signer_narrowed` | A signer deny rule narrowed below its certificate root to **file attributes** (`<FileAttribRef>`), to an OEM id or to an EKU. Only the root is a TBS hash a driver can be held against, and matching that alone would read *blocked* for every other vendor under the same CA. 178 of the 217 signer rules of Microsoft's published list are narrowed that way — 144 of them carry a `<CertPublisher>` as well, which is the one condition of such a rule that *could* be answered while the other cannot. The 19 that deny a root outright and the 20 that narrow it to a publisher alone are compared (the second by root **and** publisher) |
 | `filename_narrowed` | A file-name deny rule scoped to part of the range of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds such a rule against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped that way: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535, `amp.sys` up to 5.4.11.1. Which end of the range a bound names depends on which bounds the rule carries (below) |
 | `unenforced` | A deny rule **the driver's own signing scenario does not carry**: a file rule no scenario references, or a signer only the user-mode scenario denies. Code Integrity applies a file rule only where a scenario does, so a file such a rule names loads, and reading it as a block would be a false *blocked*. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all — the whole `ID_DENY_IOBITUNLOCKER_*` family, over a LOLDrivers entry; all 217 of its denied signers do sit in the driver scenario |
 
@@ -274,15 +278,20 @@ press in the tab. The routes are in
 
 - **A page-hash rule matches nothing**, and no field can say that it was one:
   nothing in a policy distinguishes a page hash from an Authenticode hash.
-- **A signer rule narrowed below its root matches nothing** (see above) — 198 of
-  the 217 signer rules of Microsoft's list narrow their root to a publisher, to
-  file attributes or to an OEM id, and a record carries none of those; only the
-  19 rules that deny a root outright are compared. The policy's own count of them
-  is in `uncompared`. Winning the rest back needs a rule's publisher beside its
-  root, held against the `publisher` the signature already reports. A driver with
-  no *embedded* signature (a catalog-signed one, which most of the OS's own are)
-  has no certificate chain to hash at all, and then even those 19 have nothing to
-  be held against.
+- **A signer rule narrowed to file attributes matches nothing** (see above) — 178 of
+  the 217 signer rules of Microsoft's list narrow their root to a set of file
+  attributes, to an OEM id or to an EKU, and a record carries none of those; a
+  rule narrowed to a publisher **and** to file attributes is one of them, because
+  answering one of two conditions is not answering the rule. The policy's own
+  count of them is in `uncompared`. Compared are the 19 rules that deny a root
+  outright and the 20 that narrow it to a publisher alone — those by root and
+  publisher together, the publisher being the common name of the subject the
+  signature reports, so they block the vendor they name and no other under the
+  same CA. Winning the remaining 178 back needs the version resource and the
+  attribute set a `<FileAttribRef>` points at. A driver with no *embedded*
+  signature (a catalog-signed one, which most of the OS's own are) has no
+  certificate chain to hash at all, and then neither kind has anything to be held
+  against.
 - **A file-name rule scoped to part of the version range matches nothing**, because
   a record carries no file version to answer it with — 3 of the 11 file-name rules
   of Microsoft's list. Winning them back needs the version resource of the image

@@ -66,18 +66,36 @@ Three limits of the matching:
     it is one, so such a rule is compared against like any other and silently
     matches nothing. Neither `complete` nor `uncompared` can express that - the
     policy does not mark such a rule, so nothing here can count them.
-  * A signer matches only where a rule denies a root outright. `driver_policy`
-    reads whether a rule narrows its root to a publisher, to file attributes, to
-    an OEM id or to an EKU; a record carries none of those, so such a rule is a
-    rule nothing here can be held against. It matches nothing and is named in
-    `uncompared` as `signer_narrowed`. 198 of the 217 signer rules of the
-    published list are narrowed, so most of the signer coverage is this gap and
-    not a match (the round-1 ruling on task 10).
-    What *is* compared is `tbs`: every TBS hash the caller could compute over the
-    file's certificate chain, because a rule may name the top of it or the leaf
-    and does not say which it did. The catalog's own `Authentihash` per sample is
-    not read: an entry is looked up by the file's digests, and the Authenticode
-    ones exist for the policy, whose rules are the ambiguous side.
+  * A signer is compared by what the rule's own conditions are. A rule that denies
+    a certificate root outright is compared by `tbs`: every TBS hash the caller
+    could compute over the file's certificate chain, because a rule may name the
+    top of it or the leaf and does not say which it did; that comparison stands in
+    `basis` as `signer_tbs`. A rule that narrows its root to a publisher
+    (`<CertPublisher>`) has two conditions and both are answered - the root by
+    those same hashes, the publisher by the subject the signature reports - so it
+    stands in the basis as `signer_publisher` and blocks only where the root
+    matches **and** the publisher does. 20 of the 217 signer rules of the
+    published list are that shape.
+    A rule narrowed to file attributes, to an OEM id or to an EKU stays a rule
+    nothing here can be held against: a record carries no such attribute, it
+    matches nothing, and it is named in `uncompared` as `signer_narrowed` - as is
+    a rule narrowed by a publisher *and* by file attributes, because answering one
+    of two conditions is not answering the rule. 178 of the 217 live rules are in
+    that set, so most of the signer coverage is still this gap and not a match
+    (the round-1 ruling on task 10).
+    What the publisher is compared as is `_publisher_name`'s: the common name of
+    the subject, exactly as the rule spells it. Where a rule's publisher is known
+    and the file's is not - an unsigned driver, a signature that could not be
+    read, a batch that timed out - the rule is uncomparable for *that file*, which
+    makes the answer incomplete and is never "the publisher differs". The root
+    half is matched as `signer_tbs` matches it, against every certificate of the
+    chain under every length a policy writes, which is wider than the one
+    certificate Code Integrity holds a publisher rule's root against - the same
+    breadth the root comparison has had, because a rule carries its value and not
+    the level it was made at, and here the publisher narrows it. The catalog's own
+    `Authentihash` per sample is not read: an entry is looked up by the file's
+    digests, and the Authenticode ones exist for the policy, whose rules are the
+    ambiguous side.
   * A file-name rule is held against the base name of the path, and Code
     Integrity holds one against the file's **own** `FileName` attribute out of its
     version resource. The two agree for a file nobody renamed and differ for one
@@ -100,6 +118,11 @@ import driver_policy
 SOURCE = "loldrivers"
 _LINK = "https://www.loldrivers.io/drivers/{id}/"
 _HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
+# What an attribute type of a subject's relative name looks like: `CN`, `O`, `SERIALNUMBER`,
+# the `OID.1.2.840...` of a type Windows has no name for, and the bare form of that another
+# tool writes. A key that is none of these - `Inc., O`, `/CN` - is how a subject this cannot
+# read gives itself away (`_relative_names`).
+_ATTRIBUTE_TYPE = re.compile(r"[A-Z][A-Z0-9]*|(?:OID\.)?[0-9]+(?:\.[0-9]+)+")
 # What a hash rule of each length is held against, the strongest first. Both keys per
 # algorithm, because a policy does not say which digest its value is; no md5, because a
 # policy's hash rules are 20 or 32 bytes long and never 16, so the MD5 an entry is
@@ -184,15 +207,16 @@ def match(catalog: Catalog, *, digests: Mapping[str, str]) -> CatalogEntry | Non
 
 def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | None, *,
                     digests: Mapping[str, str],
-                    name: str, tbs: str | Iterable[str] | None) -> dict:
+                    name: str, tbs: str | Iterable[str] | None,
+                    publisher: str | None = None) -> dict:
     """Whether the policy blocks this driver, and what the answer rests on.
 
     `{"state", "rule_kind", "rule_id", "policy_source", "basis", "complete",
     "uncompared"}`. Hash rules first (both digests of every length the policy carries
-    rules for), then the signer by `tbs`, then the file name. `entry` decides between
-    `allowed` and `unknown` where comparisons were made and none matched, never
-    whether it is `blocked`; where none could be made at all the answer is
-    `unknown`, as with no policy, so `basis` is never empty on an `allowed`.
+    rules for), then the signer by `tbs`, then the signer rules a publisher narrows, then
+    the file name. `entry` decides between `allowed` and `unknown` where comparisons were
+    made and none matched, never whether it is `blocked`; where none could be made at all
+    the answer is `unknown`, as with no policy, so `basis` is never empty on an `allowed`.
 
     `complete` is about this file and `uncompared` about the policy: a value this record
     could not bring makes the answer incomplete, while a rule **no** record could answer
@@ -203,6 +227,15 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     writes, so the caller hands over every hash it could compute and each is held
     against the rules. They are one comparison all the same - `signer_tbs` stands in
     the basis once, and a hit names the rule the value that matched belongs to.
+
+    `publisher` is the subject of the signature's leaf certificate as the caller read it
+    off the file (`verify`'s own field), and what a `<CertPublisher>` is held against is
+    the common name of it. It takes part in one comparison of its own, `signer_publisher`,
+    over the rules that narrow a root to a publisher and to nothing else: those name both
+    a root and a publisher, so a pair of the file's is what is compared, and a rule
+    matches only where both halves do. None - an unsigned file, a signature nobody could
+    ask about - is nothing to compare, as a missing digest is, and makes the answer
+    incomplete rather than reading as a publisher that differs.
     """
     if policy is None or not policy.rules:
         # Review Focus 1: no deny rule to find is "no statement", not "not blocked".
@@ -220,8 +253,11 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
         if denied:
             comparisons += [("hash", key, _values(digests.get(key)), denied) for key in keys]
     filename = _filename(name)     # not a digest, so not a value `_values` would keep
+    roots = _values(tbs)
+    publishers = driver_policy.publisher_signers(policy)
     for kind, what, given, denied in (
-            ("signer", "signer_tbs", _values(tbs), driver_policy.signers(policy)),
+            ("signer", "signer_tbs", roots, driver_policy.signers(policy)),
+            ("signer", "signer_publisher", _publishers(roots, publisher, publishers), publishers),
             ("filename", "filename", (filename,) if filename else (),
              driver_policy.filenames(policy))):
         if denied:
@@ -274,11 +310,17 @@ def _uncompared(policy: driver_policy.Policy) -> list[str]:
     of one run - which is exactly why it is not in `complete`. Three kinds, each named
     after what a caller would have had to bring:
 
-      * `signer_narrowed` - a signer rule cut down from its root to one publisher's (or
-        one product's, or one OEM's) files. A record carries no such attribute, and
-        holding the root alone against a driver would read `blocked` for every other
-        vendor under the same CA: 198 of the 217 signer rules of Microsoft's list are
-        narrowed that way (the round-1 ruling on task 10).
+      * `signer_narrowed` - a signer rule cut down from its root to one product's (or
+        one OEM's) files, by a `<FileAttribRef>`, a `<CertOemID>` or a `<CertEKU>`. A
+        record carries no such attribute, and holding the root alone against a driver
+        would read `blocked` for every other vendor under the same CA: 178 of the 217
+        signer rules of Microsoft's list are narrowed that way (the round-1 ruling on task
+        10), 144 of them by a `<CertPublisher>` as well - which is the one condition of
+        such a rule that could be answered, while the other cannot. The 20 rules narrowed
+        to a publisher and to nothing else are not here: both of their conditions are
+        compared (`driver_policy.publisher_signers`), and a record that brought no
+        publisher to answer them with reports that in `complete`, where a gap of the
+        record belongs.
       * `filename_narrowed` - a file-name rule scoped to a window of file versions, which
         Code Integrity holds against the file's own version resource. 3 of the 11
         file-name rules of the published list carry such a window.
@@ -300,18 +342,31 @@ def _uncompared(policy: driver_policy.Policy) -> list[str]:
     return out
 
 
-def _rule_id(policy: driver_policy.Policy, kind: str, value: str) -> str | None:
-    """The id of the rule a value matched: the sets of `digests`, `signers` and
-    `filenames` carry values and no ids, and the evidence of a block is the rule.
+def _rule_id(policy: driver_policy.Policy, kind: str, value) -> str | None:
+    """The id of the rule a value matched: the sets of `digests`, `signers`,
+    `publisher_signers` and `filenames` carry values and no ids, and the evidence of a
+    block is the rule.
 
-    Only a rule that took part in the comparison (`driver_policy.comparable`): where one
-    value stands under two rules - a root denied outright and narrowed under another
-    vendor, a hash a scenario references and one it does not - the one that was left out
-    of the comparison must not be cited as the evidence. The point of `rule_id` is that a
-    `blocked` can be looked up in the policy and found to say what the verdict says.
+    Only a rule that took part in the comparison (`driver_policy.comparable`,
+    `comparable_publisher`): where one value stands under two rules - a root denied
+    outright and narrowed under another vendor, a hash a scenario references and one it
+    does not - the one that was left out of the comparison must not be cited as the
+    evidence. The point of `rule_id` is that a `blocked` can be looked up in the policy
+    and found to say what the verdict says.
+
+    A `(root, publisher)` pair is what the publisher comparison matched, and then both
+    halves have to be the rule's: one root may carry a rule for this publisher, one for
+    another and one narrowed by file attributes besides, and only the first of them
+    answered anything.
     """
+    value, publisher = value if isinstance(value, tuple) else (value, None)
     for rule in policy.rules:
-        if rule.kind == kind and rule.value == value and driver_policy.comparable(rule):
+        if rule.kind != kind or rule.value != value:
+            continue
+        if publisher is None:
+            if driver_policy.comparable(rule):
+                return rule.rule_id
+        elif rule.publisher == publisher and driver_policy.comparable_publisher(rule):
             return rule.rule_id
     return None
 
@@ -374,6 +429,153 @@ def _values(value) -> tuple[str, ...]:
         if digest and digest not in out:
             out.append(digest)
     return tuple(out)
+
+
+def _publishers(roots: tuple[str, ...], publisher,
+                denied: frozenset[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    """The `(root, publisher)` pairs this file is held against the publisher rules by:
+    its own publisher under every TBS hash it brought.
+
+    Nothing where the comparison cannot be made, which is not the same as a comparison
+    that matched nothing - the caller reports the first in `complete` and the second as
+    `allowed`:
+
+      * the file brings no publisher to compare, or none this could read a common name
+        out of (`_publisher_name`), or no TBS hash at all. A rule names a root and a
+        publisher, and answering one half of it is answering nothing.
+      * the file's publisher differs from one a rule carries under the same root **only
+        in case**. Whether Code Integrity folds case is not something the data settles:
+        Microsoft's own list spells `LENOVO` and `Lenovo`, `SOKNO S.R.L.` and
+        `Sokno S.R.L.` as rules of their own, and both spellings turn up as real leaf
+        common names - so each is reached by its own rule and nothing here needs to fold
+        anything. Of 2664 real rule/leaf pairs of the LOLDrivers corpus that share a root,
+        453 are equal and not one differs only in case or in surrounding space, so this
+        decides no live row either way. What it refuses is the one verdict the exact
+        comparison could get wrong: an `allowed` over a spelling Code Integrity might
+        match, and a `blocked` over one it might not.
+    """
+    name = _publisher_name(publisher)
+    if not name or not roots:
+        return ()
+    spellings = {value for root, value in denied if root in roots}
+    if name not in spellings and any(value.casefold() == name.casefold() for value in spellings):
+        return ()
+    return tuple((root, name) for root in roots)
+
+
+def _publisher_name(value) -> str | None:
+    """What a policy's `<CertPublisher>` is held against: the common name of the subject
+    of the signature's leaf certificate. None where there is none to compare.
+
+    `verify` reports the subject as the certificate spells it and Windows prints it -
+    `Get-AuthenticodeSignature`'s `SignerCertificate.Subject`, which is `CertNameToStr`
+    with `CERT_X500_NAME_STR` - and a `<CertPublisher>` is the common name of exactly
+    that (Microsoft's own definition of the publisher rule level: the certificate above
+    the leaf, plus the leaf's CN). So the comparison is the CN against the rule's value,
+    and both sides are what their own source spells, stripped of surrounding space and
+    normalised in no other way: of 2664 real rule/leaf pairs of the LOLDrivers corpus
+    that share a certificate root, 453 are equal as they stand and not one is equal only
+    after folding case or space.
+
+    None rather than a guess in three cases, because a name read wrong is worse than a
+    name not read - it is compared against a real rule and answers "the publisher
+    differs", which is an `allowed` nothing verified:
+
+      * the subject carries no `CN`. Code Integrity's publisher rule could not match such
+        a certificate either, but saying so would rest on this reading of a subject being
+        complete, and "I could not ask" is the answer that costs nothing.
+      * the subject does not come apart into relative names cleanly (`_relative_names`
+        leaves a key no attribute type looks like). `CN=Acme, Inc., O=Acme` is not a
+        subject Windows writes - it quotes a value that carries a comma - but read as it
+        stands it yields `Acme`, a different vendor's name, which would have blocked a
+        file of theirs and let this one through. An unquoted plus is the same error, and
+        a relative name that really carries two attributes - which Windows does write
+        with a plus - is read as the two it is.
+      * the subject names two different publishers, which is the pair of the policy side
+        refusing a `<Signer>` that carries two `<CertPublisher>`s: neither can be
+        answered for the other.
+    """
+    names = [name for key, name in _relative_names(_text(value)) if key == "CN" and name]
+    return names[0] if len(set(names)) == 1 else None
+
+
+def _relative_names(subject: str) -> list[tuple[str, str]]:
+    """`(key, value)` of the relative names of an X.500 subject string, in the order it
+    spells them, the keys upper case and every value unquoted. Nothing at all for a
+    string that is no such subject.
+
+    The format is the one Windows writes and .NET hands on: the relative names separated
+    by `, ` (the most specific first), the attributes of one of them by `+`, and a value
+    **in double quotation marks** where it carries a comma, a plus, an equal sign, a
+    quotation mark or leading or trailing space, with an inner quotation mark written
+    twice (`CertNameToStr`, `CERT_X500_NAME_STR`). 41 of the 164 publishers of the
+    published blocklist carry a comma - `CAPCOM Co.,Ltd.` and
+    `Open Source Developer, Benjamin Delpy` among the 20 rules this can answer at all -
+    so a subject split on commas would cut exactly those names in half and compare
+    `CN="CAPCOM Co.` against nothing.
+
+    Two things follow from the producer quoting rather than escaping, and both are the
+    quotation marks being taken at their word:
+
+      * a backslash is a character of a name and never an escape. `CertNameToStr` quotes
+        what would otherwise need escaping and writes no backslash of its own, so reading
+        `\\,` as a comma would be reading a format this field is never written in - and it
+        turned `CN=PC\\ Tools` into `PC Tools`, which is a live rule publisher and would
+        have blocked a file Code Integrity loads. 0 of 2102 real leaf subjects of the
+        LOLDrivers corpus carry a backslash, so nothing measurable rests on it either way.
+      * a quoted value is returned as it stands, unstripped. Leading and trailing space is
+        one of the things the quotation marks are there for, so `CN=" Acme "` is the name
+        ` Acme ` and not `Acme`. Only an unquoted value is stripped, where the space is the
+        subject's own layout - the one before the `+ ` of a multi-valued relative name -
+        and no part of the name.
+
+    A string this does not come out of cleanly yields nothing rather than its halves: an
+    unquoted comma inside a value leaves the rest of the subject as one relative name
+    whose key is `Inc., O`, a subject in another format altogether (OpenSSL's slashes)
+    leaves one whose key is `/CN`. Neither is an attribute type (`_ATTRIBUTE_TYPE`), and a
+    value read off either is a name the certificate does not carry. Text behind a value
+    that was quoted is the same kind of nothing: what stands in the quotation marks is the
+    value, so anything after them means this is not the format it is being read as.
+    """
+    out: list[tuple[str, str]] = []
+    key, value, quoted, closed, at = "", [], False, False, 0
+    while at < len(subject):
+        char = subject[at]
+        if quoted:
+            if char != '"':
+                value.append(char)
+            elif subject[at + 1:at + 2] == '"':    # an inner quotation mark is written twice
+                value.append('"')
+                at += 1
+            else:
+                quoted, closed = False, True
+        elif char in ",;+" and key:
+            out.append((key, _rdn_value(value, closed)))
+            key, value, closed = "", [], False
+        elif closed and not char.isspace():
+            return []              # text behind what was quoted: not the value, nor this format
+        elif closed:
+            pass                   # the space before a `+ ` separator is none of the value
+        elif char == '"' and not "".join(value).strip():
+            quoted, value = True, []               # a quotation mark opens a value, not a name
+        elif char == "=" and not key:
+            key, value = "".join(value).strip().upper(), []
+        else:
+            value.append(char)
+        at += 1
+    if key:
+        out.append((key, _rdn_value(value, closed)))
+    elif "".join(value).strip():
+        return []              # text behind the last relative name: `CN=Acme, Ltd` is a
+                               # name with an unquoted comma and not the name `Acme`
+    return out if all(_ATTRIBUTE_TYPE.fullmatch(key) for key, _ in out) else []
+
+
+def _rdn_value(value: list[str], quoted: bool) -> str:
+    """The value of one relative name: as it stands where the producer put it in quotation
+    marks, stripped where it did not. Stripping a quoted value would undo the one thing the
+    quotation marks are written for."""
+    return "".join(value) if quoted else "".join(value).strip()
 
 
 def _sample_hashes(samples: list, key: str, size: int) -> frozenset[str]:

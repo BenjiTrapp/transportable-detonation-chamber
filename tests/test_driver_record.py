@@ -127,6 +127,18 @@ def signer_policy(tbs):
         "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
 
 
+def publisher_signer_policy(tbs, publisher):
+    """A policy whose one denied signer narrows its root to `publisher` and to nothing
+    else - the shape 20 of the 217 signer rules of Microsoft's published list have."""
+    return parse_policy_xml(
+        '<SiPolicy><Signers><Signer ID="ID_SIGNER_N" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{tbs}" /><CertPublisher Value="{publisher}" />'
+        "</Signer></Signers><SigningScenarios>"
+        '<SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners>'
+        '<DeniedSigners><DeniedSigner SignerId="ID_SIGNER_N" /></DeniedSigners>'
+        "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+
+
 def built(rows, **changed):
     """`build` with everything a test does not care about filled in."""
     arguments = {"read": reads(), "verify": verifier(), "catalog": None, "policy": None,
@@ -284,6 +296,40 @@ def test_a_signer_deny_rule_reaches_the_record_through_the_tbs():
                                 status="Valid", signed_at="2013-04-01T00:00:00Z"))[0]
     assert rec["blocklist"]["state"] == "blocked" and rec["blocklist"]["rule_kind"] == "signer"
     assert rec["blocklist"]["rule_id"] == "ID_SIGNER_A"
+
+
+def test_the_publisher_of_the_signature_reaches_the_rules_that_narrow_a_root_to_one():
+    """A signer rule narrowed to a publisher has two conditions, and the record brings both:
+    the TBS hashes of the chain and the subject the verifier read off the signature.
+
+    The record passes the subject on as the verifier gave it; which part of it a
+    `<CertPublisher>` is held against is `driver_catalog`'s (the common name). What this is
+    about is that the field travels at all - before this it was carried and compared with
+    nothing, and 20 of the 217 signer rules of Microsoft's list, among them the rules over
+    mimikatz' kernel driver and Cheat Engine, rest on it.
+    """
+    policy = publisher_signer_policy("bb" * 20, "Acme Driver Ltd")
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=policy,
+                verify=verifier(signer="Acme Driver Ltd", status="Valid", tbs="BB" * 20,
+                                publisher="CN=Acme Driver Ltd, O=Acme Driver Ltd, C=DE"))[0]
+    assert rec["signature"]["publisher"] == "CN=Acme Driver Ltd, O=Acme Driver Ltd, C=DE"
+    assert rec["blocklist"]["state"] == "blocked" and rec["blocklist"]["rule_kind"] == "signer"
+    assert rec["blocklist"]["rule_id"] == "ID_SIGNER_N"
+    assert rec["blocklist"]["basis"] == ["signer_publisher"]
+
+    # another vendor under the same root is not blocked, and the comparison was made
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=policy,
+                verify=verifier(signer="Another Vendor Ltd", status="Valid", tbs="BB" * 20,
+                                publisher="CN=Another Vendor Ltd, C=DE"))[0]
+    assert rec["blocklist"]["state"] == "allowed"
+    assert rec["blocklist"]["basis"] == ["signer_publisher"] and rec["blocklist"]["complete"] is True
+
+    # and a signature nobody could ask about leaves the rule uncomparable for this file:
+    # `complete` false, no basis, and never an `allowed` that rests on it
+    rec = built([found()], catalog=catalog_of(TINY_SHA256), policy=policy,
+                verify=lambda path: (_ for _ in ()).throw(OSError("this is Windows only")))[0]
+    assert rec["blocklist"]["state"] == "unknown" and rec["blocklist"]["basis"] == []
+    assert rec["blocklist"]["complete"] is False
 
 
 def test_every_tbs_hash_the_verifier_found_is_held_against_the_rules():
