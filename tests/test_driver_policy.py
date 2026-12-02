@@ -8,7 +8,8 @@ import os
 
 import pytest
 
-from driver_policy import PolicyError, digests, filenames, parse_policy_xml, signers
+from driver_policy import (PolicyError, digests, filenames, narrowed_signers, parse_policy_xml,
+                           signers)
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
 
@@ -70,6 +71,48 @@ def test_a_wellknown_certificate_root_is_no_signer_rule():
         '<DeniedSigner SignerId="ID_SIGNER_W"/>'
         "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
     assert policy.rules == () and policy.counts == {} and policy.note
+
+
+def test_a_narrowed_signer_rule_denies_a_product_and_not_its_root():
+    """A signer rule that names a publisher, file attributes or an OEM id denies that
+    vendor's files under the root - not the root.
+
+    Measured on the published list (DriverPolicy_Enforced.xml, 10.0.29545.0): 198 of its
+    217 signer rules are narrowed that way (187 by a publisher or a file-attribute
+    reference, 11 more by an OEM id alone) and only 19 deny a root outright; 56 of the 75
+    distinct roots appear in narrowed rules only, among them
+    `Microsoft Windows Third Party Component CA 2014` (14 rules), the CA every attested
+    third-party driver chains to. Holding a driver against the root of such a rule would
+    block every other vendor under the same CA, so `signers` keeps only the roots a rule
+    denies outright and `narrowed_signers` names the rest - which nothing here can
+    compare, and which the matcher therefore reports as an answer that is not complete.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><Signers>"
+        f'<Signer ID="ID_SIGNER_PLAIN" Name="Example Vendor Code Signing">'
+        f'<CertRoot Type="TBS" Value="{"AA" * 20}"/></Signer>'
+        f'<Signer ID="ID_SIGNER_PUBLISHER" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/>'
+        '<CertPublisher Value="Example Driver Publisher"/></Signer>'
+        f'<Signer ID="ID_SIGNER_ATTRIB" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{"CC" * 32}"/>'
+        '<FileAttribRef RuleID="ID_FILEATTRIB_VULNDRV"/></Signer>'
+        f'<Signer ID="ID_SIGNER_OEM" Name="Example Component CA">'
+        f'<CertRoot Type="TBS" Value="{"DD" * 20}"/>'
+        '<CertOemID Value="Example OEM"/></Signer>'
+        "</Signers><SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>"
+        + "".join(f'<DeniedSigner SignerId="{name}"/>' for name in
+                  ("ID_SIGNER_PLAIN", "ID_SIGNER_PUBLISHER", "ID_SIGNER_ATTRIB", "ID_SIGNER_OEM"))
+        + "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    assert signers(policy) == frozenset({"aa" * 20})
+    assert narrowed_signers(policy) == frozenset({"bb" * 20, "cc" * 32, "dd" * 20})
+    # all four are rules of the policy: what is narrowed is read and counted, not dropped -
+    # a policy that carries them denies something, and the verdict has to say so
+    assert policy.counts == {"signer": 4}
+    assert [rule.narrowed for rule in policy.rules] == [False, True, True, True]
+    # and a narrowed rule is named after the vendor it denies, not after the CA it is under
+    assert [rule.friendly_name for rule in policy.rules][:2] == ["Example Vendor Code Signing",
+                                                                 "Example Driver Publisher"]
 
 
 def test_an_xml_that_is_no_policy_raises_policy_error_and_is_not_an_empty_policy():

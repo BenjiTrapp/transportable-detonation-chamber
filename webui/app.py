@@ -17528,7 +17528,7 @@ def _tbs_hash(der, algorithm="sha1"):
 
 
 def _signer_tbs(data):
-    """`(the TBS hash of the chain's root, every TBS hash a signer rule could name)`.
+    """`(the TBS hash of the signature's topmost certificate, every one a rule could name)`.
 
     A policy denies a signer by the TBS hash of a certificate, and which certificate of a
     chain it means depends on the level the rule was made at, which the rule does not
@@ -17536,21 +17536,25 @@ def _signer_tbs(data):
     "Microsoft Windows Third Party Component CA 2014", under 14 of its rules) and others by
     the vendor's own certificate. So every certificate of the signature is a candidate,
     each under all three lengths, and the comparison is `driver_catalog`'s - as with the
-    hash rules, whose digest a policy does not name either (Ruling 5).
+    hash rules, whose digest a policy does not name either (Ruling 5). What is compared
+    there is narrower than what is computed here: a rule that narrows its root to a
+    publisher is compared with nothing (`driver_policy.narrowed_signers`).
 
-    The first value is the one the record shows: the root of the chain, which is what
-    `CertRoot` names, hashed with the algorithm the certificate's own signature names.
-    For this CA that is the value Microsoft's blocklist carries, byte for byte; that the
-    rule is general is an inference from the lengths the published list uses (the SHA-1
-    era CAs under the 20-byte rules, the SHA-256 ones under the 32-byte rules), and no
-    verdict rests on it, because every length is a candidate either way.
+    The first value is the one the record shows: the topmost certificate the signature
+    carries - for a driver the CA under the root on the machine, which is what a rule's
+    `CertRoot` usually names, the root certificate itself not being in the file - hashed
+    with the algorithm the certificate's own signature names. For that CA it is the value
+    Microsoft's blocklist carries, byte for byte; that the rule is general is an inference
+    from the lengths the published list uses (the SHA-1 era CAs under the 20-byte rules,
+    the SHA-256 ones under the 32-byte rules), and no verdict rests on it, because every
+    length is a candidate either way.
 
-    Two limits, both of them widening the comparison rather than narrowing it:
+    Two limits, and both of them can only miss a rule, never invent a match:
 
-      * The certificates of a timestamp counter-signature sit in the same blob and become
-        candidates too. Which chain signed the image is in the SignerInfo, which is not
-        read here, so the roots of the timestamping CAs are compared as well - no rule of
-        the published list denies one.
+      * Only the certificates of the outer SignedData are read. A timestamp
+        counter-signature's chain, and the second signature of a dual-signed image, sit in
+        the SignerInfo's `unauthenticatedAttributes`, which is not descended into - so a
+        rule that names a certificate only such a second signature carries is missed.
       * Only an *embedded* signature has a chain to hash. A catalog-signed driver (most of
         the OS's own) carries none, and then there is nothing for a signer rule to be held
         against: no value, and `complete` false - the honest answer, as before this.

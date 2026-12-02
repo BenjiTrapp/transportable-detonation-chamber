@@ -54,13 +54,18 @@ policy, and so named wherever a verdict is shown:
 - A hash rule may be an Authenticode hash **or a page hash**, and nothing in the
   policy says which. A page hash is never computed here, so such a rule is
   compared with nothing and matches nothing. `complete` cannot express it.
-- A **signer deny rule is matched by the TBS hash alone**. The hashes come from
-  the certificates of the file's *embedded* signature — each certificate of the
-  chain, under each of the three lengths a rule carries — and a policy's
-  `CertPublisher`, which may narrow a certificate root to one vendor, is not
-  compared: another vendor's driver under the same denied CA therefore reads as
-  `blocked`. A catalog-signed driver (most of the OS's own) carries no embedded
-  chain, and then `signer_tbs` is not in `basis` and the answer is not complete.
+- A **signer deny rule narrowed below its root is compared with nothing**. A rule
+  may narrow its certificate root to a publisher (`<CertPublisher>`), to file
+  attributes, to an OEM id or to an EKU, and a record carries none of those — so
+  only the root would be left to compare, and matching that alone would read
+  `blocked` for every other vendor under the same CA. 198 of the 217 signer rules
+  of Microsoft's published list are narrowed that way (56 of its 75 distinct
+  roots appear in narrowed rules only, among them the CA every attested
+  third-party driver chains to), so they match nothing here: `signer_tbs` is not
+  in `basis` and `complete` is `false`. The 19 rules that deny a root outright
+  are compared. Comparing the rest needs a rule's publisher beside its root, held
+  against the `publisher` the signature already reports — that is the way to win
+  the coverage back.
 
 ## GET `/api/posture`
 
@@ -140,10 +145,11 @@ image (a digest that could not be computed is `null`, never a missing key — an
 nothing to compare is what makes `complete` false), `subsystem` and
 `kind_detail`, the whole `signature`
 (`status`, `signer`, `publisher`, `tbs`, `tbs_candidates`, `signed_at`,
-`detail`: `tbs` is the TBS hash of the root of the signature's certificate
-chain, which is what a rule's `CertRoot` names, and `tbs_candidates` every TBS
-hash of that chain that was held against the signer rules), `flags`, and the
-`posture` it was built under.
+`detail`: `tbs` is the TBS hash of the topmost certificate the embedded
+signature carries — the CA under the root on the machine, which is what a rule's
+`CertRoot` usually names, and not the root certificate itself — and
+`tbs_candidates` every TBS hash of that chain that was held against the signer
+rules), `flags`, and the `posture` it was built under.
 
 `400` for an id that is not 64 hexadecimal characters, `404` when no record is
 stored under it. A record whose bytes could not be read has no digest and is

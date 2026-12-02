@@ -253,32 +253,43 @@ def catalog_file(path, *digests, entry_id="entry-tiny", name="tiny.sys"):
     return str(path)
 
 
-def policy_file(path, *rules, signers=()):
+def policy_file(path, *rules, signers=(), narrowed=()):
     """A Code Integrity policy on disk that denies what the `<Deny .../>` fragments say,
-    and the certificate roots `signers` names by TBS hash.
+    the certificate roots `signers` names outright, and the roots `narrowed` names for one
+    publisher only.
 
     A denied signer is two halves in a policy: a `<Signer>` with its `<CertRoot>`, and a
     `<DeniedSigner>` of a signing scenario that references it - a `<Signer>` nothing
-    denies is one the policy allows, which is why `driver_policy` wants both.
+    denies is one the policy allows, which is why `driver_policy` wants both. A
+    `<CertPublisher>` beside the root is what makes a rule a narrowed one: 198 of the 217
+    signer rules of Microsoft's published list carry such a narrowing, and such a rule
+    denies that vendor's files under the root and not the root itself.
     """
-    denied = "".join(f'<Signer ID="ID_SIGNER_{at}" Name="Example Code Signing CA">'
+    denied = "".join(f'<Signer ID="ID_SIGNER_{at}" Name="Example Vendor Code Signing">'
                      f'<CertRoot Type="TBS" Value="{tbs}" /></Signer>'
                      for at, tbs in enumerate(signers))
-    references = "".join(f'<DeniedSigner SignerId="ID_SIGNER_{at}" />' for at in range(len(signers)))
+    denied += "".join(f'<Signer ID="ID_SIGNER_N{at}" Name="Example Class 3 Code Signing CA">'
+                      f'<CertRoot Type="TBS" Value="{tbs}" />'
+                      '<CertPublisher Value="Another Vendor Ltd" /></Signer>'
+                      for at, tbs in enumerate(narrowed))
+    identifiers = [f"ID_SIGNER_{at}" for at in range(len(signers))]
+    identifiers += [f"ID_SIGNER_N{at}" for at in range(len(narrowed))]
+    references = "".join(f'<DeniedSigner SignerId="{at}" />' for at in identifiers)
     scenario = (f"<Signers>{denied}</Signers><SigningScenarios><SigningScenario Value=\"131\""
                 ' ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners><DeniedSigners>'
                 f"{references}</DeniedSigners></ProductSigners></SigningScenario>"
-                "</SigningScenarios>") if signers else ""
+                "</SigningScenarios>") if identifiers else ""
     path.write_text("<SiPolicy><FileRules>" + "".join(rules) + "</FileRules>" + scenario
                     + "</SiPolicy>", encoding="utf-8")
     return str(path)
 
 
-def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=()):
+def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=(), narrowed=()):
     """Point CATALOG_FILE and POLICY_FILE at files of this test's own."""
     monkeypatch.setattr(tdc, "CATALOG_FILE", catalog_file(tmp_path / "loldrivers.json", *catalog))
     monkeypatch.setattr(tdc, "POLICY_FILE",
-                        policy_file(tmp_path / "policy.xml", *policy, signers=signers))
+                        policy_file(tmp_path / "policy.xml", *policy, signers=signers,
+                                    narrowed=narrowed))
 
 
 def inventory(tdc, monkeypatch, reader):
@@ -680,9 +691,11 @@ def test_a_file_with_no_embedded_signature_has_no_tbs_hash_to_compare(tdc):
 
 def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client, monkeypatch, tmp_path):
     """The gap, closed end to end through the route: the policy denies the certificate root
-    of the driver's signature and says nothing else about the file, and the record reads
-    `blocked` with that rule as its evidence. The rule's value is upper case as Microsoft
-    writes it, and the comparison is a comparison and not a case question."""
+    of the driver's signature **outright** - the shape 19 of the 217 signer rules of
+    Microsoft's list have, and the only one that can be compared - and says nothing else
+    about the file, so the record reads `blocked` with that rule as its evidence. The
+    rule's value is upper case as Microsoft writes it, and the comparison is a comparison
+    and not a case question."""
     artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
               signers=(SIGNER_TBS_SHA256.upper(),))
     monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
@@ -696,6 +709,34 @@ def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client, monkeypatch,
                                    "basis": ["signer_tbs"], "complete": True}
     row = client.get("/api/drivers").get_json()["drivers"][0]
     assert row["severity"] == "low"             # a known-vulnerable driver a rule stops
+
+
+def test_a_driver_under_a_narrowed_signer_rule_is_not_blocked(tdc, client, monkeypatch, tmp_path):
+    """The round-1 ruling on task 10, end to end. The policy denies the very CA this driver
+    is signed under - but for another vendor's files (`<CertPublisher>`), which is the shape
+    198 of the 217 signer rules of Microsoft's list have, among them the 14 over
+    "Microsoft Windows Third Party Component CA 2014" that every attested third-party
+    driver chains to.
+
+    Nothing of the record can answer the narrowing, so the rule is compared with nothing:
+    the driver is **not** blocked, the answer is not complete, and the row keeps the BYOVD
+    severity it has as a known-vulnerable driver no rule stopped. Matching such a rule by
+    its root alone would have turned this very row into a quiet `blocked`/`low`.
+    """
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
+              policy=('<Deny ID="ID_DENY_OTHER" FileName="notthis.sys" />',),
+              narrowed=(SIGNER_TBS_SHA256.upper(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    client.post("/api/drivers/inventory")
+    record = client.get(f"/api/drivers/{SIGNED_SHA256}").get_json()["driver"]
+    assert record["signature"]["tbs"] == SIGNER_TBS_SHA256        # the hash was computed
+    assert record["blocklist"]["state"] == "allowed"              # and held against nothing
+    assert record["blocklist"]["rule_kind"] is None and record["blocklist"]["rule_id"] is None
+    assert record["blocklist"]["basis"] == ["filename"]           # `signer_tbs` is not in it
+    assert record["blocklist"]["complete"] is False
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["severity"] == "high"            # the BYOVD finding, not a silenced one
 
 
 def test_a_rule_that_names_the_leaf_certificate_blocks_as_well(tdc, client, monkeypatch, tmp_path):

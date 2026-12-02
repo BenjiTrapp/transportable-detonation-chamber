@@ -25,9 +25,11 @@
   </FileRules>
   <!--Signers-->
   <Signers>
+    <!-- a root this policy denies outright, which is the only signer shape anything can be
+         held against; a rule narrowed to a publisher (as 198 of the 217 rules of the
+         published list are) is in the tests that are about narrowing -->
     <Signer ID="ID_SIGNER_A" Name="Example Class 3 Code Signing CA">
       <CertRoot Type="TBS" Value="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" />
-      <CertPublisher Value="Example Driver Publisher" />
     </Signer>
     <Signer ID="ID_SIGNER_WINDOWS" Name="Microsoft Windows Production PCA 2011">
       <CertRoot Type="TBS" Value="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" />

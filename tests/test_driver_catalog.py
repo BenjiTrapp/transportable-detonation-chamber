@@ -127,6 +127,56 @@ def test_every_tbs_hash_a_caller_brought_is_held_against_the_signer_rules(entry,
         assert s["complete"] is False, nothing
 
 
+def narrowed_signer_policy(tbs, *, file_rules=""):
+    """A policy whose one denied signer narrows its root to a publisher - the shape 198 of
+    the 217 signer rules of Microsoft's published list have."""
+    return parse_policy_xml(
+        f"<SiPolicy><FileRules>{file_rules}</FileRules>"
+        '<Signers><Signer ID="ID_SIGNER_N" Name="Example Class 3 Code Signing CA">'
+        f'<CertRoot Type="TBS" Value="{tbs.upper()}"/>'
+        '<CertPublisher Value="Another Vendor Ltd"/></Signer></Signers>'
+        '<SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>'
+        '<DeniedSigner SignerId="ID_SIGNER_N"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+
+
+def test_a_narrowed_signer_rule_is_compared_with_nothing_and_says_so(entry):
+    """The round-1 ruling on task 10. A signer rule that narrows its root to a publisher,
+    to file attributes or to an OEM id denies one vendor's files under that root, and a
+    record carries no such attribute - so there is nothing to hold the rule against, and
+    the honest answer is the one a page-hash rule gets: it matches nothing, and the answer
+    is not complete. Matching such a rule by its root alone would read `blocked` for every
+    other vendor under the same CA, which for the published list is most of them."""
+    s = blocklist_state(entry, narrowed_signer_policy("bb" * 20),
+                        digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
+    # the driver is signed under exactly that root, and it is still not blocked
+    assert s["state"] == "unknown" and s["rule_kind"] is None and s["rule_id"] is None
+    assert s["basis"] == [] and s["complete"] is False
+    assert s["policy_source"] == "xml"        # the policy was read; nothing of it was compared
+
+    # with something else to compare, the row is the BYOVD finding it is - and incomplete
+    s = blocklist_state(entry, narrowed_signer_policy(
+        "bb" * 20, file_rules='<Deny ID="ID_DENY_OTHER" FileName="notthis.sys"/>'),
+        digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
+    assert s["state"] == "allowed" and s["basis"] == ["filename"]
+    assert s["complete"] is False and "signer_tbs" not in s["basis"]
+
+
+def test_a_root_a_rule_denies_outright_is_still_compared(entry):
+    """The 19 rules of the published list that deny a root and narrow it to nothing are the
+    other half of the ruling: they are compared, and they block."""
+    policy = parse_policy_xml(
+        '<SiPolicy><Signers><Signer ID="ID_SIGNER_P" Name="Example Vendor Code Signing">'
+        f'<CertRoot Type="TBS" Value="{"BB" * 20}"/></Signer></Signers>'
+        '<SigningScenarios><SigningScenario><ProductSigners><DeniedSigners>'
+        '<DeniedSigner SignerId="ID_SIGNER_P"/>'
+        "</DeniedSigners></ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20)
+    assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["rule_id"] == "ID_SIGNER_P"
+    assert s["basis"] == ["signer_tbs"] and s["complete"] is True
+
+
 def test_a_filename_deny_rule_blocks_by_name(entry, policy):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32, "authenticode_sha256": "88" * 32},
                         name="VulnDrv.sys", tbs="77" * 20)

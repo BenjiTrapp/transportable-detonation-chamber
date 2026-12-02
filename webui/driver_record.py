@@ -41,9 +41,9 @@ What the record has to get right:
   * The signer is a chain, not a certificate. A signer rule denies a TBS hash and does
     not say which certificate of the chain it was made over, so the verifier's answer
     carries every one it computed (`tbs_candidates`) and all of them go to the matcher,
-    while `tbs` - the root of the chain, which is what a rule's `CertRoot` names - is
-    the one the record shows. One value is kept as one value: an answer with no
-    candidates is still compared by its `tbs`.
+    while `tbs` - the topmost certificate the signature carries, which is what a rule's
+    `CertRoot` usually names - is the one the record shows. One value is kept as one
+    value: an answer with no candidates is still compared by its `tbs`.
   * The verdict stays the matcher's. `blocklist` is the dict `blocklist_state`
     returned, whole: the tri-state, what the answer rests on and whether it is
     complete. `unknown` has three causes - no policy, nothing comparable, a file the
@@ -302,7 +302,8 @@ def _signature(verify, path: str) -> dict:
     the signer rules of a policy are.
 
     `tbs_candidates` is every TBS hash the verifier computed and `tbs` the one of them a
-    rule's `CertRoot` most likely names - the root of the chain. A signature carries a
+    rule's `CertRoot` most likely names - the signature's topmost certificate, which for
+    a driver is the CA under the root on the machine. A signature carries a
     certificate chain, a rule carries its value and not the level it was made at, so all
     of them are what the matcher is given; an answer from a verifier that names no
     candidates carries the one `tbs` it has, which is still a comparison that can be made.

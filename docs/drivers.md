@@ -60,12 +60,13 @@ is visible in a policy. They are named with every verdict:
 - A hash rule of a policy may be an Authenticode hash **or a page hash**, and
   nothing in the policy says which it is. A page hash is never computed here,
   so such a rule is compared with nothing and matches nothing.
-- A **signer deny rule is matched by the TBS hash alone**: the hashes are
-  computed over the certificates of the file's *embedded* signature, and the
-  publisher a rule may narrow a certificate root to is not compared — so another
-  vendor's driver under the same denied CA reads as *blocked*. A catalog-signed
-  driver carries no embedded chain, and then a signer rule has nothing to be
-  held against at all.
+- A **signer deny rule narrowed below its root is compared with nothing**: a rule
+  may narrow its certificate root to a publisher, to file attributes, to an OEM
+  id or to an EKU, and nothing a record carries can answer that — so only the
+  root would be left, and matching that alone would read *blocked* for every
+  other vendor under the same CA. 198 of the 217 signer rules of Microsoft's
+  published list are narrowed that way, so they match nothing here and the answer
+  is not complete; the 19 that deny a root outright are compared.
 
 ## The two files, and where they come from
 
@@ -222,10 +223,14 @@ press in the tab. The routes are in
 
 - **A page-hash rule matches nothing**, and no field can say that it was one:
   nothing in a policy distinguishes a page hash from an Authenticode hash.
-- **A signer rule is matched by the TBS hash alone** (see above) — the publisher
-  a rule may narrow a certificate root to is not compared, so another vendor's
-  driver under the same denied CA reads as *blocked*; and a catalog-signed
-  driver has no embedded chain to be held against.
+- **A signer rule narrowed below its root matches nothing** (see above) — 198 of
+  the 217 signer rules of Microsoft's list narrow their root to a publisher, to
+  file attributes or to an OEM id, and a record carries none of those; only the
+  19 rules that deny a root outright are compared. Winning the rest back needs a
+  rule's publisher beside its root, held against the `publisher` the signature
+  already reports. A driver with no *embedded* signature (a catalog-signed one,
+  which most of the OS's own are) has no certificate chain to hash at all, and
+  then even those 19 have nothing to be held against.
 - The **catalog is x64**. On an ARM64 box it answers about the x64 drivers a
   sample brings; the box's own ARM64 drivers end up *nothing is known* rather
   than clean. Everything else here is architecture-neutral, because hashes and

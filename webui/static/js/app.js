@@ -32198,10 +32198,10 @@ function binaryGraphMetricGo(id) {
 //   * `blocked`  a deny rule of the policy matched this file. The quiet state.
 //   * `allowed`  a comparison was made and no rule matched. Never "proven not
 //     blocked": a policy hash may be a page hash, which nothing here computes,
-//     and a signer rule is matched by the TBS hash of the embedded chain alone,
-//     without the publisher it may be narrowed to. `basis` and `complete` of the
-//     row are the honest signal, so the word on screen is "no rule matched" and
-//     the findings panel says what was compared and what could not be.
+//     and a signer rule that narrows its root to a publisher is compared with
+//     nothing, which is most of them. `basis` and `complete` of the row are the
+//     honest signal, so the word on screen is "no rule matched" and the findings
+//     panel says what was compared and what could not be.
 //   * `unknown`  nothing was said - the normal state of almost every Windows
 //     driver. It has three causes the API keeps apart, and collapsing them would
 //     show "nothing is known" as "nothing is wrong": no policy was read
@@ -32249,10 +32249,11 @@ const DRIVER_BASIS_WORDS = {
 const DRIVER_BLIND_SPOTS = [
     'A hash rule of a policy may be a page hash, and nothing in the policy says which it is. A page hash is '
     + 'never computed here, so such a rule is compared with nothing and matches nothing.',
-    'A signer deny rule is matched by the TBS hash of a certificate of the embedded signature alone: the '
-    + 'publisher a rule may narrow that certificate root to is not compared, so another vendor\'s driver under '
-    + 'the same denied CA reads as blocked - and a catalog-signed driver has no embedded chain for such a rule '
-    + 'to be held against at all.',
+    'A signer deny rule that narrows its certificate root to a publisher, to file attributes or to an OEM id '
+    + 'is compared with nothing: only the root is a TBS hash a driver can be held against, and matching that '
+    + 'alone would read "blocked" for every other vendor under the same CA. 198 of the 217 signer rules of '
+    + 'Microsoft\'s published list are narrowed that way, so they match nothing here and the answer is not '
+    + 'complete; the 19 that deny a root outright are compared.',
 ];
 const DRIVER_ROWS_MAX = 600;        // a box carries some 400 drivers; a list this long still scrolls
 
@@ -32584,7 +32585,10 @@ function driversSignatureHtml(record) {
     if (signature.publisher) html += driversTextField('Publisher', String(signature.publisher));
     if (signature.signed_at) html += driversTextField('Signed', formatAlertTime(signature.signed_at));
     if (signature.detail) html += driversTextField('Signature', String(signature.detail));
-    if (signature.tbs) html += driversFieldHtml('Signer TBS hash', `<code>${escapeHtml(signature.tbs)}</code>`);
+    if (signature.tbs) html += driversFieldHtml('Signer TBS hash', `<code>${escapeHtml(signature.tbs)}</code>`,
+        'The TBS hash of the topmost certificate the embedded signature carries - which is the CA under the '
+        + 'root on the machine, not the root itself. Every certificate of the signature was held against the '
+        + 'signer rules that deny a root outright.');
     return html;
 }
 

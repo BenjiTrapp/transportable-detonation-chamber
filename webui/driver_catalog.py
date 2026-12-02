@@ -53,14 +53,18 @@ Two limits of the matching:
     hash of the image's first page; nothing here computes one, and no rule says
     it is one, so such a rule is compared against like any other and silently
     matches nothing. `complete` cannot express that.
-  * A signer matches as widely as `driver_policy` reads it - by the TBS hash of
-    a certificate, without the `CertPublisher` a rule may narrow to, so another
-    vendor's driver under the same root reads as blocked. `tbs` is every TBS
-    hash the caller could compute over the file's certificate chain (a rule may
-    name the root of it or the leaf, and does not say which it did), so the
-    comparison is as wide as the chain is long. The catalog's own `Authentihash`
-    per sample is not read: an entry is looked up by the file's digests, and the
-    Authenticode ones exist for the policy, whose rules are the ambiguous side.
+  * A signer matches only where a rule denies a root outright. `driver_policy`
+    reads whether a rule narrows its root to a publisher, to file attributes, to
+    an OEM id or to an EKU; a record carries none of those, so such a rule is a
+    rule nothing here can be held against - like a page hash - and it is
+    reported the same way: it matches nothing and `complete` is False. 198 of
+    the 217 signer rules of the published list are narrowed, so most of the
+    signer coverage is this gap and not a match (the round-1 ruling on task 10).
+    What *is* compared is `tbs`: every TBS hash the caller could compute over the
+    file's certificate chain, because a rule may name the top of it or the leaf
+    and does not say which it did. The catalog's own `Authentihash` per sample is
+    not read: an entry is looked up by the file's digests, and the Authenticode
+    ones exist for the policy, whose rules are the ambiguous side.
 """
 
 from __future__ import annotations
@@ -191,6 +195,15 @@ def blocklist_state(entry: CatalogEntry | None, policy: driver_policy.Policy | N
     filename = _filename(name)     # not a digest, so not a value `_values` would keep
     for kind, what, given, denied in (
             ("signer", "signer_tbs", _values(tbs), driver_policy.signers(policy)),
+            # A narrowed signer rule is a rule with nothing to hold it against: it denies
+            # one publisher's (or one product's, or one OEM's) files under that root, and a
+            # record carries no such attribute - so there is never a value for it, and
+            # `complete` is what says so, exactly as for a digest that could not be
+            # computed (Ruling 5). Holding the root alone against a driver would read
+            # `blocked` for every other vendor under the same CA, and 198 of the 217
+            # signer rules of Microsoft's list are narrowed that way (the round-1 ruling
+            # on task 10).
+            ("signer", "signer_narrowed", (), driver_policy.narrowed_signers(policy)),
             ("filename", "filename", (filename,) if filename else (),
              driver_policy.filenames(policy))):
         if denied:

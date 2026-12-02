@@ -41,8 +41,14 @@ Three limits of this model, which whoever matches against it inherits:
     them against these length-keyed sets; that is where the distinction lives
     (Ruling 7).
   * A denied signer is denied by the TBS hash of its certificate root, which a
-    `<CertPublisher>` may narrow to one publisher. A rule carries the TBS hash
-    alone, so matching by it is wider than the policy.
+    `<CertPublisher>` may narrow to one publisher - and a `<FileAttribRef>`, a
+    `<CertOemID>` or a `<CertEKU>` narrow in the same way. A rule carries the TBS
+    hash alone, and nothing a record holds can answer a narrowing, so a narrowed
+    rule is not a root a driver may be held against: `signers` names only the
+    roots denied outright and `narrowed_signers` the rest. 198 of the 217 signer
+    rules of the published blocklist are narrowed, so this is the common case and
+    not a corner of it - matching them by their root would have read `blocked`
+    for every other vendor under the same CA (the round-1 ruling on task 10).
   * A `<Deny>` counts wherever it stands. Code Integrity enforces a file rule
     only where a signing scenario references it, and a version-scoped rule only
     up to its `MinimumFileVersion`; neither is checked here. The published
@@ -61,6 +67,11 @@ _HEX_RE = re.compile(r"(?:[0-9a-f]{2})+")
 # The digest a hash rule carries, by the length of its value in bytes; a policy states
 # nothing else about it. 20 and 32 are the only lengths Code Integrity writes.
 _ALGORITHMS = {20: "sha1", 32: "sha256"}
+# What narrows a signer rule below its certificate root: the publisher of the leaf, a
+# reference to file attributes (name, version, product), an OEM id, an EKU the signature
+# must carry. A rule with any of them denies those files under the root and not the root,
+# so its root is no value a driver may be blocked by (see `narrowed_signers`).
+_NARROWINGS = ("CertPublisher", "FileAttribRef", "CertOemID", "CertEKU")
 _EMPTY_NOTE = "this policy denies nothing: it carries no deny rule and no denied signer"
 
 
@@ -75,6 +86,7 @@ class DenyRule:
     rule_id: str
     algorithm: str | None = None   # "sha1" | "sha256", from the value's length alone
     friendly_name: str | None = None
+    narrowed: bool = False         # a signer rule narrowed below its root (see _NARROWINGS)
 
 
 @dataclass(frozen=True)
@@ -125,8 +137,36 @@ def filenames(policy: Policy) -> frozenset[str]:
 
 
 def signers(policy: Policy) -> frozenset[str]:
-    """The TBS hashes of the denied signers, lower case."""
-    return frozenset(rule.value for rule in policy.rules if rule.kind == "signer")
+    """The TBS hashes of the signers a rule denies outright, lower case.
+
+    Only those: a rule that narrows its root to a publisher, to file attributes, to an OEM
+    id or to an EKU denies *those* files under the root, and a driver held against the
+    root alone would read as blocked whoever signed it. `narrowed_signers` names the roots
+    left out, so that whoever compares can say the rule was compared with nothing instead
+    of answering for it.
+    """
+    return frozenset(rule.value for rule in policy.rules
+                     if rule.kind == "signer" and not rule.narrowed)
+
+
+def narrowed_signers(policy: Policy) -> frozenset[str]:
+    """The TBS hashes of the denied signers whose rule narrows them below the root.
+
+    Which is most of them: of the 217 signer rules of the published blocklist
+    (`DriverPolicy_Enforced.xml`, 10.0.29545.0) 198 carry a narrowing - 187 a
+    `<CertPublisher>` or a `<FileAttribRef>`, 11 more an OEM id alone - and 56 of its 75
+    distinct roots appear in narrowed rules only, among them
+    "Microsoft Windows Third Party Component CA 2014", the CA an attested third-party
+    driver chains to. A record carries no publisher attribute, no file-attribute set and
+    no OEM id to answer such a rule with, so these are the roots of the rules nothing here
+    can compare: a caller holds `signers` against a driver and reports *these* as a
+    comparison it could not make.
+
+    Several rules may share one root, so this is which roots, not how many rules; the
+    policy's own `counts` carries the number of rules, narrowed and not.
+    """
+    return frozenset(rule.value for rule in policy.rules
+                     if rule.kind == "signer" and rule.narrowed)
 
 
 def _local(tag: str) -> str:
@@ -187,6 +227,11 @@ def _signer_rules(root) -> list[DenyRule]:
     Only a root of type TBS becomes a rule: a `Wellknown` root is an index into
     the roots Windows ships, which is no hash and nothing a certificate can be
     compared with.
+
+    A rule carries whether it is `narrowed` - whether the `<Signer>` holds anything that
+    cuts it down from "this root" to "these files under this root" (`_NARROWINGS`). It is
+    read and not dropped: the policy does deny something, and a verdict has to be able to
+    say that the rule was there and could not be compared.
     """
     denied = {_attribute(reference, "SignerId") for reference in _elements(root, "DeniedSigner")}
     denied.discard("")
@@ -195,13 +240,14 @@ def _signer_rules(root) -> list[DenyRule]:
         signer_id = _attribute(signer, "ID")
         if signer_id not in denied:
             continue
+        narrowed = any(_elements(signer, name) for name in _NARROWINGS)
         for cert_root in _elements(signer, "CertRoot"):
             if _attribute(cert_root, "Type").lower() != "tbs":
                 continue
             tbs = _hex(cert_root.get("Value"))
             if tbs:
                 out.append(DenyRule(kind="signer", value=tbs, rule_id=signer_id,
-                                    friendly_name=_signer_name(signer)))
+                                    friendly_name=_signer_name(signer), narrowed=narrowed))
     return out
 
 
