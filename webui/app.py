@@ -7318,7 +7318,7 @@ _net_baseline = net_baseline.NetBaseline(NET_BASELINE_FILE)
 DRIVER_RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_results")
 _driver_records = _ResultStore(DRIVER_RESULTS_DIR, limit=600)
 # The code pass of a driver, kept beside its record and never in it (see _driver_with_code)
-DRIVER_CODE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_code")
+DRIVER_CODE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_code_results")
 DRIVER_RIZIN_PROJECTS = os.path.join(DRIVER_CODE_DIR, "rizin-projects")
 _driver_code = _ResultStore(DRIVER_CODE_DIR, limit=600)
 
@@ -17912,16 +17912,12 @@ def _driver_identity(record):
 
 
 def _driver_severity(record):
-    """What a record is worth, taken from the log event driver_record makes of it.
-
-    The ladder is Ruling 14's and lives in driver_record, which publishes it through
-    `log_events`; reading it from there keeps one ladder instead of two that drift apart.
-    None where a stored record is of too old a shape to say - the store outlives a deploy.
+    """What a record is worth: the ladder of Ruling 14, read from driver_record, which keeps
+    one ladder instead of two that drift apart. Nothing of the record but its catalog entry
+    and blocklist state is read, so a malformed stored flag cannot change it. None where a
+    stored record is of too old a shape to say - the store outlives a deploy.
     """
-    try:
-        return driver_record.log_events(record)[0]["fields"]["severity"]
-    except (AttributeError, IndexError, KeyError, TypeError):
-        return None
+    return driver_record.severity(record)
 
 
 def _driver_static_level(record):
@@ -18121,10 +18117,14 @@ def _driver_file_sha256(path):
     return digest.hexdigest()
 
 
+class _DriverTooLarge(OSError):
+    """A file larger than DRIVER_READ_MAX: not read."""
+
+
 def _driver_read_local(path):
     """The bytes of a file this process may read, refused over DRIVER_READ_MAX."""
     if os.stat(path).st_size > DRIVER_READ_MAX:
-        raise OSError("larger than the %d bytes a driver is read up to" % DRIVER_READ_MAX)
+        raise _DriverTooLarge("larger than the %d bytes a driver is read up to" % DRIVER_READ_MAX)
     with open(path, "rb") as fh:
         return fh.read(DRIVER_READ_MAX)
 
@@ -18186,8 +18186,9 @@ def _driver_image(data):
     import pefile
     try:
         pe = pefile.PE(data=data, fast_load=True)
-    except pefile.PEFormatError as exc:
-        raise _DriverAnswer(422, {"error": f"not a PE image, so it has no code to read: {exc}"})
+    except Exception as exc:              # pefile raises more than PEFormatError over a hostile file
+        raise _DriverAnswer(422, {"error": f"not a PE image this can read, so it has no code to read: "
+                                           f"{type(exc).__name__}: {exc}"})
     try:
         header = getattr(pe, "OPTIONAL_HEADER", None)
         base = getattr(header, "ImageBase", None)
@@ -18264,12 +18265,15 @@ def _driver_code_pass(record, copy_path, image):
 
 def _driver_code_store(record, result):
     """Keep `result` under `drvcode_<sha256>` and put its findings into LOGS. A pass that
-    failed never replaces one that is done."""
+    failed never replaces one that is done, and a pass that found what the stored one found
+    is not logged again: the LOGS ring is shared with the driver loads Sysmon reports."""
     sha = record["sha256"]
     previous = _driver_code.lookup(_DRIVER_CODE_KEY, sha256=sha)
     if result.get("state") == "failed" and isinstance(previous, dict) and previous.get("state") == "done":
         return
     _driver_code.put(_DRIVER_CODE_KEY, result, sha256=sha)
+    if isinstance(previous, dict) and previous.get("flags") == result.get("flags"):
+        return
     try:
         for event in driver_record.flag_events(record, result.get("flags") or [],
                                                _driver_log_time(result["analyzed_at"])):
@@ -18648,6 +18652,8 @@ def api_drivers_analyze():
             return jsonify({"error": "path is outside the readable folders"}), 403
         try:
             data = _driver_read_local(real)
+        except _DriverTooLarge as exc:
+            return jsonify({"error": f"the file is not read: {exc}", "limit": DRIVER_READ_MAX}), 413
         except OSError as exc:
             return jsonify({"error": f"the file could not be read: {exc}"}), 404
         sha = hashlib.sha256(data).hexdigest()

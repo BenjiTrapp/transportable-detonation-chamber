@@ -1797,3 +1797,62 @@ def test_the_session_is_closed_when_the_analysis_failed_or_stopped(tdc, client, 
         fake_rizin_for.analysis_state(state)
         client.post("/api/drivers/analyze", json={"sha256": sha})
     assert fake_rizin_for.closed == fake_rizin_for.opened == 2
+
+
+# --- the whole-branch review's fixes ------------------------------------------------------------
+
+
+def logged(client, query):
+    from urllib.parse import quote
+    return client.get(f"/api/logs/search?q={quote(query)}").get_json()["count"]
+
+
+def test_the_same_code_pass_twice_is_logged_once(tdc, client, fake_rizin_for):
+    sha = inventory_with("code_x64.sys")
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    first = logged(client, "finding=ioctl_code")
+    assert first >= 1
+    client.post("/api/drivers/analyze", json={"sha256": sha})
+    assert logged(client, "finding=ioctl_code") == first
+
+
+def test_the_low_code_findings_are_one_summary_event(tdc, client, fake_rizin_for):
+    client.post("/api/drivers/analyze", json={"sha256": inventory_with("code_x64.sys")})
+    assert logged(client, "finding=driver_entry") == 0
+    assert logged(client, "finding=static_findings") >= 1
+
+
+def test_a_malformed_stored_flag_keeps_the_row_s_severity(tdc, client):
+    sha = inventory_with("tiny.sys")
+    record = tdc._driver_records.lookup(tdc._DRIVER_KEY, sha256=sha)
+    record["flags"] = [{"severity": "high"}, "junk"] + record["flags"]
+    assert tdc._driver_severity(record) == "low"
+    assert tdc._driver_row(record)["severity"] == "low"
+
+
+def test_a_pe_that_pefile_chokes_on_is_422_with_the_reason(tdc, client, fake_rizin_for, monkeypatch):
+    import pefile
+
+    def choke(*args, **kwargs):
+        raise ValueError("pefile choked")
+    path = uploaded("code_x64.sys")
+    monkeypatch.setattr(pefile, "PE", choke)
+    r = client.post("/api/drivers/analyze", json={"path": path})
+    assert r.status_code == 422 and "pefile choked" in r.get_json()["error"]
+    with pytest.raises(tdc._DriverAnswer) as raised:
+        tdc._driver_image(b"MZ")
+    assert raised.value.status == 422
+
+
+def test_a_path_larger_than_the_read_limit_is_413_with_the_limit(tdc, client, fake_rizin_for, monkeypatch):
+    path = uploaded("code_x64.sys")
+    monkeypatch.setattr(tdc, "DRIVER_READ_MAX", 100)
+    r = client.post("/api/drivers/analyze", json={"path": path})
+    assert r.status_code == 413 and "100" in r.get_json()["error"]
+
+
+def test_the_code_store_lives_in_driver_code_results(app_module):
+    assert os.path.basename(app_module.DRIVER_CODE_DIR) == "driver_code_results"
+    assert app_module.DRIVER_RIZIN_PROJECTS.startswith(app_module.DRIVER_CODE_DIR)
+    with open(os.path.join(os.path.dirname(app_module.__file__), "..", ".gitignore")) as fh:
+        assert "webui/driver_code_results/" in fh.read().split()

@@ -146,10 +146,10 @@ def log_events(record: dict) -> list[dict]:
     """The record as events of the LOGS source `drivers`: `{"time", "message", "fields"}`.
 
     One event for the find, and one more where the catalog knows the file - the
-    BYOVD question, whose answer is the whole point of the tab - and then one for every
-    static finding of the record (`flag_events`), each with the severity of its own flag.
-    The find stays the first, because `_driver_severity` reads a record's severity off
-    event 0, and that severity is the BYOVD ladder's alone. The fields are
+    BYOVD question, whose answer is the whole point of the tab - and then the static
+    findings of the record (`flag_events`): one for every medium and high flag, with the
+    severity of its own flag, and one summary of the low ones. The find stays the first,
+    and its severity is the BYOVD ladder's alone (`severity`). The fields are
     scalars, because the search makes a `field=value` of a scalar and text of
     anything else: `blocklist` is the state and `posture` the switches that are on,
     while the record the `sha256` names keeps the whole of both.
@@ -173,27 +173,67 @@ def log_events(record: dict) -> list[dict]:
 
 
 def flag_events(record: dict, flags: list[dict], time: str) -> list[dict]:
-    """One LOGS event for each of `flags`, which are findings of `record`.
+    """The LOGS events of `flags`, which are findings of `record`: one for each `medium` and `high`
+    flag, and one `static_findings` event for all the rest, only where there is a rest.
 
-    The fields are the record's own - the ones the find carries, so `sha256=<hex>` and
-    `blocklist=allowed` reach a finding too - with `finding` the flag's `type`, `severity`
-    the flag's and not the BYOVD ladder's, and `address` as the flag gives it. `api` is
-    there where the evidence names one and `needs_corroboration` only where it is true,
-    as a bool: a field the search finds is a scalar, and a flag that is no lead has no such
-    field to be asked about. The evidence itself (`why`, `basis`, `sddl`...) is the
-    record's to show.
+    The `drivers` source is a ring the Sysmon driver loads share, and an inventory logs every
+    record again: one event per `low` import of every driver would push the BYOVD answers out of
+    it. A low flag is in the record, whole; LOGS gets how many there are. The summary's fields
+    count the flags given per severity (`flags_high`, `flags_medium`, `flags_low`) and per type
+    (`flags_<type>`), all of them scalars; its `severity` is `low`.
+
+    The fields of an event of its own are the record's - the ones the find carries, so
+    `sha256=<hex>` and `blocklist=allowed` reach a finding too - with `finding` the flag's `type`,
+    `severity` the flag's and not the BYOVD ladder's, and `address` as the flag gives it. `api` is
+    there where the evidence names one and `needs_corroboration` only where it is true, as a bool.
+    The evidence itself (`why`, `basis`, `sddl`...) is the record's to show.
+
+    A stored flag is read with care: one that is no dict, or has no `type` or no `address`, is
+    skipped - a record outlives a deploy, and one bad flag must not take the others' events along.
     """
     base = _fields(record)
-    events = []
-    for flag in flags:
-        fields = dict(base, finding=flag["type"], severity=flag["severity"], address=flag["address"])
-        api = (flag.get("evidence") or {}).get("api")
-        if isinstance(api, str):
-            fields["api"] = api
+    events, rest = [], []
+    counts = {severity: 0 for severity in driver_static.SEVERITIES}
+    for flag in flags or ():
+        if not isinstance(flag, dict) or not isinstance(flag.get("type"), str) \
+                or not isinstance(flag.get("address"), str):
+            continue
+        severity = flag.get("severity")
+        if severity in counts:
+            counts[severity] += 1
+        if severity not in ("high", "medium"):
+            rest.append(flag)
+            continue
+        fields = dict(base, finding=flag["type"], severity=severity, address=flag["address"])
+        evidence = flag.get("evidence") if isinstance(flag.get("evidence"), dict) else {}
+        if isinstance(evidence.get("api"), str):
+            fields["api"] = evidence["api"]
         if flag.get("needs_corroboration") is True:
             fields["needs_corroboration"] = True
-        events.append({"time": time, "message": f"{record['name']}: {flag['detail']}", "fields": fields})
+        events.append({"time": time, "message": f"{record.get('name')}: {flag.get('detail') or flag['type']}",
+                       "fields": fields})
+    if rest:
+        types: dict[str, int] = {}
+        for flag in rest:
+            types[flag["type"]] = types.get(flag["type"], 0) + 1
+        fields = dict(base, finding="static_findings", severity="low",
+                      **{f"flags_{severity}": n for severity, n in counts.items()},
+                      **{f"flags_{name}": n for name, n in sorted(types.items())
+                         if f"flags_{name}" not in ("flags_high", "flags_medium", "flags_low")})
+        named = ", ".join(f"{n} {name}" for name, n in sorted(types.items()))
+        events.append({"time": time, "fields": fields,
+                       "message": f"{record.get('name')}: {len(rest)} low static finding(s), not logged one by one "
+                                  f"({named}); the record holds them"})
     return events
+
+
+def severity(record: dict) -> str | None:
+    """The BYOVD ladder of a record (`_severity`), None where a stored record is of too old a shape
+    to say - the store outlives a deploy."""
+    try:
+        return _severity(record)
+    except (AttributeError, KeyError, TypeError):
+        return None
 
 
 def _fields(record: dict) -> dict:

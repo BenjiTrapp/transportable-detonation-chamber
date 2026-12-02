@@ -41,6 +41,8 @@ webui/memory_results/
 webui/net_results/
 # One JSON per driver record of the DRIVERS tab, written by the web UI
 webui/driver_results/
+# and the code pass of each beside it (webui/driver_code/ was its first name)
+webui/driver_code_results/
 webui/driver_code/
 webui/rizin_projects/
 # A write of submissions.json that did not finish (the file itself is in the repository)

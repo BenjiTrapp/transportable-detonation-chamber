@@ -72,9 +72,9 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "_posture_cache", (0.0, None))
     monkeypatch.setattr(m, "_driver_last_run", None)
     # the code pass of a test is its own too, and so is the rizin manager it runs in
-    monkeypatch.setattr(m, "DRIVER_CODE_DIR", str(tmp_path / "driver_code"))
-    monkeypatch.setattr(m, "DRIVER_RIZIN_PROJECTS", str(tmp_path / "driver_code" / "rizin-projects"))
-    monkeypatch.setattr(m, "_driver_code", m._ResultStore(str(tmp_path / "driver_code"), limit=600))
+    monkeypatch.setattr(m, "DRIVER_CODE_DIR", str(tmp_path / "driver_code_results"))
+    monkeypatch.setattr(m, "DRIVER_RIZIN_PROJECTS", str(tmp_path / "driver_code_results" / "rizin-projects"))
+    monkeypatch.setattr(m, "_driver_code", m._ResultStore(str(tmp_path / "driver_code_results"), limit=600))
     monkeypatch.setattr(m, "_driver_rizin_manager", None)
     monkeypatch.setattr(m, "_driver_analyzing", None)
     monkeypatch.setattr(m, "_driver_last_analysis", None)

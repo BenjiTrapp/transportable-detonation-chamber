@@ -24,6 +24,7 @@ import struct
 from driver_catalog import load_catalog
 from driver_inventory import Found
 from driver_policy import parse_policy_xml
+import driver_record
 import driver_static
 from driver_record import NOT_RUN, build, flag_events, log_events, merge
 
@@ -823,3 +824,51 @@ def test_without_cryptography_the_signature_facts_say_so_and_the_import_pass_sti
     rec = built([found()])[0]
     assert rec["signature"]["certificates"] == [] and "cryptography" in rec["signature"]["facts_detail"]
     assert rec["static"]["imports"]["state"] == "done" and rec["flags"]
+
+
+# --- what reaches LOGS of the static findings ----------------------------------------------------
+
+LOW_MODEL = driver_static.make_flag("model_primitive", "low", "ZwCreateFile is imported.", 0x140001030,
+                                    why="w", basis="import", api="ZwCreateFile")
+LOW_KEY = driver_static.make_flag("model_primitive", "low", "ZwOpenKey is imported.", 0x140001038,
+                                  why="w", basis="import", api="ZwOpenKey")
+
+
+def test_low_flags_are_folded_into_one_summary_event():
+    events = flag_events(built([found()])[0], [LOW_MODEL, LOW_KEY], NOW)
+    assert len(events) == 1
+    fields = events[0]["fields"]
+    assert fields["finding"] == "static_findings" and fields["severity"] == "low"
+    assert fields["flags_low"] == 2 and fields["flags_high"] == 0 and fields["flags_medium"] == 0
+    assert fields["flags_model_primitive"] == 2
+    for name, value in fields.items():
+        assert value is None or isinstance(value, (str, int, bool)), name
+
+
+def test_medium_and_high_flags_are_one_event_each_and_low_ones_one_more():
+    events = flag_events(built([found()])[0], [MEMORY, LOW_MODEL, LOW_KEY], NOW)
+    assert [e["fields"]["finding"] for e in events] == ["memory_primitive", "static_findings"]
+    assert events[1]["fields"]["flags_high"] == 1 and events[1]["fields"]["flags_low"] == 2
+
+
+def test_no_low_flag_means_no_summary_event():
+    assert [e["fields"]["finding"] for e in flag_events(built([found()])[0], [MEMORY], NOW)] == ["memory_primitive"]
+    assert flag_events(built([found()])[0], [], NOW) == []
+
+
+def test_an_inventory_of_a_driver_with_only_low_flags_logs_one_summary_event():
+    record = with_flags(built([found()])[0], LOW_MODEL, LOW_KEY)
+    assert [e["fields"]["finding"] for e in log_events(record)] == ["driver_found", "static_findings"]
+
+
+def test_a_malformed_stored_flag_is_skipped_not_raised():
+    record = with_flags(built([found()])[0], {"severity": "high"}, {"type": "x", "severity": "high"},
+                        "not a flag", MEMORY)
+    events = flag_events(record, record["flags"], NOW)
+    assert [e["fields"]["finding"] for e in events] == ["memory_primitive"]
+
+
+def test_severity_is_the_ladder_read_off_the_record():
+    record = with_flags(built([found()])[0], {"broken": True})
+    assert driver_record.severity(record) == "low"
+    assert driver_record.severity(built([found()], catalog=catalog_of(TINY_SHA256))[0]) in ("high", "medium")
