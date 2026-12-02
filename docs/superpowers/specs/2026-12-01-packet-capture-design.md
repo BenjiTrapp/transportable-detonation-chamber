@@ -276,11 +276,12 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    *einer* Aufnahme an ihrer Id ausliefert — und keinen Pfad annimmt, den der
    Client schickt. Grund: so wird kein Text des Clients hier zu einem Pfad. Die
    Route kennt allein die Namen, die diese Aufnahme selbst geschrieben hat, und
-   setzt keinen davon an einen Ordner; das ist der ganze Wert ihrer Enge, und er
-   hängt nicht davon ab, was auf dieser Maschine sonst über einen Pfad lesbar
-   ist (siehe den Nachtrag). Ohne die Route wäre die zweite Datei ein
-   Versprechen, das auf dem Detonationsrechner liegenbleibt — und sie ist dafür
-   gedacht, in Wireshark geöffnet zu werden.
+   setzt keinen davon an einen Ordner. Dazu kommt, was der Operator davon hat:
+   er bekommt die Datei, die die Aufnahme selbst nennt, aus dem Panel heraus,
+   ohne einen Pfad zu kennen oder zu tippen — und sie ist dafür gedacht, in
+   Wireshark geöffnet zu werden. Das ist der ganze Wert ihrer Enge, und keine
+   der beiden Hälften hängt davon ab, was auf dieser Maschine sonst über einen
+   Pfad lesbar ist (siehe den Nachtrag).
 
    **Nachtrag (Task 7, auf der VM nachgemessen).** Der Ordner ist über seinen
    Pfad längst lesbar:

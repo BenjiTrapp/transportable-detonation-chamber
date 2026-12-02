@@ -170,7 +170,7 @@ def test_two_windows_that_begin_in_the_same_second_stay_disjoint(tmp_path):
   - `status() -> dict` with `phase` (`idle` / `starting` / `running` / `stopping`), `id`, `dir`, `started`, `elapsed`, `remaining`, `submissions` (a list of `{id, sha256, filename, at, until, file, packets}`), `incomplete` (a list of reasons), `cleanup`.
   - `recover() -> dict` — at the web UI's start: stops a capture that is still running and names what it took back.
   - `RecorderBusy` — raised by `claim_start` while one runs.
-  - Module constants `KEEP`, `SIZE_MB`, `CAP_S`, with `CAP_S >= net_session.HARD_CAP_S` (1800) so a recording never ends in the middle of a session.
+  - Module constants `KEEP`, `SIZE_MB`, `CAP_S`, with `CAP_S >= net_session.HARD_CAP_S` (1800) so that a recording has room for a whole session — room, not a promise that none ever ends in the middle of one, which no cap can give: a session begun late in a recording is still cut at the cap.
 
 - [ ] **Step 1: Write the failing test**
 

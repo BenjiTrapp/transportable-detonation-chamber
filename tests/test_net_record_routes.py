@@ -24,9 +24,11 @@ the web UI does with it. What they hold them to:
     raises never reaches the submit route
   * **a recording that reaches its cap stops itself**: ``should_stop()`` has no other caller, so the start puts a
     watchdog behind it; a recording nobody stops would run until the disk is full
-  * **a conversion that failed answers cleanly**: the stop is still a 202, the status names the failure, no report
-    is stored and the download then has no name to serve (Review Focus 5 at the route level; the conversion itself
-    is Task 4's, in ``tests/test_net_record.py``)
+  * **a conversion that failed answers cleanly**: with ``etl2pcap`` failing and nothing written, the stop is still
+    a 202, the status names the failure, no report is stored and the download then has no name to serve. That is
+    this file's scenario, and the whole of what it holds: a conversion that broke off *part-way* leaves a capture
+    the windows are cut out of all the same (``net_record``'s ``CONVERTED_IN_PART``), which is Task 4's and lives
+    in ``tests/test_net_record.py`` (Review Focus 5 at the route level)
 
 Everything runs against ``net_system.FakeSystemOps``, so none of it touches Windows. The fake writes no files - the
 capture and its conversion are pktmon's - so a test that wants a capture to cut from plants it itself, as the
