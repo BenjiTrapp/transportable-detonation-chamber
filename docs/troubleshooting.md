@@ -565,7 +565,7 @@ C:\tools\ProcessDump\                   pd64.exe + clean-hash database
 C:\tools\zig\                           Zig 0.16 (only when Aether was built in the VM)
 C:\dumps\                               Process Dump output; exit\ holds exit-time dumps
 C:\dumps\network\                       Network artifacts; one folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
-C:\dumps\network\rec-<time>\            One folder per recording of the network cards (adapter.etl, adapter.pcapng, submission-<id>-<sha256[:16]>.pcap, recording.json; the newest 5, and no more than 20 GiB in all of them together - one such folder measured 2.8 MB for a quiet 41.6 s and 29 MB for a minute through the button)
+C:\dumps\network\rec-<time>\            One folder per recording of the network cards (adapter.etl, adapter.pcapng, submission-<id>-<sha256[:16]>.pcap, recording.json; the newest 5, and no more than 24 GiB in all of them together - the five folders measured ran from 1.6 MB for a quiet 12.25 s to 105 MB for a loud minute through the button)
 C:\tools\theZoo-WebUI\                  theZoo malware sample browser (:8888)
 C:\tools\detection-rules\               Sigma + YARA + IOC rules
 C:\ProgramData\chocolatey\lib\die\      Detect It Easy (DiE 3.21)

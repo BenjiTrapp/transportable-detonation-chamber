@@ -313,7 +313,7 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    *erzeugte* Capture mit eigenen Obergrenzen; ein Aufnahme-Ordner hält eine
    `.etl`, die gewandelte `adapter.pcapng` und die Dateien der Einreichungen.
    Die Zahlen setzt Messung 1 und hat sie gesetzt: `SIZE_MB = 10240`,
-   `KEEP = 5`, `BUDGET_BYTES = 20 GiB` — letzteres für alle behaltenen Ordner
+   `KEEP = 5`, `BUDGET_BYTES = 24 GiB` — letzteres für alle behaltenen Ordner
    zusammen, den neuesten eingeschlossen, wie `_prune` rechnet.
 13. **Die Dateien verlassen die VM über eine enge Route**, die nur die Dateien
    *einer* Aufnahme an ihrer Id ausliefert — und keinen Pfad annimmt, den der
@@ -354,12 +354,15 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
 
   **Nachtrag (Aufgabe 8, gemessen).** `CAP_S = 2 * HARD_CAP_S` = 3600 s steht
   weiter, und Messung 1 spricht dagegen: bei 142,8 MB/min sind das 8,57·10⁹ B
-  `.etl` und ebenso viel Wandlung, ein Ordner von 17,3·10⁹ B. Geändert wird die
+  `.etl` und ebenso viel Wandlung — **17,3·10⁹ B an Dateien**, und ein Ordner
+  wird mehr, weil `recording.json` und je Einreichung ein Schnitt dazukommen
+  (beim größten gemessenen Anteil 22,7·10⁹ B). Geändert wird die
   Zahl hier nicht — die Beziehung ist von einem Test festgehalten und in drei
   Dokumenten als *Luft* beschrieben, nicht als Versprechen —, aber gesagt: wer
   eine ganze Stunde auf dem stärksten gemessenen Draht aufnimmt, schreibt
-  17,3·10⁹ B. `SIZE_MB` (10 GiB für die `.etl` allein) liegt darüber, und
-  `BUDGET_BYTES` (20 GiB für alle Ordner) hält genau einen solchen Ordner.
+  17,3·10⁹ B an Dateien und bis zu 22,7·10⁹ B an Ordner. `SIZE_MB` (10 GiB für
+  die `.etl` allein) liegt darüber, und `BUDGET_BYTES` (24 GiB für alle Ordner)
+  hält genau einen solchen Ordner.
 - ~~Ob `--comp nics` den Verkehr zu den eigenen `198.18`-Adressen der Maschine
   sieht (beide Enden lokal).~~ **Gemessen (Aufgabe 8):** nein — und `--comp all`
   auch nicht. Siehe Messung 3; `nics` bleibt, Ziel 6 fällt weg.
@@ -381,26 +384,37 @@ daneben; die Rohwerte liegen in den Lauf-Ordnern unter
    | Draht | `.etl` je Minute | `adapter.pcapng` je Minute | Ordner je Minute | Verhältnis | Pakete/s |
    |---|---|---|---|---|---|
    | ruhig (41,6 s über den Knopf, 702.042 B `.etl`, Ordner 2.751.340 B) | **1,01 MB** | — | **3,97 MB** | — | — |
-   | ruhig (Task 7, `rec-…025657Z`: 12,25 s, 398.460 B / 1.241.328 B / Ordner 1.640.436 B, keine Einreichung) | **1,95 MB** | **6,08 MB** | **8,03 MB** | **3,12×** | ~220 |
-   | ruhig (Task 7, `rec-…025848Z`: 14,12 s, 363.748 B / 1.134.840 B / Ordner 1.973.638 B, ein Fenster von 473.772 B) | **1,55 MB** | **4,82 MB** | **8,39 MB** | **3,12×** | ~190 |
+   | ruhig (Task 7, `rec-…025657Z`: 12,25 s, 398.460 B / 1.241.328 B / Ordner 1.640.436 B, keine Einreichung) | **1,95 MB** | **6,08 MB** | **8,03 MB** | **3,12×** | **220** |
+   | ruhig (Task 7, `rec-…025848Z`: 14,12 s, 363.748 B / 1.134.840 B / Ordner 1.973.638 B, ein Fenster von 473.772 B) | **1,55 MB** | **4,82 MB** | **8,39 MB** | **3,12×** | **170** |
    | über den Knopf, Phase-2-Probe isoliert daneben (60,5 s: 9.032.738 B / 19.713.464 B / Ordner 28.984.727 B) | **8,96 MB** | **19,56 MB** | **28,75 MB** | **2,18×** | 267 |
    | über den Knopf, dasselbe noch einmal, lauterer Draht (60,1 s: 44.194.493 B / 52.259.000 B / Ordner 105.447.848 B) | **44,12 MB** | **52,17 MB** | **105,27 MB** | **1,18×** | 684 |
    | 4 Host-Threads holen die Seite (44,1 s: 34.744.957 B / 59.725.208 B) | 47,2 MB | 81,2 MB | ~128 MB | 1,72× | 1066 |
    | das Panel des Betreibers pollt `/api/firewall/connections?max=5000` (22,9 s: 54.519.390 B / 55.300.280 B) | **142,8 MB** | **144,9 MB** | **287,7 MB** | **1,01×** | 1804 |
 
-   Jede Ordnerzahl ist aus den Bytes des Ordners **gelesen**, nicht aus den
-   beiden Dateien gerechnet — die beiden Task-7-Zeilen standen vorher als eine
-   mit einer gerechneten Zahl darin, und die war kleiner als die Summe ihrer
-   eigenen Dateien. Die Rechnung geht jetzt auf: 398.460 + 1.241.328 + 648 B
-   `recording.json` = 1.640.436, und 363.748 + 1.134.840 + 473.772 + 1.278 =
-   1.973.638.
+   **Fünf der sieben Ordnerzahlen sind aus den Bytes des Ordners gelesen** — die
+   fünf `rec-`-Ordner —, und bei ihnen geht die Rechnung auf: 398.460 +
+   1.241.328 + 648 B `recording.json` = 1.640.436, und 363.748 + 1.134.840 +
+   473.772 + 1.278 = 1.973.638. Die beiden Zeilen mit **rohem pktmon** (`~128`
+   und `287,7 MB`) haben keinen Ordner, den man lesen könnte: ihre Zelle ist die
+   **Summe der beiden Dateien**, und das ist eine *Untergrenze* für einen Ordner
+   dieses Drahts — ein Ordner trägt zusätzlich `recording.json` und je
+   Einreichung einen Schnitt. Dass das kein Wortklauberei ist, zeigt dieselbe
+   Tabelle: der größte gemessene Schnitt war **24,0 % seines Ordners**. Die
+   Untergrenze ist darum als solche in `BUDGET_BYTES` eingerechnet (unten).
+
+   Die Paketzahlen der beiden Task-7-Zeilen sind nachgemessen
+   (`net_flows.read_packets` auf den Dateien, die noch auf der VM liegen):
+   `rec-…025657Z` hält **2.701** Pakete, `rec-…025848Z` **2.393**, und das
+   Fenster von 473.772 B darin **1.045**. Die Zahl 2.701 gehört also zu der
+   Aufnahme **ohne** Einreichung — „1.045 von 2.701", wie es die Aufgabenstellung
+   notierte, kreuzte die beiden Aufnahmen.
 
    **Zwei Aufnahmen gleicher Länge mit derselben Detonation unterscheiden sich im
    Ordnerwachstum um das 3,7-Fache** (105,27 gegen 28,75 MB/min; in der `.etl`
    allein sind es 4,9×). Keine Zahl hier ist „eine Minute"; sie sind die Spanne,
    in der eine Minute gemessen wurde. Zwei Dinge, die niemand erwartet hatte.
-   Erstens: **das Verhältnis ist keine Konstante** (die 3× aus Task 7 waren ein
-   Punkt, nicht die Regel). Die `.etl`
+   Erstens: **das Verhältnis ist keine Konstante** (die 3× aus Task 7 sind
+   zweimal 3,12× — ein Draht, nicht die Regel). Die `.etl`
    ist komprimiert, das pcapng nicht — je besser der Verkehr komprimiert, desto
    größer das Verhältnis. Ein Ordner ist damit **2,4- bis 5,4-mal** so groß wie
    seine `.etl` (gemessen 2,39× / 3,21× / 3,92× / 4,12× / 5,43× über die fünf
@@ -452,22 +466,30 @@ daneben; die Rohwerte liegen in den Lauf-Ordnern unter
      nur eine Grenze, die dieser Draht in dieser Zeit nicht erreicht. Die Datei
      wird nicht reserviert: `--file-size 10240` ergab nach 2 s 27.536 Byte, und
      C:\ hatte **101,42·10⁹ B (94,46 GiB) frei** (`Get-PSDrive C`, 02.12.2026).
-   - `KEEP = 5` — unverändert, aber nicht als Platzgrenze: ein Ordner reicht von
-     2,8 MB (ruhige 41,6 s) bis 17,3·10⁹ B (eine Stunde des stärksten Drahts),
-     vier Größenordnungen, die kein Ordnerzähler begrenzt.
-   - `BUDGET_BYTES = 20 GiB` (21,47·10⁹ B) für **alle behaltenen Ordner
+   - `KEEP = 5` — unverändert, aber nicht als Platzgrenze: die fünf gemessenen
+     Ordner reichen von 1.640.436 B (ruhige 12,25 s) bis 105.447.848 B (eine
+     laute Minute über den Knopf), und eine Stunde des stärksten Drahts erreicht
+     ~23·10⁹ B — vier Größenordnungen, die kein Ordnerzähler begrenzt.
+   - `BUDGET_BYTES = 24 GiB` (25,77·10⁹ B) für **alle behaltenen Ordner
      zusammen, den neuesten eingeschlossen** — so rechnet `_prune`: die gerade
      entstandene Aufnahme wird dem Budget zuerst angerechnet
-     (`used = _folder_bytes(current)`) und nur nie *entfernt*. Zwei ganze
-     Aufnahmen über `HARD_CAP_S` bei 287,7 MB/min (je 8,63·10⁹ B) passen damit
-     nebeneinander — die Aufnahme vor dieser wird also nicht weggeräumt, weil sie
-     lang war, was 8 GiB um ein halbes Prozent verfehlte —, und eine ganze
-     `CAP_S`-Aufnahme dieses Drahts (17,3·10⁹ B) passt ebenso. Was es nicht
-     begrenzt: einen Ordner, der größer ist als das ganze Budget, wie ihn ein
-     Fenster über die ganze Aufnahme erzeugt (~26·10⁹ B für eine Stunde dieses
-     Drahts). Dann geht jeder ältere Ordner und die Platte hält diesen einen,
-     denn `_prune` entfernt den neuesten nie. 20 GiB sind 21 % der gemessenen
-     freien Platte.
+     (`used = _folder_bytes(current)`) und nur nie *entfernt*.
+
+     Abgeleitet so, dass die Schwäche des Eingangswerts in der Zahl steckt. Die
+     287,7 MB/min des stärksten Drahts sind die **Summe zweier Dateien** einer
+     rohen Erfassung ohne Ordner, also eine Untergrenze; der größte gemessene
+     Schnitt war 24,0 % seines Ordners. Rechnet man diesen Anteil ein — ein
+     Ordner von 1,32× seiner Dateien —, ist eine ganze Aufnahme über
+     `HARD_CAP_S` **11,36·10⁹ B**, und **zwei davon passen nebeneinander**, mit
+     13 % Luft: die Aufnahme vor dieser wird nicht weggeräumt, weil sie lang war.
+     20 GiB verfehlten das um 5,5 %, 8 GiB (die allein von der Untergrenze
+     ausgingen) um weit mehr. Eine ganze `CAP_S`-Aufnahme dieses Drahts bei
+     demselben Anteil (22,72·10⁹ B) passt ebenso. Was es **nicht** begrenzt:
+     einen Ordner, der größer ist als das ganze Budget, wie ihn ein
+     Fenster über die ganze Aufnahme erzeugt (142,8 + 2 × 144,9 MB/min, also
+     25,96·10⁹ B für eine Stunde — 0,7 % über diesem Budget). Dann geht jeder
+     ältere Ordner und die Platte hält diesen einen, denn `_prune` entfernt den
+     neuesten nie. 24 GiB sind 25,4 % der gemessenen freien Platte.
 
 2. **Was `pktmon start` und `stop` kosten.** Auf dem Gast gemessen (Stopwatch um
    den Aufruf): `pktmon start` **100–342 ms** (sechs Läufe: 100, 107, 139, 164,

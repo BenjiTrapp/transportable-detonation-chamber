@@ -146,14 +146,17 @@ MB = 1024 * 1024
 #     1,640,436 over 12.25 s and 1,973,638 over 14.12 s (**8.0 and 8.4 MB a minute**, of which 1.95 and 1.55 is
 #     the ``.etl``). **The two recordings through the button differ by 3.7x in what the folder grew by** (4.9x in
 #     the ``.etl`` alone), so no number here is "a minute": they are the range a minute has been seen to cost.
-#   * **The conversion is 1.0 to 3.1 times the ``.etl``**, not a constant: the ``.etl`` is compressed and a pcapng
-#     is not, so the ratio follows how compressible the traffic was (1.01x and 1.18x bulk HTTP, 1.72x, 2.18x
-#     through the button, 3.12x both quiet recordings of Task 7). **A whole folder is 2.4 to 5.4 times its
+#   * **The conversion is 1.01 to 3.12 times the ``.etl``**, not a constant: the ``.etl`` is compressed and a
+#     pcapng is not, so the ratio follows how compressible the traffic was (1.01x and 1.18x bulk HTTP, 1.72x,
+#     2.18x through the button, 3.12x both quiet recordings of Task 7). **A whole folder is 2.4 to 5.4 times its
 #     ``.etl``** - measured 2.39x, 3.21x, 3.92x, 4.12x and 5.43x over the five recordings - and the top of that
 #     range comes from the cut, which is a second copy of the part of the recording its window covers: in Task 7's
-#     second recording the window was 473,772 of 1,134,840 bytes, 24% of the folder, where the first minute
-#     through the button had a window of 582 packets of 16,163 (0.8%) and the second 8,994,355 bytes (8.5%). Every
-#     folder figure here is read from the folder's own bytes, not added up from the two files.
+#     second recording the window was 473,772 of 1,134,840 bytes, **24.0% of the folder**, where the first minute
+#     through the button had a window of 582 packets of 16,163 (0.8%) and the second 8,994,355 bytes (8.5%). Those
+#     five figures are read from each folder's own bytes. The two rates above that come from a **raw** pktmon
+#     capture - 128 and 287.7 MB a minute - have no folder to read: they are the sum of the ``.etl`` and its
+#     conversion, which is a **floor** for what a folder of that wire would be, because a folder adds
+#     ``recording.json`` and a cut per submission.
 #   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
 #     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
 #     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes
@@ -177,28 +180,38 @@ SIZE_MB = 10240                         # --file-size of one recording's .etl, 1
                                         # not reserved (``--file-size 10240`` left 27,536 bytes after 2 s) and C:\
                                         # on this chamber had 101.42e9 bytes (94.46 GiB) free
 KEEP = 5                                # recording folders kept, newest first - fewer than the session's
-                                        # net_runner.NETWORK_KEEP = 20, and it is not what bounds the disk: one
-                                        # folder measured 2.8 MB (a quiet 41.6 s) to 29 MB (a minute through the
-                                        # button) and reaches 17.3e9 bytes for an hour of the heaviest wire, a span
-                                        # of four orders of magnitude that no count of folders can bound. The
-                                        # budget below is what bites; this keeps the ordinary case tidy
-BUDGET_BYTES = 20 * 1024 * MB           # and no more than this many bytes (20 GiB, 21.47e9) in the newest ``KEEP``
+                                        # net_runner.NETWORK_KEEP = 20, and it is not what bounds the disk: the
+                                        # five folders measured ran from 1,640,436 bytes (a quiet 12.25 s) to
+                                        # 105,447,848 (a loud minute through the button), and an hour of the
+                                        # heaviest wire reaches ~23e9, a span of four orders of magnitude that no
+                                        # count of folders can bound. The budget below is what bites; this keeps
+                                        # the ordinary case tidy
+BUDGET_BYTES = 24 * 1024 * MB           # and no more than this many bytes (24 GiB, 25.77e9) in the newest ``KEEP``
                                         # folders **counted together**, which is how ``_prune`` counts: the
                                         # recording that was just made is charged to the budget first
                                         # (``used = _folder_bytes(current)``) and is only never *removed*, so this
-                                        # is the room for all of them and not the room beside the newest one. What
-                                        # it is measured to guarantee: two whole recordings of the longest a
-                                        # session may run (net_session.HARD_CAP_S = 1800 s at 287.7 MB/min of
-                                        # folder, 8.63e9 bytes each) fit side by side, so the recording before this
-                                        # one is not pruned away for being long - which 8 GiB did not do, missing
-                                        # one of them by half a percent - and a whole ``CAP_S`` recording of that
-                                        # wire (17.3e9) fits as well, so an hour-long one does not by itself empty
-                                        # the list. What it cannot bound: a folder larger than all of it, which a
-                                        # window spanning its whole recording would make (the cut is then a second
-                                        # conversion: ~26e9 bytes for an hour of that wire). Then every older
-                                        # folder goes and the disk holds that one, because ``_prune`` never removes
-                                        # the newest - 20 GiB is 21% of the free disk measured above, and that case
-                                        # is a quarter of it
+                                        # is the room for all of them and not the room beside the newest one.
+                                        #
+                                        # Derived so that the input's own shortcoming is in the number. The
+                                        # heaviest wire measured wrote 287.7 MB a minute **of files** (142.8 of
+                                        # ``.etl`` plus 144.9 of conversion, read off a raw capture that had no
+                                        # folder), and that is a floor: a real folder adds ``recording.json`` and a
+                                        # cut per submission, and the largest cut measured was 24.0% of its folder
+                                        # (Task 7's second recording). Allowing that share - a folder of 1.32x its
+                                        # files - a whole recording of the longest a session may run
+                                        # (net_session.HARD_CAP_S = 1800 s) is 11.36e9 bytes, so **two of them fit
+                                        # side by side** with 13% to spare and the recording before this one is not
+                                        # pruned away for being long. 20 GiB missed that by 5.5% and 8 GiB, which
+                                        # reasoned from the floor alone, by far more. One whole ``CAP_S`` recording
+                                        # of that wire at the same share (22.72e9) fits as well, so an hour-long
+                                        # one does not by itself empty the list.
+                                        #
+                                        # What it still cannot bound: a folder larger than all of it, which a
+                                        # window covering its whole recording would make - the cut is then a second
+                                        # conversion, (142.8 + 2 x 144.9) MB a minute, 25.96e9 for an hour, 0.7%
+                                        # above this budget. Then every older folder goes and the disk holds that
+                                        # one, because ``_prune`` never removes the newest. 24 GiB is 25.4% of the
+                                        # free disk measured above
 
 # A session runs for at most ``net_session.HARD_CAP_S``, so a recording must be able to hold a whole one: written as
 # a multiple of it, because a recording that ended mid-session would cut a detonation in half. Twice over leaves

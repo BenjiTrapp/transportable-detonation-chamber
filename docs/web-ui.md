@@ -410,20 +410,24 @@ under it, so a capture can be fetched by its path as well.
 - **The disk.** Only the newest few recording folders are kept, and of those only
   as many as a byte budget holds — all of them counted together, the newest
   included. All three numbers are measured (`webui/net_record.py`). What a minute
-  of recording **costs the disk**, folder and all: **4 to 8 MB** on a quiet wire
-  (three recordings: 4.0, 8.0 and 8.4 MB a minute), **29 and 105 MB** in two runs
-  through the button with a detonation beside it — the same length and the same
-  sample, the wire differing — and **288 MB** when
+  of recording **costs the disk**, folder and all: **4.0 to 8.4 MB** on a quiet
+  wire (three recordings: 4.0, 8.0 and 8.4 MB a minute), **29 and 105 MB** in two
+  runs through the button with a detonation beside it — the same length and the
+  same sample, the wire differing — and **288 MB** when
   the operator's own FIREWALL tab is polling its connections over the recorded
-  adapter — the heaviest wire measured on this chamber, and TDC's own traffic. Of
+  adapter — the heaviest wire measured on this chamber, and TDC's own traffic
+  (that last figure is the two files of a raw capture, so it is a floor for a
+  folder of that wire). Of
   that, the `.etl` itself is 1.0 to 2.0, 9.0, 44.1 and 142.8 MB a minute; the
-  converted capture is 1.0 to 3.1 times the `.etl`, and a whole folder is **2.4 to
-  5.4 times** it — the top of that range when a submission's window covers much
-  of the recording, because that cut is a second copy of what it holds. Hence `SIZE_MB = 10240` (a large limit, see above), `KEEP = 5` folders
-  and `BUDGET_BYTES = 20 GiB` for all of them together — which holds two whole
-  recordings of the longest a session may run at that heaviest rate, so the one
-  before the current is not pruned away for being long. The newest is never
-  removed, so a folder bigger than the whole budget leaves only itself.
+  converted capture is 1.01 to 3.12 times the `.etl`, and a whole folder is
+  **2.4 to 5.4 times** it — the top of that range when a submission's window
+  covers much of the recording, because that cut is a second copy of what it
+  holds (the largest measured was 24 % of its folder). Hence `SIZE_MB = 10240` (a large limit, see above), `KEEP = 5` folders
+  and `BUDGET_BYTES = 24 GiB` for all of them together — which holds two whole
+  recordings of the longest a session may run at that heaviest rate **with that
+  cut share allowed for**, so the one before the current is not pruned away for
+  being long. The newest is never removed, so a folder bigger than the whole
+  budget leaves only itself.
 
 ### Fake internet: the isolated session
 
