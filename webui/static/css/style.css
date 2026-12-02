@@ -12935,7 +12935,7 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
    and each of the four lists this panel draws has a height and scrolls, so that the recording does not push the
    SESSION section below it off the first screen - SESSION stayed on it in every stage of a recording.
    What that check did **not** see, so that the next editor does not read it as covering them: a panel carrying
-   many orphan rows, and the lead tooltip of the live window, which is four sentences inside a title attribute.
+   many orphan rows, and the lead tooltip of the live window, which is three sentences inside a title attribute.
    Neither was among the states looked at, and both are still unobserved. */
 .net-record {
     padding: 4px 14px 8px;
