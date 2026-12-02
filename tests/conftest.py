@@ -62,6 +62,15 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "_net_reports", m._ResultStore(str(tmp_path / "net_results")))
     monkeypatch.setattr(m, "_net_baseline", m.net_baseline.NetBaseline(str(tmp_path / "net_baseline.json")))
     monkeypatch.setattr(m, "_net_upload_dir", lambda: str(tmp_path / "net_uploads"))
+    # DRIVERS tab: the records of a test are its own, and so are the catalog and the policy
+    # it reads - C:\tools\loldrivers is the box's, and a test must not find what is there
+    monkeypatch.setattr(m, "DRIVER_RESULTS_DIR", str(tmp_path / "driver_results"))
+    monkeypatch.setattr(m, "_driver_records",
+                        m._ResultStore(str(tmp_path / "driver_results"), limit=600))
+    monkeypatch.setattr(m, "CATALOG_FILE", str(tmp_path / "loldrivers" / "loldrivers.json"))
+    monkeypatch.setattr(m, "POLICY_FILE", str(tmp_path / "loldrivers" / "policy.xml"))
+    monkeypatch.setattr(m, "_posture_cache", (0.0, None))
+    monkeypatch.setattr(m, "_driver_last_run", None)
     m._alerts_body_cache["entry"] = None
     # the syscall baselines, NTSleuth and the hook allowlist are files of the test's own; no symbol server is asked
     monkeypatch.setattr(m, "NTSLEUTH_DIR", str(tmp_path / "ntsleuth"))
@@ -144,7 +153,8 @@ def make_alert(i, pid, ts, image, ppid=None, parent_name="", engine="sigma",
 
 
 def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
-            export_rva=None, machine=0x8664, sections=(), nameless=(), ordinal_base=1, dll=False) -> bytes:
+            export_rva=None, machine=0x8664, sections=(), nameless=(), ordinal_base=1, dll=False,
+            subsystem=3) -> bytes:
     """A minimal PE whose directories pefile parses.
 
     imports, delay: (module, (function, ...)) pairs — several modules, not one; an int function is an ordinal
@@ -152,6 +162,7 @@ def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
     forwarders:     (name, "MODULE.Function") pairs
     sections:       (name, bytes) pairs, for a section such as ".apiset"
     machine:        0x8664 x64, 0xAA64 arm64
+    subsystem:      the optional header's Subsystem; 3 console, 1 IMAGE_SUBSYSTEM_NATIVE (a kernel driver)
     nameless:       (ordinal, "MODULE.Function" or None) pairs: exports without a name, a forwarder or a definition
     ordinal_base:   the export directory's Base; the named exports, then the forwarders, take Base, Base + 1, ...
     dll:            sets IMAGE_FILE_DLL in the COFF characteristics (0x2022 instead of 0x22)
@@ -235,7 +246,7 @@ def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
         rva += len(data) + (-len(data) % 0x1000)
         offset += raw
     optional = struct.pack("<HBBIIIII", 0x20B, 14, 0, 0, 0x200, 0, 0, 0x1000)
-    optional += struct.pack("<QIIHHHHHHIIIIHH", 0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, rva, 0x200, 0, 3, 0)
+    optional += struct.pack("<QIIHHHHHHIIIIHH", 0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, rva, 0x200, 0, subsystem, 0)
     optional += struct.pack("<QQQQII", 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     directories = bytearray(128)
     for index, entry in ((0, export_dir), (1, import_dir), (13, delay_dir)):

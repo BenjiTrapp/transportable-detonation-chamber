@@ -1,0 +1,1215 @@
+"""The routes of the DRIVERS tab, the record store and the posture read (webui/app.py).
+
+What is tested here is the wiring: the four pure modules are held to their own
+contracts in test_driver_{policy,catalog,inventory,record}.py, and these tests are
+about what `app.py` adds around them - the routes, the store a record survives a
+restart in, the posture every record is stamped with, and the adapter that keeps
+one failed source enumeration from taking the whole inventory with it.
+
+What is *not* tested here, and cannot be: the ctypes fetcher
+(`_Win32DriverReader`) and the PowerShell signature batch. Both only answer on
+Windows, and on this machine they refuse with a reason - which is itself a state
+these tests hold them to. Everything that can be reached without Windows is kept
+out of them and tested on its own: the `ImagePath` shapes in
+`_driver_resolve_path`, the per-source catch in `_DriverSources`, and the
+decoding of a module buffer.
+"""
+
+import ctypes
+import hashlib
+import json
+import ntpath
+import os
+import struct
+import time
+
+import pytest
+
+import driver_inventory
+from app import _normalize_scan
+
+SAMPLES = os.path.join(os.path.dirname(__file__), "samples", "drivers")
+POSTURE_FIELDS = {"secure_boot", "hvci", "blocklist", "testsigning", "kernel_debug", "makemeppl"}
+
+
+def read_bytes(name):
+    with open(os.path.join(SAMPLES, name), "rb") as f:
+        return f.read()
+
+
+TINY = read_bytes("tiny.sys")                   # a native image that imports ntoskrnl.exe
+RENAMED = read_bytes("renamed.sys")             # a PE that is simply not a driver
+TINY_SHA256 = hashlib.sha256(TINY).hexdigest()
+
+LOADED = r"C:\Windows\System32\drivers\tiny.sys"
+DROPPED = r"C:\Users\analyst\AppData\Local\Temp\tiny.sys"
+
+# --- the signer of a driver, as a policy denies one ---------------------------------------------
+#
+# samples/drivers/signer.pem is the certificate "Microsoft Windows Third Party Component CA 2014"
+# (see make_driver_samples.py for where it comes from). The three constants below are not computed
+# here: the first is the value Microsoft's own published blocklist carries for this certificate
+# (`<CertRoot Type="TBS" Value="D8BE9E4D...CF0AE" />` in DriverPolicy_Enforced.xml, version
+# 10.0.29545.0, where it stands under 14 of the 217 signer rules), which is what makes the test of
+# `_tbs_hash` a check against Microsoft's ground truth rather than against the library the
+# implementation uses. The other two are the same TBS bytes under the other two lengths a rule
+# carries, and the certificate's thumbprint - the digest of the *whole* certificate, which is the
+# value a TBS hash is confused with and which this one must not be.
+SIGNER_TBS_SHA256 = "d8be9e4d9074088ef818bc6f6fb64955e90378b2754155126feebbbd969cf0ae"
+SIGNER_TBS_SHA1 = "0c5e5f24590b53bc291e28583acb78e5adc95601"
+SIGNER_TBS_SHA384 = ("260ad59ba706420f68ba212931153bd89f760c464b21be55fba9d014fff32240"
+                     "7859d4ebfb78ea9a3330f60dc9821a63")
+SIGNER_THUMBPRINT = "1906dcf62629b563252c826fdd874efceb6856c6"
+SIGNER_DER_SHA256 = "a0f259a07039908eeb943e223fdf996e5e1e131d9aa6a602ff4672f7b9298aee"
+SIGNER_SUBJECT = "CN=Microsoft Windows Third Party Component CA 2014"
+
+
+def certificate_der(name="signer.pem"):
+    """The DER bytes of a PEM certificate beside this file.
+
+    PEM is what the fixture is kept as - text, which anybody can read with any tool - and
+    the DER it decodes to is the certificate's own bytes, byte for byte: nothing is
+    re-encoded here, so a hash over them is a hash over what the CA published.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    with open(os.path.join(SAMPLES, name), "rb") as fh:
+        certificate = x509.load_pem_x509_certificate(fh.read())
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+def tbs_of(der):
+    """The TBSCertificate of a DER certificate, sliced out by hand: the first element of
+    the outer SEQUENCE, header included.
+
+    A second implementation on purpose. The expectation of a test about a digest must not
+    come out of the same library the code under test uses, or the test says only that the
+    library agrees with itself - so this walks the two DER tag-length headers itself and
+    nothing of `cryptography` is involved.
+    """
+    def header(at):
+        length, head = der[at + 1], 2
+        if length & 0x80:                       # a long form length: n bytes of it follow
+            count = length & 0x7F
+            length = int.from_bytes(der[at + 2:at + 2 + count], "big")
+            head = 2 + count
+        return der[at], head, length
+
+    tag, head, _ = header(0)                    # Certificate ::= SEQUENCE
+    assert tag == 0x30, hex(tag)
+    tag, inner_head, inner_length = header(head)       # its first element: TBSCertificate
+    assert tag == 0x30, hex(tag)
+    return der[head:head + inner_head + inner_length]
+
+
+def leaf_der(issuer):
+    """A DER certificate that names `issuer` as its issuer: the leaf of a chain.
+
+    Made here rather than kept as a fixture, because a chain under the real certificate
+    this file carries cannot be made at all - a CA's key is not in a repository. Nothing
+    of a TBS hash depends on the signature being one that verifies: the hash is over the
+    bytes the issuer signed, and this certificate carries those bytes like any other.
+    """
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Example Driver Publisher")])
+    since = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder()
+                   .subject_name(subject).issuer_name(issuer)
+                   .public_key(key.public_key()).serial_number(0x4242)
+                   .not_valid_before(since).not_valid_after(since + datetime.timedelta(days=365))
+                   .sign(key, hashes.SHA256()))
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+def issuer_name(der):
+    """The subject of a DER certificate, as the issuer field of a certificate under it."""
+    from cryptography import x509
+    return x509.load_der_x509_certificate(der).subject
+
+
+def pkcs7_blob(*certificates):
+    """A PKCS#7 SignedData carrying `certificates` and nothing else.
+
+    What the attribute certificate table of a signed image holds. It is written out here
+    instead of being signed with a key: the code under test reads the certificates out of
+    the blob and verifies nothing, and a hand-written envelope keeps the fixture
+    deterministic. `openssl pkcs7 -print_certs` reads it.
+    """
+    def element(tag, body):
+        if len(body) < 0x80:
+            return bytes([tag, len(body)]) + body
+        count = (len(body).bit_length() + 7) // 8
+        return bytes([tag, 0x80 | count]) + len(body).to_bytes(count, "big") + body
+
+    signed_data = element(0x30,
+                          element(0x02, b"\x01")                       # version
+                          + element(0x31, b"")                         # digestAlgorithms
+                          + element(0x30, element(0x06, bytes([42, 134, 72, 134, 247, 13, 1, 7, 1])))
+                          + element(0xA0, b"".join(certificates))      # [0] certificates
+                          + element(0x31, b""))                        # signerInfos
+    return element(0x30, element(0x06, bytes([42, 134, 72, 134, 247, 13, 1, 7, 2]))
+                   + element(0xA0, signed_data))
+
+
+def signed_pe(data, *certificates):
+    """`data` with an attribute certificate table appended that carries `certificates`.
+
+    What `signtool` leaves behind: one WIN_CERTIFICATE of revision 2 and type
+    PKCS_SIGNED_DATA at the end of the file, and the certificate table's entry in the
+    data directory pointing at it by *file offset* (the one directory that is not an
+    RVA). The Authenticode digest of the image is unchanged by it, which is the point of
+    cutting the table out of that digest - test_driver_record.py holds that side.
+    """
+    import pefile
+    image = pefile.PE(data=data, fast_load=True)
+    directory = image.OPTIONAL_HEADER.DATA_DIRECTORY[4].get_file_offset()
+    image.close()
+    out = bytearray(data)
+    out += bytes(-len(out) % 8)
+    at = len(out)
+    blob = pkcs7_blob(*certificates)
+    entry = struct.pack("<IHH", 8 + len(blob), 0x0200, 0x0002) + blob
+    entry += bytes(-len(entry) % 8)
+    out += entry
+    out[directory:directory + 8] = struct.pack("<II", at, len(entry))
+    return bytes(out)
+
+
+SIGNER_DER = certificate_der()
+SIGNED = signed_pe(TINY, SIGNER_DER)            # tiny.sys, signed under the certificate above
+SIGNED_SHA256 = hashlib.sha256(SIGNED).hexdigest()
+SIGNED_PATH = r"C:\Windows\System32\drivers\signed.sys"
+
+
+class FakeMachine(driver_inventory.SystemReader):
+    """A Windows box as data: what `_DriverSources` reads this machine through.
+
+    `files` maps a path to its bytes; `modules`, `services` and `disk` are the three
+    system sources, each named by path. A source in `fails` raises when it is
+    enumerated, which is what `_DriverSources` has to survive. `missing` names a path
+    the sources claim and the file system does not have.
+    """
+
+    def __init__(self, *, files=None, modules=(), services=(), disk=(), fails=(), missing=()):
+        self.files = {path.lower(): data for path, data in (files or {}).items()}
+        self.modules, self.services, self.disk = list(modules), list(services), list(disk)
+        self.fails, self.missing = set(fails), {path.lower() for path in missing}
+        self.reads = []
+
+    def _fail(self, source):
+        if source in self.fails:
+            raise OSError(f"{source} cannot be enumerated here")
+
+    def kernel_modules(self):
+        self._fail("kernel_modules")
+        return [{"name": ntpath.basename(path), "path": path, "base": 0xFFFFF80012340000, "size": 0x8000}
+                for path in self.modules]
+
+    def kernel_services(self):
+        self._fail("kernel_services")
+        return [{"service": ntpath.basename(path)[:-4], "image_path": path, "start": 3}
+                for path in self.services]
+
+    def driver_files(self):
+        self._fail("driver_files")
+        return list(self.disk)
+
+    def read_file(self, path):
+        self.reads.append(path)
+        if self.stat(path) is None:
+            raise FileNotFoundError(path)
+        return self.files[path.lower()]
+
+    def stat(self, path):
+        if path.lower() in self.missing or path.lower() not in self.files:
+            return None
+        return {"size": len(self.files[path.lower()])}
+
+
+def machine(**kwargs):
+    """A box with tiny.sys loaded from System32, registered as a service and on disk."""
+    files = {LOADED: TINY}
+    files.update(kwargs.pop("files", None) or {})
+    for source, default in (("modules", [LOADED]), ("services", [LOADED]), ("disk", [LOADED])):
+        kwargs.setdefault(source, default)
+    return FakeMachine(files=files, **kwargs)
+
+
+def catalog_file(path, *digests, entry_id="entry-tiny", name="tiny.sys"):
+    """A LOLDrivers catalog on disk that knows one sample, by the digests given."""
+    sample = {"Filename": name, "Publisher": "Example Driver Publisher"}
+    for digest in digests:
+        sample[{64: "SHA256", 40: "SHA1", 32: "MD5"}[len(digest)]] = digest
+    path.write_text(json.dumps([{"Id": entry_id, "Tags": [name], "Category": "vulnerable driver",
+                                 "Commands": {"Command": f"sc.exe create {entry_id}"},
+                                 "KnownVulnerableSamples": [sample]}]), encoding="utf-8")
+    return str(path)
+
+
+def policy_file(path, *rules, signers=(), narrowed=(), references=()):
+    """A Code Integrity policy on disk that denies what the `<Deny .../>` fragments say,
+    the certificate roots `signers` names outright, and the roots `narrowed` names for one
+    publisher only.
+
+    A denied signer is two halves in a policy: a `<Signer>` with its `<CertRoot>`, and a
+    `<DeniedSigner>` of a signing scenario that references it - a `<Signer>` nothing
+    denies is one the policy allows, which is why `driver_policy` wants both. A
+    `<CertPublisher>` beside the root is what makes a rule a narrowed one: 198 of the 217
+    signer rules of Microsoft's published list carry such a narrowing, and such a rule
+    denies that vendor's files under the root and not the root itself.
+
+    `references` are the `RuleID`s the driver scenario references by `<FileRuleRef>`, which
+    is what makes a file rule one Code Integrity enforces. Empty writes no references at
+    all, as a policy fragment has none - and then every file rule counts as enforced,
+    because a policy that references nothing says nothing about enforcement.
+    """
+    denied = "".join(f'<Signer ID="ID_SIGNER_{at}" Name="Example Vendor Code Signing">'
+                     f'<CertRoot Type="TBS" Value="{tbs}" /></Signer>'
+                     for at, tbs in enumerate(signers))
+    denied += "".join(f'<Signer ID="ID_SIGNER_N{at}" Name="Example Class 3 Code Signing CA">'
+                      f'<CertRoot Type="TBS" Value="{tbs}" />'
+                      '<CertPublisher Value="Another Vendor Ltd" /></Signer>'
+                      for at, tbs in enumerate(narrowed))
+    identifiers = [f"ID_SIGNER_{at}" for at in range(len(signers))]
+    identifiers += [f"ID_SIGNER_N{at}" for at in range(len(narrowed))]
+    denied_signers = "<DeniedSigners>%s</DeniedSigners>" % "".join(
+        f'<DeniedSigner SignerId="{at}" />' for at in identifiers) if identifiers else ""
+    file_rules_ref = "<FileRulesRef>%s</FileRulesRef>" % "".join(
+        f'<FileRuleRef RuleID="{at}" />' for at in references) if references else ""
+    scenario = (f"<Signers>{denied}</Signers><SigningScenarios><SigningScenario Value=\"131\""
+                ' ID="ID_SIGNINGSCENARIO_DRIVERS_1"><ProductSigners>'
+                f"{file_rules_ref}{denied_signers}</ProductSigners></SigningScenario>"
+                "</SigningScenarios>") if identifiers or references else ""
+    path.write_text("<SiPolicy><FileRules>" + "".join(rules) + "</FileRules>" + scenario
+                    + "</SiPolicy>", encoding="utf-8")
+    return str(path)
+
+
+def artifacts(tdc, monkeypatch, tmp_path, *, catalog=(), policy=(), signers=(), narrowed=(),
+              references=()):
+    """Point CATALOG_FILE and POLICY_FILE at files of this test's own."""
+    monkeypatch.setattr(tdc, "CATALOG_FILE", catalog_file(tmp_path / "loldrivers.json", *catalog))
+    monkeypatch.setattr(tdc, "POLICY_FILE",
+                        policy_file(tmp_path / "policy.xml", *policy, signers=signers,
+                                    narrowed=narrowed, references=references))
+
+
+def inventory(tdc, monkeypatch, reader):
+    """Run the inventory against `reader` instead of against this machine."""
+    monkeypatch.setattr(tdc, "_win32_system_reader", lambda: reader)
+    monkeypatch.setattr(tdc, "_save_scan_history", lambda history: None)
+    return reader
+
+
+def overrunning(tdc, monkeypatch, reader, seconds=0.4):
+    """A run of `reader` that will not be finished when its request gives up: its listing
+    of the disk is held up, and the timeout is shorter than that."""
+    disk = reader.driver_files
+
+    def slow():
+        time.sleep(seconds)
+        return disk()
+    reader.driver_files = slow
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
+    return inventory(tdc, monkeypatch, reader)
+
+
+def module_buffer(tdc, rows):
+    """What `NtQuerySystemInformation(SystemModuleInformation)` writes, for the
+    `(path, base, size)` rows given: a count, then that many module structures."""
+    modules = (tdc._RTL_PROCESS_MODULE_INFORMATION * len(rows))()
+    for slot, (path, base, size) in zip(modules, rows):
+        slot.ImageBase, slot.ImageSize = base, size
+        slot.FullPathName = path.encode("ascii")
+        slot.OffsetToFileName = len(path) - len(ntpath.basename(path))
+    at = tdc._RTL_PROCESS_MODULES.Modules.offset
+    buffer = ctypes.create_string_buffer(at + ctypes.sizeof(modules))
+    ctypes.memmove(buffer, ctypes.byref(ctypes.c_ulong(len(rows))), ctypes.sizeof(ctypes.c_ulong))
+    ctypes.memmove(ctypes.addressof(buffer) + at, modules, ctypes.sizeof(modules))
+    return buffer
+
+
+# --- the posture of the box ---------------------------------------------------------------------
+
+
+def test_posture_reports_every_field_even_when_nothing_can_be_read(tdc, client):
+    d = client.get("/api/posture").get_json()
+    assert POSTURE_FIELDS <= set(d)
+
+
+def test_a_posture_field_nothing_could_read_is_none_with_a_reason(tdc, client):
+    """A missing key would read as "off"; None with a reason beside it is a state."""
+    d = client.get("/api/posture").get_json()
+    for field in sorted(POSTURE_FIELDS):
+        assert d[field] is None, field                 # nothing of it can be read off a Mac
+        assert d["detail"][field], field               # and every field says why not
+    assert d["read_at"]
+
+
+def test_a_posture_switch_that_raises_is_a_reason_and_not_the_banner_s_fate(tdc):
+    """Five switches still say what the box is doing when the sixth cannot be read, which
+    is the only part of the posture read that can be held to anything off Windows."""
+    assert tdc._posture_field(lambda: (True, "read from here"), "a switch") == (True, "read from here")
+    value, detail = tdc._posture_field(lambda: 1 / 0, "the kernel debugger state")
+    assert value is None
+    assert detail == "the kernel debugger state could not be read: ZeroDivisionError: division by zero"
+
+
+# --- the inventory, the list and the dossier ----------------------------------------------------
+
+
+def test_drivers_is_empty_before_an_inventory_run(tdc, client):
+    assert client.get("/api/drivers").get_json()["drivers"] == []
+
+
+def test_inventory_stores_records_and_lists_them(tdc, client, monkeypatch, tmp_path):
+    # SystemReader gefälscht, Katalog und Policy aus den Fixtures
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,))
+    inventory(tdc, monkeypatch, machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
+    assert client.get("/api/drivers").get_json()["drivers"][0]["sha256"]
+
+
+def test_a_record_survives_a_restart_through_the_result_store(tdc, client, monkeypatch, app_module):
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    sha = client.get("/api/drivers").get_json()["drivers"][0]["sha256"]
+    app_module._driver_records = app_module._ResultStore(app_module.DRIVER_RESULTS_DIR, limit=600)
+    assert client.get(f"/api/drivers/{sha}").status_code == 200
+
+
+def test_an_unknown_sha256_is_404(tdc, client):
+    assert client.get("/api/drivers/" + "ff" * 32).status_code == 404
+
+
+def test_a_bad_sha256_is_400_not_404(tdc, client):
+    assert client.get("/api/drivers/nope").status_code == 400
+
+
+def test_the_dossier_is_the_whole_record_and_the_row_is_what_the_list_shows(
+        tdc, client, monkeypatch, tmp_path):
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_OTHER" FileName="other.sys" />',))
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    # the columns of the list: name, signer, BYOVD state, how many findings, loaded or not
+    assert row["name"] == "tiny.sys" and row["source"] == "loaded" and row["flag_count"] == 0
+    assert row["loaded"]["service"] == "tiny" and row["signer"] is None
+    assert row["catalog"]["id"] == "entry-tiny" and row["blocklist"]["state"] == "allowed"
+    assert row["severity"] == "high"               # in the catalog and no rule denies it: BYOVD
+    record = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]
+    # one path claimed by three sources is one row under the strongest of them
+    # (driver_inventory._merged); that a service points at it is in `loaded`
+    assert record["paths"] == [LOADED] and record["sources"] == ["loaded"]
+    assert record["kind"] == "wdm" and record["arch"] == "x64" and record["md5"]
+    assert record["posture"] and record["analyzed_at"] == row["analyzed_at"]
+
+
+def test_the_blocklist_dict_reaches_the_api_verbatim(tdc, client, monkeypatch, tmp_path):
+    """`unknown` has three causes and only `policy_source` with an empty `basis` tells
+    them apart, so the matcher's dict is passed through whole - in the row and in the
+    dossier. `uncompared` travels with it: it is what the policy could not be asked, as
+    `complete` is what this file could not answer."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_X" FileName="tiny.sys" />',))
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"] == {"state": "blocked", "rule_kind": "filename", "rule_id": "ID_DENY_X",
+                                "policy_source": "xml", "basis": ["filename"], "complete": True,
+                                "uncompared": []}
+    assert client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]["blocklist"] == row["blocklist"]
+
+
+def test_without_a_policy_the_state_is_unknown_and_names_no_source(tdc, client, monkeypatch, tmp_path):
+    """The first of the three causes of `unknown`: there is no policy at all, which is
+    told from "nothing could be compared" by `policy_source` being None."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,))
+    monkeypatch.setattr(tdc, "POLICY_FILE", str(tmp_path / "no-policy-here.xml"))
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    blocklist = client.get("/api/drivers").get_json()["drivers"][0]["blocklist"]
+    assert blocklist["state"] == "unknown" and blocklist["policy_source"] is None
+    assert blocklist["basis"] == [] and blocklist["complete"] is False
+
+
+def test_a_driver_whose_file_is_gone_is_a_record_with_a_state(tdc, client, monkeypatch):
+    """A service pointing at a file nobody can read is a row that says so: no digest,
+    a state, and not a driver that was silently dropped."""
+    inventory(tdc, monkeypatch, FakeMachine(services=[r"C:\temp\vanished.sys"]))
+    assert client.post("/api/drivers/inventory").status_code == 200
+    rows = client.get("/api/drivers").get_json()["drivers"]
+    assert len(rows) == 1 and rows[0]["sha256"] is None
+    assert rows[0]["state"] == "missing" and rows[0]["detail"] == "no file at this path"
+    # a missing digest is no identity: the record is listed, and the dossier is for digests
+    assert client.get("/api/drivers/" + rows[0]["id"]).status_code == 400
+
+
+# --- a deny rule Code Integrity would not apply (the two Criticals of the fix wave) ------------
+
+
+def test_a_deny_rule_no_signing_scenario_references_does_not_block_a_driver(
+        tdc, client, monkeypatch, tmp_path):
+    """Critical 1, end to end. Code Integrity enforces a file rule only where a signing
+    scenario references it, and 50 of the 1713 `<Deny>` rules of Microsoft's published list
+    (10.0.29545.0) are referenced from nowhere at all - the whole `ID_DENY_IOBITUNLOCKER_*`
+    family, over a LOLDrivers entry (Cuba ransomware) that loads.
+
+    Such a rule answered `blocked` with `severity: low` - the quiet state - and the tab
+    printed "Code Integrity refuses to load it while the policy is in force" about a driver
+    nothing stops. Now it is the BYOVD row it is, and the rule is named as one the policy
+    could not be asked.
+    """
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=(f'<Deny ID="ID_DENY_IOBITUNLOCKER_3" Hash="{TINY_SHA256.upper()}" />',
+                      '<Deny ID="ID_DENY_LIVE" FileName="notthis.sys" />'),
+              references=("ID_DENY_LIVE",))
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["uncompared"] == ["unenforced"]
+    assert row["severity"] == "high"          # the BYOVD finding, not a quiet `blocked`/`low`
+    # and the policy still carries the rule: it is counted, not dropped
+    assert client.get("/api/drivers/catalog").get_json()["policy"]["counts"] == {"hash": 1,
+                                                                                 "filename": 1}
+
+
+def test_a_file_name_rule_scoped_to_a_version_window_does_not_block_a_driver(
+        tdc, client, monkeypatch, tmp_path):
+    """Critical 2, end to end. `ID_DENY_KLMD` of the published list denies `klmd.sys` up to
+    version 2.13.0.10, and Code Integrity reads that version out of the file's own version
+    resource. A record carries neither a file version nor an original file name - and one
+    live rule, `FileName="安全专用"`, is no name any file on disk has, which is what these
+    values are - so a current Kaspersky `klmd.sys` read `blocked` by a rule that does not
+    reach it while Code Integrity loads it.
+    """
+    path = r"C:\Windows\System32\drivers\klmd.sys"
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD" FileName="klmd.sys" MinimumFileVersion="0.0.0.0"'
+                      ' MaximumFileVersion="2.13.0.10" />',
+                      f'<Deny ID="ID_DENY_H" Hash="{"ab" * 32}" />'))
+    inventory(tdc, monkeypatch, FakeMachine(files={path: TINY}, modules=[path], disk=[path]))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["name"] == "klmd.sys"
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["basis"] == ["sha256", "authenticode_sha256"]   # not `filename`
+    assert row["blocklist"]["uncompared"] == ["filename_narrowed"]
+    assert row["severity"] == "high"
+    # an unscoped rule of the same name is compared and does block, as it always did
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_ALL" FileName="klmd.sys"'
+                      ' MinimumFileVersion="0.0.0.0"'
+                      ' MaximumFileVersion="65535.65535.65535.65535" />',))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked" and row["blocklist"]["rule_id"] == "ID_DENY_KLMD_ALL"
+    # and so does the other shape Microsoft writes "every version" in: a lone
+    # MinimumFileVersion is the range's *upper* end on a deny rule, so 65535.65535.65535.65535
+    # alone reaches every version. Reading it as a lower bound made this row `allowed` about
+    # a known-vulnerable driver the policy does block
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_MIN" FileName="klmd.sys"'
+                      ' MinimumFileVersion="65535.65535.65535.65535" />',))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked"
+    assert row["blocklist"]["rule_id"] == "ID_DENY_KLMD_MIN"
+    assert row["blocklist"]["uncompared"] == []
+    # while the same attribute at the floor denies only 0.0.0.0, i.e. nothing: not blocked,
+    # and the gap named rather than a rule cited
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_NOOP" FileName="klmd.sys"'
+                      ' MinimumFileVersion="0.0.0.0" />',
+                      f'<Deny ID="ID_DENY_H" Hash="{"ab" * 32}" />'))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["uncompared"] == ["filename_narrowed"]
+
+
+# --- a path a sample wrote is not a path this box opens ----------------------------------------
+
+
+@pytest.mark.parametrize("image_path,resolved", [
+    (r"\??\UNC\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"\\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
+    ("C:\\temp\\vuln.sys\nC:\\Windows\\System32\\drivers\\tiny.sys", None),
+])
+def test_a_path_that_is_no_file_on_a_drive_of_this_box_is_never_opened(
+        tdc, client, monkeypatch, image_path, resolved):
+    """Every path of this tab comes out of a registry a detonated sample can write, and
+    three shapes of it are not a driver file: a share, which `os.stat` would reach out to
+    and authenticate against from inside the chamber; a device, which `isabs` calls
+    absolute and which would be read up to 64 MB; and a path with a newline, which would
+    put a second line into the list the signature batch hands PowerShell and make the real
+    path's answer unfindable.
+
+    Each is carried as `unreadable` with that as the reason - the row still names the path,
+    because a driver service pointing at a share is a finding - and nothing is opened.
+    """
+    reader = inventory(tdc, monkeypatch, FakeMachine(services=[image_path]))
+    assert client.post("/api/drivers/inventory").status_code == 200
+    rows = client.get("/api/drivers").get_json()["drivers"]
+    assert len(rows) == 1 and rows[0]["sha256"] is None
+    assert rows[0]["state"] == "unreadable", rows[0]
+    assert "not a path on a drive of this box" in rows[0]["detail"], rows[0]["detail"]
+    assert reader.reads == [], "the path was opened"
+    if resolved:
+        assert rows[0]["paths"] == [resolved]
+
+
+def test_the_path_guard_is_the_one_the_signature_batch_uses(tdc):
+    """One predicate for both places: the row's state and the lines of the verify listing.
+    A path with a newline in it would otherwise be two lines in that file."""
+    assert tdc._driver_local(r"C:\Windows\System32\drivers\tiny.sys")
+    for path in (r"\\host\share\x.sys", r"\\.\PhysicalDrive0", "C:\\a.sys\nC:\\b.sys",
+                 r"\Device\HarddiskVolume3\temp\vuln.sys", r"System32\drivers\x.sys", "", None):
+        assert not tdc._driver_local(path), path
+    assert tdc._driver_verify_paths([r"C:\a.sys", r"C:\a.sys", r"\\host\share\x.sys",
+                                     "C:\\b.sys\nC:\\c.sys"]) == [r"C:\a.sys"]
+
+
+def test_the_list_filters_by_source_and_by_blocklist_state(tdc, client, monkeypatch, tmp_path):
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,))
+    inventory(tdc, monkeypatch, machine(files={DROPPED: RENAMED}, disk=[LOADED, DROPPED]))
+    client.post("/api/drivers/inventory")
+    assert client.get("/api/drivers").get_json()["count"] == 2
+    assert [r["name"] for r in client.get("/api/drivers?source=loaded").get_json()["drivers"]] \
+        == ["tiny.sys"]
+    assert client.get("/api/drivers?blocklist=unknown").get_json()["count"] == 2
+    assert client.get("/api/drivers?blocklist=blocked").get_json()["drivers"] == []
+    assert client.get("/api/drivers?source=nonsense").status_code == 400
+    assert client.get("/api/drivers?blocklist=nonsense").status_code == 400
+
+
+# --- one source that fails is not the inventory's fate (carried finding 1) ----------------------
+
+
+@pytest.mark.parametrize("source", ["kernel_modules", "kernel_services", "driver_files"])
+def test_a_source_that_cannot_be_enumerated_is_named_and_the_rest_is_inventoried(
+        tdc, client, monkeypatch, source):
+    """EnumDeviceDrivers fails without the privilege for it and the registry can be
+    refused, so a run that lost one source answers with the two it has and names the
+    third - never a 500, and never an inventory that silently lost the loaded
+    modules."""
+    inventory(tdc, monkeypatch, machine(fails=[source]))
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["sources"][source]["state"] == "failed"
+    assert "cannot be enumerated here" in answer["sources"][source]["detail"]
+    for other in {"kernel_modules", "kernel_services", "driver_files"} - {source}:
+        assert answer["sources"][other] == {"state": "ok", "count": 1, "skipped": 0,
+                                            "detail": None}
+    assert answer["count"] == 1 and answer["drivers"][0]["sha256"] == TINY_SHA256
+
+
+def test_a_source_that_had_to_leave_rows_out_is_partial_and_says_how_many(tdc, client, monkeypatch):
+    """A service key the registry refuses is the row that matters most: a driver outside
+    System32\\drivers - `C:\\temp\\vuln.sys` from an `sc create`, the BYOVD case - is
+    reachable only through its service key, so a source that lost one must not read as
+    complete. A short count with nothing beside it is not readable as short."""
+    reader = machine()
+    reader.skipped = {"kernel_services": {"count": 2, "detail": r"vuln: [Error 5] Access is denied"}}
+    inventory(tdc, monkeypatch, reader)
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["sources"]["kernel_services"] == {
+        "state": "partial", "count": 1, "skipped": 2,
+        "detail": "2 of 3 could not be read: vuln: [Error 5] Access is denied"}
+    # the other two said nothing about losses, and nothing is invented for them
+    assert answer["sources"]["driver_files"] == {"state": "ok", "count": 1, "skipped": 0,
+                                                "detail": None}
+    assert answer["count"] == 1              # and the run still answers what it has
+
+
+@pytest.mark.parametrize("kind,is_driver", [
+    (1, True),                  # SERVICE_KERNEL_DRIVER
+    (2, True),                  # SERVICE_FILE_SYSTEM_DRIVER
+    (16, False),                # SERVICE_WIN32_OWN_PROCESS
+    (32, False),                # SERVICE_WIN32_SHARE_PROCESS
+    (None, False),              # a key with no Type value at all
+])
+def test_only_a_kernel_or_file_system_service_is_a_driver(tdc, kind, is_driver):
+    """The other half of the two `None`s: a key whose `Type` is not a driver's is a row
+    that is not there, and must not be counted as a loss or degrade the source. A key that
+    could not be *read* raises instead, one level up, where it is counted."""
+    row = tdc._driver_service_row("vuln", kind, r"\??\C:\temp\vuln.sys", 3)
+    assert bool(row) is is_driver
+    if is_driver:
+        assert row == {"service": "vuln", "image_path": r"\??\C:\temp\vuln.sys", "start": 3}
+
+
+def test_a_run_whose_every_source_failed_answers_what_it_has(tdc, client, monkeypatch):
+    inventory(tdc, monkeypatch, machine(fails=["kernel_modules", "kernel_services", "driver_files"]))
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["count"] == 0 and answer["drivers"] == []
+    assert {source["state"] for source in answer["sources"].values()} == {"failed"}
+
+
+def test_the_source_adapter_asks_each_source_once(tdc):
+    """`collect` reads each source once; the adapter must not turn that into two reads
+    of the registry and of System32."""
+    asked = []
+
+    class Counting(FakeMachine):
+        def kernel_modules(self):
+            asked.append("kernel_modules")
+            return super().kernel_modules()
+
+    sources = tdc._DriverSources(Counting(modules=[LOADED], files={LOADED: TINY}))
+    found = driver_inventory.collect(sources)
+    assert asked == ["kernel_modules"] and [row.path for row in found] == [LOADED]
+
+
+# --- the shapes an ImagePath comes in (carried finding 2) ---------------------------------------
+
+
+@pytest.mark.parametrize("raw,resolved", [
+    (r"C:\Windows\System32\drivers\foo.sys", r"C:\Windows\System32\drivers\foo.sys"),
+    (r"\SystemRoot\System32\drivers\foo.sys", r"C:\Windows\System32\drivers\foo.sys"),
+    (r"\systemroot\system32\drivers\foo.sys", r"C:\Windows\system32\drivers\foo.sys"),
+    (r"System32\drivers\foo.sys", r"C:\Windows\System32\drivers\foo.sys"),
+    (r"\??\C:\temp\vuln.sys", r"C:\temp\vuln.sys"),
+    (r"\??\UNC\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"%SystemRoot%\System32\drivers\foo.sys", r"C:\Windows\System32\drivers\foo.sys"),
+    (r"\\host\share\vuln.sys", r"\\host\share\vuln.sys"),
+    (r"\Device\HarddiskVolume3\temp\vuln.sys", r"\Device\HarddiskVolume3\temp\vuln.sys"),
+    ("", ""),
+    (None, ""),
+])
+def test_an_image_path_is_resolved_in_every_shape_windows_writes(tdc, raw, resolved):
+    """Unresolved, a driver that is there reads as `state: missing` - a lie the tab
+    would show as a fact. The volume-device path is the limit: it is left as it
+    stands, because resolving it needs the drive letter map, and a path that cannot be
+    resolved is answered as it came rather than guessed at."""
+    assert tdc._driver_resolve_path(raw, r"C:\Windows") == resolved
+
+
+def test_a_relative_image_path_keeps_a_driver_off_the_missing_list(tdc, client, monkeypatch):
+    """The two registry shapes, end to end: `\\SystemRoot\\System32\\drivers\\tiny.sys`
+    and the bare-relative `System32\\drivers\\tiny.sys` are the same file as the loaded
+    module, so they merge into one record instead of adding two that read `missing`."""
+    monkeypatch.setattr(tdc, "_driver_system_root", lambda: r"C:\Windows")
+    reader = inventory(tdc, monkeypatch, machine())
+    reader.services = [r"\SystemRoot\System32\drivers\tiny.sys"]
+    reader.disk = [r"System32\drivers\tiny.sys"]
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["count"] == 1 and answer["drivers"][0]["state"] == "ok"
+    assert answer["drivers"][0]["paths"] == [LOADED]
+
+
+# --- the signature, asked once per run (carried finding 3) --------------------------------------
+
+
+def test_every_path_is_verified_in_one_batch_per_run(tdc, client, monkeypatch):
+    """One `Get-AuthenticodeSignature` per path is ~400 PowerShell processes for one run
+    of this box, so they go in one batch - and each path still gets its own answer,
+    because `driver_record` takes the one that found a signer (the copy in System32 is
+    catalog-signed, the one a sample dropped in Temp is not)."""
+    calls = []
+
+    def batch(paths):
+        calls.append(sorted(paths))
+        return {LOADED.lower(): {"signer": "Example Driver Publisher", "publisher": "CN=Example",
+                                 "tbs": None, "status": "Valid", "signed_at": None}}, "not asked"
+
+    monkeypatch.setattr(tdc, "_driver_verify_batch", batch)
+    inventory(tdc, monkeypatch, machine(files={DROPPED: TINY}, disk=[LOADED, DROPPED]))
+    client.post("/api/drivers/inventory")
+    assert calls == [sorted([LOADED, DROPPED])]        # one batch, both paths, and no second one
+    record = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]
+    assert record["signer"] == "Example Driver Publisher" and record["signature"]["status"] == "Valid"
+    # the same bytes under two paths are one record with both paths and both sources
+    assert record["paths"] == [LOADED, DROPPED] and record["sources"] == ["loaded", "disk"]
+
+
+def test_a_path_the_batch_said_nothing_about_is_a_signature_with_a_reason(tdc, client, monkeypatch):
+    """Nothing can be verified on this machine at all, and that is the state: the record
+    says it could not be asked, and does not read as unsigned."""
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    signature = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]["signature"]
+    assert signature["signer"] is None and signature["status"] == "unknown"
+    assert "Windows" in signature["detail"]
+
+
+def test_a_signature_batch_that_answered_for_nothing_is_a_named_state_of_the_run(
+        tdc, client, monkeypatch):
+    """The batch is one PowerShell run with one timeout for all ~400 paths, so it fails for
+    the whole box at once: every record then carries `signer: None` and a `detail`. A run
+    line that said `ok` for its three enumerations while the signer half of every answer is
+    absent would read as a complete inventory, which is the one thing that line exists
+    against - so the batch is the fourth source of a run and says what it answered.
+    """
+    inventory(tdc, monkeypatch, machine())
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"]["state"] == "failed"
+    assert answer["signatures"] == {"state": "failed", "asked": 1, "answered": 0,
+                                    "detail": tdc.VERIFY_WINDOWS_ONLY}
+    assert client.get("/api/drivers").get_json()["run"]["signatures"]["state"] == "failed"
+
+    # a batch that answered for every path it was given says `ok` and names no reason
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(LOADED))
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"] == {"state": "ok", "asked": 1, "answered": 1, "detail": None}
+
+    # and one that answered for some of them is `partial`: the paths with no answer are
+    # the records that will carry a `detail`, and the run says how many there were
+    reader = inventory(tdc, monkeypatch, machine(files={DROPPED: RENAMED},
+                                                 disk=[LOADED, DROPPED]))
+    assert reader
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["signatures"]["state"] == "partial"
+    assert (answer["signatures"]["asked"], answer["signatures"]["answered"]) == (2, 1)
+    assert answer["signatures"]["detail"]
+
+
+# --- the signer rules of a policy, over the TBS hash --------------------------------------------
+
+
+def verified(*paths, signer="Example Driver Publisher"):
+    """A `_driver_verify_batch` that answers for `paths` as Get-AuthenticodeSignature does.
+
+    It is faked because PowerShell is the half of the answer this machine cannot have -
+    and it answers with no TBS hash, because that is what Get-AuthenticodeSignature
+    publishes: a thumbprint and no TBS hash. What the test is about is the other half,
+    which is computed from the file's own bytes and is therefore real here.
+    """
+    answers = {path.lower(): {"signer": signer, "publisher": f"CN={signer}", "tbs": None,
+                              "status": "Valid", "signed_at": None} for path in paths}
+    return lambda wanted: (answers, "no answer for this path")
+
+
+def signed_machine(path=SIGNED_PATH, data=SIGNED):
+    """A box with one driver, loaded from System32 and signed."""
+    return FakeMachine(files={path: data}, modules=[path], disk=[path])
+
+
+def test_the_signer_fixture_is_the_certificate_microsofts_blocklist_denies():
+    """Every expectation of the tests below rests on these bytes being that certificate,
+    so a fixture somebody replaced is caught here and not as three wrong digests."""
+    from cryptography import x509
+    assert hashlib.sha256(SIGNER_DER).hexdigest() == SIGNER_DER_SHA256
+    assert SIGNER_SUBJECT in x509.load_der_x509_certificate(SIGNER_DER).subject.rfc4514_string()
+
+
+def test_the_verifier_computes_the_tbs_hash_not_the_thumbprint(tdc):
+    """A TBS hash is not a thumbprint, and the whole gap this closes hangs on it.
+
+    A thumbprint is a digest over the whole certificate, the issuer's signature included;
+    a policy's `CertRoot Type="TBS"` carries a digest over the TBSCertificate alone - the
+    part the issuer signed. The two are different values over overlapping bytes, so a
+    thumbprint held against a signer rule matches nothing and reads as "no rule matched".
+
+    The expectations come from two places outside the implementation: `SIGNER_TBS_SHA256`
+    is the value Microsoft's published blocklist denies this certificate by, and `tbs_of`
+    slices the TBSCertificate out of the DER by hand, so no digest here is checked against
+    the library that computed it.
+    """
+    assert tdc._tbs_hash(SIGNER_DER) == SIGNER_TBS_SHA1
+    assert tdc._tbs_hash(SIGNER_DER) != hashlib.sha1(SIGNER_DER).hexdigest()
+    assert hashlib.sha1(SIGNER_DER).hexdigest() == SIGNER_THUMBPRINT     # what it is not
+    assert tdc._tbs_hash(SIGNER_DER, "sha256") == SIGNER_TBS_SHA256      # Microsoft's own value
+    assert tdc._tbs_hash(SIGNER_DER, "sha384") == SIGNER_TBS_SHA384
+    for algorithm in ("sha1", "sha256", "sha384"):
+        assert tdc._tbs_hash(SIGNER_DER, algorithm) == \
+            hashlib.new(algorithm, tbs_of(SIGNER_DER)).hexdigest(), algorithm
+
+
+def test_every_certificate_of_the_signature_is_a_candidate_in_every_length(tdc):
+    """A rule says no more about its value than how long it is, and the published list
+    carries all three lengths (116 of its 217 signer rules are 20 bytes, 84 are 32, 17 are
+    48), so each certificate is hashed under each of them. The first candidate is what the
+    record shows: the digest the certificate's own signature algorithm names, which is the
+    one a policy written for it carries."""
+    tbs, candidates = tdc._signer_tbs(SIGNED)
+    assert tbs == SIGNER_TBS_SHA256 and candidates[0] == tbs
+    assert set(candidates) == {SIGNER_TBS_SHA1, SIGNER_TBS_SHA256, SIGNER_TBS_SHA384}
+    assert SIGNER_THUMBPRINT not in candidates
+
+
+def test_the_root_of_the_chain_is_the_tbs_hash_the_record_shows(tdc):
+    """`CertRoot` names the root of the chain in the rule's sense, which for a driver's
+    signature is the CA above the vendor and not the leaf that names it - the certificate
+    Microsoft's list denies 14 times over. The leaf stays a candidate behind it."""
+    leaf = leaf_der(issuer_name(SIGNER_DER))
+    tbs, candidates = tdc._signer_tbs(signed_pe(TINY, leaf, SIGNER_DER))
+    assert tbs == SIGNER_TBS_SHA256
+    leaf_tbs = hashlib.sha256(tbs_of(leaf)).hexdigest()
+    assert leaf_tbs in candidates and candidates.index(tbs) < candidates.index(leaf_tbs)
+
+
+def test_a_file_with_no_embedded_signature_has_no_tbs_hash_to_compare(tdc):
+    """Nothing is ever guessed at: a file with no signature, a file that is no PE and a
+    certificate table that cannot be read all yield no hash, which the matcher reports as
+    `complete` false - and never a digest over the wrong bytes."""
+    assert tdc._signer_tbs(TINY) == (None, [])
+    assert tdc._signer_tbs(b"MZ this is not a PE") == (None, [])
+    assert tdc._signer_tbs(signed_pe(TINY, b"\x30\x03\x02\x01\x01")) == (None, [])
+
+
+def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client, monkeypatch, tmp_path):
+    """The gap, closed end to end through the route: the policy denies the certificate root
+    of the driver's signature **outright** - the shape 19 of the 217 signer rules of
+    Microsoft's list have, and the only one that can be compared - and says nothing else
+    about the file, so the record reads `blocked` with that rule as its evidence. The
+    rule's value is upper case as Microsoft writes it, and the comparison is a comparison
+    and not a case question."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
+              signers=(SIGNER_TBS_SHA256.upper(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
+    record = client.get(f"/api/drivers/{SIGNED_SHA256}").get_json()["driver"]
+    assert record["signature"]["tbs"] == SIGNER_TBS_SHA256
+    assert record["signature"]["signer"] == "Example Driver Publisher"   # the PowerShell half
+    assert record["blocklist"] == {"state": "blocked", "rule_kind": "signer",
+                                   "rule_id": "ID_SIGNER_0", "policy_source": "xml",
+                                   "basis": ["signer_tbs"], "complete": True,
+                                   "uncompared": []}
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["severity"] == "low"             # a known-vulnerable driver a rule stops
+
+
+def test_a_driver_under_a_narrowed_signer_rule_is_not_blocked(tdc, client, monkeypatch, tmp_path):
+    """The round-1 ruling on task 10, end to end. The policy denies the very CA this driver
+    is signed under - but for another vendor's files (`<CertPublisher>`), which is the shape
+    198 of the 217 signer rules of Microsoft's list have, among them the 14 over
+    "Microsoft Windows Third Party Component CA 2014" that every attested third-party
+    driver chains to.
+
+    Nothing of the record can answer the narrowing, so the rule is compared with nothing:
+    the driver is **not** blocked, the rule is named as one the policy could not be asked,
+    and the row keeps the BYOVD severity it has as a known-vulnerable driver no rule
+    stopped. Matching such a rule by its root alone would have turned this very row into a
+    quiet `blocked`/`low`.
+
+    Where that is said is `uncompared` and not `complete` (Ruling 21, as corrected): the
+    narrowed rule is a gap in the policy, the same on every row of a run, while `complete`
+    is about the values this file brought - and this file brought every one a compared rule
+    kind wanted.
+    """
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,),
+              policy=('<Deny ID="ID_DENY_OTHER" FileName="notthis.sys" />',),
+              narrowed=(SIGNER_TBS_SHA256.upper(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    client.post("/api/drivers/inventory")
+    record = client.get(f"/api/drivers/{SIGNED_SHA256}").get_json()["driver"]
+    assert record["signature"]["tbs"] == SIGNER_TBS_SHA256        # the hash was computed
+    assert record["blocklist"]["state"] == "allowed"              # and held against nothing
+    assert record["blocklist"]["rule_kind"] is None and record["blocklist"]["rule_id"] is None
+    assert record["blocklist"]["basis"] == ["filename"]           # `signer_tbs` is not in it
+    assert record["blocklist"]["complete"] is True
+    assert record["blocklist"]["uncompared"] == ["signer_narrowed"]
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["severity"] == "high"            # the BYOVD finding, not a silenced one
+
+
+def test_a_rule_that_names_the_leaf_certificate_blocks_as_well(tdc, client, monkeypatch, tmp_path):
+    """The list denies some drivers by the CA above them and others by the vendor's own
+    certificate, and a rule carries its value and not the level it was made at - so every
+    certificate of the chain is held against the rules, the leaf included."""
+    leaf = leaf_der(issuer_name(SIGNER_DER))
+    image = signed_pe(TINY, leaf, SIGNER_DER)
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(hashlib.sha256(image).hexdigest(),),
+              signers=(hashlib.sha256(tbs_of(leaf)).hexdigest(),))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine(data=image))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked" and row["blocklist"]["rule_kind"] == "signer"
+    assert row["blocklist"]["rule_id"] == "ID_SIGNER_0"
+
+
+def test_a_signed_driver_no_signer_rule_denies_is_a_comparison_that_was_made(tdc, client,
+                                                                             monkeypatch, tmp_path):
+    """The other half of closing the gap: a signer rule this chain is not named by is a
+    comparison that *was* made, so `signer_tbs` is in the basis and the answer is complete.
+    Before this task the same row said `complete` false with an empty basis, which is the
+    honest reading of having nothing to compare - and the loudest finding of the tab
+    (`allowed` about a driver the catalog knows) could never be a complete one."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(SIGNED_SHA256,), signers=("bb" * 20,))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(SIGNED_PATH))
+    inventory(tdc, monkeypatch, signed_machine())
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["basis"] == ["signer_tbs"]
+    assert row["blocklist"]["complete"] is True
+    assert row["severity"] == "high"            # known-vulnerable and no rule stops it: BYOVD
+
+
+def test_a_driver_without_an_embedded_signature_keeps_the_honest_gap(tdc, client,
+                                                                     monkeypatch, tmp_path):
+    """Most drivers of a Windows box are catalog-signed and carry no embedded signature, so
+    there is no chain to hash and the signer rules of the policy have nothing to be held
+    against. That is still `complete` false with an empty basis: the gap is narrower now,
+    not gone, and a row must not read as "the signer was compared"."""
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,), signers=("bb" * 20,))
+    monkeypatch.setattr(tdc, "_driver_verify_batch", verified(LOADED))
+    inventory(tdc, monkeypatch, machine(services=[], disk=[]))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "unknown" and row["blocklist"]["basis"] == []
+    assert row["blocklist"]["complete"] is False and row["blocklist"]["policy_source"] == "xml"
+
+
+# --- the posture a record carries (carried finding 4) -------------------------------------------
+
+
+def test_a_second_run_replaces_the_stored_record_rather_than_merging_it(tdc, client, monkeypatch):
+    """`driver_record.merge` keeps the posture of the strongest source with the later
+    `analyzed_at`, so merging a stored record into a fresh one across a change of
+    posture would hand one half of the finding the other half's posture. Persistence
+    therefore never merges across runs: a run replaces the record of every file it
+    found, whole, and a record is the posture it was built under."""
+    monkeypatch.setattr(tdc, "_posture", lambda: {"testsigning": False, "detail": {}})
+    inventory(tdc, monkeypatch, machine())
+    client.post("/api/drivers/inventory")
+    first = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]
+    assert first["posture"] == {"testsigning": False, "detail": {}}
+
+    monkeypatch.setattr(tdc, "_posture", lambda: {"testsigning": True, "detail": {}})
+    client.post("/api/drivers/inventory")
+    second = client.get(f"/api/drivers/{TINY_SHA256}").get_json()["driver"]
+    assert second["posture"] == {"testsigning": True, "detail": {}}
+    assert second["analyzed_at"] >= first["analyzed_at"]
+
+
+# --- the catalog and the policy on disk ---------------------------------------------------------
+
+
+def test_catalog_route_reports_missing_artifacts_as_a_state(tdc, client):
+    d = client.get("/api/drivers/catalog").get_json()
+    assert d["catalog"]["state"] == "missing" and d["policy"]["state"] == "missing"
+
+
+def test_catalog_route_counts_what_it_read(tdc, client, monkeypatch, tmp_path):
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_X" FileName="tiny.sys" />',
+                      '<Deny ID="ID_DENY_Y" Hash="AA" />'))
+    d = client.get("/api/drivers/catalog").get_json()
+    assert d["catalog"] == {"state": "ok", "path": tdc.CATALOG_FILE, "source": "loldrivers",
+                            "entries": 1, "skipped": 0, "detail": None,
+                            "fetched_at": d["catalog"]["fetched_at"]}
+    assert d["catalog"]["fetched_at"]                  # the file's own mtime: when it arrived here
+    assert d["policy"]["state"] == "ok" and d["policy"]["rules"] == 2
+    assert d["policy"]["counts"] == {"filename": 1, "hash": 1} and d["policy"]["note"] is None
+
+
+def test_a_broken_catalog_is_a_state_and_not_a_catalog_of_nothing(tdc, client, monkeypatch, tmp_path):
+    """A truncated download must not read as "no driver is known": that would leave
+    every driver `unknown` and look like an answer."""
+    (tmp_path / "loldrivers.json").write_text('[{"Id": "x"', encoding="utf-8")
+    (tmp_path / "policy.xml").write_text("<NotAPolicy />", encoding="utf-8")
+    monkeypatch.setattr(tdc, "CATALOG_FILE", str(tmp_path / "loldrivers.json"))
+    monkeypatch.setattr(tdc, "POLICY_FILE", str(tmp_path / "policy.xml"))
+    d = client.get("/api/drivers/catalog").get_json()
+    assert d["catalog"]["state"] == "unreadable" and "catalog JSON" in d["catalog"]["detail"]
+    assert d["policy"]["state"] == "unreadable" and "SiPolicy" in d["policy"]["detail"]
+
+
+def test_an_inventory_run_without_a_catalog_still_inventories(tdc, client, monkeypatch):
+    """The catalog is how a driver is recognised, not how it is found."""
+    inventory(tdc, monkeypatch, machine())
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["catalog"]["state"] == "missing" and answer["count"] == 1
+    assert answer["drivers"][0]["catalog"] is None
+
+
+# --- the run itself: thread, timeout, history ---------------------------------------------------
+
+
+def test_an_inventory_run_without_windows_says_so(tdc, client):
+    """No reader is injected here, so the real one is asked - and on a Mac it refuses
+    with a reason instead of a traceback out of the route."""
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 501 and "Windows" in answer.get_json()["error"]
+
+
+def test_an_overrun_run_is_a_504_and_its_work_is_not_thrown_away(tdc, client, monkeypatch):
+    """The run is on a thread of its own with a timeout, as `_syscall_read_process` is.
+    What it finished after the request gave up is still stored: every run of this box
+    takes about as long, so dropping it would leave the tab empty for good."""
+    overrunning(tdc, monkeypatch, machine())
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 504 and "timed out" in answer.get_json()["error"]
+    assert tdc._driver_inventory_wait(10), "the run of a request that gave up never ended"
+    assert client.get("/api/drivers").get_json()["drivers"][0]["sha256"] == TINY_SHA256
+
+
+def test_what_each_source_answered_is_readable_after_a_504(tdc, client, monkeypatch):
+    """A slow box 504s routinely, which is why the 504 is survivable - so it must not be
+    the one path that throws the provenance away. A run whose `kernel_modules` enumeration
+    was refused would otherwise look exactly like a complete one: the inventory has
+    silently lost the loaded modules, which is the failure carried finding 1 names.
+
+    The thread publishes its own state, because the request has stopped listening, and
+    `GET /api/drivers` carries it.
+    """
+    overrunning(tdc, monkeypatch, machine(fails=["kernel_modules"]))
+    gave_up = client.post("/api/drivers/inventory")
+    assert gave_up.status_code == 504
+    # while it runs, the rows are already appearing one by one: the run says it is not done
+    running = client.get("/api/drivers").get_json()["run"]
+    assert running["state"] == "running" and running["count"] is None
+    assert running["sources"]["kernel_modules"]["state"] == "failed"
+
+    assert tdc._driver_inventory_wait(10), "the run of a request that gave up never ended"
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "done" and run["count"] == 1 and run["analyzed_at"]
+    assert run["sources"]["kernel_modules"]["state"] == "failed"
+    assert "cannot be enumerated here" in run["sources"]["kernel_modules"]["detail"]
+    assert run["sources"]["driver_files"]["state"] == "ok" and run["took"] is not None
+    assert "drivers" not in run                   # the rows are the list's, not the run's
+    # and the answer of the request that gave up names it too, without waiting for a poll
+    assert gave_up.get_json()["run"]["state"] == "running"
+
+
+def test_a_partial_source_is_readable_after_a_504_as_well(tdc, client, monkeypatch):
+    """The same for the loss that does not fail a source: `skipped` has to survive the one
+    path on which nobody reads the run's answer."""
+    reader = machine()
+    reader.skipped = {"kernel_services": {"count": 3, "detail": "WinError 5"}}
+    overrunning(tdc, monkeypatch, reader)
+    assert client.post("/api/drivers/inventory").status_code == 504
+    assert tdc._driver_inventory_wait(10)
+    services = client.get("/api/drivers").get_json()["run"]["sources"]["kernel_services"]
+    assert services["state"] == "partial" and services["skipped"] == 3
+
+
+def test_there_is_no_run_to_read_before_the_first_one(tdc, client):
+    """A run nobody started is null and not an empty report: "no source came up short" is
+    a statement about a run that happened."""
+    assert client.get("/api/drivers").get_json()["run"] is None
+
+
+def test_a_run_that_broke_names_what_broke_and_publishes_what_it_had(tdc, client, monkeypatch):
+    """Whatever a run raises is the run's and not the thread's: the request says what it
+    was, the history keeps it as an error, the box is free for the next run, and the run
+    state is `failed` with what each source had said before it broke."""
+    def broken(found, **kwargs):
+        raise RuntimeError("pefile is gone")
+
+    monkeypatch.setattr(tdc.driver_record, "build", broken)
+    inventory(tdc, monkeypatch, machine(fails=["driver_files"]))
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 500 and "RuntimeError: pefile is gone" in answer.get_json()["error"]
+    assert tdc._driver_inventory_wait(10)
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "failed" and run["detail"] == "RuntimeError: pefile is gone"
+    assert run["sources"]["driver_files"]["state"] == "failed"
+    assert run["sources"]["kernel_modules"]["state"] == "ok" and run["count"] is None
+
+
+def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):
+    """Two runs would read every driver file on the box twice over, at the same time."""
+    monkeypatch.setattr(tdc, "_driver_inventory_running", True)
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 409 and "already" in answer.get_json()["error"]
+
+
+def test_a_reader_that_raises_anything_else_still_frees_the_box_for_the_next_run(
+        tdc, client, monkeypatch):
+    """The route takes the box before it has a reader, and only an OSError used to give it
+    back: anything else escaped with `_driver_inventory_running` still True, and every
+    later POST answered 409 until the web UI was restarted. The release is in a `finally`
+    now, so a reader that raises is one failed request and not a tab that is over."""
+    def broken():
+        raise RuntimeError("winreg is gone")
+
+    monkeypatch.setattr(tdc, "_win32_system_reader", broken)
+    with pytest.raises(RuntimeError, match="winreg is gone"):
+        client.post("/api/drivers/inventory")
+    assert tdc._driver_inventory_running is False
+    # and the next run goes through
+    inventory(tdc, monkeypatch, machine())
+    assert client.post("/api/drivers/inventory").status_code == 200
+
+
+def test_one_scan_history_entry_per_run_and_not_one_per_record(tdc, client, monkeypatch, tmp_path):
+    recorded = []
+    monkeypatch.setattr(tdc, "_record_scan",
+                        lambda tool, filename, result, status="ok":
+                        recorded.append((tool, filename, status, result)) or "id-1")
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,))
+    inventory(tdc, monkeypatch, machine(files={DROPPED: RENAMED}, disk=[LOADED, DROPPED]))
+    answer = client.post("/api/drivers/inventory").get_json()
+    assert answer["count"] == 2 and len(recorded) == 1
+    tool, filename, status, result = recorded[0]
+    assert (tool, filename, status) == ("Drivers", "2 drivers", "ok")
+    assert result["count"] == 2 and result["known_vulnerable"] == 1 and result["flag_count"] == 0
+    assert answer["scan_id"] == "id-1"
+
+
+def test_a_run_that_timed_out_is_recorded_as_a_timeout(tdc, client, monkeypatch):
+    recorded = []
+    monkeypatch.setattr(tdc, "_record_scan",
+                        lambda tool, filename, result, status="ok":
+                        recorded.append((tool, status, result)) or "")
+    overrunning(tdc, monkeypatch, machine(fails=["kernel_modules"]))
+    assert client.post("/api/drivers/inventory").status_code == 504
+    assert len(recorded) == 1 and recorded[0][:2] == ("Drivers", "timeout")
+    result = recorded[0][2]
+    assert "timed out" in result["error"]
+    # the entry in the shared timeline is not a measurement without provenance: it keeps
+    # the run as it stood when the request gave up
+    assert result["run"]["state"] == "running"
+    assert result["run"]["sources"]["kernel_modules"]["state"] == "failed"
+    assert tdc._driver_inventory_wait(10)
+
+
+def test_normalize_scan_maps_drivers_to_analyzed():
+    assert _normalize_scan("Drivers", {"flag_count": 3})[0] == "analyzed"
+
+
+def test_a_driver_run_is_never_a_file_verdict():
+    """`blocklist: allowed` is the BYOVD finding of this tab, not a detection: as a
+    `detected` it would write every look at a driver into the score history as a hit.
+    A run that analyzed nothing says `unknown`, as capa's branch does."""
+    assert _normalize_scan("Drivers", {"flag_count": 0, "allowed": 7}) == ("analyzed", None, None, None)
+    assert _normalize_scan("Drivers", {"error": "the inventory timed out"})[0] == "unknown"
+
+
+# --- the ctypes fetcher, as far as it can be reached without Windows ----------------------------
+
+
+def test_the_win32_fetcher_refuses_on_this_machine(tdc):
+    with pytest.raises(OSError, match="Windows"):
+        tdc._win32_system_reader()
+
+
+def test_a_module_buffer_is_decoded_into_rows_and_counts_what_it_left_out(tdc):
+    """What `NtQuerySystemInformation(SystemModuleInformation)` answers, decoded: the
+    count decides how many rows are read, `FullPathName` is NUL-terminated ANSI, and a
+    module that names no path is left out *and counted* - nothing could read or hash it,
+    but a row the inventory never saw must not read as a module that is not there. This
+    holds the decoding loop, not the struct layout - only Windows can hold that."""
+    rows, left_out = tdc._driver_modules(module_buffer(
+        tdc, [(r"\SystemRoot\System32\drivers\a.sys", 0x1000, 0x200),
+              (r"\??\C:\temp\b.sys", 0x2000, 0x300),
+              ("", 0, 0)]))
+    assert rows == [{"name": "a.sys", "path": r"\SystemRoot\System32\drivers\a.sys",
+                     "base": 0x1000, "size": 0x200},
+                    {"name": "b.sys", "path": r"\??\C:\temp\b.sys", "base": 0x2000, "size": 0x300}]
+    assert left_out == 1
+
+
+def test_a_count_larger_than_the_buffer_reads_only_the_buffer_and_counts_the_rest(tdc):
+    """The count and the rows come out of one buffer the kernel filled; a count that
+    does not fit in it is read down to what does, never past the end, and what did not
+    fit is what the run reports as left out."""
+    buffer = module_buffer(tdc, [(r"C:\a.sys", 0x1000, 0x200)])
+    ctypes.memmove(buffer, ctypes.byref(ctypes.c_ulong(4096)), ctypes.sizeof(ctypes.c_ulong))
+    rows, left_out = tdc._driver_modules(buffer)
+    assert [row["path"] for row in rows] == [r"C:\a.sys"] and left_out == 4095

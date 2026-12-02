@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy">
+  <VersionEx>1.0.0.1</VersionEx>
+  <PolicyTypeID>{D2BDA982-CCF6-4344-AC5B-0B44427B6816}</PolicyTypeID>
+  <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
+  <Rules>
+    <Rule>
+      <Option>Enabled:Unsigned System Integrity Policy</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Advanced Boot Options Menu</Option>
+    </Rule>
+    <Rule>
+      <Option>Disabled:Script Enforcement</Option>
+    </Rule>
+  </Rules>
+  <!--EKUS-->
+  <EKUs />
+  <!--File Rules-->
+  <FileRules>
+    <Deny ID="ID_DENY_A" FriendlyName="vulndrv.sys Hash Sha256" Hash="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
+    <!-- two file-name rules that each reach every version of the file, in the two shapes
+         Microsoft writes such a rule in, because which end of the version range a bound
+         names depends on which bounds are there:
+
+         ID_DENY_B spells both ends, 0.0.0.0 .. 65535.65535.65535.65535 - the shape all 11
+         file-name rules of the published driver list use (3 of them with a real maximum,
+         and those are in the tests that are about the version range).
+
+         ID_DENY_C spells a MinimumFileVersion alone, which for a <Deny> is the range's
+         *upper* end ("For Deny rules, file with version less than or equal to the
+         specified version are blocked" - Understand App Control for Business policy rules
+         and file rules), so 65535.65535.65535.65535 alone denies every version. Microsoft
+         writes exactly this: 37 of the 661 <Deny> rules of the recommended user-mode block
+         rules, as the Surface reference policy carries them, are Minimum-only with that
+         value. It is here because reading a lone minimum as the *lower* end turns this
+         rule into one that reaches nothing and answers a known-vulnerable driver with
+         "not blocked" - and because when this fixture briefly had no Minimum-only rule at
+         all, that was the defect nothing caught. -->
+    <Deny ID="ID_DENY_B" FriendlyName="VulnDrv.sys FileRule" FileName="VulnDrv.sys" MinimumFileVersion="0.0.0.0" MaximumFileVersion="65535.65535.65535.65535" />
+    <Deny ID="ID_DENY_C" FriendlyName="EveryVersion.sys FileRule" FileName="EveryVersion.sys" MinimumFileVersion="65535.65535.65535.65535" />
+    <Allow ID="ID_ALLOW_A" FriendlyName="vulndrv.sys Hash Sha256" Hash="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
+    <Allow ID="ID_ALLOW_A_1" FriendlyName="Allow all" FileName="*" />
+  </FileRules>
+  <!--Signers-->
+  <Signers>
+    <!-- a root this policy denies outright, which is the only signer shape anything can be
+         held against; a rule narrowed to a publisher (as 198 of the 217 rules of the
+         published list are) is in the tests that are about narrowing -->
+    <Signer ID="ID_SIGNER_A" Name="Example Class 3 Code Signing CA">
+      <CertRoot Type="TBS" Value="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" />
+    </Signer>
+    <Signer ID="ID_SIGNER_WINDOWS" Name="Microsoft Windows Production PCA 2011">
+      <CertRoot Type="TBS" Value="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" />
+    </Signer>
+  </Signers>
+  <!--Driver Signing Scenarios-->
+  <SigningScenarios>
+    <SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_DRIVERS_1" FriendlyName="Driver Signing Scenarios">
+      <ProductSigners>
+        <FileRulesRef>
+          <FileRuleRef RuleID="ID_DENY_A" />
+          <FileRuleRef RuleID="ID_DENY_B" />
+          <FileRuleRef RuleID="ID_DENY_C" />
+          <FileRuleRef RuleID="ID_ALLOW_A_1" />
+        </FileRulesRef>
+        <DeniedSigners>
+          <DeniedSigner SignerId="ID_SIGNER_A" />
+        </DeniedSigners>
+      </ProductSigners>
+    </SigningScenario>
+    <SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_WINDOWS" FriendlyName="User Mode Signing Scenario">
+      <ProductSigners>
+        <AllowedSigners>
+          <AllowedSigner SignerId="ID_SIGNER_WINDOWS" />
+        </AllowedSigners>
+      </ProductSigners>
+    </SigningScenario>
+  </SigningScenarios>
+  <UpdatePolicySigners />
+  <CiSigners />
+  <HvciOptions>0</HvciOptions>
+  <Settings>
+    <Setting Provider="PolicyInfo" Key="Information" ValueName="Name">
+      <Value>
+        <String>TDC test blocklist</String>
+      </Value>
+    </Setting>
+  </Settings>
+</SiPolicy>

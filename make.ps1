@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit',
+        'site','site-serve','submit','loldrivers',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -84,6 +84,7 @@ switch ($Target) {
         Write-Host ""
         Write-Host "  Setup:" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 prerequisites   Check/install all prerequisites"
+        Write-Host "    .\make.ps1 loldrivers      Fetch the DRIVERS tab's catalog + blocklist -> prebuilt\loldrivers"
         Write-Host ""
         Write-Host "  Documentation:" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 docs            Build the offline wiki -> webui\static\wiki.html"
@@ -158,6 +159,25 @@ switch ($Target) {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         } else {
             Write-Host "[unit-test] MCP tests skipped (mcp\.venv not found)" -ForegroundColor Yellow
+        }
+    }
+
+    'loldrivers' {
+        # The two data files of the DRIVERS tab, fetched on the host into
+        # prebuilt\loldrivers: '.\make.ps1 provision' (Vagrant's file
+        # provisioner) carries that folder into the VM, as does
+        # 'scripts\deploy-utm.py --install install-loldrivers.ps1'; the guided
+        # UTM setup does not, and install-loldrivers.ps1 downloads them in the
+        # VM instead. The script prefers the host's copy wherever it arrives.
+        # Neither file is committed - the catalog is tens of MB, the blocklist is
+        # Microsoft's to publish.
+        Write-Host "[loldrivers] into prebuilt\loldrivers; run '.\make.ps1 provision' afterwards to carry it up" -ForegroundColor Cyan
+        $LolPy = "webui\.venv\Scripts\python.exe"
+        if (-not (Test-Path $LolPy)) { $LolPy = "python" }
+        & $LolPy scripts\fetch-loldrivers.py
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[loldrivers] not everything was refreshed - see prebuilt\loldrivers\SOURCES.md" -ForegroundColor Yellow
+            exit $LASTEXITCODE
         }
     }
 
@@ -437,6 +457,10 @@ switch ($Target) {
             Copy-Item 'webui\firewall_rules.ps1' -Destination 'C:\DetonationChamberUI\firewall_rules.ps1' -ToSession $s -Force
             Copy-Item 'webui\firewall_store.py' -Destination 'C:\DetonationChamberUI\firewall_store.py' -ToSession $s -Force
             Copy-Item 'webui\geoip.py' -Destination 'C:\DetonationChamberUI\geoip.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_policy.py' -Destination 'C:\DetonationChamberUI\driver_policy.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             Copy-Item 'webui\templates\index.html' -Destination 'C:\DetonationChamberUI\templates\index.html' -ToSession $s -Force
             Copy-Item 'webui\static\css\style.css' -Destination 'C:\DetonationChamberUI\static\css\style.css' -ToSession $s -Force
             Copy-Item 'webui\static\css\theme-layout.css' -Destination 'C:\DetonationChamberUI\static\css\theme-layout.css' -ToSession $s -Force
@@ -527,6 +551,10 @@ switch ($Target) {
             Copy-Item 'webui\firewall_rules.ps1' -Destination 'C:\DetonationChamberUI\firewall_rules.ps1' -ToSession $s -Force
             Copy-Item 'webui\firewall_store.py' -Destination 'C:\DetonationChamberUI\firewall_store.py' -ToSession $s -Force
             Copy-Item 'webui\geoip.py' -Destination 'C:\DetonationChamberUI\geoip.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_policy.py' -Destination 'C:\DetonationChamberUI\driver_policy.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             # What the modules need at run time: the FIREWALL data and the way out of ISOLATED
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\data', 'C:\DetonationChamberUI\static\data', 'C:\tdc\scripts' -Force | Out-Null }
             foreach ($dataDir in @('data', 'static\data')) {

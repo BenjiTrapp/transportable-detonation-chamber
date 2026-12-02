@@ -1,0 +1,64 @@
+[
+  {
+    "Id": "entry-full",
+    "Tags": ["VulnDrv.sys"],
+    "Verified": "TRUE",
+    "Author": "TDC test fixture",
+    "Created": "2024-01-02",
+    "MitreID": "T1068",
+    "Category": "vulnerable driver",
+    "Commands": {
+      "Command": "sc.exe create vulndrv binPath=C:\\Windows\\Temp\\vulndrv.sys type=kernel && sc.exe start vulndrv",
+      "Description": "Loads the driver and talks to the device it creates",
+      "Usecase": "Elevate privileges",
+      "Privileges": "kernel",
+      "OperatingSystem": "Windows 10"
+    },
+    "Resources": ["https://example.invalid/vulndrv"],
+    "KnownVulnerableSamples": [
+      {
+        "Filename": "VulnDrv.sys",
+        "MD5": "cccccccccccccccccccccccccccccccc",
+        "SHA1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "SHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Publisher": "Example Driver Publisher",
+        "Signature": "Example Class 3 Code Signing CA",
+        "Date": "2013-05-02",
+        "Company": "Example Corp",
+        "Description": "Example kernel helper",
+        "MachineType": "AMD64",
+        "Imports": ["ntoskrnl.exe", "HAL.dll"]
+      }
+    ]
+  },
+  {
+    "Id": "entry-sha256-only",
+    "Tags": ["thinsample.sys"],
+    "Verified": "FALSE",
+    "Category": "vulnerable driver",
+    "Commands": {
+      "Command": "sc.exe create thinsample binPath=C:\\Windows\\Temp\\thinsample.sys type=kernel",
+      "Usecase": "Elevate privileges",
+      "Privileges": "kernel"
+    },
+    "KnownVulnerableSamples": [
+      {
+        "Filename": "thinsample.sys",
+        "MD5": "",
+        "SHA1": "",
+        "SHA256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    ]
+  },
+  {
+    "Id": "entry-no-samples",
+    "Tags": ["nosample.sys"],
+    "Verified": "FALSE",
+    "Category": "vulnerable driver",
+    "Commands": {
+      "Command": "sc.exe create nosample binPath=C:\\Windows\\Temp\\nosample.sys type=kernel",
+      "Usecase": "Elevate privileges",
+      "Privileges": "kernel"
+    }
+  }
+]

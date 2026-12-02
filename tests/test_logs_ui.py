@@ -47,7 +47,15 @@ import pytest
 
 from test_frontend import SOURCE, _function_source, _run_node, needs_node
 from test_theme import (CHART_CONSTS, CHART_FUNCTIONS, INDEX_HTML, LITERAL_COLOR, STYLE_CSS, THEME_CSS, _const_source,
-                        _css_blocks, _Elements, _read, _selectors, _strip_comments)
+                        _css_blocks, _Elements, _raw, _read, _selectors, _strip_comments)
+
+def _sources():
+    """The sources there are, in the order the store holds them: the chips, the
+    `source=…` rows of the COMMANDS card and the series of EVENTS OVER TIME are
+    all one per source, so no assertion here keeps a list of its own."""
+    import log_store                       # noqa: WPS433 - after conftest set sys.path
+    return list(log_store.SOURCES)
+
 
 LOGS_FUNCTION_NAME = re.compile(
     r"^(?:async )?function ((?:logs|runLogs|renderLogs|onLogs|submitLogs|toggleLogs|closeLogs|openLogs|refreshLogs"
@@ -747,7 +755,7 @@ def test_commands_card_lists_every_group_and_stays_text():
     for word in ('word', '"a phrase"', "field=value", "field!=value", "field>5", "AND", "OR", "NOT", "( )", "*"):
         assert any(text == word for text, _, _ in groups["SEARCH"]), word
     assert [text for text, _, _ in groups["TIME"]] == ["earliest=-15m", "latest=now"]
-    assert [text for text, _, kind in groups["SOURCES"]] == [f"source={s}" for s in SIX_SOURCES]
+    assert [text for text, _, kind in groups["SOURCES"]] == [f"source={s}" for s in _sources()]
     assert {kind for _, _, kind in groups["SOURCES"]} == {"source"}
     # one group open at a time, the remembered one
     assert html.count('aria-expanded="true"') == 1 and 'data-logs-cmd-head="SEARCH" aria-expanded="true"' in html
@@ -2158,12 +2166,33 @@ def test_both_themes_style_the_tab():
     assert "@keyframes logs-live-pulse" in classic and "@keyframes logs-live-pulse" not in theme
 
 
-SIX_SOURCES = ["powershell", "access", "mcp", "netflow", "dns", "firewall"]
+def test_every_log_source_has_a_colour_of_its_own():
+    """The chips are rendered from /api/logs/sources and take their colour from a class
+    named after the source, so a source without a rule of its own renders colourless.
+    `drivers` came with the DRIVERS tab.
+
+    The rule is style.css's for both themes: the chip is shaped by theme-layout.css,
+    which paints it with --logs-src, and the colour it names is set again by the
+    Cyberpunk palette. A rule of its own in theme-cyberpunk.css would reach Cyberpunk
+    alone (test_both_themes_shape_the_logs_result_and_the_own_dashboards forbids it).
+    """
+    classic = _strip_comments(_read(STYLE_CSS))
+    for source in _sources():
+        for kind in ("src", "source"):
+            assert re.search(r"\.logs-%s-%s\b" % (kind, source), classic), (kind, source)
+    drivers = re.search(r"\.logs-source-drivers[^{]*\{([^}]*)\}", classic).group(1)
+    palette = _strip_comments(_raw(THEME_CSS))
+    for name in re.findall(r"var\(\s*(--[\w-]+)\s*\)", drivers):
+        assert re.search(r"%s\s*:" % name, palette), f"{name} is not set in the Cyberpunk palette"
 
 
 def test_a_generic_rule_never_overrides_the_colour_of_a_source():
     """.logs-source and .logs-src used to reset --logs-src after the rules of
-    the sources, which have the same specificity: every chip and badge was grey."""
+    the sources, which have the same specificity: every chip and badge was grey.
+
+    Read against the sources there are: the guard has to cover the rule of every
+    one of them, and `drivers` came with the DRIVERS tab."""
+    sources = _sources()
     for path in (STYLE_CSS, THEME_CSS):
         order = []     # (selector, sets the colour) in the order of the sheet
         for prelude, body in _css_blocks(_strip_comments(_read(path))):
@@ -2172,9 +2201,10 @@ def test_a_generic_rule_never_overrides_the_colour_of_a_source():
             sets = bool(re.search(r"--logs-src(?:-rgb)?\s*:", body))
             order += [(selector.strip(), sets) for selector in _selectors(prelude)]
         for kind in ("src", "source"):
-            per = [i for i, (sel, sets) in enumerate(order) if sets and re.search(r"\.logs-%s-(%s)$" % (kind, "|".join(SIX_SOURCES)), sel)]
+            per = [i for i, (sel, sets) in enumerate(order)
+                   if sets and re.search(r"\.logs-%s-(%s)$" % (kind, "|".join(sources)), sel)]
             if path == STYLE_CSS:
-                assert len(per) == 6, (kind, [order[i][0] for i in per])
+                assert len(per) == len(sources), (kind, [order[i][0] for i in per])
             generic = [i for i, (sel, sets) in enumerate(order)
                        if sets and re.search(r"\.logs-%s$" % kind, sel)]
             late = [order[i][0] for i in generic if per and i > min(per)]

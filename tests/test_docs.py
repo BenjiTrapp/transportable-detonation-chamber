@@ -795,7 +795,7 @@ def test_the_index_names_both_reading_paths():
         ["setup.md", "installation.md", "configuration.md"]
     work = _page_links(_docs_section(index, "Work with it"))
     assert work == ["workflow.md", "memory.md", "pipes.md", "rizin.md", "logs.md",
-                    "firewall.md", "updates.md", "web-ui.md", "api.md"], work
+                    "firewall.md", "drivers.md", "updates.md", "web-ui.md", "api.md"], work
 
 
 # Every "##"/"###"/"####" title the README carried before the guide was split

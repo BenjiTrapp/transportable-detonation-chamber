@@ -12,11 +12,17 @@ import atexit
 import base64
 import bisect
 import copy
+# the structures of the DRIVERS tab's system reader are declared at module level; only
+# WinDLL needs Windows, not ctypes itself
+import ctypes
 import json
 import logging
 import logging.handlers
 import os
 import glob
+# Windows paths are compared and joined as Windows does them, not as this host's os.path
+# would: the DRIVERS tab reads paths off a Windows box and the tests run on a Mac.
+import ntpath
 import platform
 import re
 import stat
@@ -94,6 +100,13 @@ import firewall_fetch
 import firewall_rules
 import firewall_store
 import geoip
+# DRIVERS tab: the deny rules of a CI policy, the LOLDrivers catalog, the drivers of this
+# machine and the record that joins the three. None of them knows Windows or Flask; what
+# this file adds around them is in the "Drivers (DRIVERS tab)" section.
+import driver_catalog
+import driver_inventory
+import driver_policy
+import driver_record
 
 app = Flask(__name__)
 
@@ -522,6 +535,12 @@ def _normalize_scan(tool, result):
     elif tool and tool.lower() == "capa":  # capa reports capabilities, not a verdict
         cc = result.get("capability_count")
         verdict = "analyzed" if cc is not None else "unknown"
+    elif tool and tool.lower() == "drivers":  # a driver inspection is not a file verdict
+        # The BYOVD state belongs to the record and to the DRIVERS tab: mapping
+        # "blocklist: allowed" to `detected` would write every look at a driver into the
+        # score history and the shared timeline as a hit. So `analyzed`, as capa's branch
+        # answers, and a run that analyzed nothing (a timeout, an error) says `unknown`.
+        verdict = "analyzed" if result.get("flag_count") is not None else "unknown"
     elif tool and tool.lower() in ("aether", "syscalls"):  # live-memory findings, not a file verdict
         # The evidence layer is authoritative: it already accounts for the host
         # baseline, persistence and corroboration.
@@ -7288,6 +7307,13 @@ _net_reports = _ResultStore(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_results"),
     limit=3 * NET_REPORTS_KEEP)
 _net_baseline = net_baseline.NetBaseline(NET_BASELINE_FILE)
+
+# Driver records of the DRIVERS tab, one JSON per record (a restart keeps them), keyed
+# "driver_<sha256>" - and "driver_path:<path>" for a driver whose bytes could not be read,
+# which is a finding and not a gap. The limit holds one entry per record, so it is about
+# the ~400 drivers of this box plus what samples bring. See the Drivers section below.
+DRIVER_RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver_results")
+_driver_records = _ResultStore(DRIVER_RESULTS_DIR, limit=600)
 
 
 # --- Exit capture (dump-on-exit via Windows Silent Process Exit) -----------
@@ -14738,7 +14764,7 @@ def api_logs_event(event_id):
 
 @app.route("/api/logs/sources")
 def api_logs_sources():
-    """The six log sources with event count, last event time, status and hint."""
+    """The seven log sources with event count, last event time, status and hint."""
     return _json_response(_logs.sources())
 
 
@@ -16806,6 +16832,1410 @@ def api_firewall_capture(capture_id):
         return _fw_error("Capture not found.", 404)
     path = cap.get("path")
     return _fw_json(dict(cap, exists=isinstance(path, str) and os.path.isfile(path)))
+
+
+# --- Drivers (DRIVERS tab) ---
+# The tab answers one question about a `.sys`: is this a known-vulnerable driver, and is
+# it blocked on this machine? Four modules that know neither Windows nor Flask answer it
+# - driver_policy reads the deny rules of a Code Integrity policy, driver_catalog says
+# what a file is and what a rule says about it, driver_inventory finds the drivers and
+# driver_record joins the three into the record the store keeps. What is here is only
+# what those cannot be: the ctypes fetcher for this box, the Authenticode batch, the
+# posture read, the mirror of every finding into the LOGS store and the routes. Every
+# decision stays in the modules.
+#
+# One run reads every driver file of this box twice (Ruling 13: the inventory reads it
+# for its state, the record for its digests), identifies each as a PE and verifies the
+# signatures, so a run takes seconds to minutes. It therefore runs on a thread of its own
+# and the request gives up after DRIVER_INVENTORY_TIMEOUT with a 504, as
+# _syscall_read_process does - but the run goes on and stores what it built, because the
+# next run would take just as long and a dropped one would leave the tab empty for good.
+
+LOLDRIVERS_DIR = r"C:\tools\loldrivers"      # install-loldrivers.ps1 writes both files here
+CATALOG_FILE = LOLDRIVERS_DIR + r"\loldrivers.json"
+POLICY_FILE = LOLDRIVERS_DIR + r"\policy.xml"
+DRIVER_INVENTORY_TIMEOUT = 240   # s one run may take before the request gives up on it
+DRIVER_INVENTORY_GRACE = 5       # s more the thread is waited for, as the syscall scan is
+DRIVER_VERIFY_TIMEOUT = 180      # s for the one Get-AuthenticodeSignature run of a whole run
+DRIVER_READ_MAX = 64 * 1024 * 1024    # a "driver" larger than this is not read into memory
+POSTURE_TTL = 15                 # s a read posture is reused; the banner of the tab polls it
+_DRIVER_KEY = "driver"           # the store's tool name, so a record is "driver_<sha256>"
+_DRIVER_SEVERITIES = ("high", "medium", "low")        # the loudest finding first in the list
+DRIVER_BLOCKLIST_STATES = ("blocked", "allowed", "unknown")
+DRIVER_ENUMERATIONS = ("kernel_modules", "kernel_services", "driver_files")
+# What a source says about itself in a run's report, before it has said anything
+_DRIVER_SOURCE_OK = {"state": "ok", "count": 0, "skipped": 0, "detail": None}
+# What the last run of the inventory says about itself, in one shape whatever happened to
+# it: every field a finished run reports is a key while it still runs, because a client
+# that polls after a 504 reads the run's own `sources` here and a missing key would read
+# as "nothing came up short" (review Important 1). `signatures` is the fourth source of a
+# run beside the three enumerations: one PowerShell run with one timeout answers for the
+# whole box, so a batch that failed takes the signer half of every record with it.
+_DRIVER_RUN_FIELDS = ("state", "analyzed_at", "took", "detail", "sources", "signatures",
+                      "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
+                      "flag_count", "catalog", "policy", "posture")
+DRIVER_WINDOWS_ONLY = "the drivers of this machine can only be read on Windows"
+POSTURE_WINDOWS_ONLY = "the posture of this machine can only be read on Windows"
+VERIFY_WINDOWS_ONLY = "a signature can only be verified on Windows"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+# What NtQuerySystemInformation is asked, and the two registry values that are not in it.
+SYSTEM_MODULE_INFORMATION = 11
+SYSTEM_KERNEL_DEBUGGER_INFORMATION = 35
+SYSTEM_CODE_INTEGRITY_INFORMATION = 103
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+CODEINTEGRITY_OPTION_TESTSIGN = 0x02
+CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED = 0x400
+SECURE_BOOT_KEY = r"SYSTEM\CurrentControlSet\Control\SecureBoot\State"
+CI_CONFIG_KEY = r"SYSTEM\CurrentControlSet\Control\CI\Config"
+SERVICES_KEY = r"SYSTEM\CurrentControlSet\Services"
+SERVICE_KERNEL_DRIVER = 1        # the two service types that are a driver; the rest is not
+SERVICE_FILE_SYSTEM_DRIVER = 2
+MAKEMEPPL_MODULE = "makemeppl.sys"
+_MODULE_BUFFER = 1 << 20         # the module list of this box is ~120 KB; one call usually does
+_NT_BUFFER_SLACK = 64 * 1024     # room for what loads between asking for the size and reading
+_NT_BUFFER_TRIES = 4
+_MODULE_PATH_BYTES = 256         # RTL_PROCESS_MODULE_INFORMATION.FullPathName, ANSI
+
+POSTURE_FIELDS = ("secure_boot", "hvci", "blocklist", "testsigning", "kernel_debug", "makemeppl")
+_SYSTEM_ROOT_PREFIXES = ("\\systemroot\\", "%systemroot%\\", "%windir%\\")
+_OBJECT_PREFIX = "\\??\\"        # the object namespace, which `sc create` writes
+_UNC_PREFIX = "unc\\"            # ... and \??\UNC\host\share for a share
+# What may be opened, hashed and verified: a path on a drive of this box, with no control
+# character in it. Every path of this tab comes out of a registry a detonated sample can
+# write, and three shapes of it are not a driver file at all - see `_driver_openable`.
+_LOCAL_PATH_RE = re.compile(r"[A-Za-z]:\\[^\x00-\x1f]*")
+DRIVER_PATH_REFUSED = ("not a path on a drive of this box, so it was not opened: "
+                       "a share would be reached out to and authenticated against from "
+                       "inside the chamber, and a device is not a driver file")
+
+_posture_lock = threading.Lock()
+_posture_cache = (0.0, None)     # (monotonic, the posture read then)
+_driver_artifacts = {}           # path -> ((mtime, size), the parsed artifact or its error)
+_driver_artifacts_lock = threading.Lock()
+_driver_inventory_lock = threading.Lock()
+_driver_inventory_running = False
+_driver_run_lock = threading.Lock()
+_driver_last_run = None          # what the last run of the inventory said about itself
+
+
+def _driver_stamp(epoch=None):
+    """A time as the records of this tab spell it: UTC, ISO-8601, to the second."""
+    when = (datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc) if epoch
+            else datetime.datetime.now(datetime.timezone.utc))
+    return when.isoformat(timespec="seconds")
+
+
+def _driver_system_root():
+    """Where this Windows is: what every `\\SystemRoot\\...` path is relative to."""
+    return os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+
+
+# --- the posture of the box -----------------------------------------------------------
+#
+# Read as the box *is*, never as it was meant to be: bcdedit says what the next boot was
+# asked for and prints it in the system's language ("testsigning  Ja" on the German box
+# this is developed on), while the code integrity options are what the kernel is enforcing
+# now and are numbers. So the two switches that can be asked of the kernel are asked of it
+# (NtQuerySystemInformation, the house's way to Win32 - net_system.py, syscall_scan.py),
+# the two that are registry values are read with winreg, and MakeMePPL is answered by the
+# loaded module list, which says "loaded" where `sc query` would only say "registered".
+#
+# Every field is in the answer even when nothing could be read: a field with no value is
+# None with its reason beside it in `detail`, because a missing key reads as "off".
+
+
+def _posture():
+    """The state of the box every finding of this tab is read in.
+
+    `{<switch>: True | False | None, "detail": {<switch>: why or what it was read from},
+    "read_at": ISO}`. Kept for POSTURE_TTL seconds: the banner of the tab polls this, and
+    nothing of the posture changes without a reboot.
+    """
+    global _posture_cache
+    with _posture_lock:
+        read_at, posture = _posture_cache
+        if posture is not None and time.monotonic() - read_at < POSTURE_TTL:
+            return copy.deepcopy(posture)
+    posture = _read_posture()
+    with _posture_lock:
+        _posture_cache = (time.monotonic(), posture)
+    return copy.deepcopy(posture)
+
+
+def _read_posture():
+    """The six switches, each read on its own and none of them the posture's fate."""
+    if os.name != "nt":
+        return _posture_answer({}, {field: POSTURE_WINDOWS_ONLY for field in POSTURE_FIELDS})
+    integrity = _posture_field(_posture_code_integrity, "the code integrity options")
+    answers = {
+        "secure_boot": _posture_field(
+            lambda: _posture_registry(SECURE_BOOT_KEY, "UEFISecureBootEnabled"),
+            "the Secure Boot state"),
+        "blocklist": _posture_field(
+            lambda: _posture_registry(CI_CONFIG_KEY, "VulnerableDriverBlocklistEnable"),
+            "the vulnerable driver blocklist"),
+        "hvci": _posture_option(integrity, CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED, "HVCI"),
+        "testsigning": _posture_option(integrity, CODEINTEGRITY_OPTION_TESTSIGN, "test signing"),
+        "kernel_debug": _posture_field(_posture_kernel_debugger, "the kernel debugger state"),
+        "makemeppl": _posture_field(_posture_makemeppl, "whether MakeMePPL is loaded"),
+    }
+    return _posture_answer({field: value for field, (value, _) in answers.items()},
+                           {field: detail for field, (_, detail) in answers.items()})
+
+
+def _posture_answer(values, details):
+    posture = {field: values.get(field) for field in POSTURE_FIELDS}
+    posture["detail"] = {field: details.get(field) or "nothing was read for this switch"
+                         for field in POSTURE_FIELDS}
+    posture["read_at"] = _driver_stamp()
+    return posture
+
+
+def _posture_field(read, what):
+    """`(value, detail)` of one switch: whatever `read` raises becomes the reason the
+    switch has no value. One switch that cannot be read is not the banner's fate - the
+    other five still say what the box is doing."""
+    try:
+        return read()
+    except Exception as exc:
+        return None, f"{what} could not be read: {type(exc).__name__}: {exc}"
+
+
+def _posture_registry(key, name):
+    """`(whether the DWORD is set, what was read)`. A value that is not there is not
+    "off": the default of a value Windows does not write is not this code's to know."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+        value, _ = winreg.QueryValueEx(handle, name)
+    return bool(value), f"HKLM\\{key}\\{name} is {value}"
+
+
+def _posture_code_integrity():
+    """The CODEINTEGRITY_OPTION flags of this kernel, which carry both test signing and
+    HVCI. Read once for the two switches: it is one call for both."""
+    information = _nt_system_struct(SYSTEM_CODE_INTEGRITY_INFORMATION,
+                                   _SYSTEM_CODE_INTEGRITY_INFORMATION, length="Length")
+    return information.CodeIntegrityOptions, None
+
+
+def _posture_option(integrity, flag, what):
+    """One switch out of the code integrity options, or the reason there are none."""
+    options, detail = integrity
+    if options is None:
+        return None, detail
+    return bool(options & flag), f"CodeIntegrityOptions 0x{options:X}: {what} is " + (
+        "on" if options & flag else "off")
+
+
+def _posture_kernel_debugger():
+    """Whether a kernel debugger is enabled for this boot - which is what a sample reads
+    too, through the same information class (the design's note on the kd session)."""
+    information = _nt_system_struct(SYSTEM_KERNEL_DEBUGGER_INFORMATION,
+                                    _SYSTEM_KERNEL_DEBUGGER_INFORMATION)
+    enabled = bool(information.KernelDebuggerEnabled)
+    present = not information.KernelDebuggerNotPresent
+    return enabled, ("SystemKernelDebuggerInformation: KernelDebuggerEnabled is %s and a "
+                     "debugger is %spresent" % (enabled, "" if present else "not "))
+
+
+def _posture_makemeppl():
+    """Whether MakeMePPL is loaded, read off the loaded kernel modules.
+
+    `sc query MakeMePPL` is what the design names, and the module list is the stronger
+    answer to the same question: a service can be registered and stopped, while a module
+    in this list is in the kernel now - which is what the banner means by "MakeMePPL".
+    """
+    modules, _ = _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION, _MODULE_BUFFER))
+    loaded = any(module["name"].lower() == MAKEMEPPL_MODULE for module in modules)
+    return loaded, "%s is %samong the %d loaded kernel modules" % (
+        MAKEMEPPL_MODULE, "" if loaded else "not ", len(modules))
+
+
+# --- the drivers of this machine, through ctypes --------------------------------------
+
+
+class _RTL_PROCESS_MODULE_INFORMATION(ctypes.Structure):
+    """One row of what NtQuerySystemInformation(SystemModuleInformation) answers."""
+    _fields_ = [("Section", ctypes.c_void_p), ("MappedBase", ctypes.c_void_p),
+                ("ImageBase", ctypes.c_void_p), ("ImageSize", ctypes.c_ulong),
+                ("Flags", ctypes.c_ulong), ("LoadOrderIndex", ctypes.c_ushort),
+                ("InitOrderIndex", ctypes.c_ushort), ("LoadCount", ctypes.c_ushort),
+                ("OffsetToFileName", ctypes.c_ushort),
+                ("FullPathName", ctypes.c_char * _MODULE_PATH_BYTES)]
+
+
+class _RTL_PROCESS_MODULES(ctypes.Structure):
+    """The list itself: a count, then that many rows. `Modules` is declared with one row
+    and read as an array of `NumberOfModules` - its offset comes from the structure and
+    not from a constant, which is 8 on a 64-bit Windows and 4 on a 32-bit one."""
+    _fields_ = [("NumberOfModules", ctypes.c_ulong),
+                ("Modules", _RTL_PROCESS_MODULE_INFORMATION * 1)]
+
+
+class _SYSTEM_CODE_INTEGRITY_INFORMATION(ctypes.Structure):
+    """`Length` is set by the caller; `CodeIntegrityOptions` are the CODEINTEGRITY_OPTION
+    flags of this kernel."""
+    _fields_ = [("Length", ctypes.c_ulong), ("CodeIntegrityOptions", ctypes.c_ulong)]
+
+
+class _SYSTEM_KERNEL_DEBUGGER_INFORMATION(ctypes.Structure):
+    _fields_ = [("KernelDebuggerEnabled", ctypes.c_ubyte),
+                ("KernelDebuggerNotPresent", ctypes.c_ubyte)]
+
+
+def _nt_query_system():
+    """NtQuerySystemInformation, declared as net_system and syscall_scan declare their
+    imports: the signature pinned, the last error kept."""
+    if os.name != "nt":
+        raise OSError(DRIVER_WINDOWS_ONLY)
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+    query = ntdll.NtQuerySystemInformation
+    query.restype = ctypes.c_long
+    query.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                      ctypes.POINTER(ctypes.c_ulong)]
+    return query
+
+
+def _nt_system_buffer(information_class, size, tries=_NT_BUFFER_TRIES):
+    """The buffer NtQuerySystemInformation filled for `information_class`.
+
+    STATUS_INFO_LENGTH_MISMATCH is the kernel asking for a larger buffer; it is granted
+    with the length it named plus slack, up to `tries` times, because modules load
+    between the two calls - the retry net_system uses for the TCP table. Any other status
+    is an OSError with it in, which is the caller's to turn into a state.
+    """
+    query = _nt_query_system()
+    for _ in range(max(1, tries)):
+        buffer = ctypes.create_string_buffer(size)
+        needed = ctypes.c_ulong(0)
+        status = query(information_class, buffer, size, ctypes.byref(needed)) & 0xFFFFFFFF
+        if status == 0:
+            return buffer
+        if status != STATUS_INFO_LENGTH_MISMATCH:
+            raise OSError("NtQuerySystemInformation(%d) answered status 0x%08X"
+                          % (information_class, status))
+        size = max(needed.value, size) + _NT_BUFFER_SLACK
+    raise OSError("NtQuerySystemInformation(%d) keeps asking for a larger buffer than %d bytes"
+                  % (information_class, size))
+
+
+def _nt_system_struct(information_class, structure, length=None):
+    """One fixed-size answer of NtQuerySystemInformation, as `structure`. `length` names
+    the field the caller has to fill with the structure's own size first."""
+    query = _nt_query_system()
+    value = structure()
+    if length:
+        setattr(value, length, ctypes.sizeof(value))
+    needed = ctypes.c_ulong(0)
+    status = query(information_class, ctypes.byref(value), ctypes.sizeof(value),
+                   ctypes.byref(needed)) & 0xFFFFFFFF
+    if status:
+        raise OSError("NtQuerySystemInformation(%d) answered status 0x%08X"
+                      % (information_class, status))
+    return value
+
+
+def _driver_modules(buffer):
+    """`(the loaded kernel modules, how many were left out)`: `name`, `path`, `base` and
+    `size` each.
+
+    Paths come out as Windows wrote them (`\\SystemRoot\\System32\\drivers\\x.sys`);
+    _DriverSources resolves them. A module that names no path is left out *and counted* -
+    nothing could read or hash it, but a row the inventory never saw must not read as a
+    module that is not there (the shape of syscall_scan.Win32Reader._listing). The count
+    and the rows are in one buffer the kernel filled, so a count that does not fit in it
+    is read down to what does, and the rest counts as left out. `OffsetToFileName` is not
+    used: the base name comes from the path, which cannot point outside itself.
+    """
+    at = _RTL_PROCESS_MODULES.Modules.offset
+    row = ctypes.sizeof(_RTL_PROCESS_MODULE_INFORMATION)
+    listed = _RTL_PROCESS_MODULES.from_buffer(buffer).NumberOfModules
+    count = max(0, min(listed, (len(buffer) - at) // row))
+    out = []
+    if count:
+        for module in (_RTL_PROCESS_MODULE_INFORMATION * count).from_buffer(buffer, at):
+            # a driver path is ASCII in practice; the house decoder answers for the rest
+            # without raising, which is what a path off a machine under analysis needs
+            path = _decode_console(module.FullPathName).strip()
+            if not path:
+                continue
+            out.append({"name": ntpath.basename(path), "path": path,
+                        "base": module.ImageBase or 0, "size": module.ImageSize})
+    return out, listed - len(out)
+
+
+class _Win32DriverReader:
+    """The three driver sources of this box, fetched and nothing else.
+
+    Paths come back as Windows wrote them: `\\SystemRoot\\...` out of the kernel's module
+    list, `System32\\drivers\\...` or `\\??\\C:\\...` out of a service's ImagePath. Resolving
+    them is _DriverSources', and so is the catch: an enumeration that fails raises here,
+    and loses its own source there rather than the whole inventory.
+
+    What it *can* answer but had to leave out is in `skipped`, per source, and
+    _DriverSources puts it in the run's report: a registry key that is refused is a row
+    that may be gone, and a source that dropped one must not read as complete.
+    """
+
+    def __init__(self):
+        if os.name != "nt":
+            raise OSError(DRIVER_WINDOWS_ONLY)
+        self.skipped = {}
+
+    def _skip(self, source, count, detail=None):
+        """What one enumeration had to leave out: how many, and the first reason."""
+        self.skipped[source] = {"count": int(count or 0), "detail": detail}
+
+    def kernel_modules(self):
+        """The modules loaded in the kernel. Reading them needs the privilege this
+        process is started with; without it the call fails rather than answering less."""
+        rows, left_out = _driver_modules(_nt_system_buffer(SYSTEM_MODULE_INFORMATION,
+                                                           _MODULE_BUFFER))
+        self._skip("kernel_modules", left_out,
+                   "the kernel listed a module with no path, or more than the buffer held"
+                   if left_out else None)
+        return rows
+
+    def kernel_services(self):
+        """The kernel and file-system driver services out of the registry.
+
+        Every subkey of Services is looked at and only `Type` 1 and 2 are drivers. A key
+        this process may not open or read is counted in `skipped` and left out: it is the
+        one source that can name a driver outside System32\\drivers - `C:\\temp\\vuln.sys`
+        from an `sc create`, the BYOVD row this tab exists for - so losing one is a loss
+        of the inventory and not a quietly shorter list (review Important 2). A key that
+        is no driver at all is not a loss and is not counted.
+
+        A driver service without an `ImagePath` is left out too, and not counted either:
+        Windows defaults it to System32\\drivers\\<name>.sys, nothing here guesses that,
+        and the file itself is found by `driver_files` anyway - only without its service
+        name.
+        """
+        import winreg
+        out, skipped = [], []
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SERVICES_KEY) as services:
+            for index in range(winreg.QueryInfoKey(services)[0]):
+                try:
+                    name = winreg.EnumKey(services, index)
+                except OSError as exc:
+                    skipped.append(f"the service key at index {index}: {exc}")
+                    continue
+                try:
+                    service = _driver_service(services, name)
+                except OSError as exc:
+                    skipped.append(f"{name}: {exc}")
+                    continue
+                if service:
+                    out.append(service)
+        self._skip("kernel_services", len(skipped), skipped[0] if skipped else None)
+        return out
+
+    def driver_files(self):
+        """The `.sys` files in System32\\drivers. Nothing here can lose a row: the whole
+        directory is one listing, and a listing that fails fails as a source."""
+        folder = ntpath.join(_driver_system_root(), "System32", "drivers")
+        with os.scandir(folder) as entries:
+            return [entry.path for entry in entries
+                    if entry.name.lower().endswith(".sys") and entry.is_file()]
+
+    def read_file(self, path):
+        """The bytes of one file, raising whatever the file system raises - which
+        driver_inventory turns into the row's state. A file over DRIVER_READ_MAX is
+        refused rather than read: under a `.sys` name there can be anything."""
+        size = os.stat(path).st_size
+        if size > DRIVER_READ_MAX:
+            raise OSError("%d bytes is larger than the %d a driver is read up to"
+                          % (size, DRIVER_READ_MAX))
+        with open(path, "rb") as handle:
+            return handle.read(DRIVER_READ_MAX)
+
+    def stat(self, path):
+        """What the file system says about `path`, None where there is no file. Only
+        "there is nothing here" is None; a path that may not be looked at raises, so that
+        the row reads `unreadable` and not `missing`."""
+        try:
+            info = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return {"size": info.st_size}
+
+
+def _win32_system_reader():
+    """The fetcher for this machine. Raises OSError where it is not Windows, which the
+    route answers with a 501 - the request is fine, this box is not."""
+    return _Win32DriverReader()
+
+
+def _driver_resolve_path(value, system_root):
+    """A path a driver source named, as the file system can open it.
+
+    Windows writes the same file in four shapes, and only the first can be opened as it
+    stands:
+
+      * `C:\\Windows\\System32\\drivers\\foo.sys` - a full path, as a service's ImagePath
+        and everything under System32\\drivers carries it;
+      * `\\SystemRoot\\System32\\drivers\\foo.sys` - what the kernel's module list and most
+        driver services carry, with `%SystemRoot%\\...` as its spelling in a REG_EXPAND_SZ;
+      * `System32\\drivers\\foo.sys` - the bare-relative shape of an ImagePath: relative to
+        %SystemRoot%, with nothing in it that says so;
+      * `\\??\\C:\\temp\\vuln.sys` - the object namespace, which `sc create` writes (the
+        BYOVD case), and `\\??\\UNC\\host\\share\\...` for a path on a share.
+
+    Unresolved, a driver that is there reads as `state: missing`, which the tab would show
+    as a fact. A shape nothing here can resolve - a `\\Device\\HarddiskVolume3\\...` path
+    needs the drive letter map - is answered as it came rather than guessed at: its row
+    then says `missing` about the path it really names.
+
+    Resolving is not permission to open: every one of these values comes out of a registry
+    a detonated sample can write, and `_driver_openable` is what decides whether the
+    resolved path may be touched at all.
+    """
+    path = value.strip() if isinstance(value, str) else ""
+    if not path:
+        return ""
+    low = path.lower()
+    if low.startswith(_OBJECT_PREFIX):
+        path = path[len(_OBJECT_PREFIX):]
+        if path.lower().startswith(_UNC_PREFIX):
+            return "\\\\" + path[len(_UNC_PREFIX):]
+        return path
+    for prefix in _SYSTEM_ROOT_PREFIXES:
+        if low.startswith(prefix):
+            return ntpath.join(system_root, path[len(prefix):])
+    return path if ntpath.isabs(path) else ntpath.join(system_root, path)
+
+
+def _driver_local(path):
+    """Whether `path` is a file on a drive of this box: `C:\\...`, no control character.
+
+    The three shapes this keeps out are all reachable from a service's `ImagePath`, which
+    a detonated sample writes:
+
+      * `\\??\\UNC\\host\\share\\x.sys`, which resolves to `\\\\host\\share\\x.sys`. An
+        `os.stat` of it is a reach-out and an SMB authentication from inside the chamber,
+        against the run's own budget - and the one thing this tab is not allowed to do is
+        to act on what a sample wrote.
+      * `\\\\.\\PhysicalDrive0` and its kin, which `ntpath.isabs` calls absolute and which
+        would be read up to DRIVER_READ_MAX. A device is not a driver file.
+      * a path with a newline in it, which would write a second line into the list
+        `_driver_verify_batch` hands PowerShell and make the real path's answer
+        unfindable. NTFS allows no control character in a name, so none is lost.
+
+    This module's own doctrine, one step earlier: a path that may not be opened is a row
+    with a state and a reason, never a row that was quietly acted on.
+    """
+    return bool(_LOCAL_PATH_RE.fullmatch(path or ""))
+
+
+def _driver_openable(path):
+    """`path` where it may be opened, an OSError with the reason where it may not.
+
+    The row then reads `unreadable` with that reason (driver_inventory._reachable), which
+    is what the tab shows - and the path itself is still in the record, so a driver
+    service pointing at a share is a finding and not a missing row.
+    """
+    if not _driver_local(path):
+        raise OSError(DRIVER_PATH_REFUSED)
+    return path
+
+
+class _DriverSources(driver_inventory.SystemReader):
+    """The `SystemReader` of one inventory run: a fetcher's three sources, each enumerated
+    once, caught on its own, counted, and every path it names resolved.
+
+    All of that lives here rather than in the fetcher, so that it holds for any fetcher
+    and can be held to one off Windows:
+
+      * A source that cannot be enumerated is a source with a state. `collect` calls the
+        three without a catch of its own, so one failure - EnumDeviceDrivers or the module
+        list without the privilege for it, a registry key that is refused - would take the
+        whole inventory with it. Here it costs its own source, names itself in `report`,
+        and the run answers with the two it has.
+      * A source that answered but had to leave rows out says so: `partial`, with how many
+        in `skipped` and the first reason in `detail`. A short count with nothing beside
+        it is not readable as short (review Important 2).
+      * A path is resolved before anything opens it (`_driver_resolve_path`), and only a
+        path on a drive of this box is opened at all (`_driver_openable`): every one of
+        them comes out of a registry a detonated sample can write.
+
+    `read_file` and `stat` go through that one guard and are otherwise passed through
+    untouched: driver_inventory catches both per path, where a file's own state is the
+    answer, so a refused path is a row that says why.
+    """
+
+    def __init__(self, fetcher, system_root=None):
+        self._fetcher = fetcher
+        self._root = system_root or _driver_system_root()
+        self.report = {source: dict(_DRIVER_SOURCE_OK) for source in DRIVER_ENUMERATIONS}
+
+    def kernel_modules(self):
+        return [dict(module, path=self._resolve(module.get("path")))
+                for module in self._enumerate("kernel_modules", self._fetcher.kernel_modules)]
+
+    def kernel_services(self):
+        return [dict(service, image_path=self._resolve(service.get("image_path")))
+                for service in self._enumerate("kernel_services", self._fetcher.kernel_services)]
+
+    def driver_files(self):
+        return [self._resolve(path)
+                for path in self._enumerate("driver_files", self._fetcher.driver_files)]
+
+    def read_file(self, path):
+        return self._fetcher.read_file(_driver_openable(path))
+
+    def stat(self, path):
+        return self._fetcher.stat(_driver_openable(path))
+
+    def _enumerate(self, source, read):
+        try:
+            rows = list(read() or ())
+        except Exception as exc:
+            self.report[source] = {"state": "failed", "count": 0, "skipped": 0,
+                                   "detail": f"{type(exc).__name__}: {exc}"}
+            return []
+        self.report[source] = self._answered(source, len(rows))
+        return rows
+
+    def _answered(self, source, count):
+        """What a source that answered says: `ok`, or `partial` with what it left out.
+
+        A fetcher that can lose a row names it in `skipped` - the registry can refuse a
+        service key, and the kernel can list a module without a path - and a fetcher that
+        cannot lose one has nothing there. A key that is simply no driver is not a loss and
+        does not degrade the state: only a refusal does.
+        """
+        left = dict(getattr(self._fetcher, "skipped", None) or {}).get(source) or {}
+        skipped = int(left.get("count") or 0)
+        if skipped <= 0:
+            return {"state": "ok", "count": count, "skipped": 0, "detail": None}
+        detail = "%d of %d could not be read" % (skipped, count + skipped)
+        if left.get("detail"):
+            detail += ": %s" % left["detail"]
+        return {"state": "partial", "count": count, "skipped": skipped, "detail": detail}
+
+    def _resolve(self, value):
+        return _driver_resolve_path(value, self._root)
+
+
+def _driver_service(services, name):
+    """One driver service as driver_inventory reads one, None where this key is no driver.
+
+    The two answers are kept apart, because they are not the same thing: a key whose
+    `Type` is not a driver is a row that is not there, while a key that cannot be opened
+    or read **raises** - a row that may be gone, which only the caller can count. They
+    used to be one `None` (review Important 2), and a refused key then read as "not a
+    driver" and left the source saying `ok`.
+    """
+    import winreg
+    with winreg.OpenKey(services, name) as key:
+        return _driver_service_row(name, _driver_registry(key, "Type"),
+                                   _driver_registry(key, "ImagePath"),
+                                   _driver_registry(key, "Start"))
+
+
+def _driver_service_row(name, kind, image_path, start):
+    """A service key's values as driver_inventory reads a service, None for every `Type`
+    that is not a kernel (1) or file-system (2) driver - a key with no `Type` included.
+    Takes the values, so what counts as a driver is decided without a registry."""
+    if kind not in (SERVICE_KERNEL_DRIVER, SERVICE_FILE_SYSTEM_DRIVER):
+        return None
+    return {"service": name, "image_path": image_path, "start": start}
+
+
+def _driver_registry(key, name):
+    """One registry value, None where this key does not carry it.
+
+    Only "there is no such value" is None; anything else raises, so that a value which
+    could not be read is not read as a value that is not there - which for `Type` would
+    turn a refused driver service into "not a driver".
+    """
+    import winreg
+    try:
+        return winreg.QueryValueEx(key, name)[0]
+    except FileNotFoundError:
+        return None
+
+
+# --- who signed a driver: one PowerShell run for a whole inventory --------------------
+
+# The paths go in through a file and come back as one JSON array. Nothing of the list is
+# part of the command line: it holds 32767 characters and an inventory of this box names
+# some 400 paths, so a line would be over the limit before anything else went wrong. The
+# file is UTF-8 with a BOM, which is what .NET reads without being told. `StatusMessage`
+# is deliberately not carried: a record keeps five signature fields and its `detail` says
+# that the question could not be asked, which prose about a status is not.
+_DRIVER_VERIFY_SCRIPT = (
+    "$ProgressPreference='SilentlyContinue';"
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$out=foreach($p in [IO.File]::ReadAllLines($env:TDC_DRIVER_PATHS)){"
+    "$o=[ordered]@{path=$p;status='UnknownError';subject=$null};"
+    "try{$s=Get-AuthenticodeSignature -LiteralPath $p;"
+    "$o.status=$s.Status.ToString();"
+    "if($s.SignerCertificate){$o.subject=$s.SignerCertificate.Subject}}"
+    "catch{}"            # the row keeps its UnknownError: one file is not the batch's fate
+    "[PSCustomObject]$o}"
+    "ConvertTo-Json -Compress -Depth 3 @($out)")
+
+
+def _driver_verify_batch(paths):
+    """`({path, lower case: its Authenticode answer}, why a path has none)`.
+
+    _authenticode_verify starts a PowerShell for one path, and one inventory of this box
+    has some 400 of them: a process each would take longer than the whole run's timeout.
+    They go in one run instead - and each path still keeps its own answer, because the
+    same bytes under two paths are not the same signature question (driver_record._signed
+    takes the answer that found a signer, which is the copy in System32 and not the one a
+    sample dropped in Temp).
+
+    `tbs` is None in every answer of the batch: a policy denies a signer by the TBS hash of
+    a certificate of the chain, which is not the thumbprint Get-AuthenticodeSignature
+    publishes. It is computed from the image's own bytes instead, in `_driver_tbs`, which is
+    what `_driver_verifier` adds to each answer before a record is built from it.
+    """
+    if os.name != "nt":
+        return {}, VERIFY_WINDOWS_ONLY
+    wanted = _driver_verify_paths(paths)
+    if not wanted:
+        return {}, "no path was given to verify"
+    try:
+        handle, listing = tempfile.mkstemp(prefix="tdc-drivers-", suffix=".txt")
+        with os.fdopen(handle, "w", encoding="utf-8-sig") as fh:
+            fh.write("\n".join(wanted))
+    except OSError as exc:
+        return {}, f"the list of paths to verify could not be written: {exc}"
+    try:
+        done = _run_cmd(["powershell", "-NoProfile", "-Command", _DRIVER_VERIFY_SCRIPT],
+                        timeout=DRIVER_VERIFY_TIMEOUT, stdin=subprocess.DEVNULL,
+                        env=dict(os.environ, TDC_DRIVER_PATHS=listing),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return {}, f"Get-AuthenticodeSignature did not answer within {DRIVER_VERIFY_TIMEOUT}s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, f"Get-AuthenticodeSignature could not be run: {exc}"
+    finally:
+        try:
+            os.remove(listing)
+        except OSError:
+            pass
+    return _driver_signatures(done)
+
+
+def _driver_verify_paths(paths):
+    """The paths one batch asks about: each once, and only the ones that may be opened.
+
+    The list goes into a file PowerShell reads line by line, so a path with a newline in
+    it would be two lines there and the real path's answer would be unfindable. The same
+    guard as `_DriverSources` (`_driver_local`), at the place the lines are written: a
+    path that is no file on a drive of this box is already an `unreadable` row and never
+    reaches here, and this is what makes that true of the listing as well.
+    """
+    return [path for path in dict.fromkeys(paths) if _driver_local(path)]
+
+
+def _driver_signatures(done):
+    """What the PowerShell run said, as the five fields driver_record keeps."""
+    text = (done.stdout or "").strip()
+    if not text:
+        reason = next((line.strip() for line in (done.stderr or "").splitlines() if line.strip()),
+                      "it wrote nothing")
+        return {}, f"Get-AuthenticodeSignature: {reason[:300]}"
+    try:
+        answered = json.loads(text)
+    except ValueError as exc:
+        return {}, f"the answer of Get-AuthenticodeSignature is not JSON: {exc}"
+    out = {}
+    for answer in (answered if isinstance(answered, list) else [answered]):
+        if not isinstance(answer, dict) or not answer.get("path"):
+            continue
+        subject = (answer.get("subject") or "").strip()
+        # `signer` is the name a person reads, `publisher` the subject as the certificate
+        # spells it - a policy's CertPublisher carries that, so none of it is thrown away.
+        # `signed_at` stays None: when a file was signed is in the counter-signature,
+        # which Get-AuthenticodeSignature does not publish, and a certificate's NotBefore
+        # is when it was issued and not when it signed.
+        out[str(answer["path"]).lower()] = {
+            "signer": _parse_cert_subject(subject) or None, "publisher": subject or None,
+            "tbs": None, "status": answer.get("status") or "unknown", "signed_at": None}
+    return out, "Get-AuthenticodeSignature named no answer for this path"
+
+
+# --- the TBS hash a signer rule denies a driver by -----------------------------------
+
+# The lengths a `CertRoot Type="TBS"` carries. Microsoft's published list spells 116 of its
+# 217 signer rules as 20 bytes, 84 as 32 and 17 as 48, and a rule says no more about its
+# value than how long it is - so a certificate is hashed under each of them and a value of
+# the wrong length matches nothing (Ruling 7's reading, for signers).
+_TBS_ALGORITHMS = ("sha1", "sha256", "sha384")
+WIN_CERT_PKCS7 = 0x0002          # WIN_CERTIFICATE.wCertificateType: a PKCS#7 SignedData
+WIN_CERT_HEADER = 8              # dwLength, wRevision, wCertificateType
+
+
+def _tbs_hash(der, algorithm="sha1"):
+    """`algorithm` over the TBSCertificate of a DER certificate, lower-case hex.
+
+    This is not the certificate's thumbprint, and the difference is the whole point. A
+    thumbprint is a digest over the whole certificate, the issuer's signature included; a
+    policy's `CertRoot Type="TBS"` carries one over the TBSCertificate alone - the part the
+    issuer signed. They are different digests over overlapping bytes, so a thumbprint held
+    against a signer rule matches nothing and would read as "no rule matched".
+
+    `cryptography` hands over exactly those bytes, so nothing here parses ASN.1:
+    `tbs_certificate_bytes` is the element the certificate carries, as it carries it.
+    Raises for bytes that are not a certificate; the caller decides what that is worth.
+    """
+    from cryptography import x509
+    certificate = x509.load_der_x509_certificate(der)
+    return hashlib.new(algorithm, certificate.tbs_certificate_bytes).hexdigest()
+
+
+def _signer_tbs(data):
+    """`(the TBS hash of the signature's topmost certificate, every one a rule could name)`.
+
+    A policy denies a signer by the TBS hash of a certificate, and which certificate of a
+    chain it means depends on the level the rule was made at, which the rule does not
+    carry: Microsoft's list denies drivers by the CA above the vendor (`d8be9e4d...` is
+    "Microsoft Windows Third Party Component CA 2014", under 14 of its rules) and others by
+    the vendor's own certificate. So every certificate of the signature is a candidate,
+    each under all three lengths, and the comparison is `driver_catalog`'s - as with the
+    hash rules, whose digest a policy does not name either (Ruling 5). What is compared
+    there is narrower than what is computed here: a rule that narrows its root to a
+    publisher is compared with nothing (`driver_policy.narrowed_signers`).
+
+    The first value is the one the record shows: the topmost certificate the signature
+    carries - for a driver the CA under the root on the machine, which is what a rule's
+    `CertRoot` usually names, the root certificate itself not being in the file - hashed
+    with the algorithm the certificate's own signature names. For that CA it is the value
+    Microsoft's blocklist carries, byte for byte; that the rule is general is an inference
+    from the lengths the published list uses (the SHA-1 era CAs under the 20-byte rules,
+    the SHA-256 ones under the 32-byte rules), and no verdict rests on it, because every
+    length is a candidate either way.
+
+    Two limits, and both of them can only miss a rule, never invent a match:
+
+      * Only the certificates of the outer SignedData are read. A timestamp
+        counter-signature's chain, and the second signature of a dual-signed image, sit in
+        the SignerInfo's `unauthenticatedAttributes`, which is not descended into - so a
+        rule that names a certificate only such a second signature carries is missed.
+      * Only an *embedded* signature has a chain to hash. A catalog-signed driver (most of
+        the OS's own) carries none, and then there is nothing for a signer rule to be held
+        against: no value, and `complete` false - the honest answer, as before this.
+    """
+    certificates = _embedded_certificates(data)
+    if not certificates:
+        return None, []
+    candidates = []
+    for der in _root_first(certificates):
+        for algorithm in _tbs_algorithms(der):
+            try:
+                digest = _tbs_hash(der, algorithm)
+            except Exception:
+                break                  # not a certificate: nothing of it is a candidate
+            if digest not in candidates:
+                candidates.append(digest)
+    return (candidates[0] if candidates else None), candidates
+
+
+def _embedded_certificates(data):
+    """The DER certificates of an image's embedded signature, in the order it carries them.
+
+    The attribute certificate table is a row of WIN_CERTIFICATE structures at a *file*
+    offset (the one data directory that is not an RVA), each a header and a PKCS#7
+    SignedData. The bytes are a file off a machine under analysis, so every failure of a
+    parser's own is answered with no certificate and never with a guess.
+    """
+    try:
+        import pefile
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.serialization import pkcs7
+    except ImportError:
+        return []
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+    except Exception:
+        return []
+    try:
+        directory = _certificate_table(pe)
+        if directory is None:
+            return []
+        start, size = directory.VirtualAddress, directory.Size
+        if not (size and 0 < start and start + size <= len(data)):
+            return []
+        out = []
+        for blob in _win_certificates(data[start:start + size]):
+            try:
+                # Authenticode blobs are BER in practice (the certificates of the chain in
+                # chain order, not sorted as a DER SET must be), which `cryptography` reads
+                # with a fallback and a warning. Should a later version raise there instead,
+                # this answers with no certificate and the matcher reports `complete` false -
+                # the gap, honestly, and never a verdict over bytes nothing could read.
+                certificates = pkcs7.load_der_pkcs7_certificates(blob)
+            except Exception:
+                continue               # one unreadable blob is not the other blobs' fate
+            for certificate in certificates:
+                der = certificate.public_bytes(serialization.Encoding.DER)
+                if der not in out:
+                    out.append(der)
+        return out
+    except Exception:
+        return []
+    finally:
+        pe.close()
+
+
+def _certificate_table(pe):
+    """The certificate table's entry in the data directory, None where the image has none:
+    `NumberOfRvaAndSizes` is a field of the file and may be smaller than five."""
+    directories = getattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or ()
+    index = driver_record.CERTIFICATE_TABLE
+    return directories[index] if len(directories) > index else None
+
+
+def _win_certificates(table):
+    """The PKCS#7 blobs of an attribute certificate table, one per WIN_CERTIFICATE.
+
+    An entry states its own length including the header and the next one starts at the next
+    8-byte boundary; an entry that claims more than the table holds ends the reading, as a
+    table that was cut short is not a table of other entries.
+    """
+    out, at = [], 0
+    while at + WIN_CERT_HEADER <= len(table):
+        length, _revision, kind = struct.unpack_from("<IHH", table, at)
+        if length < WIN_CERT_HEADER or at + length > len(table):
+            break
+        if kind == WIN_CERT_PKCS7:
+            out.append(bytes(table[at + WIN_CERT_HEADER:at + length]))
+        at += length + (-length % 8)
+    return out
+
+
+def _root_first(certificates):
+    """`certificates` with the roots of their chains first, each chain's leaves behind them.
+
+    A rule's `CertRoot` names the root of the chain in its sense: the highest certificate
+    the signature carries, which for a driver is the CA under Microsoft's root (the root
+    itself is on the machine and not in the file). A certificate no other certificate of
+    the set issued is such a root; the rest keep the order the signature has them in, so
+    the answer is the same for the same bytes.
+    """
+    from cryptography import x509
+    subjects = set()
+    for der in certificates:
+        try:
+            subjects.add(x509.load_der_x509_certificate(der).subject.public_bytes())
+        except Exception:
+            continue
+
+    def issued_here(der):
+        try:
+            certificate = x509.load_der_x509_certificate(der)
+        except Exception:
+            return True                # not a certificate: never the root of anything
+        return (certificate.issuer != certificate.subject
+                and certificate.issuer.public_bytes() in subjects)
+    return sorted(certificates, key=issued_here)
+
+
+def _tbs_algorithms(der):
+    """The three lengths for one certificate, the one a policy written for it carries first:
+    the algorithm its own signature names, which is how Windows computes its TBS hash."""
+    from cryptography import x509
+    try:
+        own = x509.load_der_x509_certificate(der).signature_hash_algorithm.name
+    except Exception:
+        own = None
+    if own not in _TBS_ALGORITHMS:
+        own = "sha256"                 # a certificate signed with none of the three: no
+                                       # policy value would be its, so no order is better
+    return (own,) + tuple(a for a in _TBS_ALGORITHMS if a != own)
+
+
+def _driver_verifier(paths, read=None):
+    """The `verify` driver_record.build takes and what the batch answered, out of one
+    batch for all of `paths`.
+
+    A path the batch has no answer for raises, which is the channel `_signature` turns
+    into a `detail` on the record: without it a file nobody could ask about would read as
+    unsigned, which is a different statement.
+
+    The second half is that same statement about the run: `{"state", "asked", "answered",
+    "detail"}`, which goes into the run's own report as `signatures`. The batch is one
+    PowerShell run with one timeout for all ~400 paths, so it fails for the whole box at
+    once - and a run line that said `ok` for its three sources while the signer half of
+    every answer is absent would read as a complete inventory (review Important 2).
+
+    `read` is how the file's bytes are had, for the half of the answer PowerShell does not
+    give: Get-AuthenticodeSignature publishes a thumbprint and no TBS hash, so the hashes
+    the signer rules of a policy are held against are computed from the image itself. That
+    reads the file a second time - driver_record read it for its digests - and the price is
+    paid rather than widening the `verify(path)` contract, which five tasks rest on.
+    """
+    answers, missing = _driver_verify_batch(paths)
+    asked = _driver_verify_paths(paths)
+    answered = [path for path in asked if (path or "").lower() in answers]
+    state = ("ok" if len(answered) == len(asked)
+             else "partial" if answered else "failed")
+    report = {"state": state, "asked": len(asked), "answered": len(answered),
+              "detail": None if state == "ok" else missing}
+
+    def verify(path):
+        answer = answers.get((path or "").lower())
+        if answer is None:
+            raise OSError(missing)
+        return dict(answer, **_driver_tbs(path, read))
+    return verify, report
+
+
+def _driver_tbs(path, read):
+    """`{"tbs", "tbs_candidates"}` out of the file's embedded signature, or nothing at all.
+
+    Nothing is a file with no signature, a reader that has no bytes for the path any more,
+    or a signature nothing could be read out of: an absent key is "nothing to compare",
+    which the matcher reports as `complete` false, and that is the one honest answer here -
+    a digest over the wrong bytes would be compared against a real deny rule.
+    """
+    if read is None:
+        return {}
+    try:
+        data = read(path)
+    except Exception:
+        return {}
+    if not data:
+        return {}
+    tbs, candidates = _signer_tbs(data)
+    return {"tbs": tbs, "tbs_candidates": candidates} if candidates else {}
+
+
+# --- the catalog and the deny rules, as files on this box ------------------------------
+
+
+def _driver_artifact(path, parse):
+    """`(what `parse` made of the file at `path`, the state of the file)`.
+
+    Read again only when the file changed, as _load_syscall_baseline does: the published
+    catalog is megabytes of JSON and every request of this tab would otherwise parse it
+    anew. A broken file is remembered as broken for the same reason.
+
+    The state is `missing`, `unreadable` with the reason, or `ok`. A broken download is
+    never an artifact of nothing - that would leave every driver `unknown` and read like
+    an answer.
+    """
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return None, {"state": "missing", "detail": f"{path}: {exc.strerror or exc}"}
+    stamp = (info.st_mtime_ns, info.st_size)
+    with _driver_artifacts_lock:
+        hit = _driver_artifacts.get(path)
+    if not hit or hit[0] != stamp:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                loaded = parse(handle.read(), info)
+        except (OSError, ValueError, driver_catalog.CatalogError, driver_policy.PolicyError) as exc:
+            loaded = exc
+        hit = (stamp, loaded)
+        with _driver_artifacts_lock:
+            _driver_artifacts[path] = hit
+    if isinstance(hit[1], Exception):
+        return None, {"state": "unreadable", "detail": str(hit[1])}
+    return hit[1], {"state": "ok", "detail": None}
+
+
+def _driver_catalog_state():
+    """The LOLDrivers catalog of this box and what there is to say about its file. The
+    catalog cannot know when it was downloaded, so `fetched_at` is the file's own mtime:
+    when this copy arrived here."""
+    catalog, state = _driver_artifact(
+        CATALOG_FILE,
+        lambda text, info: driver_catalog.load_catalog(text, fetched_at=_driver_stamp(info.st_mtime)))
+    state.update(path=CATALOG_FILE, source=driver_catalog.SOURCE,
+                 entries=len(catalog.entries) if catalog else 0,
+                 skipped=catalog.skipped if catalog else 0,
+                 fetched_at=catalog.fetched_at if catalog else None)
+    return catalog, state
+
+
+def _driver_policy_state():
+    """The deny rules of this box's policy XML, and the state of the file. `note` is what
+    driver_policy says about a policy that denies nothing: an empty policy is not a clean
+    machine, and nothing here may read it as one."""
+    policy, state = _driver_artifact(POLICY_FILE,
+                                     lambda text, info: driver_policy.parse_policy_xml(text))
+    state.update(path=POLICY_FILE, version=policy.version if policy else None,
+                 rules=len(policy.rules) if policy else 0,
+                 counts=dict(policy.counts) if policy else {},
+                 note=policy.note if policy else None)
+    return policy, state
+
+
+# --- the records: built, stored, listed ------------------------------------------------
+
+
+def _driver_identity(record):
+    """What a record is stored and addressed under: its SHA-256, and its first path where
+    the bytes could not be read. The twin of driver_record._key, which groups a record the
+    same way - a file is its bytes, and a missing digest is not an identity two files
+    share."""
+    if record.get("sha256"):
+        return record["sha256"]
+    paths = record.get("paths") or []
+    return "path:" + (paths[0].lower() if paths else "")
+
+
+def _driver_severity(record):
+    """What a record is worth, taken from the log event driver_record makes of it.
+
+    The ladder is Ruling 14's and lives in driver_record, which publishes it through
+    `log_events`; reading it from there keeps one ladder instead of two that drift apart.
+    None where a stored record is of too old a shape to say - the store outlives a deploy.
+    """
+    try:
+        return driver_record.log_events(record)[0]["fields"]["severity"]
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+
+
+def _driver_row(record):
+    """One record as the row the list shows: the columns of the tab (name, signer, the
+    BYOVD state, how many static findings, whether it is loaded) and what names it.
+
+    `blocklist` goes in whole, as driver_catalog returned it. Its `unknown` has three
+    causes - no policy, nothing that could be compared, a file the catalog does not know -
+    and only `policy_source` with an empty `basis` tells them apart; a row that collapsed
+    that would show "nothing is known" as "nothing is wrong".
+    """
+    return {"id": _driver_identity(record), "sha256": record.get("sha256"),
+            "name": record.get("name"), "paths": record.get("paths") or [],
+            "source": record.get("source"), "sources": record.get("sources") or [],
+            "signer": record.get("signer"),
+            "signature_status": (record.get("signature") or {}).get("status"),
+            "blocklist": record.get("blocklist"), "catalog": record.get("catalog"),
+            "kind": record.get("kind"), "arch": record.get("arch"),
+            "state": record.get("state"), "detail": record.get("detail"),
+            "loaded": record.get("loaded"), "flag_count": len(record.get("flags") or []),
+            "severity": _driver_severity(record), "analyzed_at": record.get("analyzed_at")}
+
+
+def _driver_order(row):
+    """The order of the list: the loudest finding first, then by name. A BYOVD driver is
+    what the tab is for, and a severity nothing could say sorts last."""
+    severity = row.get("severity")
+    rank = (_DRIVER_SEVERITIES.index(severity) if severity in _DRIVER_SEVERITIES
+            else len(_DRIVER_SEVERITIES))
+    return rank, (row.get("name") or "").lower(), row.get("id") or ""
+
+
+def _driver_rows(records):
+    return sorted((_driver_row(record) for record in records), key=_driver_order)
+
+
+def _driver_store(record, store):
+    """One record in the store, under `driver_<sha256>`.
+
+    A run replaces the stored record of a file whole and never merges into it.
+    driver_record.merge keeps the posture of the strongest source with the later
+    `analyzed_at`, so a stored record merged with a fresh one across a change of posture
+    would hand one half of the finding the other half's posture - and a BYOVD verdict is
+    only readable in the posture it was taken in. A record is what one file was under one
+    posture at one time, and the run that found the file again knows all three. What a run
+    did not find keeps its own record, with its own `analyzed_at` to say how old it is.
+    """
+    store.put(_DRIVER_KEY, record, sha256=_driver_identity(record))
+
+
+def _driver_log_time(stamp):
+    """A record's `analyzed_at` as the LOGS store spells a time: ISO-8601 UTC ending in
+    `Z`. `_driver_stamp` writes the offset as `+00:00`, and the store sorts its events and
+    reports the newest time of a source as text."""
+    if isinstance(stamp, str) and stamp.endswith("+00:00"):
+        return stamp[:-len("+00:00")] + "Z"
+    return stamp
+
+
+def _driver_log(record):
+    """One record's findings in the LOGS store, as the source `drivers`.
+
+    It is what makes a BYOVD verdict searchable beside the events it was found in -
+    `blocklist=allowed`, `sha256=<hex>`, `severity=high` - and what puts it on the shared
+    timeline. `driver_record.log_events` decides what a finding says; nothing is judged
+    here.
+
+    The store is a set of ring buffers and these findings age out of it: the durable copy
+    is the record, which the tab reads. So the records are what a run must not lose - a
+    store that cannot take the events costs only them, and never a record or the run.
+    """
+    try:
+        for event in driver_record.log_events(record):
+            _logs.add("drivers", _driver_log_time(event["time"]), event["message"], event["fields"])
+    except Exception:
+        _log_logger.debug("a driver finding could not be logged", exc_info=True)
+
+
+def _driver_stored():
+    """Every stored record, including those of runs before this one."""
+    prefix = _DRIVER_KEY + "_"
+    out = []
+    for key in _driver_records.keys(prefix):
+        record = _driver_records.lookup(_DRIVER_KEY, sha256=key[len(prefix):])
+        if isinstance(record, dict):
+            out.append(record)
+    return out
+
+
+def _driver_counters(rows):
+    """What a run found, in the numbers the history entry and the tab count."""
+    states = [(row.get("blocklist") or {}).get("state") for row in rows]
+    return {"known_vulnerable": len([row for row in rows if row.get("catalog")]),
+            "blocked": states.count("blocked"), "allowed": states.count("allowed"),
+            "unknown": states.count("unknown"),
+            "flag_count": sum(row["flag_count"] for row in rows)}
+
+
+def _driver_run(state, **what):
+    """What a run says about itself: `state` (`running`, `done`, `failed`) and every field
+    a finished run reports - None where it has not been read yet. One shape for all three
+    states, so nothing has to guess whether a missing key means "nothing came up short" or
+    "not known yet"."""
+    run = {key: None for key in _DRIVER_RUN_FIELDS}
+    run.update(state=state, **what)
+    return run
+
+
+def _driver_run_publish(run):
+    """The run state the next request will read. Written by the thread, because the thread
+    is what knows: a request that gave up after DRIVER_INVENTORY_TIMEOUT has stopped
+    listening, and its per-source report would otherwise be thrown away on exactly the
+    path that was designed to survive (review Important 1)."""
+    global _driver_last_run
+    with _driver_run_lock:
+        _driver_last_run = run
+
+
+def _driver_run_state():
+    """What the last run of this process said, None where none has run. In this process
+    only: a restart keeps the records, which carry their own `analyzed_at`, and not the
+    report of the run that built them."""
+    with _driver_run_lock:
+        return copy.deepcopy(_driver_last_run)
+
+
+def _driver_inventory_job(reader, store):
+    """One inventory run, on a thread of its own: the rows of the three sources, read,
+    hashed, identified, verified and matched into records, and the records stored.
+
+    Nothing is decided here - every step of it belongs to one of the four modules. Two
+    things are published as they happen, because the request may already be gone: the
+    records are stored before the answer is returned, so that a request which gave up does
+    not throw the work away, and the run's own state (what each source answered above all)
+    is published at its start and at its end.
+    """
+    started, analyzed_at = time.monotonic(), _driver_stamp()
+    sources = _DriverSources(reader)
+    signatures = None
+    _driver_run_publish(_driver_run("running", analyzed_at=analyzed_at, sources=sources.report))
+    try:
+        catalog, catalog_state = _driver_catalog_state()
+        policy, policy_state = _driver_policy_state()
+        posture = _posture()
+        found = driver_inventory.collect(sources)
+        verify, signatures = _driver_verifier([row.path for row in found if row.state == "ok"],
+                                              read=sources.read_file)
+        records = driver_record.build(found, read=sources.read_file, verify=verify,
+                                      catalog=catalog, policy=policy, posture=posture,
+                                      now=analyzed_at)
+        for record in records:
+            _driver_store(record, store)
+            _driver_log(record)
+        rows = _driver_rows(records)
+    except BaseException as exc:
+        _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
+                                        sources=sources.report, signatures=signatures,
+                                        took=round(time.monotonic() - started, 2),
+                                        detail=f"{type(exc).__name__}: {exc}"))
+        raise
+    answer = {"ok": True, "count": len(rows), "drivers": rows, "found": len(found),
+              "sources": sources.report, "signatures": signatures,
+              "catalog": catalog_state, "policy": policy_state,
+              "posture": posture, "analyzed_at": analyzed_at,
+              "took": round(time.monotonic() - started, 2), **_driver_counters(rows)}
+    _driver_run_publish(_driver_run(
+        "done", **{key: value for key, value in answer.items() if key in _DRIVER_RUN_FIELDS}))
+    return answer
+
+
+def _driver_summary(answer):
+    """What the history keeps of a run: its numbers and the state everything was read in,
+    never the records. One run of this box carries some 400 of them, and they are in the
+    store - the syscall stage keeps its own history entry the same way."""
+    return dict({key: value for key, value in answer.items() if key != "drivers"},
+                tool="drivers")
+
+
+def _driver_run_name(count):
+    return "%d driver%s" % (count, "" if count == 1 else "s")
+
+
+def _driver_inventory_wait(seconds):
+    """Wait for a run that is going on to end; True when none is.
+
+    The thread outlives a request that gave up on it - its records are still stored - so
+    whoever has to know that the box is quiet again waits here, as _net_jobs_wait is
+    waited for.
+    """
+    deadline = time.monotonic() + seconds
+    while _driver_inventory_running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not _driver_inventory_running
+
+
+def _driver_inventory_release():
+    """The box is free for the next run. Only the thread that took it releases it: a
+    request that gave up does not, because the run goes on."""
+    global _driver_inventory_running
+    with _driver_inventory_lock:
+        _driver_inventory_running = False
+
+
+@app.route("/api/posture")
+def api_posture():
+    """The posture of the box: Secure Boot, HVCI, the vulnerable driver blocklist, test
+    signing, kernel debugging, MakeMePPL.
+
+    The state as it is, not as it was meant to be, and every field is in the answer:
+    True, False, or None with the reason in `detail` - a field nothing could read is a
+    named state and not a missing key. Every finding of this tab is only readable in the
+    posture it was taken in, which is why each record carries its own copy.
+    """
+    return jsonify(_posture())
+
+
+@app.route("/api/drivers")
+def api_drivers():
+    """The driver records this box has, the loudest first, and what the last run said.
+
+    Every record the store holds, from this run and from the ones before it - each with
+    its own `analyzed_at` and the posture it was taken in. `run` is the provenance of the
+    last run of this process (`state` `running`, `done` or `failed`, with `sources`,
+    `analyzed_at`, the counters and the state the catalog and the policy were read in), or
+    null where none has run: a run that overran its request still publishes it from its
+    thread, so a client that polls after a 504 can see which source came up short instead
+    of reading a short inventory as a complete one.
+
+    Filters: `source` (one of driver_inventory.SOURCES, held against every source of a
+    record, not only the one it is shown under) and `blocklist` (blocked, allowed,
+    unknown).
+    """
+    source = (request.args.get("source") or "").strip()
+    state = (request.args.get("blocklist") or "").strip()
+    if source and source not in driver_inventory.SOURCES:
+        return jsonify({"error": "source must be one of " + ", ".join(driver_inventory.SOURCES)}), 400
+    if state and state not in DRIVER_BLOCKLIST_STATES:
+        return jsonify({"error": "blocklist must be one of " + ", ".join(DRIVER_BLOCKLIST_STATES)}), 400
+    rows = _driver_rows(_driver_stored())
+    if source:
+        rows = [row for row in rows if source in row["sources"]]
+    if state:
+        rows = [row for row in rows if (row.get("blocklist") or {}).get("state") == state]
+    return jsonify({"drivers": rows, "count": len(rows), "run": _driver_run_state()})
+
+
+@app.route("/api/drivers/catalog")
+def api_drivers_catalog():
+    """What this box has to recognise a driver with: the LOLDrivers catalog and the deny
+    rules of the policy, each with the state of its file.
+
+    `missing` and `unreadable` are states, not an empty catalog: without either file every
+    driver is `unknown`, and that must not read like an answer.
+    """
+    _, catalog = _driver_catalog_state()
+    _, policy = _driver_policy_state()
+    return jsonify({"catalog": catalog, "policy": policy, "directory": LOLDRIVERS_DIR})
+
+
+@app.route("/api/drivers/inventory", methods=["POST"])
+def api_drivers_inventory():
+    """Build the inventory anew: the loaded kernel modules, the driver services and the
+    `.sys` files of System32\\drivers, matched against the catalog and the deny rules.
+
+    The run is on a thread of its own and the request gives up after
+    DRIVER_INVENTORY_TIMEOUT with a 504; the run itself goes on and stores what it built.
+    A source that could not be enumerated is named in `sources` and costs only itself. A
+    second run while one is going on is a 409, and a box that is not Windows a 501.
+    """
+    global _driver_inventory_running
+    with _driver_inventory_lock:
+        if _driver_inventory_running:
+            return jsonify({"error": "an inventory run is already going on"}), 409
+        _driver_inventory_running = True
+    released = False
+    try:
+        try:
+            reader = _win32_system_reader()
+        except OSError as exc:
+            return jsonify({"error": str(exc)}), 501
+        box, store = {}, _driver_records
+
+        def job():
+            global _driver_inventory_running
+            try:
+                box["answer"] = _driver_inventory_job(reader, store)
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                _driver_inventory_release()
+
+        # From here the thread owns the release: a request that gives up does not, because
+        # the run goes on. Anything that goes wrong before it starts releases here - in a
+        # `finally`, because an exception no `except` of this route names would otherwise
+        # leave the box busy and answer every later POST with a 409 until a restart.
+        thread = threading.Thread(target=job, name="driver-inventory", daemon=True)
+        thread.start()
+        released = True
+    finally:
+        if not released:
+            _driver_inventory_release()
+    thread.join(DRIVER_INVENTORY_TIMEOUT + DRIVER_INVENTORY_GRACE)
+    error = box.get("error")
+    if error is not None:
+        message = f"the driver inventory failed: {type(error).__name__}: {error}"
+        run = _driver_run_state()
+        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message, "run": run},
+                     status="error")
+        return jsonify({"error": message, "run": run}), 500
+    answer = box.get("answer")
+    if answer is None:
+        message = f"the driver inventory timed out ({DRIVER_INVENTORY_TIMEOUT}s)"
+        # The run goes on, and what it found is reachable afterwards: the records in the
+        # store, and what each source answered in the `run` of GET /api/drivers. The
+        # history entry keeps the run as it stood when the request gave up, so a timeout
+        # in the shared timeline is not a measurement without provenance either.
+        run = _driver_run_state()
+        _record_scan("Drivers", "inventory", {"tool": "drivers", "error": message, "run": run},
+                     status="timeout")
+        return jsonify({"error": message, "run": run}), 504
+    # one history entry per run and not one per record: a run is one measurement of this
+    # box, and 400 entries would bury the shared timeline
+    answer["scan_id"] = _record_scan("Drivers", _driver_run_name(answer["count"]),
+                                     _driver_summary(answer))
+    return jsonify(answer)
+
+
+@app.route("/api/drivers/<sha256>")
+def api_driver(sha256):
+    """One record whole, by the SHA-256 that names it: the dossier of the tab.
+
+    A record whose bytes could not be read has no digest and is reachable only in the
+    list - a missing digest is not an identity, and the record says all it knows (its
+    path and why the bytes were not there) in the row already.
+    """
+    digest = (sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(digest):
+        return jsonify({"error": "a driver record is addressed by its SHA-256 "
+                                 "(64 hexadecimal characters)"}), 400
+    record = _driver_records.lookup(_DRIVER_KEY, sha256=digest)
+    if not isinstance(record, dict):
+        return jsonify({"error": f"no driver record for {digest}"}), 404
+    return jsonify({"driver": record})
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------

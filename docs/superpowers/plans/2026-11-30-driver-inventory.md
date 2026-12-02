@@ -115,7 +115,7 @@ ihren Test in der Aufgabe, die den Code besitzt:
 
 ---
 
-### Aufgabe 1: Policy aus XML
+### Task 1: Policy aus XML
 
 **Files:**
 - Create: `webui/driver_policy.py`
@@ -208,7 +208,7 @@ git commit -m "feat(drivers): read deny rules from a CI policy XML"
 
 ---
 
-### Aufgabe 2: Katalog und Abgleich
+### Task 2: Katalog und Abgleich
 
 **Files:**
 - Create: `webui/driver_catalog.py`
@@ -244,13 +244,24 @@ git commit -m "feat(drivers): read deny rules from a CI policy XML"
       source: str
 
   def load_catalog(text: str, fetched_at: str | None = None) -> Catalog
-  def match(catalog: Catalog, *, sha256: str, sha1: str | None, md5: str | None) -> CatalogEntry | None
+  def match(catalog: Catalog, *, digests: Mapping[str, str]) -> CatalogEntry | None
   def blocklist_state(entry: CatalogEntry | None, policy: Policy | None, *,
-                      sha256: str, sha1: str | None, md5: str | None,
+                      digests: Mapping[str, str],
                       name: str, tbs: str | None) -> dict
   ```
   `blocklist_state` liefert
-  `{"state": "blocked"|"allowed"|"unknown", "rule_kind": str|None, "rule_id": str|None, "policy_source": str|None}`.
+  `{"state": "blocked"|"allowed"|"unknown", "rule_kind": str|None, "rule_id": str|None,
+  "policy_source": str|None, "basis": list[str], "complete": bool}`.
+
+  **`digests` statt einzelner Hash-Argumente, und warum** (Ruling 5): eine
+  Hash-Regel in einer CI-Policy ist ein **Authenticode- oder Page-Hash**, nicht
+  der SHA-256 der Datei. Wer nur Datei-Hashes vergleicht, übersieht echte
+  Blocks und behauptet `allowed`, wo die Datei blockiert ist. Schlüssel von
+  `digests`: `sha256`, `sha1`, `md5`, `authenticode_sha256`,
+  `authenticode_sha1` — vorhanden ist, was der Aufrufer berechnen konnte.
+  `basis` listet, was wirklich verglichen wurde; `complete` ist `False`, sobald
+  ein Authenticode-Digest fehlte. `allowed` heißt damit „keine Regel getroffen",
+  nicht „nicht blockiert".
 
 - [ ] **Step 1: Fixture anlegen**
 
@@ -267,19 +278,29 @@ def test_entries_without_samples_are_counted_and_skipped():
 
 def test_match_prefers_sha256_then_sha1_then_md5():
     c = load_catalog(read("loldrivers_small.json"))
-    assert match(c, sha256="aa" * 32, sha1=None, md5=None).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1="bb" * 20, md5=None).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1="00" * 20, md5="cc" * 16).id == "entry-full"
-    assert match(c, sha256="00" * 32, sha1=None, md5=None) is None
+    assert match(c, digests={"sha256": "aa" * 32}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32, "sha1": "bb" * 20}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32, "sha1": "00" * 20, "md5": "cc" * 16}).id == "entry-full"
+    assert match(c, digests={"sha256": "00" * 32}) is None
 
 def test_a_hash_deny_rule_makes_it_blocked_and_names_the_rule():
-    s = blocklist_state(entry, policy, sha256="aa" * 32, ..., name="vulndrv.sys", tbs=None)
+    s = blocklist_state(entry, policy, digests={"sha256": "aa" * 32}, name="vulndrv.sys", tbs=None)
     assert s["state"] == "blocked" and s["rule_kind"] == "hash" and s["rule_id"] == "ID_DENY_A"
+    assert s["basis"] == ["sha256"]
+
+def test_an_authenticode_digest_is_compared_too():          # Ruling 5
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32,
+                                                "authenticode_sha256": "aa" * 32},
+                        name="other.sys", tbs=None)
+    assert s["state"] == "blocked" and "authenticode_sha256" in s["basis"]
+
+def test_a_missing_authenticode_digest_makes_the_answer_incomplete():   # Ruling 5
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs=None)
+    assert s["state"] == "allowed" and s["complete"] is False
 
 def test_a_signer_deny_rule_blocks_by_tbs():
-    s = blocklist_state(entry, policy, sha256="99" * 32, sha1=None, md5=None,
-                        name="other.sys", tbs="bb" * 20)
-    assert s["state"] == "blocked" and s["rule_kind"] == "signer"
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="other.sys", tbs="bb" * 20)
+    assert s["state"] == "blocked" and s["rule_kind"] == "signer" and s["basis"] == ["signer_tbs"]
 
 def test_a_catalog_entry_without_a_matching_rule_is_allowed():
     assert blocklist_state(entry, policy, ..., name="other.sys", tbs=None)["state"] == "allowed"
@@ -318,7 +339,7 @@ git commit -m "feat(drivers): match a file against the LOLDrivers catalog and th
 
 ---
 
-### Aufgabe 3: Inventar und die vier Quellen
+### Task 3: Inventar und die vier Quellen
 
 **Files:**
 - Create: `webui/driver_inventory.py`
@@ -346,7 +367,7 @@ git commit -m "feat(drivers): match a file against the LOLDrivers catalog and th
       state: str           # "ok" | "missing" | "unreadable"
       detail: str | None
 
-  def collect(reader: SystemReader, *, dropped: list[str] = (), uploaded: list[str] = ()) -> list[Found]
+  def collect(reader: SystemReader, *, dropped: Sequence[str] = (), uploaded: Sequence[str] = ()) -> list[Found]
   def identify(data: bytes) -> dict
   ```
   `identify` liefert `{"kind": "wdm"|"kmdf"|"minifilter"|"unknown", "arch": "x64"|"arm64"|"x86"|None, "subsystem": int|None, "detail": str|None}` —
@@ -414,7 +435,7 @@ git commit -m "feat(drivers): collect drivers from loaded modules, services, dis
 
 ---
 
-### Aufgabe 4: Der Record
+### Task 4: Der Record
 
 **Files:**
 - Create: `webui/driver_record.py`
@@ -482,7 +503,10 @@ def test_an_unknown_blocklist_state_is_never_written_as_allowed():
 
 Hashes werden einmal pro Pfad gelesen und über `sha256` zusammengeführt;
 `merge` vereinigt `paths`, `sources` und behält den „stärksten" Zustand
-(`loaded` > `disk` > `dropped` > `uploaded`).
+(`dropped` > `uploaded` > `loaded` > `disk`, Ruling 11: `sources` hält alle,
+die Präzedenz entscheidet nur die primär angezeigte — und dass ein Sample den
+Treiber mitgebracht hat, steht nirgends sonst, während `loaded` ein eigenes
+Feld hat).
 
 - [ ] **Step 4: Tests laufen lassen, Erfolg prüfen**
 
@@ -494,7 +518,7 @@ git commit -m "feat(drivers): assemble driver records keyed by sha256"
 
 ---
 
-### Aufgabe 5: Routen, Persistenz und Posture
+### Task 5: Routen, Persistenz und Posture
 
 **Files:**
 - Modify: `webui/app.py` (neuer Abschnitt `# --- Drivers (DRIVERS tab) ---`,
@@ -508,6 +532,12 @@ git commit -m "feat(drivers): assemble driver records keyed by sha256"
   `_driver_records = _ResultStore(DRIVER_RESULTS_DIR, limit=600)`;
   `_win32_system_reader()` als `SystemReader`-Implementierung über ctypes
   (`NtQuerySystemInformation(SystemModuleInformation)`, Registry, Dateisystem).
+
+  **Diese Aufgabe besitzt die Pfadkonstanten** und Aufgabe 8 schreibt genau
+  dorthin: `LOLDRIVERS_DIR = r"C:\tools\loldrivers"`,
+  `CATALOG_FILE = LOLDRIVERS_DIR + r"\loldrivers.json"`,
+  `POLICY_FILE = LOLDRIVERS_DIR + r"\policy.xml"`,
+  `DRIVER_RESULTS_DIR` neben den anderen Ergebnisverzeichnissen.
 
 - [ ] **Step 1: Failing tests schreiben**
 
@@ -566,7 +596,7 @@ git commit -m "feat(drivers): routes, record store and posture read"
 
 ---
 
-### Aufgabe 6: Suche — LOGS-Quelle und Sysmon EID 6
+### Task 6: Suche — LOGS-Quelle und Sysmon EID 6
 
 **Files:**
 - Modify: `webui/log_store.py:60-63` (`SOURCES`, `SOURCE_CAPS`), `:699` (Collector)
@@ -575,9 +605,12 @@ git commit -m "feat(drivers): routes, record store and posture read"
 
 **Interfaces:**
 - Consumes: `driver_record.log_events`
-- Produces: Quelle `"drivers"` im Store; Sysmon EID 6 als Ereignisse der Quelle
-  `"drivers"` mit `fields` aus `ImageLoaded`, `Hashes`, `Signed`, `Signature`,
-  `SignatureStatus`.
+- Produces: Quelle `"drivers"` im Store;
+  `drivers_from_sysmon(events: list[dict]) -> list[dict]` für Sysmon EID 6 mit
+  `fields` aus `ImageLoaded`, `Hashes`, `Signed`, `Signature`,
+  `SignatureStatus`; dazu die Farbklasse `logs-source-drivers` in
+  `style.css` **und** `theme-cyberpunk.css` — die LOGS-Chips werden aus
+  `/api/logs/sources` gerendert, eine Quelle ohne Klasse bleibt farblos.
 
 - [ ] **Step 1: Failing tests schreiben**
 
@@ -624,7 +657,7 @@ git commit -m "feat(drivers): driver findings and Sysmon driver loads are search
 
 ---
 
-### Aufgabe 7: Der Tab
+### Task 7: Der Tab
 
 **Files:**
 - Modify: `webui/templates/index.html` (Tab-Button nach `syscalls`,
@@ -690,7 +723,7 @@ git commit -m "feat(drivers): the DRIVERS tab"
 
 ---
 
-### Aufgabe 8: Bereitstellung — Host und Gast
+### Task 8: Bereitstellung — Host und Gast
 
 **Files:**
 - Create: `scripts/fetch-loldrivers.py`, `scripts/install-loldrivers.ps1`
@@ -738,7 +771,7 @@ git commit -m "feat(drivers): fetch and install the LOLDrivers catalog and the b
 
 ---
 
-### Aufgabe 9: MCP und Doku
+### Task 9: MCP und Doku
 
 **Files:**
 - Modify: `mcp/server.py`, `README.md`
@@ -775,6 +808,9 @@ grün werden.
 
 - [ ] **Step 3: Die zwei MCP-Werkzeuge, den README-Abschnitt `## Drivers`, die fünf API-Zeilen, die Tab-Zeile, die `<h4>`-Hilfe, die vier ARM64-Zeilen, den Screenshot und die zwei `docs/`-Seiten schreiben**
 
+Die Zahl im README-Text `"(N tools"` muss um **2** steigen, sonst bricht
+`tests/test_docs.py:36-43`.
+
 Kein MCP-Werkzeug für Laden, Entladen oder kd — das steht so im Design und gilt
 auch für die späteren Pläne.
 
@@ -787,3 +823,45 @@ Run: `node --check webui/static/js/app.js && python -m pytest -v` → PASS
 ```bash
 git commit -m "docs(drivers): README, docs pages and MCP tools for the driver inventory"
 ```
+
+---
+
+### Task 10: Signer-Regeln über den TBS-Hash
+
+Nachgetragen während der Ausführung (Ruling 15). Ohne diese Aufgabe treffen die
+**Signer**-Deny-Regeln der Blocklist nichts, und ein großer Teil der
+Microsoft-Liste blockt genau darüber. Die Lücke ist nach Task 5 sichtbar
+(`complete: False`, kein `signer_tbs` in `basis`), aber sie ist eine Lücke.
+
+**Files:**
+- Modify: `webui/app.py` (die `verify`-Implementierung aus Task 5)
+- Test: `tests/test_drivers_api.py` (erweitern)
+
+**Interfaces:**
+- Produces: `verify(path)` liefert `tbs` als kleingeschriebenen Hex-Hash
+
+- [ ] **Step 1: Failing test schreiben**
+
+```python
+def test_the_verifier_computes_the_tbs_hash_not_the_thumbprint():
+    # Ein DER-Zertifikat aus einer Fixture: der TBS-Hash ist SHA-1 über
+    # tbs_certificate_bytes, NICHT der Thumbprint über das ganze Zertifikat.
+    assert _tbs_hash(der) == "..." and _tbs_hash(der) != hashlib.sha1(der).hexdigest()
+
+def test_a_signer_deny_rule_now_blocks_a_signed_driver(tdc, client):
+    ...
+```
+
+- [ ] **Step 2: Test laufen lassen, Fehlschlag prüfen**
+
+- [ ] **Step 3: `_tbs_hash(der: bytes) -> str` implementieren und in `verify` einhängen**
+
+`cryptography` ist schon Abhängigkeit:
+`x509.load_der_x509_certificate(der).tbs_certificate_bytes`, darüber SHA-1 und
+SHA-256 (CI-Policies nutzen beide Längen, wie bei den Hash-Regeln). Die Kette
+kommt aus der eingebetteten Signatur, die `_pe_embedded_signature`
+(`webui/app.py:12593`) schon liest.
+
+- [ ] **Step 4: Tests laufen lassen, Erfolg prüfen**
+
+- [ ] **Step 5: Commit**

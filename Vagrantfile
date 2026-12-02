@@ -163,6 +163,15 @@ Vagrant.configure("2") do |config|
     path: "scripts/install-ntsleuth.ps1",
     privileged: true
 
+  # The DRIVERS tab's two data files. Prefers prebuilt/loldrivers, which the file
+  # provisioner above carries up when the host built it (`make loldrivers`),
+  # downloads them itself otherwise, and never fails provisioning: without them
+  # every driver of the tab reads "unknown".
+  config.vm.provision "loldrivers",
+    type: "shell",
+    path: "scripts/install-loldrivers.ps1",
+    privileged: true
+
   config.vm.provision "webui",
     type: "shell",
     path: "scripts/install-webui.ps1",

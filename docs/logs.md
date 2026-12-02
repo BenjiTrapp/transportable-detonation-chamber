@@ -1,9 +1,9 @@
 # Logs
 
-How to search the six log sources of the VM, and how to keep a search as a
+How to search the seven log sources of the VM, and how to keep a search as a
 tile on a dashboard of your own.
 
-The **LOGS** tab searches six log sources in one place with a small subset of
+The **LOGS** tab searches seven log sources in one place with a small subset of
 Splunk's search language. Everything in it is text from the sample or the VM
 (a PowerShell script block above all), so it is always shown as text, never as
 markup.
@@ -14,8 +14,9 @@ markup.
 > events of the VM, counted by queried name (`github.com` 70, then
 > `dc.services.visualstudio.com` 38, `api.nuget.org` 24, ...) as a table with
 > its share, over the **EVENTS OVER TIME** histogram of the range. The chips
-> under the search box count the six sources (the DNS one is the active
-> source), the range buttons sit left of them, and the field list left of the
+> under the search box count the sources (the DNS one is the active source;
+> the picture was taken before `drivers` was one of them, so it shows six of
+> them), the range buttons sit left of them, and the field list left of the
 > table shows the six fields of the result.
 
 | Source | Content |
@@ -26,11 +27,14 @@ markup.
 | `netflow` | Network connections (Sysmon 3) bundled into flows per image, PID, protocol and address pair, with `count`, `first_seen` and `last_seen` |
 | `dns` | DNS queries (Sysmon 22): `query`, `result`, `image`, `pid` |
 | `firewall` | The Windows Firewall log (`pfirewall.log`): `action`, `protocol`, source and destination address and port, `path` |
+| `drivers` | The findings of the [DRIVERS tab](drivers.md) and the driver loads Sysmon reports — the one source with two producers. An inventory run mirrors every record into it: `finding=driver_found` for the file, and `finding=known_vulnerable_driver` where the LOLDrivers catalog knows it, each with `sha256`, `name`, `signer`, `blocklist` (the state alone; the record keeps the whole of it), `severity`, `posture` (the switches that are on), `driver_source` (`dropped`, `uploaded`, `loaded`, `disk` — not `source`, which every event has), `kind`, `state` and, for a known-vulnerable one, `catalog_id`, `rule_kind` and `rule_id`. Sysmon's EID 6 adds `finding=driver_load` with `image_loaded`, `name`, `sha256`, `signer`, `signed`, `signature_status` (Sysmon's own word, as written) and `pid` only where Sysmon named a process. The source is not `unavailable` when Sysmon is: the findings of a run are there either way |
 
 A chip per source shows its event count and status; a click on it searches that
 source. A source without data says why in its tooltip (the Windows sources are
 `unavailable` when the web UI does not run on the VM; the firewall log stays
-empty while the firewall is off). Every source has its own ring in memory, so a burst in one cannot push out another: `powershell` 15,000 events, `firewall`, `dns` and `access` 10,000 each, `netflow` and `mcp` 5,000 each, and 50 million characters of text in all, split in proportion. A search response cuts every value at 64 KB (the event then has `truncated_fields: true`; the UI loads the whole event when you unfold it);
+empty while the firewall is off; `drivers` holds the findings of an inventory
+run whether Sysmon runs or not, so Sysmon being away does not make it
+unavailable). Every source has its own ring in memory, so a burst in one cannot push out another: `powershell` 15,000 events, `firewall`, `dns` and `access` 10,000 each, `netflow`, `mcp` and `drivers` 5,000 each, and 50 million characters of text in all, split in proportion. A search response cuts every value at 64 KB (the event then has `truncated_fields: true`; the UI loads the whole event when you unfold it);
 `access` and `mcp` are also written to `webui/logs/` (10 MB per file, one older
 file kept) and loaded again at start. The Windows sources read the last 24 hours
 at start (at most 5000 events each) and then every 10 seconds; a Sysmon backlog of more than 5000 events is read oldest first, over several rounds.
@@ -54,6 +58,7 @@ source=access NOT poll=true
 source=netflow | sort -count | head 20
 source=dns | top query
 source=firewall action=DROP
+source=drivers finding=known_vulnerable_driver
 * | timechart span=5m count by source
 ```
 
@@ -103,7 +108,8 @@ default of their type again.
 > 27 events. In the left column the **COMMANDS card** has its SEARCH group
 > open with ten rows (`word`, `"a phrase"`, `field=value`, `field!=value`,
 > `field>5`, `AND`, `OR`, `NOT`, `( )` and `*`, each with what it does) and
-> PIPES (10), TIME (2) and SOURCES (6) folded beneath it; under the card the
+> PIPES (10), TIME (2) and SOURCES (6, taken before `drivers` was one of them)
+> folded beneath it; under the card the
 > field list shows 6 fields (`image`, `pid`, `query`, `result`, `source`
 > unfolded to `dns 185`, and `status`), each in all 185 events. On the right
 > STATISTICS is the active tab and TABLE the active form, with PIE, BARS, LINE

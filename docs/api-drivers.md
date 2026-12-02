@@ -1,0 +1,235 @@
+# API Reference — Drivers
+
+What the five routes of the DRIVERS tab answer, field by field: a driver
+record, the verdict of the deny rules, and the posture of the box.
+
+The one-row-per-route table of these five routes is in
+[API Reference](api.md#drivers), with every other route of `webui/app.py` —
+every route has exactly one row, on exactly one page
+(`tests/test_docs.py::test_api_page_documents_every_route_and_nothing_else`).
+This page is the other half: the shapes behind those rows, and what each state
+of the verdict does *not* say. The tab itself is [Drivers](drivers.md).
+
+Responses are JSON. Errors are `{"error": ...}` with `400` (a filter value that
+is none, an id that is not 64 hexadecimal characters), `404` (no record under
+that id), `409` (an inventory run is already going on), `501` (this is not
+Windows: the drivers and the posture of a machine can only be read there),
+`500` (the run failed, with the run's own report beside the message) or `504`
+(the run outlived the request — see below).
+
+## The blocklist verdict
+
+One object, in every record and in every row, exactly as the matcher made it:
+
+| Field | What it holds |
+|---|---|
+| `state` | `blocked`, `allowed` or `unknown` |
+| `rule_kind` | On `blocked`: `hash`, `signer` or `filename` — which kind of deny rule matched. `null` otherwise |
+| `rule_id` | On `blocked`: the id of that rule in the policy, which is the evidence. Always a rule that took part in the comparison — a rule left out of it (see `uncompared`) is never cited. `null` otherwise |
+| `policy_source` | Where the rules came from (`xml`), or `null` where there is no deny rule at all: no policy, or one that was read and denies nothing. This is the field that separates two kinds of `unknown` |
+| `basis` | What was actually compared, as keys: `sha256`, `sha1`, `authenticode_sha256`, `authenticode_sha1`, `signer_tbs`, `filename`. Empty means nothing was compared |
+| `complete` | **About this file.** `false` as soon as a rule kind the policy carries had no value *of this file* to be held against — a digest that could not be computed, a signature nobody could ask about. It means "no rule matched **among what could be compared**", never "no rule matches" |
+| `uncompared` | **About the policy.** The kinds of rule this policy carries that **no** record could answer, so the same on every row of a run: `signer_narrowed`, `filename_narrowed`, `unenforced` (table below). They matched nothing, and that is a gap in the coverage of every verdict here — not a gap in this file |
+
+`complete` and `uncompared` are two fields on purpose. A `complete` that also
+fell over the policy's own blind spots would be `false` on every row Microsoft's
+published list produces, and a file whose Authenticode digest could not be
+computed could no longer be told from one that was fully compared.
+
+Reading the three states, which is the whole point of this tab:
+
+- `blocked` — a deny rule matched this file, and `rule_kind` and `rule_id` name
+  it. Code Integrity refuses to load the file while that policy is in force.
+- `allowed` — **"no rule matched", not "proven not blocked".** A comparison was
+  made (`basis` says over what) and nothing in it hit. The matcher answers
+  `allowed` only about a file the catalog knows, so this state *is* the BYOVD
+  finding: a known-vulnerable driver that the rules of this box do not stop.
+- `unknown` — **not "clean"**, and three different things. They are told apart
+  only by the two fields above, which is why the verdict is never collapsed
+  into one word:
+
+| Cause | How it reads | What happened |
+|---|---|---|
+| no deny rule | `policy_source: null`, `basis: []` | There is no deny rule on this box: no policy, or one that was read and denies nothing. Nothing was compared and nothing was said |
+| nothing comparable | `policy_source` set, `basis: []` | The policy was read and carries deny rules, but nothing of this file could be held against them |
+| not in the catalog | `policy_source` set, `basis` not empty | The rules were compared, none matched, and the LOLDrivers catalog does not know the file. This is where almost every driver of a Windows box lands |
+
+### What `uncompared` names
+
+Each of these is a rule the policy carries that Code Integrity either would not
+apply to this kind of load, or applies on something a record does not have. None
+of them may produce a `blocked`, and all of them stay in the policy's `rules` and
+`counts` — the policy does carry them.
+
+| Key | The rule, and what it would take to answer it |
+|---|---|
+| `signer_narrowed` | A signer deny rule narrowed below its certificate root: to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. A record carries none of those, so only the root would be left, and matching that alone would read `blocked` for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way (56 of its 75 distinct roots appear in narrowed rules only, among them the CA every attested third-party driver chains to); the 19 that deny a root outright are compared. Comparing the rest needs a rule's publisher beside its root, held against the `publisher` the signature already reports |
+| `filename_narrowed` | A file-name deny rule scoped to part of the range of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds it against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped: `klmd.sys` ≤ 2.13.0.10, `kprocesshacker.sys` ≤ 3.1.65535.65535, `amp.sys` ≤ 5.4.11.1. Which end of the range a bound names depends on which bounds are there (table below). Comparing them needs the version resource of the image |
+| `unenforced` | A deny rule the driver's own signing scenario does not carry: a file rule no scenario references by `<FileRuleRef>`, or a `<Signer>` only the user-mode scenario's `<DeniedSigner>` names. Code Integrity applies a file rule only where a scenario does, so a file such a rule names **loads**. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all (every `ID_DENY_IOBITUNLOCKER_*`) and all 217 of its denied signers sit in the driver scenario; a policy that references nothing anywhere says nothing about enforcement, and then every rule counts as enforced |
+
+The version bounds of a file-name rule are read per shape, as Microsoft documents
+them in [Understand App Control for Business policy rules and file rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/select-types-of-rules-to-create):
+a lone `MinimumFileVersion` is the range's **upper** end on a deny rule and a lone
+`MaximumFileVersion` its **lower** one.
+
+| The rule carries | A `<Deny>` blocks | In `filenames` (compared by the name) |
+|---|---|---|
+| both bounds | `Minimum <= v <= Maximum` | only where that is `0.0.0.0` .. `65535.65535.65535.65535` |
+| `MinimumFileVersion` alone | `v <= Minimum` | only where it is `65535.65535.65535.65535` (every version); `0.0.0.0` alone denies nothing and is `filename_narrowed` |
+| `MaximumFileVersion` alone | `v >= Maximum` | only where it is `0.0.0.0` (every version); `65535.65535.65535.65535` alone denies one version |
+| neither | every version | yes |
+| a bound that is no version | nothing readable | no, it is `filename_narrowed` |
+
+All eleven file-name rules of the published driver list spell both bounds, so the
+single-bound shapes change nothing about it; they are Microsoft's own shapes all
+the same (37 of the 661 `<Deny>` rules of the recommended user-mode block rules,
+as the Surface reference policy carries them, are `Minimum`-only at the ceiling).
+
+One blind spot is in neither field, because nothing in a policy marks it, and so
+it is named wherever a verdict is shown: a hash rule may be an Authenticode hash
+**or a page hash**, and nothing in the policy says which. A page hash is never
+computed here, so such a rule is compared with nothing and matches nothing —
+neither `complete` nor `uncompared` can express it.
+
+A second statement the comparison makes and the kernel does not: a `filename`
+rule is held here against the **base name of the path**, which is the only name
+a record has, while Code Integrity holds it against the file's own `FileName`
+attribute. The two agree for a file nobody renamed. That the live values are
+version-resource attributes is visible in the list itself — one of them is
+`FileName="安全专用"`, which is no name a file on disk carries.
+
+## GET `/api/posture`
+
+The state of the box, as it is and not as it was meant to be. Six switches,
+each `true`, `false` or `null`, plus `detail` (per switch: what it was read
+from, or why it could not be read) and `read_at`.
+
+| Switch | Read from |
+|---|---|
+| `secure_boot` | the registry: `UEFISecureBootEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State` |
+| `hvci` | the kernel's code integrity options (`NtQuerySystemInformation`) |
+| `blocklist` | the registry: `VulnerableDriverBlocklistEnable` under `HKLM\SYSTEM\CurrentControlSet\Control\CI\Config` |
+| `testsigning` | the kernel's code integrity options |
+| `kernel_debug` | the kernel: `SystemKernelDebuggerInformation`, the same information class a sample reads |
+| `makemeppl` | the loaded module list — `true` means *loaded now*, which is more than `sc query`'s "registered" |
+
+Never read from `bcdedit`: that says what the next boot was asked for, and says
+it in the system's language. Every switch is a key even when nothing could be
+read, because a missing key reads as "off" — `null` with its reason is a named
+state. Kept for 15 s (the tab's banner polls this, and nothing of the posture
+changes without a reboot). Off Windows every switch is `null` with that as the
+reason.
+
+A record carries its own copy of this object, because a BYOVD finding is only
+readable in the posture it was taken in.
+
+## GET `/api/drivers`
+
+`{"drivers": [row, ...], "count": n, "run": run | null}`, the loudest finding
+first: a known-vulnerable driver no rule denies, then one whose block state
+could not be determined, then the rest, by name. Every record the store holds,
+from this run and from the ones before it.
+
+| Field of a row | What it holds |
+|---|---|
+| `sha256` | The file's digest, and what addresses it. `null` where the bytes could not be read — `id` then names the row, and it has no dossier |
+| `id` | What the record is stored under: the SHA-256, or `path:<first path>` for a record without one |
+| `name`, `paths`, `source`, `sources` | The base name, every path the file was found under, the strongest source and all of them (`dropped`, `uploaded`, `loaded`, `disk`) |
+| `signer`, `signature_status` | The Authenticode signer and what the check made of it. `signer: null` with `signature_status: "unknown"` is a signature that could not be **asked** about (the batch is one run for the whole inventory, and the record's `signature.detail` says why) — not a file without one, which is `NotSigned` |
+| `blocklist` | The object above, whole |
+| `catalog` | The LOLDrivers entry (`id`, `tags`, `category`, `link`, `commands`), or `null` where the catalog does not know the file |
+| `kind`, `arch` | What the PE says it is. `kind` is `unknown` with a reason unless the image is a native-subsystem PE that imports a kernel module: a `.sys` extension decides nothing |
+| `state`, `detail` | Whether the bytes could be read, and why not. `ok` says nothing about what the file is. A path that is no file on a drive of this box — a share, a device, a path with a newline in it — is `unreadable` with that as the reason and was never opened |
+| `loaded` | `service`, `base`, `size` of the loaded image, or `null` for a file that is only a file |
+| `flag_count` | How many static findings the record carries. Always 0 in this release: the static analysis of a `.sys` is not in it, and 0 is not "nothing found" |
+| `severity` | `high` where the catalog knows the file and no rule matched (the BYOVD case), `medium` where the catalog knows it and nothing could be said, `low` otherwise |
+| `analyzed_at` | When this record was built, which can be older than the last run |
+
+Filters: `source` (one of `dropped`, `uploaded`, `loaded`, `disk`, held against
+every source of a record, not only the one it is shown under) and `blocklist`
+(`blocked`, `allowed`, `unknown`); anything else is a `400`. `dropped` and
+`uploaded` are valid values that match nothing in this release — no producer
+fills them yet.
+
+`run` is what the **last inventory run of this process** said about itself, or
+`null` where none has run. Every field is a key in every state, so a missing
+one never reads as "nothing came up short":
+
+| Field | What it holds |
+|---|---|
+| `state` | `running`, `done` or `failed` |
+| `analyzed_at`, `took` | When it started, and how many seconds it took |
+| `detail` | Why it failed, where it did |
+| `sources` | One entry per enumeration — `kernel_modules`, `kernel_services`, `driver_files` — each with `state` (`ok`, `partial`, `failed`), `count`, `skipped` and `detail`. This is what keeps a short inventory from reading as a complete one |
+| `signatures` | What the Authenticode batch answered: `state` (`ok`, `partial`, `failed`), `asked`, `answered` and `detail` where a path has no answer. It is one PowerShell run with one timeout for every path of the run, so it fails for the whole box at once — and every record then carries no signer and a `detail`, which is *not asked* and not *no signer* |
+| `count`, `found`, `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count` | The counters of that run: records, rows before the merge, and the verdicts among them. `allowed: n` is "no rule matched for n of them" and is only readable with the `uncompared` of those records beside it |
+| `catalog`, `policy`, `posture` | What it was read against |
+
+A run publishes this from its own thread, so a client that polls after a `504`
+still sees which source came up short. The records survive a restart of the web
+UI; this report does not.
+
+## GET `/api/drivers/<sha256>`
+
+`{"driver": record}` — the record whole, which is a row plus everything a row
+leaves out: all three digests of the file and the Authenticode digests of the
+image (a digest that could not be computed is `null`, never a missing key — and
+nothing to compare is what makes `complete` false), `subsystem` and
+`kind_detail`, the whole `signature`
+(`status`, `signer`, `publisher`, `tbs`, `tbs_candidates`, `signed_at`,
+`detail`: `tbs` is the TBS hash of the topmost certificate the embedded
+signature carries — the CA under the root on the machine, which is what a rule's
+`CertRoot` usually names, and not the root certificate itself — and
+`tbs_candidates` every TBS hash of that chain that was held against the signer
+rules), `flags`, and the `posture` it was built under.
+
+`400` for an id that is not 64 hexadecimal characters, `404` when no record is
+stored under it. A record whose bytes could not be read has no digest and is
+reachable only in the list.
+
+## POST `/api/drivers/inventory`
+
+Builds everything anew — find, read, hash, identify, verify, match — and
+answers the records of that run together with the counters, the `catalog`,
+`policy` and `posture` it was read against, `analyzed_at`, `took`, the per-source
+report, what the signature batch answered (`signatures`), and `scan_id`: the one
+entry this run has in the scan history. One entry per run, never one per record,
+and its verdict there is `analyzed`, because inspecting the drivers of a box is
+not a verdict about a file.
+
+The run has a thread of its own. `409` while one is going on, `501` where this
+is not Windows, and `504` after 240 s — **the run then carries on and stores
+what it built**, because the next one would take just as long. The `504` and the
+`500` carry the `run` object as `GET /api/drivers` does, and the thread keeps it
+up to date afterwards.
+
+## GET `/api/drivers/catalog`
+
+`{"catalog": ..., "policy": ..., "directory": "C:\\tools\\loldrivers"}`. Each
+of the two is `ok`, `missing` or `unreadable` with the reason in `detail` —
+states of a file, never an artifact of nothing: a broken download that read as
+an empty catalog would leave every driver `unknown` and look like an answer.
+
+| `catalog` | What it holds |
+|---|---|
+| `state`, `detail` | `ok`, `missing`, `unreadable` |
+| `path`, `source` | The file, and that it is the `loldrivers` catalog |
+| `entries`, `skipped` | How many entries were read, and how many the file carried that could not be used |
+| `fetched_at` | The file's own mtime: when this copy arrived. The catalog cannot know when it was downloaded |
+
+| `policy` | What it holds |
+|---|---|
+| `state`, `detail` | as above |
+| `path`, `version` | The policy XML, and the version it names |
+| `rules`, `counts` | How many deny rules, and how many of each kind (`hash`, `signer`, `filename`); only kinds that are there are counted. Every rule the policy carries is counted, the ones no verdict can be held against included (`uncompared` above) — the policy does carry them |
+| `note` | Set for a policy that denies nothing: *this policy denies nothing: it carries no deny rule and no denied signer*. An empty policy is not a clean machine |
+
+## What is not here
+
+There is no route in this release that loads a driver, unloads one, analyses a
+`.sys` statically or talks to a kernel debugger, and the MCP server exposes
+neither an inventory run nor anything that acts: `tdc_drivers_list` and
+`tdc_driver_report` read, and that is all ([MCP Server](api.md#mcp-server)). An
+agent does not put code in a kernel.
+
+**Next:** [Development](development.md)

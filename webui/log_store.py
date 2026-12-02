@@ -18,6 +18,12 @@ pure functions over text or dicts. ``Collector`` runs them incrementally against
 readers that are injected, so everything here works without a VM; the real
 readers (wevtutil, the firewall file) live in app.py.
 
+``drivers`` is the one source with a second producer: the DRIVERS tab mirrors the
+findings of an inventory run into it (``driver_record.log_events``, added by
+app.py), and the collector adds the driver loads Sysmon reports as EID 6. It is
+therefore not marked ``unavailable`` when Sysmon is: the findings are there
+whether Sysmon runs or not.
+
 Reader contract for ``Collector`` (``None`` as the position means first read: the
 reader returns at most the last 24 h and 5000 entries; the collector trims too)::
 
@@ -35,7 +41,7 @@ longer than 64 KB without a newline is consumed as it is.
 ``read_powershell``: the position moves to ``max_record_id`` even when some of the
 returned events cannot be parsed (they are skipped and counted in the source hint).
 A 4104 script block is stored once, as ``message``; there is no ``script`` field.
-The store holds at most 55 000 events (see ``SOURCE_CAPS``) and 50 million characters of text.
+The store holds at most 60 000 events (see ``SOURCE_CAPS``) and 50 million characters of text.
 
 A reader that raises, or a Sysmon reader that returns ``{"error": ...}``, marks
 its sources ``unavailable`` with the first line of the message; the other sources
@@ -47,6 +53,7 @@ from __future__ import annotations
 import heapq
 import json
 import logging
+import ntpath
 import os
 import re
 import threading
@@ -57,17 +64,18 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-SOURCES = ("powershell", "access", "mcp", "netflow", "dns", "firewall")
+SOURCES = ("powershell", "access", "mcp", "netflow", "dns", "firewall", "drivers")
 PERSISTED_SOURCES = ("access", "mcp")
 
 SOURCE_CAPS = {"powershell": 15000, "firewall": 10000, "dns": 10000, "access": 10000,
-               "netflow": 5000, "mcp": 5000}
+               "netflow": 5000, "mcp": 5000, "drivers": 5000}
 MAX_CHARS = 50_000_000
 ROTATE_BYTES = 10 * 1024 * 1024
 START_WINDOW_S = 24 * 3600
 START_LIMIT = 5000
 SYSMON_CACHE_LIMIT = 20000
 DNS_SEEN_LIMIT = 20000
+DRIVERS_SEEN_LIMIT = 5000      # driver loads are rare; this only guards against the read overlap
 MAX_PENDING_LINE = 65536
 SYSMON_OVERLAP_S = 5
 SYSMON_PAGE = 5000        # most events one Sysmon read returns
@@ -619,6 +627,85 @@ def dns_from_sysmon(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [e for _, e in out]
 
 
+def _sysmon_data(ev: Dict[str, Any], name: str) -> Any:
+    """One ``<Data Name=...>`` value of a Sysmon event: off the event itself, or out of
+    its ``raw`` dict, where the reader puts the fields of an event type whose own it does
+    not promote (``_read_sysmon_events`` in app.py; EID 6 is one of them)."""
+    if name in ev:
+        return ev[name]
+    raw = ev.get("raw")
+    return raw.get(name) if isinstance(raw, dict) else None
+
+
+def _sysmon_bool(value: Any) -> Optional[bool]:
+    """Sysmon's ``true``/``false``; anything else is not an answer and stays None."""
+    text = _sysmon_str(value).lower()
+    return True if text == "true" else (False if text == "false" else None)
+
+
+def _sysmon_sha256(hashes: Any) -> Optional[str]:
+    """The SHA-256 out of a Sysmon ``Hashes`` string (``SHA1=..,MD5=..,SHA256=..``), lower
+    case as a hexdigest is: one search for a digest has to find a driver's record and its
+    load, and Sysmon writes it in upper case."""
+    for part in _sysmon_str(hashes).replace(";", ",").split(","):
+        if part.strip()[:7].upper() == "SHA256=":
+            return part.split("=", 1)[1].strip().lower() or None
+    return None
+
+
+def drivers_from_sysmon(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sysmon EID 6 (DriverLoad) events as ``drivers`` events, oldest first.
+
+    EID 6 is how one sees that a sample loaded a driver at all, and it carries neither
+    ``ProcessId`` nor ``ProcessGuid``: there is no ``pid`` field unless Sysmon itself
+    named a process, and that absence never discards the event - a driver load nobody
+    can attribute to a process is still the strongest thing in this log. (Attributing
+    one to a sample is another question and is answered nowhere here.)
+
+    The fields are named as the findings of the DRIVERS tab name them (``sha256``,
+    ``name``, ``signer``, ``finding``), so one search finds a driver's finding and its
+    load. ``signature_status`` is Sysmon's own word (``Valid``, ``Expired``, ...), kept
+    as it was written: the value is quoted evidence, and a field comparison is case
+    insensitive, so ``signature_status=valid`` finds it either way.
+    """
+    out: List[Tuple[float, Dict[str, Any]]] = []
+    for ev in events:
+        if not _is_event(ev, 6):
+            continue
+        epoch = _sysmon_epoch(ev.get("timestamp"))
+        if epoch is None:        # an event with no time is invisible to every search of a range
+            continue
+        path = _sysmon_str(_sysmon_data(ev, "ImageLoaded"))
+        signer = _sysmon_str(_sysmon_data(ev, "Signature"))
+        status = _sysmon_str(_sysmon_data(ev, "SignatureStatus"))
+        signed = _sysmon_bool(_sysmon_data(ev, "Signed"))
+        fields: Dict[str, Any] = {"finding": "driver_load", "image_loaded": path or None,
+                                  "name": ntpath.basename(path) or None,
+                                  "sha256": _sysmon_sha256(_sysmon_data(ev, "Hashes")),
+                                  "signer": signer or None, "signed": signed,
+                                  "signature_status": status or None}
+        pid = _to_int(ev.get("pid"))
+        if pid is not None:
+            fields["pid"] = pid
+        out.append((epoch, {"time": _iso(epoch), "source": "drivers",
+                            "message": _driver_load_message(path, signer, status, signed),
+                            "fields": fields}))
+    out.sort(key=lambda t: t[0])
+    return [e for _, e in out]
+
+
+def _driver_load_message(path: str, signer: str, status: str, signed: Optional[bool]) -> str:
+    """What a driver load reads as: the image, and what it is signed with - which is the
+    first thing one wants to see of a load, and says nothing about the signature being
+    trusted (that is ``status``)."""
+    parts = [f"driver loaded: {path}" if path else "driver loaded"]
+    if signer:
+        parts.append(f"signed by {signer}" + (f" ({status})" if status else ""))
+    elif signed is False:
+        parts.append("not signed")
+    return ", ".join(parts)
+
+
 # ---- collector -------------------------------------------------------------------------------
 
 
@@ -627,6 +714,15 @@ def _first_line(exc: BaseException) -> str:
         if line.strip():
             return line.strip()[:200]
     return type(exc).__name__
+
+
+def _recent(seen: Dict[str, float], cutoff: float, limit: int) -> Dict[str, float]:
+    """The ``{event: when}`` cache of what has been stored already, without what is older
+    than ``cutoff`` and capped at ``limit`` (the newest kept)."""
+    out = {k: t for k, t in seen.items() if t >= cutoff}
+    if len(out) > limit:
+        out = dict(sorted(out.items(), key=lambda kv: kv[1])[-limit:])
+    return out
 
 
 class Collector:
@@ -652,6 +748,7 @@ class Collector:
         self._sysmon_since: Optional[float] = None
         self._conns: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._dns_seen: Dict[str, float] = {}
+        self._loads_seen: Dict[str, float] = {}
 
     def tick(self) -> Dict[str, int]:
         """One incremental read of every source; returns the number of new events per source."""
@@ -662,6 +759,8 @@ class Collector:
                 added.update(step())
             except Exception as e:  # a failing reader must not stop the others
                 hint = _first_line(e)
+                # not ``drivers``: it also holds the findings of the DRIVERS tab, which are
+                # there whether Sysmon runs or not
                 targets = ("netflow", "dns") if name == "sysmon" else (name,)
                 for s in targets:
                     self.store.set_status(s, "unavailable", hint)
@@ -696,7 +795,7 @@ class Collector:
     def _tick_sysmon(self) -> Dict[str, int]:
         now = self._now().timestamp()
         since = self._sysmon_since if self._sysmon_since is not None else now - START_WINDOW_S
-        raw = self._read_sysmon([3, 22], _iso(since))
+        raw = self._read_sysmon([3, 6, 22], _iso(since))
         for item in raw:
             if isinstance(item, dict) and item.get("error") and not item.get("event_id"):
                 raise RuntimeError(str(item["error"]))
@@ -705,6 +804,7 @@ class Collector:
         newest_seen: Optional[float] = None
         first = previous is None
         new_dns: List[Dict[str, Any]] = []
+        new_loads: List[Dict[str, Any]] = []
         for ev in raw:
             if not isinstance(ev, dict):
                 continue
@@ -718,6 +818,10 @@ class Collector:
                 if key not in self._dns_seen:
                     self._dns_seen[key] = epoch
                     new_dns.append(ev)
+            elif ev.get("event_id") == 6:
+                if key not in self._loads_seen:
+                    self._loads_seen[key] = epoch
+                    new_loads.append(ev)
             else:
                 continue
             # a timestamp in the future (clock skew) must not move the position beyond now
@@ -735,20 +839,22 @@ class Collector:
         if len(self._conns) > SYSMON_CACHE_LIMIT:
             keep = sorted(self._conns.items(), key=lambda kv: kv[1][0])[-SYSMON_CACHE_LIMIT:]
             self._conns = dict(keep)
-        self._dns_seen = {k: t for k, t in self._dns_seen.items() if t >= cutoff}
-        if len(self._dns_seen) > DNS_SEEN_LIMIT:
-            keep = sorted(self._dns_seen.items(), key=lambda kv: kv[1])[-DNS_SEEN_LIMIT:]
-            self._dns_seen = dict(keep)
+        self._dns_seen = _recent(self._dns_seen, cutoff, DNS_SEEN_LIMIT)
+        self._loads_seen = _recent(self._loads_seen, cutoff, DRIVERS_SEEN_LIMIT)
 
         dns = dns_from_sysmon(new_dns)
         if first:
             dns = dns[-START_LIMIT:]
         self.store.extend(dns)
+        loads = drivers_from_sysmon(new_loads)
+        if first:
+            loads = loads[-START_LIMIT:]
+        self.store.extend(loads)
         flows = netflows_from_sysmon([ev for _, ev in self._conns.values()])
         self.store.replace_netflows(flows)
         self.store.set_status("netflow", "ok", "")
         self.store.set_status("dns", "ok", "")
-        return {"netflow": len(flows), "dns": len(dns)}
+        return {"netflow": len(flows), "dns": len(dns), "drivers": len(loads)}
 
     def _tick_firewall(self) -> Dict[str, int]:
         first = self._fw_offset is None
