@@ -564,7 +564,8 @@ C:\tools\Aether\                        Memory forensics scanner + rules\
 C:\tools\ProcessDump\                   pd64.exe + clean-hash database
 C:\tools\zig\                           Zig 0.16 (only when Aether was built in the VM)
 C:\dumps\                               Process Dump output; exit\ holds exit-time dumps
-C:\dumps\network\                       One folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
+C:\dumps\network\                       Network artifacts; one folder per network session (<time>_<sha256-prefix>: capture.pcap, events.json, report.json, files\, session.log; newest 20)
+C:\dumps\network\rec-<time>\            One folder per recording of the network cards (adapter.etl, adapter.pcapng, submission-<id>-<sha256[:16]>.pcap, recording.json; the newest few, by a provisional limit)
 C:\tools\theZoo-WebUI\                  theZoo malware sample browser (:8888)
 C:\tools\detection-rules\               Sigma + YARA + IOC rules
 C:\ProgramData\chocolatey\lib\die\      Detect It Easy (DiE 3.21)

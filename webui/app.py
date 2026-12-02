@@ -10158,9 +10158,17 @@ def _net_recording_files(status):
 
     Nothing else is served. Not the `.etl` (pktmon's own format, which no tool off Windows reads), not
     `recording.json` (GET /api/network/recording is the same thing over HTTP), and nothing of a recording the
-    recorder no longer holds: this is the narrow route of the spec's decision 13, which exists so that
-    `C:\\dumps\\network` does not have to become a readable root - that folder holds what a fake-internet session
-    wrote as well, on a machine that runs malware.
+    recorder no longer holds: this is the narrow route of the spec's decision 13.
+
+    **What that narrowness is worth, exactly: no text of the client ever becomes a path here.** It is *not* that
+    these files are out of reach otherwise. `_readable_roots()` holds `PROCESSDUMP_DIR` (`C:\\dumps`) and
+    `net_record.ARTIFACT_ROOT` (`C:\\dumps\\network`) lies inside it, so `/api/file/download?path=...` serves a
+    recording's files - and a fake-internet session's beside them - by path already (measured on the VM: 200 and
+    the whole `adapter.pcapng`; `docs/rizin.md` names `C:\\dumps` among the folders that route serves, and the
+    RIZIN tab opens a dump through the same list). The decision's wording - "so that `C:\\dumps\\network` does not
+    have to become a readable root" - is about *adding* that folder to the list, which nobody did, and must not be
+    read as a door that is closed. Whether `C:\\dumps` should be readable at all on a machine that runs malware is
+    a question of `_readable_roots()` and of no route here.
     """
     files = {}
     for row in list(status.get("reports") or []) + list(status.get("submissions") or []):
@@ -10319,7 +10327,9 @@ def api_network_recording_file():
     status = _net_record_recorder().status()
     # The id is compared with the one the recorder holds and the name is looked up among the names it lists.
     # Neither is joined onto a folder, so no text of the client reaches the file system, and the file sent is the
-    # one that recording wrote (the spec's decision 13; `_net_recording_files` says why there is no readable root).
+    # one that recording wrote (the spec's decision 13; `_net_recording_files` says what that is worth and what it
+    # is not - these files are fetchable by path through /api/file/download as well, because `C:\dumps` is a
+    # readable root).
     path = _net_recording_files(status).get(name) if recording and status.get("id") == recording else None
     if path is None or not os.path.isfile(path):
         return jsonify({"error": _NET_RECORD_NO_FILE}), 404

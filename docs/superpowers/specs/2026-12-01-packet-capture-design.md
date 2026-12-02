@@ -280,6 +280,19 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
    wäre die zweite Datei ein Versprechen, das auf dem Detonationsrechner
    liegenbleibt — und sie ist dafür gedacht, in Wireshark geöffnet zu werden.
 
+   **Nachtrag (Task 7, auf der VM nachgemessen).** Die Tür ist schon offen, und
+   diese Entscheidung schließt sie nicht: `_readable_roots()` hält
+   `PROCESSDUMP_DIR` (`C:\dumps`), und `C:\dumps\network` liegt darin, also
+   liefert `/api/file/download?path=…` die Dateien einer Aufnahme — und die
+   einer Session — längst über ihren Pfad aus (gemessen: HTTP 200 und die ganze
+   `adapter.pcapng`). Was die enge Route wert ist, ist genau eines: kein Text
+   des Clients wird hier zu einem Pfad. Der Satz oben spricht vom *Aufnehmen*
+   des Ordners in die Liste, das niemand getan hat, und darf nicht als
+   geschlossene Tür gelesen werden. Ob `C:\dumps` auf einer Maschine, die
+   Malware ausführt, überhaupt lesbar sein soll, ist eine Frage von
+   `_readable_roots()` und keiner Route dieses Branches; sie liegt beim Review
+   des ganzen Branches.
+
 ## Was offen bleibt und zum Builder gehört
 
 - Die genaue Form des Zustands im Knopf (die Stufen, die er anzeigt), nach dem

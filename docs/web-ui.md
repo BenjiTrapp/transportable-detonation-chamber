@@ -324,9 +324,13 @@ says it, so the folder says for itself what it holds. A window is a classic pcap
 of one link type, which is why it is `.pcap` and not `.pcapng`. The panel's links
 fetch `adapter.pcapng` and the windows one name at a time
 (`GET /api/network/recording/file`): that route takes a name of the recording it
-holds and no path of this machine, so it serves what that recording wrote and
-nothing else — not the `.etl`, which no tool off Windows reads, and nothing of a
-recording the recorder no longer holds.
+holds and no path of this machine, so no text of a client becomes a path on the
+VM, and it serves what that recording wrote and nothing else — not the `.etl`,
+which no tool off Windows reads, and nothing of a recording the recorder no
+longer holds. The files are not locked behind those links, though: `C:\dumps` is
+one of the folders `/api/file/download` serves
+([Opening a file](rizin.md#opening-a-file) names them), and the recordings sit
+under it, so a capture can be fetched by its path as well.
 
 **What to keep in mind:**
 

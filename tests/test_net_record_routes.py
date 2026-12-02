@@ -15,9 +15,10 @@ the web UI does with it. What they hold them to:
     network analysis for this sample" while the window's pcap and its report exist
   * **no text of the client reaches the file system**: the download takes a recording id and a file name, compares
     the id with the one the recorder holds and looks the name up among the names that recording's own ``status()``
-    lists. ``C:\\dumps\\network`` is no readable root (the spec's decision 13: it holds what a session wrote too, on
-    a machine that runs malware), so a path from the client, an absolute path and a name of another recording are
-    the same 404
+    lists, so a path from the client, an absolute path and a name of another recording are the same 404. That, and
+    only that, is what the narrow route of the spec's decision 13 is worth: the files themselves are reachable by
+    path through ``/api/file/download`` as well, because ``PROCESSDUMP_DIR`` (``C:\\dumps``) is a readable root and
+    ``C:\\dumps\\network`` lies inside it (measured on the VM). Both halves are pinned below
   * **a submission inside a recording is noted in it**: ``_record_submission`` files it, and the window is in
     ``status()["submissions"]`` with its lead; one outside a recording is noted nowhere, and a recorder that
     raises never reaches the submit route
@@ -368,9 +369,17 @@ def test_the_download_serves_only_the_names_that_recording_lists(client, tdc, re
     os.remove(os.path.join(now["dir"], net_record.PCAPNG_NAME))
     r = client.get(FILE, query_string={"id": now["id"], "name": net_record.PCAPNG_NAME})
     assert r.status_code == 404 and r.get_json()["error"] == tdc._NET_RECORD_NO_FILE
-    # nothing of this reached the repository, and C:\dumps\network became no readable root
+    # Nothing of the client's text reached the file system through this route, which is what it is for. What it is
+    # not is a folder kept out of reach, and both halves are held here, because three documents now say the second
+    # one: the recording added no readable root of its own, and it did not have to - `C:\dumps` is one already, so
+    # these files are fetchable by path through /api/file/download (measured on the VM: 200 and the whole pcapng).
+    # If `_readable_roots()` ever stops holding `C:\dumps`, this line fails, and docs/api.md, docs/web-ui.md and
+    # `_net_recording_files` are to be corrected with it.
     assert os.path.isfile(os.path.join(ROOT, "webui", "app.py"))
-    assert str(net_record.ARTIFACT_ROOT) not in [os.path.normpath(p) for p in tdc._readable_roots()]
+    roots = [os.path.normpath(p) for p in tdc._readable_roots()]
+    assert str(net_record.ARTIFACT_ROOT) not in roots
+    inside = [r for r in roots if str(net_record.ARTIFACT_ROOT).lower().startswith(r.lower() + "\\")]
+    assert inside == [tdc.PROCESSDUMP_DIR], inside
 
 
 def test_a_recordings_report_does_not_displace_a_sessions_but_is_the_answer_when_it_is_the_only_one(
