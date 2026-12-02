@@ -682,7 +682,8 @@ def test_an_error_body_that_is_no_json_reads_as_its_status():
 def test_every_fetch_of_the_tab_reads_its_answer_through_networkjson():
     block = "\n".join(_function_source(n) for n in re.findall(r"^(?:async )?function (network\w+)\(", SOURCE, re.M)
                       if n != "networkJson")
-    assert "resp.json()" not in block and block.count("networkJson(resp)") == 6
+    # the seventh is networkRecordCall, the one fetch of the red record button (Task 6)
+    assert "resp.json()" not in block and block.count("networkJson(resp)") == 7
 
 
 @needs_node
