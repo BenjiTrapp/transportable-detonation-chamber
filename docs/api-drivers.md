@@ -133,8 +133,9 @@ UI; this report does not.
 
 `{"driver": record}` — the record whole, which is a row plus everything a row
 leaves out: all three digests of the file and the Authenticode digests of the
-image (a key is absent where it could not be computed, which is what makes
-`complete` false), `subsystem` and `kind_detail`, the whole `signature`
+image (a digest that could not be computed is `null`, never a missing key — and
+nothing to compare is what makes `complete` false), `subsystem` and
+`kind_detail`, the whole `signature`
 (`status`, `signer`, `tbs`, `signed_at`, `detail`), `flags`, and the `posture`
 it was built under.
 
