@@ -897,5 +897,5 @@ def test_the_record_button_raised_the_asset_versions():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     got = {name: int(v) for name, v in re.findall(r'/static/(?:css|js)/([\w.-]+)\?v=(\d+)"', html)}
-    assert got.get("app.js", 0) >= 181, got
-    assert got.get("style.css", 0) >= 104, got
+    assert got.get("app.js", 0) >= 182, got
+    assert got.get("style.css", 0) >= 105, got

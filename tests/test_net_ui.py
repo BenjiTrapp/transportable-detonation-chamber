@@ -58,6 +58,7 @@ REPORT_FNS = [
     "networkList", "networkItemsHtml", "networkWho", "networkSessionBlockedHtml", "networkSessionTrafficHtml",
     "networkSessionNamesHtml", "networkSessionPortsHtml", "networkSessionCleanupHtml", "networkSessionHtml",
     "networkSessionClock", "networkSessionSeconds", "networkSessionSampleHtml",
+    "networkRecordingOf", "networkRecordingHtml", "networkRecordFileName",
 ]
 RACE_FNS = ["networkOpenReport", "networkTabShown", "networkRefreshReports", "networkSelectReport",
             "networkRefreshBaseline", "networkFillSelect", "networkText", "networkJson", "networkShowReport",
@@ -340,6 +341,27 @@ UNDECIDED = {
     "dns answers capped": ({"dns_answers_capped": True, "max_dns_answers": 10000}, ["DNS answers were not kept", "10000"]),
     "truncated": ({"truncated": True}, ["capture was cut"]),
     "errors": ({"errors": ["net_decode on a http event to a.example: ValueError"]}, ["net_decode on a http event"]),
+    # A recording of the adapter (Task 6): what only the recording knows reaches the page through
+    # report["recording"]["incomplete"], as memory_evidence.network_incomplete reads it server-side. Measured on
+    # the VM: a recording whose events could not be attributed at all read "NOTHING FOUND" while its own report
+    # said 307 events were set aside and the detonation results said CLEAN with incomplete: True.
+    "recording of the whole adapter": (
+        {"recording": {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0, "submissions": [],
+                       "incomplete": ["279 event(s) of this recording could not be attributed to any process and "
+                                      "were not scored. Whose they are is not decided here either"]}},
+        ["The recording this capture came out of is incomplete for 1 reason(s)", "RECORDING",
+         "279 event(s) of this recording could not be attributed"]),
+    "recording window of a submission": (
+        {"sample_sha256": "ab" * 32,
+         "recording": {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0,
+                       "submissions": [{"id": "sub-1", "sha256": "ab" * 32, "filename": "dropper.exe",
+                                        "submitted_at": 1020.0, "at": 1018.0, "until": 1300.0,
+                                        "file": "C:\\dumps\\network\\rec-1\\submission-sub-1-abab.pcap",
+                                        "packets": 1045, "note": ""}],
+                       "incomplete": ["133 event(s) could not be attributed to any process and were not scored: "
+                                      "they may be the sample's"]}},
+        ["The recording this capture came out of is incomplete for 1 reason(s)",
+         "133 event(s) could not be attributed", "dropper.exe", "1045"]),
 }
 
 
@@ -2851,3 +2873,83 @@ def test_the_online_error_fix_raised_the_asset_version():
     with open(INDEX_HTML, encoding="utf-8") as fh:
         html = fh.read()
     assert 'app.js?v=178"' not in html, "app.js changed, its version did not"
+
+
+# --- what a recording of the adapter's report holds beyond the capture (report.recording) -----------------------
+#
+# Found by the controller's browser check of Task 6, on the VM: the OVERVIEW banner of a real recording's report
+# said NOTHING FOUND over a capture in which nothing could be attributed at all, while the same report's note
+# said 307 events were set aside and /api/detonation/results said CLEAN with incomplete: True. networkUndecided
+# had a branch for report.session's reasons and none for report.recording's - the same hole Task 4's fix round
+# closed in memory_evidence.network_incomplete, on the client this time. The conditions themselves are in
+# UNDECIDED above, where the house keeps everything that must never read as "nothing found".
+
+def _recording_report(**over):
+    recording = {"id": "rec-ab12", "started": 1000.0, "stopped": 1300.0, "lead_s": 2.0, "incomplete": [],
+                 "submissions": [{"id": "sub-1", "sha256": "ab" * 32, "filename": "dropper.exe",
+                                  "submitted_at": 1020.0, "at": 1018.0, "until": 1300.0,
+                                  "file": "C:\\dumps\\network\\rec-ab12\\submission-sub-1-abababababababab.pcap",
+                                  "packets": 1045, "note": ""}],
+                 "traffic": {"scored": 0, "set_aside": {"unattributed": 307}, "note": "the session's own words",
+                             "unattributed": {"without_process": 307, "reasons": [], "processes": []}}}
+    recording.update(over)
+    return _empty_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}], event_summary={"dns": 1},
+                         recording=recording)
+
+
+@needs_node
+def test_the_recording_block_lists_the_reasons_the_undecided_banner_points_at():
+    report = _recording_report(incomplete=["the capture file reached its size limit of 512 MB",
+                                           "279 event(s) could not be attributed to any process"])
+    overview = _pane(_render(report), "overview")
+    assert "COULD NOT DECIDE" in overview and "NOTHING FOUND" not in overview
+    assert "the RECORDING block of OVERVIEW lists" in overview
+    block = overview[overview.index('>RECORDING<'):]
+    items = re.findall(r"<li>(.*?)</li>", block, re.S)
+    assert [i for i in items if "size limit" in i] and [i for i in items if "could not be attributed" in i]
+    assert "INCOMPLETE" in block
+
+
+@needs_node
+def test_the_recording_block_names_the_window_of_each_submission_with_its_lead():
+    overview = _pane(_render(_recording_report()), "overview")
+    block = overview[overview.index('>RECORDING<'):]
+    assert "dropper.exe" in block and "abababababababab" in block
+    assert "00:16:58.000" in block and "00:21:40.000" in block, "the window, from its lead to its end"
+    assert "submission-sub-1-abababababababab.pcap" in block and "C:\\dumps" not in block, "the name, not the path"
+    assert re.search(r"<b>PACKETS</b>\s*1045", block)
+    assert "2 s before its submission was sent" in block, "a window is not its submission's own span"
+    assert "RAN" in block and "5:00" in block and "WINDOWS" in block
+
+
+@needs_node
+def test_a_window_the_stop_could_not_close_or_cut_is_named_as_what_it_is():
+    report = _recording_report(submissions=[{"id": "sub-1", "sha256": "", "filename": "late.exe",
+                                             "submitted_at": 1020.0, "at": 1018.0, "until": None, "file": None,
+                                             "packets": None, "note": "the step windows of the stop failed"}])
+    block = _pane(_render(report), "overview")
+    block = block[block.index('>RECORDING<'):]
+    assert "not timed" in block and "none of its own" in block and "not cut" in block
+    assert "not yet known" not in block, "a stored report is of a recording that is over"
+    assert "the step windows of the stop failed" in block
+
+
+@needs_node
+def test_a_report_without_a_recording_draws_no_recording_block():
+    """The shared path of every network report: a plain import and a session's report read as they did."""
+    plain = _pane(_render(_empty_report(events=[{"type": "dns", "ts": 1, "dest": "a.example"}],
+                                        event_summary={"dns": 1})), "overview")
+    assert ">RECORDING<" not in plain and "NOTHING FOUND" in plain and "COULD NOT DECIDE" not in plain
+    session = _pane(_render(_session_report()), "overview")
+    assert ">RECORDING<" not in session
+
+
+@needs_node
+def test_a_recordings_report_does_not_borrow_the_sessions_words_for_whose_the_events_were():
+    """net_record._traffic_words keeps the session's sentence out of the whole adapter's report on purpose (it
+    speaks of "the sample's", and that report names no sample), and report.recording.traffic carries it all the
+    same. The page must not put it back: what was scored and what was set aside is report["note"], in the words
+    net_record chose."""
+    overview = _pane(_render(_recording_report()), "overview")
+    assert "the session's own words" not in overview
+    assert "WHOSE THE EVENTS WERE" not in overview

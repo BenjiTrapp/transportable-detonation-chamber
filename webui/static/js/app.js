@@ -15785,6 +15785,17 @@ function networkUndecided(report) {
     const session = networkSessionOf(report);
     const incomplete = session && Array.isArray(session.incomplete) ? session.incomplete.filter(Boolean) : [];
     if (incomplete.length) out.push(`The session is incomplete for ${incomplete.length} reason(s), which the SESSION block of OVERVIEW lists: what it missed is not in this report.`);
+    // A recording of the adapter says what only it knows in report.recording.incomplete (net_record writes it
+    // there): a capture file at its size limit, a capture the sample stopped, a conversion that broke off, a
+    // window that ends before its own submission, events no process could be named for. Without this branch a
+    // recording in which nothing could be attributed at all read as NOTHING FOUND - a confident claim of absence
+    // where the truth is "it could not be decided" - while its own note and /api/detonation/results said the
+    // opposite; it is the hole memory_evidence.network_incomplete closed server-side, here on the client.
+    // report.incomplete is not read instead: the server composes that list from these reasons *and* the flags
+    // above, each of which already has a sentence of its own here, so it would say each of them twice.
+    const recording = networkRecordingOf(report);
+    const gaps = recording && Array.isArray(recording.incomplete) ? recording.incomplete.filter(Boolean) : [];
+    if (gaps.length) out.push(`The recording this capture came out of is incomplete for ${gaps.length} reason(s), which the RECORDING block of OVERVIEW lists: what it could not record, cut or attribute is not decided by this report.`);
     return out;
 }
 
@@ -16165,8 +16176,7 @@ function networkSessionHtml(report) {
 }
 
 // What the stop did to the sample's processes before it gave the network back (Ruling 196)
-function networkSessionSampleHtml(sample) {
-    const p = sample && typeof sample === 'object' ? sample : null;
+function networkSessionSampleHtml(sample) {    const p = sample && typeof sample === 'object' ? sample : null;
     if (!p) return '';
     const named = list => networkList(list).filter(e => typeof e === 'object')
         .map(e => `${networkText(e.pid)} ${networkText(e.process)}${e.reason ? ' (' + networkText(e.reason) + ')' : ''}${e.error ? ': ' + networkText(e.error) : ''}`);
@@ -16185,9 +16195,66 @@ function networkSessionSampleHtml(sample) {
     return html;
 }
 
+// --- What a recording of the adapter holds beyond the capture (report.recording) ---
+// A recording's report is a capture's report plus what only the recording knows: which stretch of the recording
+// each submission owns (the spec's Goal 4) and every reason the recording is not to be read as a complete one.
+// Those reasons are what networkUndecided points at, so this is the block that lists them - the shape of
+// networkSessionHtml, in the recording's own words.
+//
+// report.recording.traffic is deliberately not drawn here. Its counts (what was scored, what was set aside) are
+// report["note"], which the banner above already shows, and its own `note` is the *session's* sentence, which
+// speaks of "the sample's": net_record._traffic_words keeps that sentence out of the whole adapter's report on
+// purpose, because that report names no sample, and putting it back here would undo exactly that.
+
+// report.recording when the report is a recording's, else null
+function networkRecordingOf(report) {
+    const r = report && typeof report === 'object' ? report.recording : null;
+    return r && typeof r === 'object' && !Array.isArray(r) ? r : null;
+}
+
+// The RECORDING block of OVERVIEW: the recording, its reasons, and the window of every submission in it
+function networkRecordingHtml(report) {
+    const r = networkRecordingOf(report);
+    if (!r) return '';
+    const windows = networkList(r.submissions).filter(s => s && typeof s === 'object');
+    const meta = [['Recording', r.id]];
+    const started = Number(r.started), stopped = Number(r.stopped);
+    if (Number.isFinite(started) && Number.isFinite(stopped) && stopped >= started) {
+        meta.push(['Ran', networkSessionClock(stopped - started)]);
+    }
+    meta.push(['Windows', windows.length]);
+    let html = '<div class="net-section-label">RECORDING</div>'
+        + `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
+    const reasons = networkList(r.incomplete).map(networkText).filter(Boolean);
+    if (reasons.length) {
+        html += `<div class="net-banner net-banner-undecided"><span class="net-banner-title">INCOMPLETE</span>${networkItemsHtml(reasons)}</div>`;
+    }
+    if (!windows.length) return html;
+    const lead = Number(r.lead_s);
+    // The lead is named once for every row below it: a window begins that much before its submission was sent,
+    // so it is not that submission's own span. An end, a file or a count the stop never filled in is named as
+    // what it is - this report is of a recording that is over, so nothing of it is still to come.
+    html += '<div class="net-section-label">WINDOWS OF THIS RECORDING</div>'
+        + `<div class="net-note">${Number.isFinite(lead)
+            ? `Each window begins ${escapeHtml(networkText(lead))} s before its submission was sent, so the start of a connection made just before it is in the file: a window is not its submission\u2019s own span.`
+            : 'How much lead a window begins with was not said, so a window is not its submission\u2019s own span either.'}</div>`;
+    html += '<ul class="net-record-subs">' + windows.map(s => '<li class="net-record-sub">'
+        + `<span class="net-record-sub-name">${escapeHtml(networkText(s.filename) || 'no file name')}</span>`
+        + (s.sha256 ? `<span class="net-record-sub-sha">${escapeHtml(networkText(s.sha256).slice(0, 16))}&hellip;</span>` : '')
+        + `<span class="net-record-window"><b>WINDOW (UTC)</b> ${escapeHtml(networkTime(s.at) || 'not known')}`
+        + ` &rarr; ${escapeHtml(networkTime(s.until) || 'not timed')}</span>`
+        // the name and not the path, and no link: the recorder may hold another recording by now, and the
+        // download of a name it does not list is a 404 (the narrow route of the spec's decision 13)
+        + `<span class="net-record-file"><b>FILE</b> ${escapeHtml(networkRecordFileName(s.file) || 'none of its own')}</span>`
+        + `<span class="net-record-packets"><b>PACKETS</b> ${escapeHtml(s.packets === null || s.packets === undefined
+            ? 'not cut' : networkText(s.packets))}</span>`
+        + (s.note ? `<span class="net-record-sub-note">${escapeHtml(networkText(s.note))}</span>` : '')
+        + '</li>').join('') + '</ul>';
+    return html;
+}
+
 function networkOverviewPane(report) {
-    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);
-    const meta = [['Capture', report.filename], ['Mode', report.mode], ['Process', report.process], ['Format', report.format],
+    const count = key => (Array.isArray(report[key]) ? report[key].length : 0);    const meta = [['Capture', report.filename], ['Mode', report.mode], ['Process', report.process], ['Format', report.format],
         ['Packets', report.packet_count], ['Flows', report.flow_count], ['Imported', report.timestamp]]
         .filter(([, v]) => v !== null && v !== undefined && v !== '');
     let html = `<div class="net-meta">${meta.map(([k, v]) => `<span><b>${escapeHtml(k.toUpperCase())}</b> ${escapeHtml(networkText(v))}</span>`).join('')}</div>`;
@@ -16204,6 +16271,7 @@ function networkOverviewPane(report) {
         html += `<div class="net-note">The baseline knows ${escapeHtml(networkText(report.suppressed_count))} event(s): they are marked BASELINE in the tables and hidden from the rules and the findings.</div>`;
     }
     html += networkSessionHtml(report);
+    html += networkRecordingHtml(report);
     html += networkEventTypesCard(report);
     html += networkRuleHitsHtml(report);
     html += networkFindingsHtml(report.evidence_findings);
