@@ -421,7 +421,13 @@ daneben; die Rohwerte liegen in den Lauf-Ordnern unter
    Aufnahmen), und das obere Ende kommt vom Schnitt: er ist eine zweite Kopie
    des Teils der Aufnahme, den sein Fenster abdeckt. Bei `rec-…025848Z` waren das
    473.772 von 1.134.840 Byte, 24 % des Ordners — bei der ersten Minute über den
-   Knopf 582 von 16.163 Paketen und 0,8 %, bei der zweiten 8.994.355 B und 8,5 %.
+   Knopf 238.525 B und 0,8 %, bei der zweiten 8.994.355 B und 8,5 %. Nur die
+   473.772 sind die eigene Größe einer Schnittdatei; die beiden Zahlen über den
+   Knopf sind, was der Ordner über seine zwei Mitschnitte hinaus hält, also je
+   ein Fenster samt `recording.json` von etwa einem Kilobyte (28.984.727 −
+   9.032.738 − 19.713.464 = 238.525, die 8.994.355 ebenso). Das erste dieser
+   Fenster hält 582 der 16.163 Pakete jener Aufnahme, **3,6 %** — ein Anteil der
+   Pakete und keiner dieser Byte.
    Zweitens: **der stärkste gemessene
    Draht ist TDCs eigener.** Die Request-Zeilen im Mitschnitt nennen ihn: `GET
    /api/firewall/connections?max=5000&since=…` im Sekundentakt, User-Agent
