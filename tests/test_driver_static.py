@@ -71,6 +71,17 @@ def string_va(data, text, *, wide=True):
     return pe.OPTIONAL_HEADER.ImageBase + pe.get_rva_from_offset(offset)
 
 
+def all_string_vas(data, text, *, wide):
+    """Every address `text` has in the image, in file order."""
+    needle = text.encode("utf-16-le") if wide else text.encode("ascii")
+    pe = pefile.PE(data=data)
+    base, found, at = pe.OPTIONAL_HEADER.ImageBase, [], data.find(needle)
+    while at != -1:
+        found.append(base + pe.get_rva_from_offset(at))
+        at = data.find(needle, at + 1)
+    return found
+
+
 def inside_image(data, va):
     pe = pefile.PE(data=data)
     base = pe.OPTIONAL_HEADER.ImageBase
@@ -146,6 +157,40 @@ def test_the_physical_memory_string_without_the_import_is_no_finding():
     assert not import_pass(driver(imports=("IoCreateDeviceSecure",), strings=[PHYS_MEM]))["flags"]
 
 
+def test_several_physical_memory_strings_are_one_finding_at_the_first_address():
+    data = driver(imports=("ZwMapViewOfSection",), strings=[PHYS_MEM, PHYS_MEM], ascii_strings=[PHYS_MEM])
+    found = sorted(all_string_vas(data, PHYS_MEM, wide=True) + all_string_vas(data, PHYS_MEM, wide=False))
+    assert len(found) == 3
+    f = only(import_pass(data)["flags"], "memory_primitive")
+    assert f["address"] == hex(found[0]) and f["evidence"]["also_at"] == [hex(va) for va in found[1:]]
+
+
+def test_one_physical_memory_string_has_no_also_at():
+    f = only(import_pass(driver(imports=("ZwMapViewOfSection",), strings=[PHYS_MEM]))["flags"], "memory_primitive")
+    assert "also_at" not in f["evidence"]
+
+
+def test_the_physical_memory_primitive_counts_for_no_access_check_at_the_string():
+    data = driver(imports=("ZwMapViewOfSection",), strings=[PHYS_MEM])
+    out = import_pass(data)
+    f = only(out["flags"], "no_access_check")
+    assert f["address"] == hex(string_va(data, PHYS_MEM)) and f["evidence"]["basis"] == "string"
+    assert f["needs_corroboration"] is True and f["evidence"]["primitive"] == "ZwMapViewOfSection"
+    assert PHYS_MEM in f["detail"]
+
+
+def test_the_physical_memory_primitive_comes_after_the_memory_table_and_before_the_others():
+    data = driver(imports=("ZwCreateFile", "ZwMapViewOfSection", "ZwOpenProcess"), strings=[PHYS_MEM])
+    assert only(import_pass(data)["flags"], "no_access_check")["address"] == hex(string_va(data, PHYS_MEM))
+    data = driver(imports=("ZwMapViewOfSection", "MmMapIoSpace"), strings=[PHYS_MEM])
+    assert only(import_pass(data)["flags"], "no_access_check")["address"] == hex(iat(data, "MmMapIoSpace"))
+
+
+def test_an_imported_check_spares_the_physical_memory_primitive_too():
+    data = driver(imports=("ZwMapViewOfSection", "SeAccessCheck"), strings=[PHYS_MEM])
+    assert not has(import_pass(data), "no_access_check")
+
+
 def test_a_string_outside_every_section_is_no_finding_but_a_limit():
     data = driver(imports=("ZwMapViewOfSection",), overlay="\\Device\\PhysicalMemory")
     out = import_pass(data)
@@ -172,16 +217,49 @@ def test_an_sddl_in_ascii_is_read_too():
 
 @pytest.mark.parametrize("sddl", ["D:(A;;GW;;;WD)", "D:(A;;FA;;;WD)", "D:(A;;FW;;;WD)", "D:(A;;GA;;;S-1-1-0)",
                                   "D:(A;;0x1f01ff;;;WD)", "D:(A;;0x40000000;;;WD)", "D:(A;;0x2;;;WD)",
-                                  "D:(A;;0x80000;;;WD)", "D:(A;;GRGW;;;WD)"])
+                                  "D:(A;;0x80000;;;WD)", "D:(A;;GRGW;;;WD)", "D:(A;;WD;;;WD)", "D:(A;;WO;;;WD)",
+                                  "D:(A;;GRWD;;;S-1-1-0)", "D:(A;;WOGR;;;WD)"])
 def test_every_write_right_to_everyone_is_high(sddl):
     f = only(import_pass(driver(imports=("IoCreateDevice",), strings=[sddl]))["flags"], "permissive_device")
     assert f["severity"] == "high", sddl
 
 
-@pytest.mark.parametrize("sddl", ["D:(A;;GR;;;WD)", "D:(A;;FR;;;WD)", "D:(A;;GRGX;;;S-1-1-0)", "D:(A;;0x120089;;;WD)"])
+@pytest.mark.parametrize("sddl", ["D:(A;;GR;;;WD)", "D:(A;;FR;;;WD)", "D:(A;;GRGX;;;S-1-1-0)", "D:(A;;0x120089;;;WD)",
+                                  "D:(A;;GX;;;WD)", "D:(A;;FX;;;WD)", "D:(A;;RC;;;WD)", "D:(A;;SD;;;WD)",
+                                  "D:(A;;RP;;;WD)", "D:(A;;CC;;;WD)"])
 def test_read_only_to_everyone_is_a_low_permissive_device(sddl):
     f = only(import_pass(driver(imports=("IoCreateDevice",), strings=[sddl]))["flags"], "permissive_device")
     assert f["severity"] == "low" and "needs_corroboration" not in f, sddl
+
+
+def test_the_wording_says_what_the_string_says_not_what_the_device_does():
+    for sddl, grant in (("D:(A;;GA;;;WD)", "write or full access"), ("D:(A;;GR;;;WD)", "read access")):
+        f = only(import_pass(driver(imports=("IoCreateDevice",), strings=[sddl]))["flags"], "permissive_device")
+        assert "an sddl string in the image grants everyone" in f["detail"].lower() and grant in f["detail"]
+        assert "an sddl string in the image grants everyone" in f["evidence"]["why"].lower()
+        assert "which call uses the string" in f["evidence"]["why"]
+        for text in (f["detail"], f["evidence"]["why"]):
+            assert "the device grants" not in text.lower() and "gives everyone" not in text.lower()
+
+
+def test_a_deny_ace_for_everyone_keeps_the_finding_but_asks_for_corroboration():
+    data = driver(imports=("IoCreateDevice",), strings=["D:(D;;GA;;;WD)(A;;GA;;;WD)"])
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert f["severity"] == "high" and f["needs_corroboration"] is True
+    assert f["evidence"]["deny_ace"] == "(D;;GA;;;WD)" and "(D;;GA;;;WD)" in f["detail"]
+    assert f["address"] == hex(string_va(data, "D:(D;;GA;;;WD)(A;;GA;;;WD)"))
+
+
+def test_a_deny_ace_by_the_everyone_sid_is_named_too_and_a_read_grant_keeps_its_severity():
+    data = driver(imports=("IoCreateDevice",), strings=["D:(D;;GW;;;S-1-1-0)(A;;GR;;;WD)"])
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert f["severity"] == "low" and f["needs_corroboration"] is True and f["evidence"]["deny_ace"] == "(D;;GW;;;S-1-1-0)"
+
+
+def test_a_deny_ace_for_somebody_else_is_no_reason_to_doubt():
+    data = driver(imports=("IoCreateDevice",), strings=["D:(D;;GA;;;BG)(A;;GA;;;WD)"])
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert "needs_corroboration" not in f and "deny_ace" not in f["evidence"]
 
 
 def test_a_restrictive_sddl_is_no_permissive_device():           # Review Focus 2
@@ -198,6 +276,37 @@ def test_a_deny_ace_for_everyone_is_not_an_allow_and_is_said_to_be_unevaluated()
     data = driver(imports=("IoCreateDevice",), strings=["D:(D;;GA;;;WD)(A;;GA;;;SY)"])
     out = import_pass(data)
     assert not has(out, "permissive_device") and any("deny ACE" in line for line in out["limits"])
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_d_colon_inside_a_word_is_no_sddl(wide):
+    text = "ABCD:(A;;GA;;;WD)"
+    data = driver(imports=("KeBugCheckEx",), **({"strings": [text]} if wide else {"ascii_strings": [text]}))
+    assert not has(import_pass(data), "permissive_device")
+
+
+@pytest.mark.parametrize("wide", [True, False])
+@pytest.mark.parametrize("text", ["O:SYG:SYD:P(A;;GA;;;WD)", "O:S-1-5-18D:(A;;GA;;;WD)", "x=D:(A;;GA;;;WD)",
+                                  "SDDL:D:(A;;GA;;;WD)", "G:SYD:(A;;GA;;;WD)"])
+def test_a_dacl_after_an_owner_or_a_separator_is_still_read(text, wide):
+    data = driver(imports=("KeBugCheckEx",), **({"strings": [text]} if wide else {"ascii_strings": [text]}))
+    f = only(import_pass(data)["flags"], "permissive_device")
+    assert f["severity"] == "high" and f["evidence"]["sddl"].startswith("D:")
+
+
+@pytest.mark.parametrize("filler", ["D:", "D:(", "D:P(", "D:(A;;GA;;;WD"])
+def test_a_file_packed_with_d_colon_is_answered_and_says_nothing_it_did_not_see(filler):
+    data = driver(imports=("IoCreateDevice",), strings=[filler * 100_000], ascii_strings=[filler * 100_000])
+    out = import_pass(data)
+    assert out["state"] == "done"
+    assert [f["severity"] for f in out["flags"] if f["type"] == "permissive_device"] == ["medium"]   # the bare lead
+
+
+def test_an_sddl_longer_than_what_is_read_says_so_and_keeps_what_it_read():
+    text = "D:(A;;GA;;;WD)" + "(A;;GR;;;BA)" * 1000
+    out = import_pass(driver(imports=("IoCreateDevice",), strings=[text]))
+    f = only(out["flags"], "permissive_device")
+    assert f["severity"] == "high" and any("longer than" in line for line in out["limits"])
 
 
 def test_io_create_device_without_any_sddl_needs_corroboration():
@@ -269,6 +378,22 @@ def test_an_import_by_ordinal_is_a_limit_not_a_guess():
     assert any("ordinal" in line for line in out["limits"]) and has(out, "memory_primitive")
 
 
+def test_a_delay_import_directory_is_a_limit_and_its_absence_is_not():
+    delayed = make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("MmMapIoSpace",)),), delay=(("fltmgr.sys", ("FltGetRoutineAddress",)),))
+    out = import_pass(delayed)
+    assert any("delay" in line.lower() and "not read" in line for line in out["limits"])
+    assert has(out, "memory_primitive")
+    assert not any("delay" in line.lower() for line in import_pass(driver(imports=("MmMapIoSpace",)))["limits"])
+
+
+def test_import_names_are_matched_without_regard_to_the_module_and_it_says_so():
+    elsewhere = make_pe(subsystem=1, imports=(("ntoskrnl.exe", ("KeBugCheckEx",)), ("other.sys", ("MmMapIoSpace",))))
+    out = import_pass(elsewhere)
+    assert has(out, "memory_primitive")
+    assert any("without regard to the module" in line for line in out["limits"])
+    assert not any("without regard to the module" in line for line in import_pass(driver(imports=("KeBugCheckEx",)))["limits"])
+
+
 # --- the state -----------------------------------------------------------------------------------
 
 
@@ -294,10 +419,28 @@ def test_a_done_pass_has_the_shape_of_every_pass_and_leaves_the_caller_its_two_f
     assert out["limits"] and all(isinstance(line, str) for line in out["limits"])
 
 
-def test_the_pass_does_not_modify_or_depend_on_the_architecture():
+def test_the_pass_reads_x64_and_arm64_alike():
     for machine in (0x8664, 0xAA64):
         data = make_pe(subsystem=1, machine=machine, imports=(("ntoskrnl.exe", ("MmMapIoSpace",)),))
         assert import_pass(data)["state"] == "done" and has(import_pass(data), "memory_primitive")
+
+
+def test_a_pass_that_cannot_read_what_identify_could_is_failed_with_the_reason(monkeypatch):
+    """`identify` and the pass parse the import directory with the same pefile call, so no PE reads for one
+    and not the other. This lets the first call (identify's) through and makes the second (the pass's) raise,
+    which is what a directory that goes bad between the two reads would look like."""
+    original, calls = pefile.PE.parse_data_directories, []
+
+    def fail_on_the_second(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise pefile.PEFormatError("the import directory is broken")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pefile.PE, "parse_data_directories", fail_on_the_second)
+    out = import_pass(driver(imports=("MmMapIoSpace",)))
+    assert out["state"] == "failed" and "the import directory is broken" in out["detail"]
+    assert out["flags"] == [] and out["analyzed_at"] is None and out["posture"] is None
 
 
 # --- the three helpers ---------------------------------------------------------------------------
