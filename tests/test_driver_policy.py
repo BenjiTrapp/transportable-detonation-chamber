@@ -26,7 +26,11 @@ def test_hash_rules_are_read_with_their_algorithm():
 
 
 def test_filename_rules_are_lowercased():
-    assert filenames(parse_policy_xml(read("policy_small.xml"))) == frozenset({"vulndrv.sys"})
+    # both file-name rules of the fixture reach every version of the file and are therefore
+    # names a record may be held against: ID_DENY_B spells both ends of the range,
+    # ID_DENY_C a MinimumFileVersion of 65535.65535.65535.65535 alone
+    assert filenames(parse_policy_xml(read("policy_small.xml"))) == frozenset(
+        {"vulndrv.sys", "everyversion.sys"})
 
 
 def test_signer_rules_carry_the_tbs_hash():
@@ -183,7 +187,7 @@ def test_a_file_name_rule_scoped_to_a_version_window_is_not_compared_by_the_name
     Code Integrity holds them against the file's **own** version resource. Measured on the
     published list: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535,
     `amp.sys` up to 5.4.11.1; the other eight reach to 65535.65535.65535.65535 and
-    therefore to every version of the file.
+    therefore to every version of the file. All eleven spell both bounds.
 
     A record carries neither a file version nor an original file name, so a scoped rule is
     a rule nothing here can answer: a current Kaspersky `klmd.sys` used to read `blocked`
@@ -196,23 +200,128 @@ def test_a_file_name_rule_scoped_to_a_version_window_is_not_compared_by_the_name
         ' MaximumFileVersion="65535.65535.65535.65535"/>'
         '<Deny ID="ID_DENY_KLMD" FileName="klmd.sys" MinimumFileVersion="0.0.0.0"'
         ' MaximumFileVersion="2.13.0.10"/>'
-        '<Deny ID="ID_DENY_FROM" FileName="fromhere.sys" MinimumFileVersion="2.0.0.0"/>'
+        # a lone MinimumFileVersion is the range's *upper* end on a deny rule, so this one
+        # reaches up to 2.0.0.0 and not from it: scoped either way, but not the same rule
+        '<Deny ID="ID_DENY_UPTO" FileName="upto.sys" MinimumFileVersion="2.0.0.0"/>'
         '<Deny ID="ID_DENY_ODDWINDOW" FileName="odd.sys" MaximumFileVersion="not a version"/>'
         '<Deny ID="ID_DENY_BARE" FileName="bare.sys"/>'
         "</FileRules></SiPolicy>")
     assert policy.counts == {"filename": 5}          # all five are rules of the policy
-    # unscoped: the window reaches across every version, or there is none at all
+    # unscoped: the range reaches across every version, or there is none at all
     assert filenames(policy) == frozenset({"gdrv.sys", "bare.sys"})
     # scoped at either end - and a bound nothing could read counts as a bound
-    assert narrowed_filenames(policy) == frozenset({"klmd.sys", "fromhere.sys", "odd.sys"})
+    assert narrowed_filenames(policy) == frozenset({"klmd.sys", "upto.sys", "odd.sys"})
     assert [rule.narrowed for rule in policy.rules] == [False, True, True, True, False]
 
 
-def test_a_signer_the_user_mode_scenario_denies_is_no_rule_about_a_driver():
+# Every shape a `<Deny>`'s version bounds come in, what Microsoft says each denies, and
+# whether that reaches every version of the file (and so is a rule a record's name may be
+# held against) or only part of the range (and so is a rule nothing here can answer).
+# Microsoft, *Understand App Control for Business policy rules and file rules*, the note
+# under the file rule levels:
+#
+#   both bounds  - "file with version greater than or equal to MinimumFileVersion and less
+#                   than or equal to MaximumFileVersion are denied"
+#   Minimum only - "For Deny rules, file with version **less than or equal** to the
+#                   specified version are blocked" -> the minimum is the range's UPPER end
+#   Maximum only - "For Deny rules, file with version **greater than or equal** to the
+#                   specified version are blocked" -> the maximum is its LOWER end
+#
+# Both single-bound rows are here twice, once at each end of the range, because the reading
+# that inverts them is right about one of the two and wrong about the other: a test that
+# only pinned `MinimumFileVersion="2.0.0.0"` passed under the inverted reading as well.
+VERSION_BOUND_SHAPES = (
+    ('MinimumFileVersion="0.0.0.0" MaximumFileVersion="65535.65535.65535.65535"',
+     True, "both bounds, the whole range - the shape all 11 live file-name rules use"),
+    ('MinimumFileVersion="0.0.0.0" MaximumFileVersion="2.13.0.10"',
+     False, "both bounds, up to 2.13.0.10 - ID_DENY_KLMD of the live list"),
+    ('MinimumFileVersion="2.0.0.0" MaximumFileVersion="65535.65535.65535.65535"',
+     False, "both bounds, from 2.0.0.0 up"),
+    ('MinimumFileVersion="65535.65535.65535.65535"',
+     True, "a lone minimum at the ceiling denies every version: <= 65535.65535.65535.65535."
+           " Microsoft's own idiom - 37 of the 661 <Deny> rules of the recommended user-mode"
+           " block rules are written this way - and reading the minimum as the lower end"
+           " makes this rule reach nothing and answer a vulnerable driver `allowed`"),
+    ('MinimumFileVersion="0.0.0.0"',
+     False, "a lone minimum at the floor denies only 0.0.0.0, i.e. nothing - and reading it"
+            " as the lower end makes it 'every version' and manufactures a false `blocked`"
+            " with the rule cited and nothing named as uncompared"),
+    ('MinimumFileVersion="2.13.0.10"',
+     False, "a lone minimum denies up to 2.13.0.10"),
+    ('MaximumFileVersion="0.0.0.0"',
+     True, "a lone maximum at the floor denies every version: >= 0.0.0.0"),
+    ('MaximumFileVersion="65535.65535.65535.65535"',
+     False, "a lone maximum at the ceiling denies only that one version"),
+    ('MaximumFileVersion="2.13.0.10"',
+     False, "a lone maximum denies 2.13.0.10 and up"),
+    ("", True, "no bound at all is every version"),
+    ('MinimumFileVersion="not a version"',
+     False, "a bound nobody could read counts as a bound: 'this may not apply' is the only"
+            " honest reading of it"),
+    ('MaximumFileVersion="2.13.0.10" MinimumFileVersion="also not a version"',
+     False, "the same beside a bound that is a version"),
+)
+
+
+@pytest.mark.parametrize("bounds,every_version,why", VERSION_BOUND_SHAPES)
+def test_which_versions_a_deny_rule_reaches_is_read_per_bound_shape(bounds, every_version, why):
+    """Which end of the version range a bound names depends on which bounds are there, and
+    a reading that takes `MinimumFileVersion` for the lower end whatever else the rule
+    carries is wrong in **both** directions at once: it turns Microsoft's
+    `MinimumFileVersion="65535.65535.65535.65535"` (deny every version) into a rule that
+    reaches nothing, and a `MinimumFileVersion="0.0.0.0"` that denies nothing into a rule
+    that reaches everything. The first is a false `allowed` about a known-vulnerable
+    driver, the second a false `blocked` with a rule id beside it and no gap named.
+
+    Both answers are asserted for every shape: whether the name may be compared at all
+    (`filenames`) and whether the gap is named where it may not (`narrowed_filenames`),
+    so that a shape cannot quietly fall out of both.
+    """
+    policy = parse_policy_xml(
+        f'<SiPolicy><FileRules><Deny ID="ID_DENY_X" FileName="x.sys" {bounds}/>'
+        "</FileRules></SiPolicy>")
+    assert policy.counts == {"filename": 1}, "the policy carries the rule either way"
+    assert [rule.narrowed for rule in policy.rules] == [not every_version], why
+    assert filenames(policy) == (frozenset({"x.sys"}) if every_version else frozenset()), why
+    assert narrowed_filenames(policy) == (frozenset() if every_version
+                                          else frozenset({"x.sys"})), why
+
+
+def test_the_fixture_keeps_a_minimum_only_rule_beside_the_published_shape():
+    """Measured on `DriverPolicy_Enforced.xml` 10.0.29545.0: all 11 of its file-name rules
+    spell both bounds, and none of its 1702 hash rules carries a bound at all. So the
+    single-bound shapes above change nothing about the artifact this release ships - the
+    live `filenames()` is the same 8 of 11 before and after - and they are pinned because
+    the shape is Microsoft's and a merged or older policy writes it.
+
+    What this asserts is the fixture: both shapes are in it, and the `Minimum`-only one
+    cannot be dropped again without a failure here. It was dropped once, and that is how
+    the inverted reading went in unnoticed.
+    """
+    policy = parse_policy_xml(read("policy_small.xml"))
+    assert len(policy.rules) == 4 and policy.counts == {"hash": 1, "filename": 2, "signer": 1}
+    assert [rule.rule_id for rule in policy.rules if rule.kind == "filename"] == ["ID_DENY_B",
+                                                                                  "ID_DENY_C"]
+    # ID_DENY_C carries MinimumFileVersion alone, ID_DENY_B both bounds, and both reach
+    # every version of the file - so neither is a gap
+    assert narrowed_filenames(policy) == frozenset()
+
+
+def test_a_signer_the_user_mode_scenario_denies_is_carried_but_not_enforced():
     """`<DeniedSigner>` used to be read from every signing scenario. All 217 denied signers
     of the published list sit in the driver scenario, so this is latent there - but a
     merged or user-mode policy would deny a signer for user mode and this would have read
-    `blocked` about a driver that loads."""
+    `blocked` about a driver that loads.
+
+    **A corrected assertion.** The first cut of this test asserted `rules == ()`,
+    `counts == {}` and a `note` for the user-mode case - the signer rule was dropped rather
+    than scoped. That made `note` say "this policy denies nothing: it carries no deny rule
+    and no denied signer" about a policy that denies a signer, which is a false sentence of
+    exactly the shape this wave exists to remove, and it left the gap out of `counts` and
+    out of `uncompared`. The rule is carried now with `enforced=False`, the treatment a
+    file rule only the user-mode scenario references already got: out of `signers`, in
+    `counts`, named by `unenforced_rules`.
+    """
     def policy(value):
         return parse_policy_xml(
             '<SiPolicy><Signers><Signer ID="ID_SIGNER_U" Name="Example CA">'
@@ -222,7 +331,22 @@ def test_a_signer_the_user_mode_scenario_denies_is_no_rule_about_a_driver():
             "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
     assert signers(policy("131")) == frozenset({"ee" * 20})
     user_mode = policy("12")
-    assert user_mode.rules == () and user_mode.counts == {} and user_mode.note
+    # nothing a driver may be held against, and nothing claimed about the policy either
+    assert signers(user_mode) == frozenset() and not comparable(user_mode.rules[0])
+    assert user_mode.counts == {"signer": 1} and user_mode.note is None
+    assert [rule.rule_id for rule in unenforced_rules(user_mode)] == ["ID_SIGNER_U"]
     # a scenario that does not say which it is is not read as user mode: a hand-written
     # policy writes `<SigningScenario>` bare, and dropping its rules would lose them
     assert signers(policy("")) == frozenset({"ee" * 20})
+
+
+def test_a_denied_signer_with_no_signing_scenario_at_all_is_enforced():
+    """A hand-written policy or a fragment has no `<SigningScenario>` for its
+    `<DeniedSigner>` to sit in, and then there is nothing that says the signer is user
+    mode's - so the rule counts as enforced, the same way a file rule does where no
+    `<FileRuleRef>` exists anywhere."""
+    policy = parse_policy_xml(
+        '<SiPolicy><Signers><Signer ID="ID_SIGNER_B" Name="Example CA">'
+        f'<CertRoot Type="TBS" Value="{"ef" * 20}"/></Signer></Signers>'
+        '<DeniedSigners><DeniedSigner SignerId="ID_SIGNER_B"/></DeniedSigners></SiPolicy>')
+    assert signers(policy) == frozenset({"ef" * 20}) and unenforced_rules(policy) == ()

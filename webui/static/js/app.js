@@ -32258,9 +32258,10 @@ const DRIVER_UNCOMPARED_WORDS = {
     filename_narrowed: 'file-name deny rules scoped to a window of file versions. Code Integrity holds '
         + "those against the file's own version resource, and a record carries no file version - so such "
         + 'a rule was left out rather than answered with the base name of the path.',
-    unenforced: 'deny rules no signing scenario of the driver references. Code Integrity applies a file '
-        + 'rule only where a scenario does, so a file one of them names loads, and reading it as a block '
-        + 'would be a false "blocked".',
+    unenforced: 'deny rules the driver\'s own signing scenario does not carry: a file rule no scenario '
+        + 'references, or a signer only the user-mode scenario denies. Code Integrity applies neither to '
+        + 'a driver load, so a file one of them names loads and reading it as a block would be a false '
+        + '"blocked".',
 };
 // The two limits every answer here carries, whatever it says, and they are named
 // with every state. The first is invisible in a policy, so no field can count it;

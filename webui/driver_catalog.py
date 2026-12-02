@@ -282,9 +282,11 @@ def _uncompared(policy: driver_policy.Policy) -> list[str]:
       * `filename_narrowed` - a file-name rule scoped to a window of file versions, which
         Code Integrity holds against the file's own version resource. 3 of the 11
         file-name rules of the published list carry such a window.
-      * `unenforced` - a deny rule no signing scenario of the driver references, which
-        Code Integrity would not apply to a driver load at all. 50 of the 1713 `<Deny>`
-        rules of the published list are referenced from nowhere.
+      * `unenforced` - a deny rule the driver's own signing scenario does not carry: a
+        file rule no signing scenario references, or a signer only the user-mode scenario
+        denies. Code Integrity would not apply either to a driver load at all. 50 of the
+        1713 `<Deny>` rules of the published list are referenced from nowhere, and all 217
+        of its denied signers do sit in the driver scenario.
 
     In that order, loudest coverage gap first; `driver_policy` is what reads each of them.
     """

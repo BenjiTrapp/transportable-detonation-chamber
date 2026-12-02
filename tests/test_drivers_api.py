@@ -514,6 +514,28 @@ def test_a_file_name_rule_scoped_to_a_version_window_does_not_block_a_driver(
     client.post("/api/drivers/inventory")
     row = client.get("/api/drivers").get_json()["drivers"][0]
     assert row["blocklist"]["state"] == "blocked" and row["blocklist"]["rule_id"] == "ID_DENY_KLMD_ALL"
+    # and so does the other shape Microsoft writes "every version" in: a lone
+    # MinimumFileVersion is the range's *upper* end on a deny rule, so 65535.65535.65535.65535
+    # alone reaches every version. Reading it as a lower bound made this row `allowed` about
+    # a known-vulnerable driver the policy does block
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_MIN" FileName="klmd.sys"'
+                      ' MinimumFileVersion="65535.65535.65535.65535" />',))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "blocked"
+    assert row["blocklist"]["rule_id"] == "ID_DENY_KLMD_MIN"
+    assert row["blocklist"]["uncompared"] == []
+    # while the same attribute at the floor denies only 0.0.0.0, i.e. nothing: not blocked,
+    # and the gap named rather than a rule cited
+    artifacts(tdc, monkeypatch, tmp_path, catalog=(TINY_SHA256,),
+              policy=('<Deny ID="ID_DENY_KLMD_NOOP" FileName="klmd.sys"'
+                      ' MinimumFileVersion="0.0.0.0" />',
+                      f'<Deny ID="ID_DENY_H" Hash="{"ab" * 32}" />'))
+    client.post("/api/drivers/inventory")
+    row = client.get("/api/drivers").get_json()["drivers"][0]
+    assert row["blocklist"]["state"] == "allowed" and row["blocklist"]["rule_id"] is None
+    assert row["blocklist"]["uncompared"] == ["filename_narrowed"]
 
 
 # --- a path a sample wrote is not a path this box opens ----------------------------------------

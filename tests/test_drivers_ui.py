@@ -239,9 +239,24 @@ def test_the_help_guide_carries_the_tab_and_says_what_the_three_words_mean():
         assert part in entry, part
 
 
+def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
+    """The panel body says `complete` and `uncompared` in two voices; its title used to
+    collapse them into one phrase ("what could not be compared"), which is the conflation
+    the two fields exist to end - a reader of the title alone would take a policy-wide gap
+    for something about the chosen file, or the other way round."""
+    markup = _tab_markup("drivers")
+    panel = re.search(r'<section class="drivers-panel" aria-label="Findings">.*?</section>',
+                      markup, re.S).group(0)
+    info = re.search(r'data-info="([^"]+)"', panel).group(1)
+    assert "this file" in info and "this policy" in info, info
+    # and the two are not one phrase: each is said with what it is about beside it
+    assert info.index("this file") < info.index("this policy"), info
+    assert "what could not be compared," not in info, info
+
+
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 181)):
+    for asset, minimum in (("style.css", 105), ("theme-cyberpunk.css", 42), ("app.js", 182)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -399,9 +414,10 @@ def test_what_the_policy_could_not_be_asked_is_said_apart_from_what_this_file_co
     """`complete` is about this file and `uncompared` about the policy (Ruling 21, as
     corrected). The panel says them in two places and in two voices: a value this file
     could not bring, and a kind of rule *no* record could answer - the narrowed signer
-    rules, the file-name rules scoped to a version window, and the rules no signing
-    scenario references. A row is marked for the first only: an asterisk earned by a
-    policy-wide gap would sit on all ~450 rows and say nothing about any one of them.
+    rules, the file-name rules scoped to part of the version range, and the rules the
+    driver's own signing scenario does not carry. A row is marked for the first only: an
+    asterisk earned by a policy-wide gap would sit on all ~450 rows and say nothing about
+    any one of them.
     """
     gaps = ["signer_narrowed", "filename_narrowed", "unenforced"]
     complete = dict(ALLOWED, complete=True, uncompared=list(gaps))
@@ -416,7 +432,7 @@ def test_what_the_policy_could_not_be_asked_is_said_apart_from_what_this_file_co
            json.dumps(dict(ALLOWED, complete=True)), *(json.dumps(_row()) for _ in range(5))))
     # the three gaps of the policy are named, each with what would be needed to answer it
     for part in ("Not compared", "narrow their certificate root", "window of file versions",
-                 "no signing scenario"):
+                 "signing scenario does not carry", "user-mode scenario denies"):
         assert part in r["complete"], part
     # and a file that brought every value is not called incomplete for them
     assert "This comparison is not complete" not in r["complete"], r["complete"]

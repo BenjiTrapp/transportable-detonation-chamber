@@ -1816,8 +1816,9 @@ _DRIVER_UNCOMPARED_WORDS = {
                        "attributes, to an OEM id or to an EKU), which a record carries nothing to answer",
     "filename_narrowed": "file-name deny rules scoped to a window of file versions, which Code Integrity "
                          "holds against the file's own version resource and a record carries none of",
-    "unenforced": "deny rules no signing scenario of the driver references, which Code Integrity never "
-                  "applies - a file one of them names loads",
+    "unenforced": "deny rules the driver's own signing scenario does not carry - a file rule no "
+                  "scenario references, or a signer only the user-mode scenario denies - which Code "
+                  "Integrity never applies to a driver load: a file one of them names loads",
 }
 # Both limits are structural and neither is visible in a policy, so they are named with
 # every state, as the tab names them.

@@ -250,6 +250,100 @@ def test_a_file_name_rule_scoped_to_a_version_window_blocks_nothing_and_is_named
     assert s["basis"] == ["sha256"] and s["uncompared"] == ["filename_narrowed"]
 
 
+# Each shape of version bounds a `<Deny FileName=...>` comes in, and the verdict it has to
+# produce about a file of that name: whether the rule blocks, and whether the gap is named
+# in `uncompared` where it does not. Which end of the range a bound names depends on which
+# bounds the rule carries (Microsoft, *Understand App Control for Business policy rules and
+# file rules*), so a lone `MinimumFileVersion` is the range's upper end - and both of the
+# single-bound rows appear at both ends of the range, because the inverted reading is right
+# about one of each pair and wrong about the other.
+#
+# `blocked` is the dangerous answer in one direction and `allowed` in the other: a rule
+# that reaches every version must block (or a known-vulnerable driver reads "not blocked"),
+# and a rule that reaches only part of the range must not (or the verdict manufactures a
+# `blocked` with a rule id beside it and `uncompared: []`).
+FILENAME_BOUND_VERDICTS = (
+    ('MinimumFileVersion="0.0.0.0" MaximumFileVersion="65535.65535.65535.65535"',
+     "blocked", [], "both bounds, the whole range - the shape all 11 live rules use"),
+    ('MinimumFileVersion="0.0.0.0" MaximumFileVersion="2.13.0.10"',
+     "allowed", ["filename_narrowed"], "both bounds, up to 2.13.0.10"),
+    ('MinimumFileVersion="65535.65535.65535.65535"',
+     "blocked", [], "a lone minimum at the ceiling denies every version, and Microsoft"
+                    " writes that rule - reading it as a lower bound is a false `allowed`"),
+    ('MinimumFileVersion="0.0.0.0"',
+     "allowed", ["filename_narrowed"], "a lone minimum at the floor denies only 0.0.0.0,"
+                                       " i.e. nothing - reading it as 'every version' is a"
+                                       " false `blocked` with nothing named as uncompared"),
+    ('MaximumFileVersion="0.0.0.0"',
+     "blocked", [], "a lone maximum at the floor denies every version"),
+    ('MaximumFileVersion="65535.65535.65535.65535"',
+     "allowed", ["filename_narrowed"], "a lone maximum at the ceiling denies one version"),
+    ("", "blocked", [], "no bound at all is every version"),
+    ('MinimumFileVersion="not a version"',
+     "allowed", ["filename_narrowed"], "a bound nobody could read counts as a bound"),
+)
+
+
+@pytest.mark.parametrize("bounds,state,uncompared,why", FILENAME_BOUND_VERDICTS)
+def test_the_verdict_on_a_file_name_rule_follows_its_bound_shape(entry, bounds, state,
+                                                                 uncompared, why):
+    """The two answers together, for every shape: what the verdict says, and whether it
+    names the gap when it says `allowed` for the rule's sake rather than the file's.
+
+    A test that pinned only the safe direction is how the inverted reading got in: the one
+    `Minimum`-only case the fixtures had was `MinimumFileVersion="2.0.0.0"`, which is
+    scoped under both readings.
+
+    The policy carries a hash rule the file does not match, so that `allowed` here is
+    "a comparison was made and the name rule was left out of it" and not the `unknown` of
+    a policy with nothing comparable in it at all.
+    """
+    policy = parse_policy_xml(
+        "<SiPolicy><FileRules>"
+        f'<Deny ID="ID_DENY_N" FileName="vulndrv.sys" {bounds}/>'
+        f'<Deny ID="ID_DENY_OTHER_HASH" Hash="{"77" * 32}"/>'
+        "</FileRules></SiPolicy>")
+    s = blocklist_state(entry, policy, digests={"sha256": "99" * 32}, name="VulnDrv.sys",
+                        tbs=None)
+    assert s["state"] == state, why
+    assert s["uncompared"] == uncompared, why
+    # and a `blocked` always names the rule it rests on, an `allowed` never one
+    assert s["rule_id"] == ("ID_DENY_N" if state == "blocked" else None), why
+    assert s["basis"] == (["filename"] if state == "blocked" else ["sha256"]), why
+
+
+def test_a_signer_only_the_user_mode_scenario_denies_blocks_nothing_and_is_named(entry):
+    """The signer half of "a rule Code Integrity would not apply is no rule to be blocked
+    by". A `<Signer>` the user-mode scenario denies does not stop a driver from loading, so
+    it must not produce a `blocked` - and because the policy does deny it, the gap belongs
+    in `uncompared` and the rule in `counts`.
+
+    It used to be dropped before it became a rule at all, and then `rules` was empty,
+    `counts` was `{}` and the policy's own `note` said "this policy denies nothing: it
+    carries no deny rule and no denied signer" - a false sentence about a policy that
+    denies a signer, and a gap no field named.
+    """
+    def policy(value):
+        return parse_policy_xml(
+            '<SiPolicy><Signers><Signer ID="ID_SIGNER_U" Name="Example Vendor CA">'
+            f'<CertRoot Type="TBS" Value="{"bb" * 20}"/></Signer></Signers>'
+            f'<SigningScenarios><SigningScenario Value="{value}"><ProductSigners>'
+            '<DeniedSigners><DeniedSigner SignerId="ID_SIGNER_U"/></DeniedSigners>'
+            "</ProductSigners></SigningScenario></SigningScenarios></SiPolicy>")
+    driver_mode = policy("131")
+    s = blocklist_state(entry, driver_mode, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20)
+    assert s["state"] == "blocked" and s["rule_id"] == "ID_SIGNER_U"
+    user_mode = policy("12")
+    s = blocklist_state(entry, user_mode, digests={"sha256": "99" * 32}, name="other.sys",
+                        tbs="bb" * 20)
+    # the same signer, the same chain: not blocked, nothing compared, and the gap named
+    assert s["state"] == "unknown" and s["rule_kind"] is None and s["rule_id"] is None
+    assert s["basis"] == [] and s["uncompared"] == ["unenforced"]
+    assert s["policy_source"] == "xml"       # the policy was read and does carry the rule
+    assert user_mode.counts == {"signer": 1} and user_mode.note is None
+
+
 def test_a_filename_deny_rule_blocks_by_name(entry, policy):
     s = blocklist_state(entry, policy, digests={"sha256": "99" * 32, "authenticode_sha256": "88" * 32},
                         name="VulnDrv.sys", tbs="77" * 20)

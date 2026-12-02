@@ -261,3 +261,227 @@ unrelated `tests/test_firewall_api.py::test_a_way_out_that_will_not_close_is_ret
   answers for a path the guard would drop is counted as unanswered. Only tests do
   that; a run never hands a non-local path to the verifier, because such a row is
   already `unreadable`.
+
+---
+
+# Addendum — the version-bound fix (the scoped re-review's one mandatory item)
+
+`_version_scoped` read `MinimumFileVersion` as the low end of the range whatever
+else the rule carried, which **inverts both single-bound cases**. Microsoft
+documents the semantics per shape (*Understand App Control for Business policy
+rules and file rules*, the note under the file rule levels, fetched 2026-12-02):
+a lone `MinimumFileVersion` on a `<Deny>` blocks a version **less than or equal**
+to it, and a lone `MaximumFileVersion` blocks **greater than or equal**.
+
+## The semantics implemented (`webui/driver_policy.py`, `_version_range`)
+
+| The rule carries | What a `<Deny>` blocks | The range read | Every version? |
+|---|---|---|---|
+| both bounds | `Min <= v <= Max` | `(Min, Max)` | only where `0.0.0.0` .. `65535.65535.65535.65535` |
+| `MinimumFileVersion` alone | `v <= Min` — the minimum is the **upper** end | `(floor, Min)` | only where `Min == 65535.65535.65535.65535` |
+| `MaximumFileVersion` alone | `v >= Max` — the maximum is the **lower** end | `(Max, ceiling)` | only where `Max == 0.0.0.0` |
+| neither | every version | `(floor, ceiling)` | yes |
+| a bound that is no version | nothing readable | `None` | no — "this may not apply" |
+
+`_version_scoped(element)` is now one line over it: `_version_range(element) !=
+(floor, ceiling)`. `_file_version` lost its `default` parameter — presence is the
+caller's question now, not the parser's.
+
+## The five bound shapes, both directions, and what each answers
+
+| The rule | Denies | `filenames()` / verdict | `uncompared` |
+|---|---|---|---|
+| `Min=0.0.0.0 Max=65535…` | every version | compared → `blocked` | `[]` |
+| `Min=0.0.0.0 Max=2.13.0.10` | up to 2.13.0.10 | not compared → `allowed` | `["filename_narrowed"]` |
+| `Min=2.0.0.0 Max=65535…` | from 2.0.0.0 up | not compared → `allowed` | `["filename_narrowed"]` |
+| **`Min=65535…` alone** | **every version** | compared → `blocked` | `[]` |
+| **`Min=0.0.0.0` alone** | **nothing (`v <= 0.0.0.0`)** | not compared → `allowed` | `["filename_narrowed"]` |
+| `Min=2.13.0.10` alone | up to 2.13.0.10 | not compared → `allowed` | `["filename_narrowed"]` |
+| **`Max=0.0.0.0` alone** | **every version** | compared → `blocked` | `[]` |
+| **`Max=65535…` alone** | **that one version** | not compared → `allowed` | `["filename_narrowed"]` |
+| `Max=2.13.0.10` alone | 2.13.0.10 and up | not compared → `allowed` | `["filename_narrowed"]` |
+| neither bound | every version | compared → `blocked` | `[]` |
+| a bound that is no version | unreadable | not compared → `allowed` | `["filename_narrowed"]` |
+
+The four rows in bold are the ones the old code got wrong, and they are two
+errors and not one: `Min=65535…` and `Max=0.0.0.0` were read as scoped and now
+block (the **false `allowed`** — Microsoft's own "deny every version" idiom), and
+`Min=0.0.0.0` and `Max=65535…` were read as unbounded and now do not (the **false
+`blocked`** with the rule cited and `uncompared: []`).
+
+## Measured against the live artifact — unchanged, as it had to be
+
+`https://aka.ms/VulnerableDriverBlockList` (a ZIP, not a CAB), parsed with this
+repo's own `driver_policy`, before **and** after the change, both the current and
+the legacy XML of `DriverPolicy_Enforced` 10.0.29545.0:
+
+| | Before | After |
+|---|---|---|
+| `counts` | `{hash: 1702, filename: 11, signer: 217}` | identical |
+| `filenames()` | 8 of 11 | **8 of 11**, the same eight |
+| `narrowed_filenames()` | `amp.sys`, `klmd.sys`, `kprocesshacker.sys` | identical |
+| `signers()` / `narrowed_signers()` / `unenforced_rules()` | 19 / 56 / 50 | identical |
+| `_uncompared()` | `[signer_narrowed, filename_narrowed, unenforced]` | identical |
+
+Why: all 11 live file-name rules spell **both** bounds (`0.0.0.0` .. a maximum)
+and none of the 1702 hash rules carries a bound at all — measured directly, both
+formats. So the artifact this branch ships is untouched and the fix is about the
+shapes a merged, older or hand-written policy brings.
+
+That the single-bound shape is Microsoft's own was measured too, not assumed:
+the recommended user-mode block rules as the Surface reference policy carries
+them (`UserBlockRules.xml`) have **37 of their 661 `<Deny>` rules** written
+`MinimumFileVersion="65535.65535.65535.65535"` with no maximum, plus 4 more
+`Minimum`-only rules with real values. The *currently published* recommended
+block rules page writes `0.0.0.0` .. `65535.65535.65535.65535` instead — 0
+single-bound rules of either kind — so the idiom is in Microsoft's reference
+policies and in earlier revisions of that list rather than in today's page. The
+fixture comment and the docs say exactly that and no more.
+
+## The three items named with it
+
+1. **`tests/samples/drivers/policy_small.xml`** — `ID_DENY_B` keeps the
+   representative both-bounds shape, and a new `ID_DENY_C`
+   (`FileName="EveryVersion.sys" MinimumFileVersion="65535.65535.65535.65535"`,
+   referenced from scenario 131) restores the `Minimum`-only case the last wave
+   deleted. The comment no longer claims the old shape is "no shape Microsoft
+   writes": it says which shape each of the two is, what a lone minimum means on
+   a `<Deny>`, that Microsoft writes it (with the measured 37 of 661), and that
+   the fixture having no `Minimum`-only rule is how the inverted reading went in
+   unnoticed. The fixture's rule count went 3 → 4, which
+   `tests/test_driver_scripts.py` asserts in the `SOURCES.md` stamp.
+2. **`webui/driver_policy.py` `_signer_rules`** — a `<Signer>` only the user-mode
+   scenario denies is now carried with `enforced=False` instead of dropped: it is
+   in `rules` and `counts`, out of `signers()`, named by `unenforced_rules()` and
+   therefore in `uncompared` as `unenforced` — the same treatment the file-rule
+   half already gave such a rule. `note` no longer says "this policy denies
+   nothing: it carries no deny rule and no denied signer" about a policy that
+   denies a signer. A policy with no `<SigningScenario>` at all is still read as
+   before (every denied signer enforced), because nothing there says user mode.
+   New helper `_denied_signers(sources)`.
+3. **`webui/templates/index.html`** — the FINDINGS panel's `data-info` was "what
+   the BYOVD answer rests on, what could not be compared, and the two blind
+   spots"; it now reads "what of **this file** could not be compared, which kinds
+   of rule **this policy** carries that nothing here can answer", the split the
+   panel body already made. Pinned by a new markup test.
+
+## The surfaces
+
+* `docs/drivers.md` and `docs/api-drivers.md` each gained a table of the bound
+  shapes with Microsoft's own wording and a link to the page, beside the
+  `filename_narrowed` row; both say that the live driver list spells both bounds
+  on all eleven rules and is therefore unaffected.
+* Because a **signer** can now be unenforced, the `unenforced` wording that said
+  "no signing scenario of the driver **references**" (file-rule language) became
+  "the driver's own signing scenario does not carry: a file rule no scenario
+  references, or a signer only the user-mode scenario denies" — in
+  `webui/static/js/app.js` (`DRIVER_UNCOMPARED_WORDS`), `mcp/server.py`
+  (`_DRIVER_UNCOMPARED_WORDS`), `docs/drivers.md` (the table row and the
+  Limitations bullet), `docs/api-drivers.md` and the in-app help paragraph.
+  `app.js?v=` 181 → 182, and the minimum in `test_the_assets_moved_on` with it.
+* `driver_policy`'s module docstring, `comparable`, `filenames`,
+  `narrowed_filenames`, `unenforced_rules`, `_file_rules` and the `DenyRule`
+  field comment no longer describe a bound as an open-ended window, and
+  `driver_catalog._uncompared` names both halves of `unenforced`.
+
+## Tests added or corrected
+
+Added:
+
+* `test_driver_policy.py::test_which_versions_a_deny_rule_reaches_is_read_per_bound_shape`
+  — 12 parametrized shapes (`VERSION_BOUND_SHAPES`, each with Microsoft's reading
+  as its `why`), every one asserting **both** `filenames()` and
+  `narrowed_filenames()`, so a shape cannot fall out of both at once. Both
+  single-bound shapes appear at both ends of the range, which is what the
+  inverted reading needs in order to fail.
+* `test_driver_policy.py::test_the_fixture_keeps_a_minimum_only_rule_beside_the_published_shape`
+  — the fixture's four rules and its two file-name rule ids, so the
+  `Minimum`-only case cannot be removed again without a failure.
+* `test_driver_policy.py::test_a_denied_signer_with_no_signing_scenario_at_all_is_enforced`.
+* `test_driver_catalog.py::test_the_verdict_on_a_file_name_rule_follows_its_bound_shape`
+  — 8 shapes through `blocklist_state`, each asserting the state, the cited
+  `rule_id`, the `basis` and whether `uncompared` names the gap. A non-matching
+  hash rule is in each policy so that `allowed` is "a comparison was made" and
+  not the `unknown` of a policy with nothing comparable.
+* `test_driver_catalog.py::test_a_signer_only_the_user_mode_scenario_denies_blocks_nothing_and_is_named`
+  — the same signer in scenario 131 (`blocked`) and in 12 (`unknown`,
+  `uncompared: ["unenforced"]`, `counts == {"signer": 1}`, `note is None`).
+* `test_drivers_api.py` — the version-window route test gained the two
+  `Minimum`-only rounds end to end: `65535.65535.65535.65535` alone →
+  `blocked` by `ID_DENY_KLMD_MIN` with `uncompared: []`, `0.0.0.0` alone →
+  `allowed` with `uncompared: ["filename_narrowed"]`.
+* `test_drivers_ui.py::test_the_findings_panel_title_keeps_this_file_and_this_policy_apart`.
+
+Corrected, with the reason in the test:
+
+* `test_driver_policy.py::test_a_signer_the_user_mode_scenario_denies_is_no_rule_about_a_driver`
+  → `…_is_carried_but_not_enforced`. It asserted `rules == ()`, `counts == {}`
+  and a `note` — i.e. it pinned the dropped rule, and with it a `note` that said
+  the policy denies nothing about a policy that denies a signer. It now asserts
+  the carried-but-unenforced shape, and its docstring says which assertion was
+  wrong and why.
+* `test_driver_policy.py::test_filename_rules_are_lowercased` — two names now,
+  the fixture's second file-name rule being comparable too.
+* `test_driver_policy.py::test_a_file_name_rule_scoped_to_a_version_window_is_not_compared_by_the_name`
+  — its `Minimum`-only case was named `fromhere.sys` with a comment reading the
+  bound as "from 2.0.0.0 up". The verdict was right by accident (scoped either
+  way); the name and the comment taught the inverted reading, so it is `upto.sys`
+  with the documented reading beside it.
+* `test_driver_scripts.py` — "3 deny rules" → "4 deny rules" (the fixture's new
+  rule), with a comment naming the four.
+* `test_mcp.py::test_tdc_driver_report_surfaces_the_blocklist_state` and
+  `test_drivers_ui.py::test_what_the_policy_could_not_be_asked_is_said_apart_from_what_this_file_could_not`
+  — the `unenforced` phrase they matched changed; both now assert **both** halves
+  of the broader sentence rather than the one substring, which is a stronger
+  statement than before.
+
+No test was weakened: every corrected assertion pins more than it did.
+
+## Test command
+
+`.venv/bin/python -m pytest -q --timeout=25 --timeout-method=thread
+tests/test_driver_policy.py tests/test_driver_catalog.py tests/test_driver_record.py
+tests/test_drivers_api.py tests/test_drivers_ui.py tests/test_mcp.py tests/test_docs.py`
+(plus `tests/test_driver_scripts.py`, which the fixture change reaches) → **332
+passed** in 15s. `node --check webui/static/js/app.js` → OK.
+
+The full suite (8582 collected) → **one failure**, the expected unrelated
+`tests/test_firewall_api.py::test_a_way_out_that_will_not_close_is_retried_recorded_and_shown`
+(the venv's `sys._base_executable`); `tests/test_rizin.py` passed this run.
+
+**A third failure the first full run turned up, caused by this change and fixed:**
+`tests/test_site.py::test_every_address_carries_every_word_of_its_markdown`. The
+website is built from `docs/` at test time and that test compares the words of
+the markdown with the words of the page — and `_markdown_words` reads markdown
+**line by line**, so a link whose `[...]` text wraps across a newline is not
+recognised as a link and its URL leaks into the expected words. Both of the new
+`learn.microsoft.com` links wrapped that way. They are each on one line now,
+which is how every other link in `docs/` is written. Worth knowing for the next
+doc edit: in `docs/`, a link never wraps. `tests/test_site.py`,
+`tests/test_wiki.py` and `tests/test_docs.py` → 157 passed.
+
+## What I could not verify, and concerns
+
+* **The single-bound semantics are Microsoft's prose, not an observed kernel
+  behaviour.** Nothing here executes Code Integrity, so the three readings rest
+  on the documentation page (quoted in `_version_range` and linked from both doc
+  pages) and on HarmJ0y's CIP decoder, which writes the same rule in reverse
+  ("if it's a deny rule and MaximumFileVersion is null, the version will be set
+  to 65535.65535.65535.65535"). A box-level confirmation would need a signed
+  test driver and an enforced policy per shape.
+* **`65535.65535.65535.65535` as "no bound" is an assumption of Microsoft's own
+  encoding**, not a special case in the XML: a rule with
+  `MinimumFileVersion="65535.65535.65535.65534"` alone is read as scoped, which
+  is literally right (it denies all but the top version) and practically a
+  rule nobody writes.
+* **A `Minimum`-only rule at the ceiling now produces a `blocked` where the
+  pre-fix code said `unknown`/not-blocked.** That is the documented answer and
+  the direction the doctrine prefers, but it is a *new* `blocked` path: if
+  Microsoft's prose were wrong about the direction, this is the line that would
+  have to move back. It is one function and one test table.
+* **The user-mode denied signer is still latent on the live list** (all 217 sit
+  in scenario 131), so item 2 is measured only against fixtures end to end; the
+  live measurement shows it changes nothing there.
+* `uncompared` is still ~450 copies of the same strings per run, and the CATALOG
+  panel is still the place a per-policy copy belongs — unchanged from the wave
+  above, and still not this commit's.

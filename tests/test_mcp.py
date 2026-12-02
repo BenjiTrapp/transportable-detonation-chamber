@@ -473,7 +473,10 @@ def test_tdc_driver_report_surfaces_the_blocklist_state(api):
     # and the three kinds of rule the policy carries that nothing could answer - on their
     # own line, because that is about the policy and not about this file
     assert "Not compared" in out and "window of file versions" in out
-    assert "no signing scenario" in out and "narrowed below their certificate root" in out
+    # the `unenforced` line names both halves of it: a file rule no scenario references and
+    # a signer only the user-mode scenario denies, which Code Integrity applies no more
+    assert "signing scenario does not carry" in out and "user-mode scenario denies" in out
+    assert "narrowed below their certificate root" in out
     # the posture the record was taken under, and that it is the workbench one
     assert "Test signing on" in out and "workbench" in out
     assert "dropped" in out and "vulndrv" in out and "{" not in out

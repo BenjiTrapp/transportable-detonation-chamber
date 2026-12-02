@@ -64,8 +64,26 @@ of them may produce a `blocked`, and all of them stay in the policy's `rules` an
 | Key | The rule, and what it would take to answer it |
 |---|---|
 | `signer_narrowed` | A signer deny rule narrowed below its certificate root: to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. A record carries none of those, so only the root would be left, and matching that alone would read `blocked` for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way (56 of its 75 distinct roots appear in narrowed rules only, among them the CA every attested third-party driver chains to); the 19 that deny a root outright are compared. Comparing the rest needs a rule's publisher beside its root, held against the `publisher` the signature already reports |
-| `filename_narrowed` | A file-name deny rule scoped to a window of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds it against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped: `klmd.sys` ≤ 2.13.0.10, `kprocesshacker.sys` ≤ 3.1.65535.65535, `amp.sys` ≤ 5.4.11.1. Comparing them needs the version resource of the image |
-| `unenforced` | A deny rule no signing scenario of the driver references by `<FileRuleRef>`. Code Integrity applies a file rule only where a scenario does, so a file such a rule names **loads**. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all (every `ID_DENY_IOBITUNLOCKER_*`); a policy that references nothing anywhere says nothing about enforcement, and then every rule counts as enforced |
+| `filename_narrowed` | A file-name deny rule scoped to part of the range of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds it against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped: `klmd.sys` ≤ 2.13.0.10, `kprocesshacker.sys` ≤ 3.1.65535.65535, `amp.sys` ≤ 5.4.11.1. Which end of the range a bound names depends on which bounds are there (table below). Comparing them needs the version resource of the image |
+| `unenforced` | A deny rule the driver's own signing scenario does not carry: a file rule no scenario references by `<FileRuleRef>`, or a `<Signer>` only the user-mode scenario's `<DeniedSigner>` names. Code Integrity applies a file rule only where a scenario does, so a file such a rule names **loads**. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all (every `ID_DENY_IOBITUNLOCKER_*`) and all 217 of its denied signers sit in the driver scenario; a policy that references nothing anywhere says nothing about enforcement, and then every rule counts as enforced |
+
+The version bounds of a file-name rule are read per shape, as Microsoft documents
+them in [Understand App Control for Business policy rules and file rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/select-types-of-rules-to-create):
+a lone `MinimumFileVersion` is the range's **upper** end on a deny rule and a lone
+`MaximumFileVersion` its **lower** one.
+
+| The rule carries | A `<Deny>` blocks | In `filenames` (compared by the name) |
+|---|---|---|
+| both bounds | `Minimum <= v <= Maximum` | only where that is `0.0.0.0` .. `65535.65535.65535.65535` |
+| `MinimumFileVersion` alone | `v <= Minimum` | only where it is `65535.65535.65535.65535` (every version); `0.0.0.0` alone denies nothing and is `filename_narrowed` |
+| `MaximumFileVersion` alone | `v >= Maximum` | only where it is `0.0.0.0` (every version); `65535.65535.65535.65535` alone denies one version |
+| neither | every version | yes |
+| a bound that is no version | nothing readable | no, it is `filename_narrowed` |
+
+All eleven file-name rules of the published driver list spell both bounds, so the
+single-bound shapes change nothing about it; they are Microsoft's own shapes all
+the same (37 of the 661 `<Deny>` rules of the recommended user-mode block rules,
+as the Surface reference policy carries them, are `Minimum`-only at the ceiling).
 
 One blind spot is in neither field, because nothing in a policy marks it, and so
 it is named wherever a verdict is shown: a hash rule may be an Authenticode hash

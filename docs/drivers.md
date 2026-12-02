@@ -68,8 +68,26 @@ them apart because conflating them makes both useless:
 | In `uncompared` | What the rule is, and why nothing here can answer it |
 |---|---|
 | `signer_narrowed` | A signer deny rule narrowed below its certificate root — to a publisher (`<CertPublisher>`), to file attributes, to an OEM id or to an EKU. Only the root is a TBS hash a driver can be held against, and matching that alone would read *blocked* for every other vendor under the same CA. 198 of the 217 signer rules of Microsoft's published list are narrowed that way; the 19 that deny a root outright are compared |
-| `filename_narrowed` | A file-name deny rule scoped to a window of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds such a rule against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped that way: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535, `amp.sys` up to 5.4.11.1 |
-| `unenforced` | A deny rule **no signing scenario of the driver references**. Code Integrity applies a file rule only where a scenario does, so a file such a rule names loads, and reading it as a block would be a false *blocked*. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all — the whole `ID_DENY_IOBITUNLOCKER_*` family, over a LOLDrivers entry |
+| `filename_narrowed` | A file-name deny rule scoped to part of the range of file versions (`MinimumFileVersion` .. `MaximumFileVersion`). Code Integrity holds such a rule against the file's **own** `FileName` out of its version resource, and a record carries neither a file version nor an original file name. 3 of the 11 file-name rules of the published list are scoped that way: `klmd.sys` up to 2.13.0.10, `kprocesshacker.sys` up to 3.1.65535.65535, `amp.sys` up to 5.4.11.1. Which end of the range a bound names depends on which bounds the rule carries (below) |
+| `unenforced` | A deny rule **the driver's own signing scenario does not carry**: a file rule no scenario references, or a signer only the user-mode scenario denies. Code Integrity applies a file rule only where a scenario does, so a file such a rule names loads, and reading it as a block would be a false *blocked*. 50 of the 1713 `<Deny>` rules of the published list are referenced from nowhere at all — the whole `ID_DENY_IOBITUNLOCKER_*` family, over a LOLDrivers entry; all 217 of its denied signers do sit in the driver scenario |
+
+The version bounds of a file-name rule are read as Microsoft documents them in
+[Understand App Control for Business policy rules and file rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/select-types-of-rules-to-create),
+because which end of the range a bound names depends on which bounds are there:
+
+| What the rule carries | What a `<Deny>` blocks | Compared here |
+|---|---|---|
+| both bounds | a version `>= MinimumFileVersion` and `<= MaximumFileVersion` | by the name, where that is `0.0.0.0` .. `65535.65535.65535.65535` — the shape all 11 live rules use |
+| `MinimumFileVersion` alone | a version **less than or equal** to it — the minimum is the range's *upper* end | by the name only where it is `65535.65535.65535.65535`, which denies every version; `0.0.0.0` alone denies nothing |
+| `MaximumFileVersion` alone | a version **greater than or equal** to it — the maximum is the range's *lower* end | by the name only where it is `0.0.0.0`; `65535.65535.65535.65535` alone denies one version |
+| neither | every version | by the name |
+| a bound that is no version | nothing readable | never — "this may not apply" is the only honest reading |
+
+The published driver list writes both bounds on all eleven of its file-name rules,
+so it is unaffected; the single-bound shapes are Microsoft's own all the same —
+37 of the 661 `<Deny>` rules of the recommended user-mode block rules, as the
+Surface reference policy carries them, are `MinimumFileVersion="65535.65535.65535.65535"`
+with no maximum.
 
 And one blind spot is in neither field, because nothing in a policy marks it:
 a hash rule may be an Authenticode hash **or a page hash**, and the policy does
@@ -265,17 +283,18 @@ press in the tab. The routes are in
   no *embedded* signature (a catalog-signed one, which most of the OS's own are)
   has no certificate chain to hash at all, and then even those 19 have nothing to
   be held against.
-- **A file-name rule scoped to a version window matches nothing**, because a
-  record carries no file version to answer it with — 3 of the 11 file-name rules
+- **A file-name rule scoped to part of the version range matches nothing**, because
+  a record carries no file version to answer it with — 3 of the 11 file-name rules
   of Microsoft's list. Winning them back needs the version resource of the image
   (`FileVersion` and `OriginalFilename`), which nothing in this release reads.
 - **A file-name rule is compared by the base name of the path**, and Code
   Integrity compares it against the file's own `FileName` attribute. A renamed
   file is therefore answered differently here than by the kernel, in both
   directions.
-- **A deny rule no signing scenario references is not compared at all** — 50 of
-  the 1713 deny rules of Microsoft's list, which Code Integrity never applies.
-  They are read and counted (the policy carries them) and named in `uncompared`.
+- **A deny rule the driver's own signing scenario does not carry is not compared
+  at all** — 50 of the 1713 deny rules of Microsoft's list, which Code Integrity
+  never applies, and a signer only the user-mode scenario denies. They are read
+  and counted (the policy carries them) and named in `uncompared`.
 - The **catalog is x64**. On an ARM64 box it answers about the x64 drivers a
   sample brings; the box's own ARM64 drivers end up *nothing is known* rather
   than clean. Everything else here is architecture-neutral, because hashes and

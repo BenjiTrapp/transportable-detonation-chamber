@@ -106,7 +106,9 @@ def test_fetch_writes_both_artifacts_and_a_stamp(tmp_path):
     assert _today() in stamp
     # the fixture: two entries that can be looked up, one that nothing could find
     assert "2 entries, 1 without a usable sample" in stamp
-    assert "3 deny rules" in stamp and "1.0.0.1" in stamp
+    # four deny rules: the hash, the two file-name rules (one with both bounds, one with a
+    # MinimumFileVersion alone) and the denied signer
+    assert "4 deny rules" in stamp and "1.0.0.1" in stamp
     assert P7B_NOTE in stamp
     assert "make loldrivers" in stamp
 
