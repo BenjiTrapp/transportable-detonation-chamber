@@ -153,10 +153,11 @@ MB = 1024 * 1024
 #     range comes from the cut, which is a second copy of the part of the recording its window covers: in Task 7's
 #     second recording the window was 473,772 of 1,134,840 bytes, **24.0% of the folder**, where the first minute
 #     through the button had a window of 582 packets of 16,163 (0.8%) and the second 8,994,355 bytes (8.5%). Those
-#     five figures are read from each folder's own bytes. The two rates above that come from a **raw** pktmon
-#     capture - 128 and 287.7 MB a minute - have no folder to read: they are the sum of the ``.etl`` and its
-#     conversion, which is a **floor** for what a folder of that wire would be, because a folder adds
-#     ``recording.json`` and a cut per submission.
+#     five figures are read from each folder's own bytes. The other two of Measurement 1's seven folder rates
+#     come from a **raw** pktmon capture and have no folder to read: ~128 MB a minute with four of this host's
+#     threads pulling the web UI's page (47.2 of ``.etl`` plus 81.2 of conversion), and the 287.7 of the
+#     operator's panel above. Both are the sum of the ``.etl`` and its conversion, which is a **floor** for
+#     what a folder of that wire would be, because a folder adds ``recording.json`` and a cut per submission.
 #   * **What ``--file-size`` does is not what the design assumed, and it is not predictable from the number.**
 #     pktmon's log mode is circular unless ``--log-mode`` says otherwise - its own ``start`` prints
 #     "Protokollierungsmodus: Circular" and its help says "Standard ist kreisf" + o-umlaut + "rmig" - so what goes

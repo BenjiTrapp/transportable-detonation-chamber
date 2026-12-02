@@ -360,9 +360,9 @@ Jede dieser Entscheidungen ist meine, nicht eine, die der Nutzer getroffen hat:
   Zahl hier nicht — die Beziehung ist von einem Test festgehalten und in drei
   Dokumenten als *Luft* beschrieben, nicht als Versprechen —, aber gesagt: wer
   eine ganze Stunde auf dem stärksten gemessenen Draht aufnimmt, schreibt
-  17,3·10⁹ B an Dateien und bis zu 22,7·10⁹ B an Ordner. `SIZE_MB` (10 GiB für
-  die `.etl` allein) liegt darüber, und `BUDGET_BYTES` (24 GiB für alle Ordner)
-  hält genau einen solchen Ordner.
+  17,3·10⁹ B an Dateien und beim größten gemessenen Schnittanteil 22,7·10⁹ B an
+  Ordner. `SIZE_MB` (10 GiB für die `.etl` allein) liegt darüber, und
+  `BUDGET_BYTES` (24 GiB für alle Ordner) hält genau einen solchen Ordner.
 - ~~Ob `--comp nics` den Verkehr zu den eigenen `198.18`-Adressen der Maschine
   sieht (beide Enden lokal).~~ **Gemessen (Aufgabe 8):** nein — und `--comp all`
   auch nicht. Siehe Messung 3; `nics` bleibt, Ziel 6 fällt weg.
