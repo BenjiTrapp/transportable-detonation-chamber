@@ -184,12 +184,45 @@ def test_a_cut_that_cannot_be_written_is_a_result_not_an_exception(tmp_path):
 
 
 def test_an_output_path_the_system_refuses_is_a_result_not_an_exception(tmp_path):
+    """A path no system call will take is a ``CutResult``, by whichever refusal.
+
+    The output below carries an embedded null, and which of ``cut``'s two
+    refusals it meets is decided by the interpreter underneath it. Python 3.9
+    walks the path in ``realpath`` through ``islink``, which swallows the
+    ``ValueError`` that ``lstat`` raises for a null byte: the refusal check
+    then compares the two paths without raising, the cut proceeds, and
+    ``open`` is what refuses - "could not write the cut: embedded null byte".
+    The 3.12 of the guest and of CI calls ``os.lstat`` in ``realpath`` itself
+    and catches only ``OSError``, so the check raises and the pair genuinely
+    could not be told apart - "the source and the cut could not be told apart:
+    lstat: embedded null character in path".
+
+    Both notes are true where they are given, and ``net_cut`` keeps those two
+    sentences apart on purpose, because they are two different mistakes and a
+    caller told the wrong one goes looking for the wrong file - which is what
+    ``test_a_pair_of_paths_that_cannot_be_compared_is_refused_as_such`` holds
+    it to. Which of them *this* input meets is the platform's business and not
+    the contract's, so this test names both and requires neither; pinning one
+    of them is what made it pass on 3.9 and fail on 3.12 while the module was
+    right on both. What holds everywhere is the contract in this test's name:
+    nothing raised, nothing was written, no file was left behind under any
+    name, exactly one of the two refusals is named - and the note does not say
+    the window was empty, because it held a packet and "nothing was on the
+    wire" is the one statement this module exists to prevent.
+    """
     source = _pcap(tmp_path / "all.pcap", [(100.0, b"a")])
     out = str(tmp_path / "window.pcap") + "\0truncated here"
-    result = net_cut.cut(str(source), out, 0.0, 1e12)    # open() raises ValueError
-    assert result.written == 0 and not (tmp_path / "window.pcap").exists()
-    assert "could not write" in result.note and "no packet" not in result.note
-    assert result.failed is True
+    result = net_cut.cut(str(source), out, 0.0, 1e12)    # a result, whichever refusal it is
+    assert result.written == 0 and result.failed is True
+    assert not (tmp_path / "window.pcap").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["all.pcap"]   # nor under any other name
+    refusals = [refusal for refusal
+                in ("could not write the cut: ",
+                    "the source and the cut could not be told apart: ")
+                if refusal in result.note]
+    assert len(refusals) == 1, result.note      # it says why: one of the two, and only one
+    assert "no packet" not in result.note       # the window held one; it is the path that was refused
+    assert "over its own source" not in result.note      # the other mistake, which this is not
 
 
 def test_a_timestamp_no_pcap_can_hold_is_dropped_and_leaves_no_file(tmp_path):
