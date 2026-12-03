@@ -248,6 +248,8 @@ read") and a dash is none, and the list never shows a zero nobody counted.
 
 Two passes read a driver's file; neither runs it, and neither loads it.
 
+![The DRIVERS tab on the development Mac with the driver test fixtures, each analysed through its path: five uploaded records with their static-findings counts, and the dossier of code_x64_gs.sys - IDENTITY with a signature that cannot be verified off Windows, STATIC with both passes done and what the imports pass did not read, and the loudest finding, a high ioctl_code 0x22200f (METHOD_NEITHER, FILE_ANY_ACCESS) at 0x140001237 with Open in Rizin and its evidence opened; below, FINDINGS with the BYOVD answer and the static findings line by line, and CATALOG with the catalog and the policy read](../static/drivers_static.png)
+
 | Pass | When | What it reads |
 |---|---|---|
 | **Imports and strings** | in every inventory, for every file it reads | the import table and the strings in the sections of the image, with `pefile` |
