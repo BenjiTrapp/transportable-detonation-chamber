@@ -2319,3 +2319,94 @@ def test_a_history_that_cannot_be_read_leaves_the_results_without_a_posture(tdc,
     monkeypatch.setattr(tdc, "_load_submissions", unreadable)
     r = client.get(f"/api/detonation/results?sha256={'ab' * 32}&pid=5000")
     assert r.status_code == 200 and r.get_json()["submission_posture"] is None
+
+
+def test_an_acknowledgement_is_recorded_only_where_one_was_needed(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert submit(client, b"MZ...", acknowledge_posture="yes").status_code == 200
+    [sub] = submit_box.load()
+    assert sub["posture"]["stance"] == "capable" and sub["posture_acknowledged"] is False
+
+
+def test_an_isolated_submission_reads_the_posture_once(tdc, client, monkeypatch, submit_box, isolated_runner):
+    reads = []
+    monkeypatch.setattr(tdc, "_posture", lambda: reads.append(1) or dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", netmode="isolated", acknowledge_posture="on")
+    assert r.status_code == 202, r.get_json()
+    assert tdc._net_jobs_wait(30)
+    assert submit_box.load()[0]["posture_acknowledged"] is True
+    assert len(reads) == 1
+
+
+# --- the passthroughs that detonate on the box pass the same gate -------------------------------
+
+class _Relayed:
+    status_code, content, headers = 200, b'{"relayed": true}', {"Content-Type": "application/json"}
+
+
+@pytest.fixture
+def passthrough(tdc, monkeypatch):
+    """LitterBox and the agent faked behind their proxies: `sent` lists (method, url) of what reached them."""
+    box = type("Passthrough", (), {})()
+    box.sent = []
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: box.sent.append(("POST", url)) or _Relayed())
+    monkeypatch.setattr(tdc.requests, "get", lambda url, **kw: box.sent.append(("GET", url)) or _Relayed())
+    return box
+
+
+DETONATING = ["/api/litterbox/analyze/dynamic/abc123", "/api/litterbox/api/analyze/dynamic/abc123",
+              "/api/agent/execute/exec", "/api/agent/execute"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_in_the_workbench_posture_is_409(tdc, client, monkeypatch, passthrough, route):
+    raw = dict(NORMAL, kernel_debug=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    r = client.post(route)
+    assert r.status_code == 409
+    d = r.get_json()
+    assert set(d) == {"error", "posture_refused", "stance", "visible", "posture"}
+    assert d["posture_refused"] is True and d["visible"] == ["kernel_debug"]
+    assert d["posture"] == raw | tdc.driver_posture.stance(raw) and d["error"] == tdc.driver_posture.refusal(raw)
+    assert passthrough.sent == []
+
+
+@pytest.mark.parametrize("route", DETONATING)
+@pytest.mark.parametrize("how", ["query", "form", "json", "json-true"])
+def test_a_passthrough_detonation_goes_through_when_acknowledged(tdc, client, monkeypatch, passthrough, route, how):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    if how == "query":
+        r = client.post(route + "?acknowledge_posture=YES")
+    elif how == "form":
+        r = client.post(route, data={"acknowledge_posture": " on "})
+    elif how == "json":
+        r = client.post(route, json={"acknowledge_posture": "1"})
+    else:
+        r = client.post(route, json={"acknowledge_posture": True})
+    assert r.status_code == 200 and r.get_json() == {"relayed": True}
+    assert [m for m, _ in passthrough.sent] == ["POST"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_that_says_no_is_still_refused(tdc, client, monkeypatch, passthrough, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, makemeppl=True))
+    r = client.post(route + "?acknowledge_posture=no", json={"acknowledge_posture": "false"})
+    assert r.status_code == 409 and passthrough.sent == []
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_on_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch,
+                                                                             passthrough, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.post(route).status_code == 200 and len(passthrough.sent) == 1
+
+
+@pytest.mark.parametrize("method,route", [
+    ("POST", "/api/litterbox/upload"), ("POST", "/api/litterbox/analyze/static/abc123"),
+    ("GET", "/api/litterbox/analyze/dynamic/abc123"), ("GET", "/api/litterbox/api/results/dynamic/abc123"),
+    ("POST", "/api/agent/lock/release"), ("POST", "/api/agent/executed"),
+    ("GET", "/api/agent/execute/exec"), ("GET", "/api/agent/logs/execution")])
+def test_the_other_passthroughs_are_untouched(tdc, client, monkeypatch, passthrough, method, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a passthrough that runs nothing read the posture"))
+    r = client.open(route, method=method)
+    assert r.status_code == 200 and [m for m, _ in passthrough.sent] == [method]

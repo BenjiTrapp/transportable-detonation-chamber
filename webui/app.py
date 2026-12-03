@@ -4058,9 +4058,85 @@ def proxy_detonator(path):
         return jsonify({"error": f"Detonator unavailable: {e}"}), 502
 
 
+_POSTURE_ACKNOWLEDGED = ("1", "true", "yes", "on")
+
+
+def _posture_says_yes(value):
+    """Whether an `acknowledge_posture` value says yes: 1, true, yes or on, in any case and with white space around
+    it (a JSON true too); absent or anything else is no."""
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() in _POSTURE_ACKNOWLEDGED
+
+
+def _posture_refusal(raw, acknowledged):
+    """The one rule of a detonation on this box and the posture it reads `raw` in: the 409 while it stands in the
+    workbench posture and the detonation did not acknowledge it, else None. A switch a sample can see is on, and a
+    sample detonated now behaves differently (decisions 3 and 4 of plan C1). Only `workbench` refuses; `unread`
+    goes through."""
+    reading = driver_posture.stance(raw)
+    if reading["stance"] != "workbench" or acknowledged:
+        return None
+    return jsonify({"error": driver_posture.refusal(raw), "posture_refused": True, "stance": "workbench",
+                    "visible": reading["visible"], "posture": raw | reading}), 409
+
+
+def _submit_posture_acknowledged(form):
+    """Whether the form's `acknowledge_posture` says yes (`_posture_says_yes`)."""
+    return _posture_says_yes(form.get("acknowledge_posture"))
+
+
+def _submit_posture_refused(form, raw):
+    """The 409 of a submission in the workbench posture that did not acknowledge it, else None. `raw` is the
+    posture the request read; it is read once per request and carried to the record."""
+    return _posture_refusal(raw, _submit_posture_acknowledged(form))
+
+
+def _submit_posture_stamp(form, raw):
+    """What every submission record carries of the posture it was submitted in. An acknowledgement is recorded only
+    where one was needed: on a box in the workbench posture."""
+    acknowledged = (_submit_posture_acknowledged(form)
+                    and driver_posture.stance(raw)["stance"] == "workbench")
+    return {"posture": driver_posture.compact(raw), "posture_acknowledged": acknowledged}
+
+
+# The passthroughs that detonate on the box: LitterBox's dynamic analysis and the agent's execute routes. Their
+# bodies are not ours to shape, so the acknowledgement may come as a query parameter, a form field or a JSON key.
+_LITTERBOX_DETONATING = ("analyze/dynamic",)
+_AGENT_DETONATING = ("execute",)
+
+
+def _proxy_detonates(path, prefixes, api_prefix=False):
+    """Whether a POST to the passthrough `path` runs a sample: it starts with one of `prefixes`, compared without
+    case or leading slashes, and (`api_prefix`, LitterBox's fallback) with or without a leading `api/`."""
+    text = str(path or "").lstrip("/").lower()
+    if api_prefix and text.startswith("api/"):
+        text = text[4:].lstrip("/")
+    return any(text == p or text.startswith(p + "/") for p in prefixes)
+
+
+def _request_posture_acknowledged():
+    """Whether the request acknowledges the posture: `acknowledge_posture` in the query, the form or a JSON body."""
+    if _posture_says_yes(request.args.get("acknowledge_posture")):
+        return True
+    if _posture_says_yes(request.form.get("acknowledge_posture")):
+        return True
+    data = request.get_json(silent=True) if request.is_json else None
+    return isinstance(data, dict) and _posture_says_yes(data.get("acknowledge_posture"))
+
+
+def _proxy_posture_refused():
+    """The 409 of a passthrough detonation in the workbench posture without an acknowledgement, else None."""
+    return _posture_refusal(_posture(), _request_posture_acknowledged())
+
+
 @app.route("/api/agent/<path:path>", methods=["GET", "POST"])
 def proxy_agent(path):
     """Proxy requests to DetonatorAgent API."""
+    if request.method == "POST" and _proxy_detonates(path, _AGENT_DETONATING):
+        refused = _proxy_posture_refused()
+        if refused:
+            return refused
     url = f"{DETONATOR_AGENT_API}/api/{path}"
     try:
         if request.method == "GET":
@@ -4076,6 +4152,10 @@ def proxy_agent(path):
 def proxy_litterbox(path):
     """Proxy requests to LitterBox API.
     Routes are passed through directly - LitterBox uses both /api/* and root-level routes."""
+    if request.method == "POST" and _proxy_detonates(path, _LITTERBOX_DETONATING, api_prefix=True):
+        refused = _proxy_posture_refused()
+        if refused:
+            return refused
     # Try /api/ prefix first, fall back to root path if 404
     url = f"{LITTERBOX_API}/{path}"
     try:
@@ -4283,33 +4363,6 @@ def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, s
         _submit_finish(submission_id, "done", results, code)
     else:
         _submit_finish(submission_id, "failed", results, code, results.get("error"))
-
-
-_POSTURE_ACKNOWLEDGED = ("1", "true", "yes", "on")
-
-
-def _submit_posture_acknowledged(form):
-    """Whether the form's `acknowledge_posture` says yes: 1, true, yes or on, in any case; absent is no."""
-    return str(form.get("acknowledge_posture") or "").strip().lower() in _POSTURE_ACKNOWLEDGED
-
-
-def _submit_posture_refused(form, raw=None):
-    """The 409 of a submission in the workbench posture that did not acknowledge it, else None: a switch a sample
-    can see is on, and a sample detonated now behaves differently (decisions 3 and 4 of plan C1). `raw` is the
-    posture the request read (`_posture()` when not given). Only `workbench` refuses; `unread` goes through and is
-    named in the submission."""
-    if raw is None:
-        raw = _posture()
-    reading = driver_posture.stance(raw)
-    if reading["stance"] != "workbench" or _submit_posture_acknowledged(form):
-        return None
-    return jsonify({"error": driver_posture.refusal(raw), "posture_refused": True, "stance": "workbench",
-                    "visible": reading["visible"], "posture": raw | reading}), 409
-
-
-def _submit_posture_stamp(form, raw):
-    """What every submission record carries of the posture it was submitted in."""
-    return {"posture": driver_posture.compact(raw), "posture_acknowledged": _submit_posture_acknowledged(form)}
 
 
 @app.route("/api/submit", methods=["POST"])
