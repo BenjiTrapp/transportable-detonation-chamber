@@ -70,6 +70,34 @@ def test_an_unreadable_source_makes_its_parts_unread_not_expected():          # 
     assert summary(parts)["unread"] >= 1 and all(p["state"] != "expected" for p in mf)
 
 
+def test_a_part_missing_from_a_source_that_left_entries_out_is_unread_not_expected():
+    snapshot = snap(services=[WDFILTER_SVC])
+    snapshot["services"]["skipped"] = {"count": 2, "detail": "WdNisSvc: access denied"}
+    snapshot["processes"]["skipped"] = {"count": 1, "detail": None}
+    parts = find_parts(DEFENDER, snapshot, [])
+    missing = [p for p in parts if p["kind"] == "service" and p["name"] != "WdFilter"]
+    assert missing and all(p["state"] == "unread" for p in missing)
+    assert all(p["unread_reason"] == "services left out 2 entries: WdNisSvc: access denied" for p in missing)
+    process = next(p for p in parts if p["kind"] == "process")
+    assert process["state"] == "unread" and process["unread_reason"] == "processes left out 1 entry"
+    assert next(p for p in parts if p["name"] == "WdFilter" and p["kind"] == "service")["state"] == "running"
+    assert summary(parts)["unread"] >= len(missing)
+
+
+def test_a_service_only_driver_is_unread_when_the_services_left_entries_out():
+    snapshot = snap()
+    snapshot["services"]["skipped"] = {"count": 1, "detail": "x: denied"}
+    drivers = [p for p in find_parts(DEFENDER, snapshot, []) if p["kind"] == "driver"]
+    assert drivers and all(p["state"] == "unread" and "left out 1 entry: x: denied" in p["unread_reason"]
+                           for p in drivers)
+
+
+def test_a_source_that_left_nothing_out_still_makes_a_missing_part_expected():
+    snapshot = snap()
+    snapshot["services"]["skipped"] = {"count": 0, "detail": None}
+    assert all(p["state"] == "expected" for p in find_parts(DEFENDER, snapshot, []) if p["kind"] == "service")
+
+
 def test_every_instance_and_every_record_is_its_own_part():                    # Review Focus 2
     two = [dict(MSMPENG), dict(MSMPENG, pid=5000)]
     records = [{"sha256": "a" * 64, "path": r"C:\Windows\System32\drivers\wd\WdFilter.sys", "name": "WdFilter.sys", "loaded": {"service": "WdFilter"}},

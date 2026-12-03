@@ -78,7 +78,8 @@ def decode_filter_info(buf: bytes) -> Optional[Dict[str, Any]]:
     return {"name": name, "altitude": altitude, "frame": frame, "instances": instances, "legacy": legacy}
 
 
-_kernel32 = _ntdll = _advapi32 = _fltlib = None
+_kernel32 = _ntdll = _advapi32 = None
+_fltlib = None        # loaded by `_load_fltlib` on the first minifilter read, so a box without it loses only that source
 if os.name == "nt":
     class _FileTime(ctypes.Structure):
         _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
@@ -132,15 +133,30 @@ if os.name == "nt":
     _advapi32.CloseServiceHandle.restype = ctypes.c_int
     _advapi32.CloseServiceHandle.argtypes = [ctypes.c_void_p]
 
-    _fltlib = ctypes.WinDLL("fltlib")
-    _fltlib.FilterFindFirst.restype = ctypes.c_int32                # HRESULT
-    _fltlib.FilterFindFirst.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+
+def _windll(name: str):
+    return ctypes.WinDLL(name)
+
+
+def _load_fltlib():
+    """fltlib, declared and cached on first use. A library that will not load is an `EdrSystemError` of the
+    minifilter source alone - the module, the processes and the services do not depend on it."""
+    global _fltlib
+    if _fltlib is None:
+        try:
+            lib = _windll("fltlib")
+        except OSError as exc:
+            raise EdrSystemError(f"fltlib could not be loaded: {exc}") from exc
+        lib.FilterFindFirst.restype = ctypes.c_int32                # HRESULT
+        lib.FilterFindFirst.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
                                         ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p)]
-    _fltlib.FilterFindNext.restype = ctypes.c_int32
-    _fltlib.FilterFindNext.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        lib.FilterFindNext.restype = ctypes.c_int32
+        lib.FilterFindNext.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
                                        ctypes.POINTER(ctypes.c_uint32)]
-    _fltlib.FilterFindClose.restype = ctypes.c_int32
-    _fltlib.FilterFindClose.argtypes = [ctypes.c_void_p]
+        lib.FilterFindClose.restype = ctypes.c_int32
+        lib.FilterFindClose.argtypes = [ctypes.c_void_p]
+        _fltlib = lib
+    return _fltlib
 
 
 def _win_error(code: int, what: str) -> EdrSystemError:
@@ -299,8 +315,9 @@ class Win32EdrApi:
         return states, unread
 
     def minifilters(self) -> List[Dict[str, Any]]:
-        if os.name != "nt" or _fltlib is None:
+        if os.name != "nt":
             raise EdrSystemError(EDR_WINDOWS_ONLY)
+        fltlib = _load_fltlib()
         rows, cut = [], 0
         handle = ctypes.c_void_p()
         returned = ctypes.c_uint32(0)
@@ -314,7 +331,7 @@ class Win32EdrApi:
                 result = call(buf, len(buf))
             return result & 0xFFFFFFFF
 
-        result = ask(lambda b, n: _fltlib.FilterFindFirst(FILTER_AGGREGATE_STANDARD_INFORMATION, b, n,
+        result = ask(lambda b, n: fltlib.FilterFindFirst(FILTER_AGGREGATE_STANDARD_INFORMATION, b, n,
                                                           ctypes.byref(returned), ctypes.byref(handle)))
         if result == HRESULT_NO_MORE_ITEMS:
             return rows
@@ -327,14 +344,14 @@ class Win32EdrApi:
                     cut += 1
                 else:
                     rows.append(entry)
-                result = ask(lambda b, n: _fltlib.FilterFindNext(handle, FILTER_AGGREGATE_STANDARD_INFORMATION,
+                result = ask(lambda b, n: fltlib.FilterFindNext(handle, FILTER_AGGREGATE_STANDARD_INFORMATION,
                                                                  b, n, ctypes.byref(returned)))
                 if result == HRESULT_NO_MORE_ITEMS:
                     break
                 if result != 0:
                     raise _hresult_error(result, "FilterFindNext")
         finally:
-            _fltlib.FilterFindClose(handle)
+            fltlib.FilterFindClose(handle)
         self._skip("minifilters", cut, "a filter entry could not be decoded" if cut else None)
         return rows
 
@@ -344,11 +361,31 @@ def _iso(clock: Optional[Callable[[], float]]) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
 
+def _skipped(api: Any, *sources: str) -> Optional[Dict[str, Any]]:
+    """What the reader left out of one source, summed over the `skipped` entries it keeps for it: the count and
+    the first reason. None when nothing was left out (or the api keeps no count, as a test's does)."""
+    kept = getattr(api, "skipped", None) or {}
+    entries = [kept[name] for name in sources if name in kept]
+    count = sum(int(e.get("count") or 0) for e in entries)
+    if count <= 0:
+        return None
+    detail = next((e["detail"] for e in entries if e.get("count") and e.get("detail")), None)
+    return {"count": count, "detail": detail}
+
+
+_SKIPPED_BY = {"processes": ("processes",), "services": ("services", "service_states"),
+               "minifilters": ("minifilters",)}
+
+
 def snapshot(api: Any = None, clock: Optional[Callable[[], float]] = None) -> Dict[str, Any]:
     """The processes, services and minifilters of the box, each source in its own try.
 
     `api` is anything with the three methods (a test gives its own); None builds `Win32EdrApi`, and a
-    constructor that refuses gives its reason to all three sources. `clock` returns epoch seconds."""
+    constructor that refuses gives its reason to all three sources. `clock` returns epoch seconds.
+
+    A source that was read but had to leave entries out (a refused service key, a state that could not be
+    queried, a filter entry that did not decode) carries `skipped: {"count", "detail"}` beside its rows, and
+    only then: `edr_agents` reads a part missing from such a source as unread, not as expected."""
     names = ("processes", "services", "minifilters")
     out: Dict[str, Any] = {}
     if api is None:
@@ -362,6 +399,9 @@ def snapshot(api: Any = None, clock: Optional[Callable[[], float]] = None) -> Di
     for name in names:
         try:
             out[name] = {"rows": list(getattr(api, name)()), "error": None}
+            left_out = _skipped(api, *_SKIPPED_BY[name])
+            if left_out:
+                out[name]["skipped"] = left_out
         except Exception as exc:
             out[name] = {"rows": [], "error": str(exc) or exc.__class__.__name__}
     out["read_at"] = _iso(clock)

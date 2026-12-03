@@ -83,3 +83,46 @@ def test_a_constructor_that_refuses_gives_its_reason_to_all_three(monkeypatch):
     monkeypatch.setattr(edr_system, "Win32EdrApi", refuse)
     s = edr_system.snapshot()
     assert all(s[k] == {"rows": [], "error": "no kernel32 here"} for k in ("processes", "services", "minifilters"))
+
+
+class SkippingApi(Api):
+    skipped = {"services": {"count": 1, "detail": "Foo: access denied"},
+               "service_states": {"count": 3, "detail": "the state of a service could not be queried"},
+               "minifilters": {"count": 0, "detail": None}}
+
+    def services(self): return [{"name": "WdFilter", "type": 2, "image_path": None, "state": None}]
+
+
+def test_what_a_source_left_out_is_carried_with_its_rows_and_only_then():
+    s = edr_system.snapshot(SkippingApi())
+    assert s["services"] == {"rows": [{"name": "WdFilter", "type": 2, "image_path": None, "state": None}],
+                             "error": None, "skipped": {"count": 4, "detail": "Foo: access denied"}}
+    assert s["processes"] == {"rows": Api().processes(), "error": None}
+    assert s["minifilters"] == {"rows": Api().minifilters(), "error": None}
+
+
+def test_unread_states_alone_are_counted_for_the_services():
+    api = SkippingApi()
+    api.skipped = {"service_states": {"count": 2, "detail": "no scm"}}
+    assert edr_system.snapshot(api)["services"]["skipped"] == {"count": 2, "detail": "no scm"}
+
+
+def test_a_source_that_failed_has_no_skipped_key():
+    assert "skipped" not in edr_system.snapshot(Api())["services"]
+
+
+def test_a_fltlib_that_will_not_load_fails_only_the_minifilters(monkeypatch):
+    def blocked(name):
+        raise OSError("blocked by policy")
+    monkeypatch.setattr(edr_system.os, "name", "nt")
+    monkeypatch.setattr(edr_system, "_fltlib", None)
+    monkeypatch.setattr(edr_system, "_windll", blocked)
+    api = object.__new__(edr_system.Win32EdrApi)
+    api.skipped = {}
+    with pytest.raises(edr_system.EdrSystemError, match="fltlib could not be loaded: blocked by policy"):
+        api.minifilters()
+    api.processes = lambda: [{"pid": 4, "image": "System", "started": None, "protection": None}]
+    api.services = lambda: []
+    s = edr_system.snapshot(api)
+    assert s["processes"]["error"] is None and s["services"]["error"] is None
+    assert "fltlib could not be loaded" in s["minifilters"]["error"] and s["minifilters"]["rows"] == []

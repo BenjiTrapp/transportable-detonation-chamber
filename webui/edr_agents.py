@@ -22,8 +22,9 @@ What the parts have to get right:
 
   * `expected` and `unread` are two different sentences. `expected` says the definition
     names a part and the source that would show it was read and does not have it - a
-    finding. `unread` says the source could not be read, and carries its reason. A part
-    whose source failed is never `expected`.
+    finding. `unread` says the source could not be read, or that it left entries out
+    (`skipped`), and carries its reason. A part whose source failed or left entries out is
+    never `expected`; a part that was found is unaffected.
   * A signature nobody checked is `unread`, never `match`. A verdict names what it rests
     on: the subject it compared and the signer of the definition it was held against.
   * Every instance and every record is its own part: two running `MsMpEng.exe` are two
@@ -243,6 +244,17 @@ def _source(snapshot, key):
     return source.get("rows") or [], source.get("error")
 
 
+def _left_out(snapshot, key):
+    """Why a source that was read may still lack a part: "<source> left out <N> entries: <detail>", or None
+    when it left nothing out. A part missing from such a source is unread, not expected."""
+    skipped = ((snapshot or {}).get(key) or {}).get("skipped") or {}
+    count = skipped.get("count") or 0
+    if count <= 0:
+        return None
+    reason = f"{key} left out {count} {'entry' if count == 1 else 'entries'}"
+    return f"{reason}: {skipped['detail']}" if skipped.get("detail") else reason
+
+
 def _process_part(row, basis):
     image = row.get("image") or ""
     return _part("process", _basename(image) or "?", "running", basis, path=image or None, pid=row.get("pid"),
@@ -285,8 +297,9 @@ def _driver_parts(name, snapshot, records):
     if parts:
         return parts
     basis = f"named in the definition: driver `{name}`"
-    if service_error:
-        return [_part("driver", name, "unread", basis, unread_reason=service_error)]
+    unread = service_error or _left_out(snapshot, "services")
+    if unread:
+        return [_part("driver", name, "unread", basis, unread_reason=unread)]
     return [_part("driver", name, "expected", basis)]
 
 
@@ -311,8 +324,9 @@ def find_parts(definition, snapshot, records):
                 hits = [r for r in process_rows if _basename(r.get("image") or "").lower() == name.lower()]
                 if hits:
                     parts.extend(_process_part(r, basis) for r in hits)
-                elif process_error:
-                    parts.append(_part("process", name, "unread", basis, unread_reason=process_error))
+                elif process_error or _left_out(snapshot, "processes"):
+                    parts.append(_part("process", name, "unread", basis,
+                                       unread_reason=process_error or _left_out(snapshot, "processes")))
                 else:
                     parts.append(_part("process", name, "expected", basis))
             elif field == "services":
@@ -323,8 +337,9 @@ def find_parts(definition, snapshot, records):
                         parts.append(_part("service", row.get("name") or name,
                                            "running" if row.get("state") == "running" else "present", basis,
                                            path=row.get("path"), service_state=row.get("state")))
-                elif service_error:
-                    parts.append(_part("service", name, "unread", basis, unread_reason=service_error))
+                elif service_error or _left_out(snapshot, "services"):
+                    parts.append(_part("service", name, "unread", basis,
+                                       unread_reason=service_error or _left_out(snapshot, "services")))
                 else:
                     parts.append(_part("service", name, "expected", basis))
             elif field == "drivers":
@@ -337,8 +352,9 @@ def find_parts(definition, snapshot, records):
                         parts.append(_part("minifilter", row.get("name") or name, "loaded", basis,
                                            altitude=row.get("altitude"), frame=row.get("frame"),
                                            instances=row.get("instances")))
-                elif filter_error:
-                    parts.append(_part("minifilter", name, "unread", basis, unread_reason=filter_error))
+                elif filter_error or _left_out(snapshot, "minifilters"):
+                    parts.append(_part("minifilter", name, "unread", basis,
+                                       unread_reason=filter_error or _left_out(snapshot, "minifilters")))
                 else:
                     parts.append(_part("minifilter", name, "expected", basis))
             else:
