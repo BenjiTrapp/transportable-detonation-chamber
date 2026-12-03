@@ -95,6 +95,7 @@ FILES = {
     "webui/driver_catalog.py": r"C:\DetonationChamberUI\driver_catalog.py",
     "webui/driver_inventory.py": r"C:\DetonationChamberUI\driver_inventory.py",
     "webui/driver_record.py": r"C:\DetonationChamberUI\driver_record.py",
+    "webui/edr_agents.py": r"C:\DetonationChamberUI\edr_agents.py",
     "webui/driver_static.py": r"C:\DetonationChamberUI\driver_static.py",
     "webui/driver_code.py": r"C:\DetonationChamberUI\driver_code.py",
     "webui/static/js/app.js": r"C:\DetonationChamberUI\static\js\app.js",

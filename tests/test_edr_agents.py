@@ -1,0 +1,169 @@
+"""The EDR HUNTING agent logic (webui/edr_agents.py).
+
+Pure logic: a definition, a snapshot of the box, the driver records and the signer
+answers go in, and the parts of an agent, their verdicts and the closed sections come
+out. Nothing here needs Windows or Flask. The tests hold the doctrine of the design:
+`expected` (the source does not have it) and `unread` (the source could not be read)
+are never mixed, and a signature nobody checked is never a match.
+"""
+
+import pytest
+
+from edr_agents import (DEFENDER, DefinitionError, agent_id, validate, decode_protection, signature_verdict,
+                        find_parts, with_signatures, hooks, summary, closed_sections)
+
+
+def snap(processes=(), services=(), minifilters=(), errors=None):
+    errors = errors or {}
+    return {"processes": {"rows": list(processes), "error": errors.get("processes")},
+            "services": {"rows": list(services), "error": errors.get("services")},
+            "minifilters": {"rows": list(minifilters), "error": errors.get("minifilters")}, "read_at": "t"}
+
+
+MSMPENG = {"pid": 4340, "image": r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MsMpEng.exe",
+           "started": 1.0, "protection": 0x31}
+WDFILTER_SVC = {"name": "WdFilter", "type": 2, "state": "running", "path": r"C:\Windows\System32\drivers\wd\WdFilter.sys"}
+
+
+def test_protection_0x31_is_ppl_antimalware():
+    assert decode_protection(0x31) == {"raw": "0x31", "type": "light", "signer": "antimalware", "word": "PPL Antimalware"}
+    assert decode_protection(None)["word"] == "not read" and decode_protection(0)["word"] == "none"
+    assert decode_protection(0x62)["word"] == "PP WinTcb"
+
+
+def test_microsoft_signs_defender_and_the_subject_names_the_match():
+    v = signature_verdict({"status": "Valid", "publisher": "CN=Microsoft Windows, O=Microsoft Corporation, C=US"},
+                          ["Microsoft Corporation"], None)
+    assert v["verdict"] == "match" and v["matched"] == "Microsoft Corporation"
+
+
+def test_attestation_says_nothing_about_the_vendor():
+    v = signature_verdict({"status": "Valid", "publisher": "CN=Microsoft Windows Hardware Compatibility Publisher, "
+                           "O=Microsoft Corporation"}, ["CrowdStrike, Inc."], None)
+    assert v["verdict"] == "attested" and "not who made it" in v["detail"]
+
+
+def test_a_foreign_signer_is_mismatch_and_the_loudest():                       # Review Focus 3
+    parts = with_signatures(find_parts(DEFENDER, snap(services=[WDFILTER_SVC]), []),
+                            {WDFILTER_SVC["path"].lower(): {"status": "Valid", "publisher": "CN=Evil Ltd, O=Evil Ltd"}},
+                            None, DEFENDER["signers"])
+    assert any(p["signature"]["verdict"] == "mismatch" for p in parts)
+    assert summary(parts)["loudest"] == "mismatch"
+
+
+def test_a_signature_nobody_checked_is_unread_and_never_match():
+    v = signature_verdict(None, ["Microsoft Corporation"], "Get-AuthenticodeSignature did not answer within 180s")
+    assert v["verdict"] == "unread" and "180s" in v["detail"]
+    assert signature_verdict({"status": "Valid", "publisher": "O=X"}, [], None)["verdict"] == "unread"
+
+
+def test_a_missing_part_is_expected_with_its_basis():
+    parts = find_parts(DEFENDER, snap(), [])
+    p = next(p for p in parts if p["kind"] == "process" and p["name"] == "MsMpEng.exe")
+    assert p["state"] == "expected" and "named in the definition" in p["basis"]
+
+
+def test_an_unreadable_source_makes_its_parts_unread_not_expected():          # Review Focus 1
+    parts = find_parts(DEFENDER, snap(errors={"minifilters": "FilterFindFirst: access denied"}), [])
+    mf = [p for p in parts if p["kind"] == "minifilter"]
+    assert mf and all(p["state"] == "unread" and "access denied" in p["unread_reason"] for p in mf)
+    assert summary(parts)["unread"] >= 1 and all(p["state"] != "expected" for p in mf)
+
+
+def test_every_instance_and_every_record_is_its_own_part():                    # Review Focus 2
+    two = [dict(MSMPENG), dict(MSMPENG, pid=5000)]
+    records = [{"sha256": "a" * 64, "path": r"C:\Windows\System32\drivers\wd\WdFilter.sys", "name": "WdFilter.sys", "loaded": {"service": "WdFilter"}},
+               {"sha256": "b" * 64, "path": r"C:\Windows\System32\drivers\WdFilter.sys", "name": "WdFilter.sys", "loaded": None}]
+    parts = find_parts(DEFENDER, snap(processes=two), records)
+    assert sorted(p["pid"] for p in parts if p["name"] == "MsMpEng.exe") == [4340, 5000]
+    assert {p["sha256"] for p in parts if p["kind"] == "driver" and p["name"] == "WdFilter.sys"} >= {"a" * 64, "b" * 64}
+
+
+def test_a_path_named_by_the_user_is_a_part_with_that_basis():
+    d = validate({"name": "Acme EDR", "paths": [r"C:\Program Files\Acme\agent.exe"]})
+    p = find_parts(d, snap(), [])[0]
+    assert p["kind"] == "path" and p["basis"].startswith("named by the user")
+
+
+def test_hooks_tell_no_measurement_from_none_naming_this_agent():
+    assert hooks(DEFENDER, [])["state"] == "no-measurement"
+    m = [{"id": "s1", "at": "t", "process": "notepad.exe", "pid": 1,
+          "deviations": [{"name": "NtOpenProcess", "target_owner": "acmehook.dll", "pattern": "jmp", "state": "hooked"}]}]
+    assert hooks(DEFENDER, m)["state"] == "none-names-this-agent"
+    acme = validate({"name": "Acme", "processes": ["a.exe"], "modules": ["acme*.dll"]})
+    assert hooks(acme, m)["state"] == "found" and hooks(acme, m)["hits"][0]["syscall"] == "NtOpenProcess"
+    assert hooks(DEFENDER, None)["state"] == "unread"
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"name": ""}, {"name": "x"}, {"name": "x", "drivers": [r"..\evil.sys"]},
+    {"name": "x", "paths": [r"\\host\share\a.exe"]}, {"name": "x", "paths": ["relative.exe"]},
+    {"name": "x\u0007", "processes": ["a.exe"]}, {"name": "x", "processes": [f"p{i}.exe" for i in range(33)]},
+    {"name": "x", "processes": ["a*.exe"]}, {"name": "x", "id": "Bad Id", "processes": ["a.exe"]}])
+def test_a_definition_is_refused_with_a_reason(body):                          # Review Focus 4
+    with pytest.raises(DefinitionError) as exc:
+        validate(body)
+    assert str(exc.value)
+
+
+def test_agent_id_is_a_slug():
+    assert agent_id("CrowdStrike Falcon!") == "crowdstrike-falcon"
+
+
+def test_closed_sections_name_their_reasons():
+    c = closed_sections({"secure_boot": True})
+    assert "plan E" in c["inside"][0] and "plan D" in c["kernel"][0]
+    assert any("Secure Boot is on" in r for r in c["inside"]) and any("Secure Boot is on" in r for r in c["kernel"])
+    assert any("could not be read" in r for r in closed_sections(None)["inside"])
+
+
+def test_agent_id_collapses_runs_and_strips_the_ends():
+    assert agent_id("  --Acme   EDR (v2)-- ") == "acme-edr-v2"
+    with pytest.raises(DefinitionError):
+        agent_id("!!!")
+
+
+def test_a_service_and_a_record_at_the_same_path_are_one_part_with_both_bases():
+    path = WDFILTER_SVC["path"]
+    records = [{"sha256": "a" * 64, "path": path.upper(), "name": "WdFilter.sys", "loaded": None}]
+    parts = [p for p in find_parts(DEFENDER, snap(services=[WDFILTER_SVC]), records)
+             if p["kind"] == "driver" and p["name"] == "WdFilter.sys"]
+    assert len(parts) == 1
+    assert parts[0]["state"] == "loaded" and parts[0]["sha256"] == "a" * 64
+    assert "ImagePath of service `WdFilter`" in parts[0]["basis"] and "driver inventory" in parts[0]["basis"]
+
+
+def test_a_driver_is_unread_when_services_failed_but_found_when_a_record_names_it():
+    errors = {"services": "registry: access denied"}
+    parts = find_parts(DEFENDER, snap(errors=errors), [])
+    drivers = [p for p in parts if p["kind"] == "driver"]
+    assert drivers and all(p["state"] == "unread" and "access denied" in p["unread_reason"] for p in drivers)
+    record = {"sha256": "c" * 64, "path": r"C:\x\WdFilter.sys", "name": "WdFilter.sys", "loaded": None}
+    found = [p for p in find_parts(DEFENDER, snap(errors=errors), [record]) if p["name"] == "WdFilter.sys"]
+    assert [p["state"] for p in found] == ["present"]
+
+
+def test_a_quoted_subject_with_a_comma_still_matches_its_signer():
+    v = signature_verdict({"status": "Valid", "publisher": 'CN="Acme, Inc.", O="Acme, Inc."'}, ["acme, inc."], None)
+    assert v["verdict"] == "match"
+
+
+def test_unsigned_and_broken_signatures_are_named_with_their_status():
+    assert signature_verdict({"status": "NotSigned", "publisher": None}, ["X"], None)["verdict"] == "unsigned"
+    v = signature_verdict({"status": "HashMismatch", "publisher": "O=X"}, ["X"], None)
+    assert v["verdict"] == "invalid" and "HashMismatch" in v["detail"]
+
+
+def test_a_part_without_a_file_is_not_applicable_and_a_missing_one_is_unread():
+    parts = with_signatures(find_parts(DEFENDER, snap(minifilters=[{"name": "WdFilter", "altitude": "328010",
+                                                                    "frame": 0, "instances": 6, "legacy": False}]), []),
+                            {}, None, DEFENDER["signers"])
+    verdicts = {(p["kind"], p["state"]): p["signature"]["verdict"] for p in parts}
+    assert verdicts[("minifilter", "loaded")] == "n/a" and verdicts[("process", "expected")] == "unread"
+
+
+def test_a_path_with_a_running_image_is_running():
+    d = validate({"name": "Acme", "paths": [r"C:\Acme\agent.exe"]})
+    row = {"pid": 7, "image": r"c:\acme\AGENT.exe", "started": 2.0, "protection": 0}
+    p = find_parts(d, snap(processes=[row]), [])[0]
+    assert p["kind"] == "path" and p["state"] == "running" and p["pid"] == 7
