@@ -237,6 +237,12 @@
     --drivers-state-allowed-rgb: 255, 191, 38;
     --drivers-state-unknown: #6f78a3;
     --drivers-state-unknown-rgb: 111, 120, 163;
+    /* The posture banner of the same tab when the box only *can* do workbench work: a
+       violet that is neither the red of the workbench posture, the amber of an unread
+       switch, the blue and amber of the states nor any green - nothing a sample can
+       see is switched, so it is not a warning and it is not "clean" either. */
+    --drivers-posture-capable: #a98bff;
+    --drivers-posture-capable-rgb: 169, 139, 255;
     --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
     --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --radius: 4px;
@@ -14501,6 +14507,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-posture-box[data-stance="unread"] {
     border-left-color: var(--severity-medium);
 }
+.drivers-posture-box[data-stance="capable"] {
+    border-left-color: var(--drivers-posture-capable);
+    background: rgba(var(--drivers-posture-capable-rgb), 0.08);
+}
 /* The one red of this tab: the box answers differently in this posture, and so does a
    sample detonated in it. */
 .drivers-posture-box[data-stance="workbench"] {
@@ -14537,6 +14547,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     color: var(--severity-medium);
     border-color: var(--severity-medium);
 }
+.drivers-posture-chip[data-stance="capable"] {
+    color: var(--drivers-posture-capable);
+    border-color: var(--drivers-posture-capable);
+}
 .drivers-posture-name {
     color: inherit;
 }
@@ -14544,6 +14558,7 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     color: var(--text-muted);
 }
 .drivers-posture-chip[data-stance="workbench"] .drivers-posture-word,
+.drivers-posture-chip[data-stance="capable"] .drivers-posture-word,
 .drivers-posture-chip[data-stance="unread"] .drivers-posture-word {
     color: inherit;
 }
