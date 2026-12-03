@@ -121,6 +121,27 @@ state. Kept for 15 s (the tab's banner polls this, and nothing of the posture
 changes without a reboot). Off Windows every switch is `null` with that as the
 reason.
 
+### The stance
+
+The answer also says which stance the box stands in, with three lists at the
+top level. The six switches fall into two groups:
+
+| Group | Switches | What it means |
+|---|---|---|
+| `visible` | `testsigning`, `kernel_debug`, `makemeppl` | a sample sees the difference: a watermark, `KdDebuggerEnabled`, a tool driver in the module list |
+| `capable` | `secure_boot`, `hvci`, `blocklist` | the box *can* do workbench work; a sample sees nothing |
+
+| Key | Value |
+|---|---|
+| `stance` | `workbench`, `unread`, `capable` or `detonation`, decided in this order: a `visible` switch is on (`workbench`); else a `visible` switch is `null` (`unread`); else a `capable` switch is off (`capable`); else `detonation` |
+| `visible` | the `visible` switches standing on their workbench value, in the order above |
+| `capable` | the `capable` switches standing on their workbench value (off), in the order above |
+| `unread` | every switch that is `null`. An unread `capable` switch is listed here but does not change the stance |
+
+A switch nothing could read is never counted as off. Only `workbench` is a
+warning; a box in its normal state (Secure Boot on, blocklist on, HVCI off) is
+`capable`.
+
 A record carries its own copy of this object, because a BYOVD finding is only
 readable in the posture it was taken in.
 

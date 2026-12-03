@@ -381,6 +381,7 @@ deploy:
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
+		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -464,6 +465,7 @@ deploy-app:
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
+		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \

@@ -111,6 +111,7 @@ import driver_catalog
 import driver_code
 import driver_inventory
 import driver_policy
+import driver_posture
 import driver_record
 import driver_static
 
@@ -19035,8 +19036,13 @@ def api_posture():
     True, False, or None with the reason in `detail` - a field nothing could read is a
     named state and not a missing key. Every finding of this tab is only readable in the
     posture it was taken in, which is why each record carries its own copy.
+
+    The answer also says which stance the box stands in (`stance`) and which switches put
+    it there: `visible` (a sample sees the difference), `capable` (only the box can load
+    more), `unread` (nothing could read them).
     """
-    return jsonify(_posture())
+    posture = _posture()
+    return jsonify(posture | driver_posture.stance(posture))
 
 
 @app.route("/api/drivers")
