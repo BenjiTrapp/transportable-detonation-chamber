@@ -2171,8 +2171,9 @@ def tdc_driver_report(sha256: str) -> str:
     comparable, not in the catalog) stay apart, because none of them is a clean bill of health. What could
     not be compared is two statements and they are two lines: `complete` is about this file (a digest that
     could not be computed, a subject that names no publisher this could read), and "Not compared" is about
-    the policy - kinds of rule nothing of any record can answer, the same on every record of a run. One blind spot is in neither, because nothing in a policy
-    marks it: a hash rule may be a page hash, which is never computed here.
+    the policy - kinds of rule nothing of any record can answer, the same on every record of a run. One
+    blind spot is in neither, because nothing in a policy marks it: a hash rule may be a page hash, which
+    is never computed here.
 
     Args:
         sha256: The SHA-256 of the file, as tdc_drivers_list lists it (64 hex digits; a record whose bytes

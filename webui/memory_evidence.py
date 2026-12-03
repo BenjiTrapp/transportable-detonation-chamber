@@ -1555,6 +1555,12 @@ def network_incomplete(report):
     report's flags, so a report stored before ``incomplete`` existed is read
     the same way. What only the report leaves out (``report_text_cut``,
     ``iocs_capped``) is not here: the analysis saw it.
+
+    What a capture cannot say for itself is read from the section of the thing
+    that made it, because this list is recomputed by every reader rather than
+    carried: ``report["session"]`` for a session of the fake internet
+    (``net_runner``) and ``report["recording"]`` for a recording of the adapter
+    (``net_record``).
     """
     if not isinstance(report, dict):
         return []
@@ -1587,6 +1593,13 @@ def network_incomplete(report):
     session = report.get("session")
     if isinstance(session, dict) and isinstance(session.get("incomplete"), list):
         out += [str(reason) for reason in session["incomplete"]]
+    # A recording of the adapter does the same with what only the recording knows (a capture file at its size
+    # limit, a capture the sample stopped, a conversion that broke off, a window that ends before its own
+    # submission, events no process could be named for): net_record writes those into report["recording"]. They
+    # have to be read here because every reader of a report recomputes this list rather than carrying it.
+    recording = report.get("recording")
+    if isinstance(recording, dict) and isinstance(recording.get("incomplete"), list):
+        out += [str(reason) for reason in recording["incomplete"]]
     return out
 
 

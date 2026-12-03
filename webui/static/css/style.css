@@ -12947,6 +12947,224 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .net-session-live .net-empty {
     padding: 4px 2px;
 }
+
+/* --- The red record button of the NETWORK tab and what the recording leaves (networkRecordDraw) ---
+   The button is the UPDATE ALL / NETWORK CUT skull in shape (.btn-skull), with a record dot for its art: a
+   recording destroys nothing, so it wears no skull. Its stage is in its own label, the band beside it says what
+   it cannot do, and the panel below holds the recording.
+   Two rules below were written as intentions for outcomes nobody had looked at, and the browser check of Task 6
+   has since looked at exactly those two, in Chrome against the live VM in both themes at 1920 px and 1280 px:
+   the band sits in a row that wraps and breaks its words, so that a long sentence does not push the button out
+   of its row at a narrow width - the band never overflowed, scrollWidth == clientWidth in all eight readings;
+   and each of the four lists this panel draws has a height and scrolls, so that the recording does not push the
+   SESSION section below it off the first screen - SESSION stayed on it in every stage of a recording.
+   What that check did **not** see, so that the next editor does not read it as covering them: a panel carrying
+   many orphan rows, and the lead tooltip of the live window, which is three sentences inside a title attribute.
+   Neither was among the states looked at, and both are still unobserved. */
+.net-record {
+    padding: 4px 14px 8px;
+    border-bottom: 1px solid var(--border-primary);
+}
+.net-record-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+}
+.net-record-slot {
+    display: flex;
+    flex: none;
+    justify-content: center;
+}
+.net-record-btn {
+    flex-direction: column;
+    gap: 6px;
+    padding: 4px 8px;
+    text-align: center;
+}
+/* The art: a dark body with the red record dot in it, drawn from the --skull-* variables of both themes */
+.net-record-art {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 84px;
+    height: 84px;
+    background: radial-gradient(circle at 50% 28%, var(--skull-bone), var(--skull-ink) 72%);
+}
+.net-record-dot {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 36% 26%, var(--skull-red-light), var(--skull-red) 55%, var(--skull-red-dark));
+    box-shadow: 0 0 0 2px var(--skull-rim);
+}
+.net-record-running .net-record-dot,
+.net-record-stopping .net-record-dot {
+    animation: tdcRecordPulse 1.6s ease-in-out infinite;
+}
+@keyframes tdcRecordPulse {
+    0%, 100% { box-shadow: 0 0 0 2px var(--skull-rim), 0 0 6px 0 rgba(var(--skull-red-rgb), 0.5); }
+    50% { box-shadow: 0 0 0 2px var(--skull-rim), 0 0 20px 6px rgba(var(--skull-red-rgb), 0.85); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .net-record-running .net-record-dot,
+    .net-record-stopping .net-record-dot { animation: none; }
+}
+.net-record-btn[aria-pressed="true"] .btn-skull-label {
+    color: var(--skull-red-light);
+}
+.net-record-btn[aria-busy="true"] {
+    cursor: progress;
+}
+.net-record-band {
+    display: flex;
+    flex: 1 1 320px;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+}
+.net-record-press {
+    color: var(--text-muted);
+}
+.net-record-stale,
+.net-record-refused {
+    color: var(--net-session-capped);
+}
+.net-record-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 0 6px;
+}
+.net-record-stage {
+    padding: 2px 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    color: var(--net-session-ended);
+    border: 1px solid var(--net-session-ended);
+    border-radius: var(--radius-lg);
+}
+.net-record-stage.net-record-phase-recording {
+    color: var(--net-session-live);
+    border-color: var(--net-session-live);
+}
+.net-record-id {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+.net-record-elapsed {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+.net-record-subs,
+.net-record-reports {
+    max-height: 168px;
+    margin: 0 0 6px;
+    padding: 0;
+    list-style: none;
+    font-size: 11px;
+    overflow-y: auto;
+}
+.net-record-sub,
+.net-record-report {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+    padding: 3px 0;
+    color: var(--text-secondary);
+}
+.net-record-sub + .net-record-sub,
+.net-record-report + .net-record-report {
+    border-top: 1px solid var(--border-primary);
+}
+.net-record-sub b,
+.net-record-report b {
+    color: var(--text-muted);
+    font-weight: 600;
+    letter-spacing: .06em;
+}
+.net-record-sub-name {
+    font-weight: 700;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.net-record-sub-id,
+.net-record-sub-sha,
+.net-record-window,
+.net-record-sub-sent {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+}
+/* The lead a window begins with is a qualifier and no warning, so it carries no colour of a state: orange here
+   means capped or cut everywhere else in this tab. The kind of a report is the tab's own accent. */
+.net-record-lead,
+.net-record-kind {
+    padding: 0 6px;
+    font-size: 10px;
+    letter-spacing: .06em;
+    color: var(--text-muted);
+    border: 1px solid currentColor;
+    border-radius: var(--radius-lg);
+}
+.net-record-kind {
+    color: var(--accent-cyan);
+}
+.net-record-missing {
+    color: var(--net-session-ended);
+}
+.net-record-sub-note,
+.net-record-of {
+    min-width: 0;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+.net-record-say {
+    margin: 0 0 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.net-record-note {
+    margin: 6px 0;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--net-session-live);
+    border-radius: var(--radius-lg);
+    overflow-wrap: anywhere;
+}
+.net-record-note.net-record-note-error {
+    border-left-color: var(--net-session-capped);
+}
+/* The rows the recorder itself keeps - up to net_record's MAX_ORPHANS of them, each a whole sentence, and drawn
+   while a recording runs - and the reasons the recording is incomplete, whose <ul> is the report pane's shared
+   one and so is bounded inside this panel only. Both are given a height for the same reason as the other two
+   lists, and that reason is what the browser check above measured: SESSION stayed on the first screen in every
+   stage, at both widths and in both themes. What it did not read is either of these two lists long enough to
+   scroll - a panel with many orphan rows was not among the states it saw - so that much is still unobserved. */
+.net-record-note ul,
+.net-record-panel .net-banner ul {
+    max-height: 120px;
+    margin: 4px 0 0 18px;
+    padding: 0;
+    overflow-y: auto;
+}
+.net-record-panel .net-empty {
+    padding: 4px 2px;
+}
 .net-subtabs {
     display: flex;
     flex-wrap: wrap;

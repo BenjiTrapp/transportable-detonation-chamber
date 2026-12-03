@@ -19,7 +19,7 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=107">
+    <link rel="stylesheet" href="/static/css/style.css?v=111">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
     <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=43">
 </head>
@@ -581,8 +581,9 @@
                 </div>
             </div>
 
-            <!-- Network Tab: the network report of a pcap (networkTabShown in app.js): the bar to import
-                 a capture and to choose a stored report, the sub-tabs, the pane renderNetworkReport draws -->
+            <!-- Network Tab: the network report of a pcap (networkTabShown in app.js): the red record button of
+                 the adapter, the bar to import a capture and to choose a stored report, the sub-tabs, the pane
+                 renderNetworkReport draws -->
             <div class="tab-content" id="tab-network">
                 <div class="content-header">
                     <h2 data-info="What a capture of the sample's network traffic holds: connections, DNS, HTTP, TLS, the files that crossed the wire and the indicators, with what the rules and the evidence score made of it. A pcap or pcapng is analyzed on the VM and kept as a report.">Network</h2>
@@ -590,6 +591,16 @@
                         <span class="net-summary" id="net-summary" aria-live="polite"></span>
                     </div>
                 </div>
+                <!-- The recording of the adapter (networkRecordDraw in app.js): one control whose label says its
+                     stage, the band beside it that says what it cannot do, and the recording itself below -->
+                <section class="net-record" aria-label="Recording of the network cards">
+                    <div class="net-section-label" data-info="One recording of every network card of this machine with Windows' own pktmon: every sample sent while it runs comes out as a capture of its own, cut from the recording by time, and its window is marked in the recording's own report. One at a time, and it stops itself at its time limit.">RECORDING</div>
+                    <div class="net-record-row">
+                        <span class="net-record-slot" id="net-record-slot"><button type="button" id="net-record" class="btn-skull net-record-btn" aria-pressed="false" aria-busy="false" disabled title="The state of the recording is being read." onclick="networkRecordPress()"><span class="btn-skull-art net-record-art"><span class="net-record-dot" aria-hidden="true"></span></span><span class="btn-skull-label">RECORD THE ADAPTER</span></button></span>
+                        <p class="net-record-band" id="net-record-band" aria-live="polite"></p>
+                    </div>
+                    <div class="net-record-panel" id="net-record-panel"><div class="net-empty">Looking for a recording of the adapter&hellip;</div></div>
+                </section>
                 <section class="net-session" id="net-session" aria-label="Network session">
                     <div class="net-section-label" data-info="The fake-internet session of the sample under detonation: its mode, the time left, the events it caused and every extension with its reason. A session started by an isolated submission shows here; it ends by itself when the sample goes quiet, or when STOP or the time limit says so.">SESSION</div>
                     <div id="net-session-live"><div class="net-empty">Looking for a network session&hellip;</div></div>
@@ -1849,6 +1860,7 @@
                         <div class="help-guide-item">
                             <h4>Network</h4>
                             <p>The report of a pcap or pcapng: import one (mode <em>online</em> when the real internet answered, <em>isolated</em> when our own server did, so an upload or a login is an attempt) or open a stored report. OVERVIEW says what was found, what the evidence score made of it and what could <em>not</em> be decided (rules that timed out, a spent regex or hash budget, a cut capture, steps that failed), which is not the same as nothing found; findings the baseline knows and findings another finding absorbed are listed apart. CONNECTIONS, DNS, HTTP, TLS, FILES and IOCs list the events. Files are shown by hash and kind only and are never opened or run. Capture baseline learns what a clean machine does on the wire.</p>
+                            <p>At the top of the tab the big red <strong>RECORD THE ADAPTER</strong> button records every network card of this machine with Windows&#39; own <code>pktmon</code>: one recording at a time, because pktmon has one capture, and it stops itself at its time limit. Its label says the stage (RECORDING while it runs, STOPPING while the stop works), the band beside it says what it cannot do &mdash; off Windows there is no pktmon at all &mdash; and the panel below shows the recording: the time it has run, the folder it writes to and every sample sent while it ran, each with the window it owns. A window begins up to 2 s before its submission was sent, so the start of a connection made just before it is in the file, and never before the recording itself: a sample sent inside the first 2 s of a recording has less lead than that, or none. Its end, its file and its packet count are only known once the recording is stopped. Stopping converts the capture and cuts the windows out of it, and the panel then offers every file to download for Wireshark &mdash; <code>adapter.pcapng</code>, the whole recording, and one <code>submission-&lt;id&gt;-&lt;sha&gt;.pcap</code> per window &mdash; with the report each one was analyzed into. A report there says what that capture holds and not the sample&#39;s verdict, and every reason the recording is not to be read as a complete one is listed under INCOMPLETE.</p>
                         </div>
                         <div class="help-guide-item">
                             <h4>Sysmon</h4>
@@ -2017,6 +2029,10 @@
                             <tr><td class="api-get">GET</td><td><code>/api/network/session</code></td><td>The session under way: <code>phase</code> (idle/starting/running/stopping/recovering), <code>remaining</code>, <code>deadline</code>, <code>events</code>, <code>log</code> (every extension), <code>incomplete</code>; always <code>last</code> (with <code>report_id</code> once a stop ended), <code>last_start_error</code>, <code>last_stop_error</code>, <code>submission</code> (an isolated submission: pending, done with its results, failed with its error) and <code>recovery</code></td></tr>
                             <tr><td class="api-delete">DELETE</td><td><code>/api/network/session</code></td><td>Stop the session, take everything back and keep its report: 202 at once (phase stopping), the stop runs in the background; GET's <code>last</code> then has <code>report_id</code>, <code>reason</code>, <code>dir</code>, <code>stored</code>, <code>incomplete</code>, <code>failed</code>. 404 without a session</td></tr>
                             <tr><td class="api-post">POST</td><td><code>/api/network/session/extend</code></td><td>Give the running session more time. JSON: <code>seconds</code>. Answers <code>granted</code>, <code>capped</code> (the 30 min hard cap came first), <code>remaining</code></td></tr>
+                            <tr><td class="api-post">POST</td><td><code>/api/network/recording</code></td><td>Start the recording of every network card of this machine with <code>pktmon</code> (the red record button of the NETWORK tab), one at a time. No body. 202 at once (phase starting): the capture is started in the background, follow GET; a refused start ends idle with <code>last_start_error</code>. 409 while one is starting, running or stopping or the recovery at the web UI&#39;s start runs, 503 without the network packages and 503 off Windows, where there is no pktmon</td></tr>
+                            <tr><td class="api-get">GET</td><td><code>/api/network/recording</code></td><td>The recording under way or the last one that ran: <code>phase</code> (idle/starting/running/stopping/recovering), <code>id</code>, <code>dir</code>, <code>started</code>, <code>stopped</code>, <code>elapsed</code>, <code>remaining</code> of <code>cap_s</code>, <code>lead_s</code> (2 s: a window begins at most that much before its submission was sent, and never before the start of the recording itself), <code>reason</code>, <code>submissions</code> (one per sample sent while it ran, each with its window <code>at</code> to <code>until</code>, <code>file</code> and <code>packets</code> &mdash; the last three are null until the stop), <code>sessions</code>, <code>reports</code>, <code>incomplete</code>, <code>cleanup</code>, <code>last_start_error</code>, <code>recovery</code> and <code>orphans</code></td></tr>
+                            <tr><td class="api-delete">DELETE</td><td><code>/api/network/recording</code></td><td>Stop the recording, convert the capture, cut a window out of it per submission and keep a report of every file: 202 at once with <code>accepted</code> (stop) and the status from <em>before</em> the work was handed over, so its phase still reads running; a poll of GET shows stopping and then idle, with <code>reports</code> naming each report (fetch it from /api/network/report) and its file. 404 without a recording, 409 while one is starting, stopping or being recovered, 500 when the background work could not be started (nothing changed and the recording runs on)</td></tr>
+                            <tr><td class="api-get">GET</td><td><code>/api/network/recording/file</code></td><td>One capture file of the recording GET /api/network/recording names, to open in Wireshark. Params: <code>id</code> (that recording), <code>name</code> (one of the file names its status lists: <code>adapter.pcapng</code> or <code>submission-&lt;id&gt;-&lt;sha&gt;.pcap</code>). Served as an attachment; 404 for any other name, a name of another recording or a path from the client</td></tr>
                         </tbody>
                     </table>
 
@@ -2173,6 +2189,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=188"></script>
+    <script src="/static/js/app.js?v=189"></script>
 </body>
 </html>

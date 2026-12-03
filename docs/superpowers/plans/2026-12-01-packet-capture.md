@@ -19,12 +19,18 @@ Exact values from the spec. Every task's requirements implicitly include this se
 - **One capture at a time.** `pktmon` has one `start`, one `stop`, one `status`. A second start is refused with 409, after the pattern of `/api/network/session`.
 - **The capture command:** `pktmon start --capture --comp nics --pkt-size 0 --file-name <path> --file-size <MB>`, never `--log-mode circular`.
 - **`--pkt-size 0`** logs the whole packet (the default is 128 bytes).
-- **The adapter is the one with the default route**, read through `SystemOps.default_routes`.
+- **The capture chooses no adapter.** `--comp nics` records every network card and takes none;
+  the design's decision 3 ("the adapter is the one with the default route") is **withdrawn** —
+  naming one claimed a choice the capture never makes. On this VM that is interface 7 and
+  nothing else, but that is a property of the machine.
 - **Every system call goes through `net_system.SystemOps`**, with `FakeSystemOps` in the tests and `WindowsSystemOps` on the machine.
-- **A submission's window** runs from its `submitted_at` minus 2 s to the next submission's `submitted_at` or the stop of the recording, whichever comes first. The lead is named in the report.
+- **A submission's window** runs from its `submitted_at` minus 2 s of lead to the **next window's
+  start** (that is, the next submission's `submitted_at` minus the same lead) or to the stop of the
+  recording, whichever comes first — so adjacent windows meet exactly and no packet is in two
+  files. The lead is named in the report, so a window never looks more precise than it is.
 - **TDC's own traffic is set aside**: the analysis is called with `own_hosts`, `attribute` and `classify`, as a session calls it — never as a bare import.
 - **A recording's report never displaces a session's** in `_net_report_for_sample`.
-- **Artifacts** live under `C:\dumps\network\rec-<time>\`: `adapter.etl`, `adapter.pcapng`, `submission-<id>-<sha8>.pcapng`, `recording.json`.
+- **Artifacts** live under `C:\dumps\network\rec-<time>\`: `adapter.etl`, `adapter.pcapng`, `submission-<id>-<sha8>.pcap`, `recording.json`.
 - **Nothing raises into a route.** A step that fails is recorded with its reason and the recording goes on or stops cleanly, as `net_runner` does.
 
 ## Review Focus
@@ -32,7 +38,14 @@ Exact values from the spec. Every task's requirements implicitly include this se
 Five things the spec implies that no task's tests exercise on their own. Each line's test is added to the task that owns the code.
 
 1. **The sample stops the capture.** A sample with admin rights can run `pktmon stop`. The recording must *notice* that its capture is gone and mark the report incomplete with that reason, rather than claim it recorded the whole window. Test in Task 3.
-2. **The `.etl` hit its size limit.** Not circular, so the end is missing, not the start — but the report must say the recording was cut and from when, or a submission late in the window reads as having been quiet. Test in Task 3.
+2. **The `.etl` hit its size limit.** ~~Not circular, so the end is missing, not the start~~ — **corrected by
+   Task 8's measurement (02.12.2026): `pktmon`'s log mode is circular by default and `pktmon start` prints
+   `Protokollierungsmodus: Circular` on every start, including the recorder's, so what goes at the limit is the
+   **oldest** of the recording, and `--file-size` is neither an upper bound (4 MB left 7.3 MB) nor a predictor of
+   the span (two runs at 32 and 64 MB were far below their limit and still missing their oldest 12 s). The
+   requirement stands and is stronger for it: the report must say the recording was cut, which end went, and
+   that how much is missing cannot be told from there — or a submission anywhere in the recording reads as
+   having been quiet. Test in Task 3.
 3. **A submission whose window holds no packet.** An empty cut must produce *no* file and say so, not a 24-byte pcapng that reads as "nothing happened on the wire". Test in Task 4.
 4. **Two submissions in the same second.** The windows must stay disjoint and ordered; neither may swallow the other's packets. Test in Task 4.
 5. **`etl2pcap` fails or writes nothing.** The `.etl` is kept, the report says the conversion failed with its reason, and the submission files are not invented from an absent capture. Test in Task 5.
@@ -98,7 +111,7 @@ def test_a_capture_call_that_fails_raises_after_it_was_recorded():
 - Consumes: `net_flows._ng_records`, `net_flows._records`, `net_flows.PcapResult` (the magic-byte dispatch of `read_pcap`).
 - Produces:
   - `net_flows.read_packets(path) -> (PcapResult, iterator of (ts, frame, linktype))` — the raw records `read_pcap` consumes, for a caller that wants the packets and not the flows. `read_pcap` is refactored onto it, so one dispatch decides the format.
-  - `net_cut.cut(source, out, start, end) -> CutResult` — writes every packet of `source` whose timestamp is in `[start, end)` to `out` as a classic pcap of the link type the packets carry. `CutResult` has `written` (int), `read` (int), `linktypes` (a sorted tuple of what was seen), `format` (the source's), `truncated` (bool), `note` (str).
+  - `net_cut.cut(source, out, start, end) -> CutResult` — writes every packet of `source` whose timestamp is in `[start, end)` to `out` as a classic pcap of the link type the packets carry. `CutResult` has `written` (int), `read` (int), `linktypes` (a sorted tuple of what was seen), `format` (the source's), `truncated` (bool), `failed` (bool: the cut itself failed, which may leave a short file when the failure came after the first packets), `note` (str).
   - A cut that would write nothing writes **no file** and answers `written == 0`.
   - A source holding more than one link type writes the first and names the others in `note`: a pcap file has one link type, and silently mixing them would produce frames the reader decodes as the wrong protocol.
 
@@ -164,7 +177,7 @@ def test_two_windows_that_begin_in_the_same_second_stay_disjoint(tmp_path):
   - `status() -> dict` with `phase` (`idle` / `starting` / `running` / `stopping`), `id`, `dir`, `started`, `elapsed`, `remaining`, `submissions` (a list of `{id, sha256, filename, at, until, file, packets}`), `incomplete` (a list of reasons), `cleanup`.
   - `recover() -> dict` — at the web UI's start: stops a capture that is still running and names what it took back.
   - `RecorderBusy` — raised by `claim_start` while one runs.
-  - Module constants `KEEP`, `SIZE_MB`, `CAP_S`, with `CAP_S >= net_session.HARD_CAP_S` (1800) so a recording never ends in the middle of a session.
+  - Module constants `KEEP`, `SIZE_MB`, `CAP_S`, with `CAP_S >= net_session.HARD_CAP_S` (1800) so that a recording has room for a whole session — room, not a promise that none ever ends in the middle of one, which no cap can give: a session begun late in a recording is still cut at the cap.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -184,7 +197,7 @@ def test_a_recording_notes_its_submissions_and_cuts_one_file_for_each(tmp_path):
     assert (first["at"], first["until"]) == (1008.0, 1018.0)      # 2 s of lead, up to the next one
     assert (second["at"], second["until"]) == (1018.0, 1030.0)    # up to the stop
     assert first["packets"] == 1 and second["packets"] == 1
-    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcapng"
+    assert os.path.basename(first["file"]) == "submission-aaa-1111111111111111.pcap"
 
 
 def test_a_second_recording_is_refused_while_one_runs(tmp_path):
@@ -369,6 +382,6 @@ def test_the_button_says_its_stage_and_what_was_recorded():
 
 **Gap found and closed:** the spec's *"Was offen bleibt"* leaves the time limit to the builder but constrains it (`>= HARD_CAP_S`); that is now a named constant in Task 3's Interfaces rather than a line in prose.
 
-**Type consistency.** `status()`'s keys are used under the same names in Tasks 3, 4, 5 and 6. `CutResult.written` / `.read` / `.note` are used as defined in Task 2 by Task 3. `note_submission(submission_id, sha256, filename)` is called with those three in Task 5.
+**Type consistency.** `status()`'s keys are used under the same names in Tasks 3, 4, 5 and 6. `CutResult.written` / `.read` / `.failed` / `.note` are used as defined in Task 2 by Task 3; `failed` was added in Task 3's fix round, additively, because a module's contract may not be carried by prose another module parses. The `format` Task 3 reads is `net_flows.PcapResult`'s and not `CutResult`'s: its fix round 2 asks `net_flows.read_packets` whether the converted capture is a capture at all, and that format is decided by the file's magic bytes, while `net_cut` keeps a `format` of its own for the source of a cut. `note_submission(submission_id, sha256, filename)` is called with those three in Task 5.
 
 **Proportion.** 374 lines of plan against 302 of spec — longer, not shorter, which my first reading of it claimed wrongly. The excess is the test code of eight tasks, and the only bodies are the ones the spec pins (the `pktmon` arguments, the window arithmetic). No step carries a function body its signature and tests already determine; where a test is sketched with `...`, the sketch names the condition and the expected reading, which is what the implementer needs and all they need.

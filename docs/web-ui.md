@@ -199,7 +199,12 @@ waits for Phase 3, whose C2 listener keeps a beacon alive long enough.
   sample's, scored, and what was set aside and why), the attempts the isolation
   blocked, what the session cannot see, the passthrough names (recorded, not
   forwarded), names without an address of their own, the ports held and bound
-  on demand, the catch-all's profiles, the extensions and the clean-up.
+  on demand, the catch-all's profiles, the extensions and the clean-up. The
+  report of a capture that a recording of the network cards left adds a
+  RECORDING block instead: the recording it came out of, every reason that
+  recording is not to be read as a complete one, and the window of every
+  submission the report names
+  ([The red record button](#the-red-record-button)).
 - **CONNECTIONS, DNS, HTTP, TLS, FILES and IOCs** list the events, sortable.
   A session's tables also say whose each event is (its origin) and how its
   process was found. Files are shown by hash and kind only and are never opened
@@ -211,6 +216,232 @@ The Submit tab draws a Network panel from the report a run's results carry. The
 routes are under [Network](api.md#network). Tracing shows a session's events
 of the selected process and the processes it started; an imported capture
 knows no processes, so its events are shown capture-wide.
+
+### The red record button
+
+**RECORD THE ADAPTER**, the red button above SESSION in the NETWORK tab, records
+every network card of this machine with Windows' own `pktmon` — nothing is
+installed for it, and no driver is added — and every sample submitted while it
+runs comes out as a capture of its own, cut out of that one recording by time.
+It records the wire beside a detonation and is no replacement for one: it may
+run during an isolated session, and that session's own report still drives the
+verdict. What it is worth beside an isolated session is measured and small —
+that session's traffic never reaches a network card, see below.
+
+One control, and its label is its stage: `RECORD THE ADAPTER` → `STARTING…` →
+`RECORDING` → `STOPPING…` and back. The band beside it says what is happening
+and either what a press would do or why there is none to make. The panel under
+it is the recording itself: its id, ELAPSED and REMAINING, the submissions
+counted, the FOLDER it writes into, one row per submission with its window as it
+comes in, and after the stop the capture files to open in Wireshark with the
+report of each one.
+
+**What a submission's file holds — read this before using one.** A submission's
+file holds **the traffic from that submission to the next one**, or to the stop
+of the recording when it is the last. It is *not* the detonation's span, and
+nothing here knows when a detonation ended. If the sample is still talking when
+the next sample is submitted, the rest of its conversation is in the **next**
+submission's file, under the next submission's name, and neither file says which
+packet was whose.
+
+In exact terms:
+
+- A window **starts** at the moment its submission was sent, less up to 2 s of
+  lead, so that the SYN of a connection begun just before it is in the file.
+  *Up to*: the start is never before the recording itself, so a sample sent in
+  the first seconds of a recording gets less lead than that, or none at all when
+  it was sent at the press. That is why the panel's pill reads
+  "up to 2 s of lead" and the report says "up to 2 s before its submission was
+  sent", neither of them a flat two seconds, and why every row carries its own
+  SENT (UTC) beside its WINDOW (UTC): the lead a window really had is read off
+  those two rather than believed from either sentence.
+- A window **ends** where the next window starts — the next submission's moment
+  less the same lead — or at the stop of the recording for the last submission.
+  Not at the next submission's own moment: the lead has to come out of
+  somewhere, and taken out of nothing both files would hold those seconds, which
+  is one packet in two files and a false statement about one of them.
+- The windows are half-open, `[start, end)`, so adjacent windows meet exactly
+  and are disjoint: no packet of the recording is in two files.
+- Two submissions closer together than the lead leave the earlier window ending
+  *before* its own submission was sent, so its file can hold nothing of what
+  that submission did. That is said rather than hidden: the row's own note and
+  the recording's INCOMPLETE name the submission that took the seconds and say
+  that the traffic is in the window that follows, where it cannot be told from
+  the traffic of the submission that one is named for.
+- Whatever a window comes to, its packets are in `adapter.pcapng` as well, the
+  capture of the whole recording: a window is a cut of that file and never the
+  only copy of those packets.
+
+**It cannot say whose traffic it was.** A recording gives the attribution no
+Sysmon reader and accepts no connection of its own, so **no event of it carries
+a process**, whoever sent it. The analysis is still the one a session runs and
+never a bare import — TDC's own traffic is set aside by name and by pid, or the
+sample's own upload (the browser is on the host, and the `POST /api/submit`
+crosses the very wire being recorded) would stand in the sample's own report as
+a file that crossed the wire. But events no process could be named for are not
+scored: OVERVIEW says **COULD NOT DECIDE** with their count and the reason, and
+a verdict built on such a report carries `Network analysis incomplete (...) -
+not everything the sample did is in this verdict`. A CLEAN beside a recording
+therefore does not say that nothing happened; it says that nothing could be
+shown to be this sample's. "Whose traffic was this?" is asked in the report of a
+submission's window and, today, cannot be answered there either. The one kind of
+event scored without a process is a lookup through Windows' DNS Client service
+to a name that is neither housekeeping nor one TDC itself contacts — those are
+set aside first — which is scored whoever asked it, so that a sample's DGA
+lookups do not vanish.
+
+**A recording's report never displaces a session's.** A window's report carries
+its sample's hash, so it is kept in that sample's index as an imported capture's
+is, and the Submit tab's Network panel draws it when there is nothing else. The
+newest report that is **not** a recording's wins, though: the session's richer
+report — the attribution, the attempts the isolation blocked, its own reasons for
+being incomplete — still drives the verdict, and beside an *isolated* session a
+recording adds little to it (what it does and does not hold is below). Beside an
+**online** detonation it is the one record of what really crossed the wire.
+
+**Every file becomes a report.** The stop runs each capture through the analysis
+an import goes through, so nothing in the analysis learns that a capture came
+from here: one report of the whole recording (`kind` `adapter`) and one per
+window that held a packet (`kind` `submission`), each opening in the NETWORK tab
+like any other. The mode is `online` — these are the packets that really went
+over the wire. A fake-internet session that ran beside the recording is a *note*
+in the report and never its mode: what reached that session's names was answered
+by TDC's own servers inside this machine — and those servers sit on addresses of
+this machine, so that traffic went back through the stack over no network card.
+The note says so, because it was measured twice: of the 44 and the 24
+conversations two sessions' own generated captures held, the recording of the
+same minute held two packets and then none at all. A recording beside an
+isolated session is the wire that session is not talking on.
+
+In OVERVIEW such a report carries a **RECORDING** block: the recording's id and
+how long it ran, every reason that recording is not to be read as a complete one
+(as INCOMPLETE, and a reason there can be another window's — what cut the
+recording short is a reason for every file that came out of it), and the window
+of every submission the report names: all of them in the report of the whole
+recording, its own alone in a window's report. The block states the rule above
+where a report is read — a window begins up to 2 s before its submission was
+sent, never before the recording itself, so it is not that submission's own
+span, and SENT (UTC) on a row is the moment it is counted back from.
+
+**What it keeps.** Under `C:\dumps\network\rec-<time>\`: `adapter.etl` (pktmon's
+own capture file, which no tool off Windows reads), `adapter.pcapng` (what
+`pktmon etl2pcap` makes of it, and what every window is cut out of), one
+`submission-<id>-<the first 16 hex digits of its SHA256>.pcap` per submission
+whose window held a packet, and `recording.json`, the recording as its status
+says it, so the folder says for itself what it holds. A window is a classic pcap
+of one link type, which is why it is `.pcap` and not `.pcapng`. The panel's links
+fetch `adapter.pcapng` and the windows one name at a time
+(`GET /api/network/recording/file`): that route takes a name of the recording it
+holds and no path of this machine, so no text of a client becomes a path on the
+VM, and it serves what that recording wrote and nothing else — not the `.etl`,
+which no tool off Windows reads, and nothing of a recording the recorder no
+longer holds. The files are not locked behind those links, though: `C:\dumps` is
+one of the folders `/api/file/download` serves
+([Opening a file](rizin.md#opening-a-file) names them), and the recordings sit
+under it, so a capture can be fetched by its path as well. **And by whoever
+reaches the web UI, a detonated sample included.** This is a property of the
+machine and not of the red button — the recording adds no readable folder,
+`C:\dumps` was one already — but what it puts into that folder is the wire:
+these routes have no login, and a request from inside the guest reaches them (a
+`DELETE /api/network/session` from the loopback, the guest's own address or
+`198.18.0.0/15` is carried out, and a sample without administrator rights can
+make one). So a sample running in the guest can ask `/api/file/download` for a
+recording's `adapter.pcapng` by path and read it — and what a recording holds is
+the operator's own traffic too: the browser on the host talks to this web UI
+over the very adapter being recorded, and that is the heaviest wire measured on
+this chamber (the FIREWALL tab polling its connections, 288 MB a minute, below).
+A sample that fetches the file reads the operator's own session with the web UI.
+Serving fewer folders would not change it while `C:\Users` is one of them; a
+login on `/api/file/download` would, and that is a question of that route.
+
+**What to keep in mind:**
+
+- **One recording at a time**, because `pktmon` has one capture: a second start
+  is refused with 409, and none can start while one is being stopped or while
+  the web UI is still taking back what a recording of a killed web UI left.
+- Only on the chamber's Windows: off Windows, and without the network packages,
+  the recording routes answer 503.
+- **The start and the stop run in the background** (202, then follow the
+  status), as a session's do: a request left open while pktmon starts, or while
+  the whole recording is converted, cut and analysed, would never get its
+  answer. The stop is the long one — it stops the capture, converts it, cuts
+  every window out of it and makes every report before the recorder is idle
+  again.
+- It **stops itself** 60 min after its start, twice a session's hard cap of
+  30 min: room enough for a whole session, including one that started after the
+  recording did. It is no promise that a recording never ends in the middle of
+  a session — one begun 50 min into a recording is still cut at the cap.
+- **A sample with administrator rights can run `pktmon stop`.** The recording
+  notices that its capture is gone, says so in INCOMPLETE and names the last
+  moment it really holds — or says that how far it got cannot be told, when the
+  capture holds no packet that can be read and dated — instead of claiming it
+  recorded up to its own stop.
+- **A stop is not told from whose it was.** These routes have no login, as the
+  session's have none, and nothing of a recording notes where a request came
+  from: the reason of a stop reads "the operator stopped it" whoever asked for
+  it, a request from inside the guest included. A session's stop names the
+  address it came from; a recording's does not.
+- The capture file has a size limit, and reaching it is **worse than it was
+  thought to be**: pktmon's log mode is circular (its own `start` says so), so
+  what goes at the limit is the **oldest** packets, not the newest — and measured
+  on the chamber a loaded capture does not always hold its whole span even below
+  its limit (with a small limit two came out holding no packet at all, with a
+  large one the same load came through whole). The limit is therefore set large
+  (`SIZE_MB`, below). If it is reached anyway, INCOMPLETE says so, names the last
+  moment the recording holds — or says that how far it got cannot be told — and
+  says that the beginning is what is missing, because a submission anywhere in
+  such a recording would otherwise read as having been quiet.
+- **What a recording of an isolated session does and does not hold.** The red
+  button may be pressed while the fake internet runs, and it records — but not
+  that session's traffic. Its servers sit on this machine's own `198.18`
+  addresses, so the packets never reach a network card: measured twice, of the
+  44 and the 24 conversations the session's own generated `capture.pcap` held,
+  the recording of the same minute held **two packets** (a SYN and its
+  retransmission) and then **none at all**, and neither run held either of two
+  marked UDP datagrams. `--comp all` makes no difference (it only logs every
+  packet four times). So a recording beside an isolated session is the wire
+  that session is not talking on; it is a recording of an **online** detonation
+  that holds what crossed the wire. Nothing in the report says this for itself —
+  read it here.
+- **Nothing is invented.** A window with no packet in it gets no file (an empty
+  capture reads to every tool as "nothing happened on the wire"), and a file
+  whose analysis failed gets no report — each with its reason on the row or in
+  INCOMPLETE. A conversion that failed leaves the `.etl` and is said in both
+  shapes it comes in: with no converted capture there is nothing to cut from, so
+  no window is cut and no report is stored; where the conversion began and broke
+  off part-way, the windows *are* cut out of as much of it as was written, and
+  every report of that recording says the recording is not a whole one.
+- A submission the clock could not time gets no window, and one that was sent
+  inside a recording but reached the recorder only after that recording had
+  stopped has a window in no recording at all: the panel lists it as sent while
+  a recording ran and noted only after it had stopped, and names the folder
+  whose capture of the whole recording holds its traffic.
+- **What a killed web UI left is taken back when the next one starts**: a
+  capture still running is stopped (nothing owns it any more, and until it is
+  stopped nothing can record), and the folders of recordings that never stopped
+  are named and left as they are — their capture file may hold a detonation's
+  traffic.
+- **The disk.** Only the newest few recording folders are kept, and of those only
+  as many as a byte budget holds — all of them counted together, the newest
+  included. All three numbers are measured (`webui/net_record.py`). What a minute
+  of recording **costs the disk**, folder and all: **4.0 to 8.4 MB** on a quiet
+  wire (three recordings: 4.0, 8.0 and 8.4 MB a minute), **29 and 105 MB** in two
+  runs through the button with a detonation beside it — the same length and the
+  same sample, the wire differing — and **288 MB** when
+  the operator's own FIREWALL tab is polling its connections over the recorded
+  adapter — the heaviest wire measured on this chamber, and TDC's own traffic
+  (that last figure is the two files of a raw capture, so it is a floor for a
+  folder of that wire). Of
+  that, the `.etl` itself is 1.0 to 2.0, 9.0, 44.1 and 142.8 MB a minute; the
+  converted capture is 1.01 to 3.12 times the `.etl`, and a whole folder is
+  **2.4 to 5.4 times** it — the top of that range when a submission's window
+  covers much of the recording, because that cut is a second copy of what it
+  holds (the largest measured was 24 % of its folder). Hence `SIZE_MB = 10240` (a large limit, see above), `KEEP = 5` folders
+  and `BUDGET_BYTES = 24 GiB` for all of them together — which holds two whole
+  recordings of the longest a session may run at that heaviest rate **with that
+  cut share allowed for**, so the one before the current is not pruned away for
+  being long. The newest is never removed, so a folder bigger than the whole
+  budget leaves only itself.
 
 ### Fake internet: the isolated session
 
