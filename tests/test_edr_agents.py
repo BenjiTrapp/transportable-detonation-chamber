@@ -167,3 +167,20 @@ def test_a_path_with_a_running_image_is_running():
     row = {"pid": 7, "image": r"c:\acme\AGENT.exe", "started": 2.0, "protection": 0}
     p = find_parts(d, snap(processes=[row]), [])[0]
     assert p["kind"] == "path" and p["state"] == "running" and p["pid"] == 7
+
+
+def test_an_unreadable_process_list_is_not_no_process_running():
+    unread = summary(find_parts(DEFENDER, snap(errors={"processes": "Toolhelp32: access denied"}), []))["protection"]
+    assert unread["word"].startswith("not read:") and "access denied" in unread["word"]
+    assert summary(find_parts(DEFENDER, snap(), []))["protection"]["word"] == "no process running"
+    assert summary(find_parts(DEFENDER, snap(processes=[MSMPENG]), []))["protection"]["word"] == "PPL Antimalware"
+
+
+def test_a_part_whose_path_was_not_read_is_unread_and_only_a_minifilter_is_not_applicable():
+    svc = {"name": "WinDefend", "type": 16, "state": "running", "path": None}
+    mf = {"name": "WdFilter", "altitude": "328010", "frame": 0, "instances": 6, "legacy": False}
+    parts = with_signatures(find_parts(DEFENDER, snap(services=[svc], minifilters=[mf]), []), {}, None, DEFENDER["signers"])
+    service = next(p for p in parts if p["kind"] == "service" and p["state"] == "running")
+    minifilter = next(p for p in parts if p["kind"] == "minifilter")
+    assert service["signature"]["verdict"] == "unread" and service["signature"]["detail"] == "no file path was read for this part"
+    assert minifilter["signature"]["verdict"] == "n/a"

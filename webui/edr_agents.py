@@ -359,7 +359,8 @@ def with_signatures(parts, signatures, reason, signers):
     `app._driver_signatures`; `reason` is why an answer is missing (the batch failed, not
     Windows). A part that was not found has no file to check and a part whose source was
     unreadable has no file to read: both are `unread` with their own reason. A part
-    without a path - a minifilter no driver was matched to - is `n/a`."""
+    without a path is `n/a` for a minifilter, which has no file, and `unread` for any other
+    kind: a process, service, driver or path whose path was not read was not checked."""
     out = []
     for part in parts:
         part = dict(part)
@@ -368,7 +369,10 @@ def with_signatures(parts, signatures, reason, signers):
         elif part["state"] == "unread":
             sig = _verdict("unread", detail=part.get("unread_reason") or "the source of this part was not read")
         elif not part.get("path"):
-            sig = _verdict("n/a", detail="the part has no file")
+            if part["kind"] == "minifilter":
+                sig = _verdict("n/a", detail="the part has no file")
+            else:
+                sig = _verdict("unread", detail="no file path was read for this part")
         else:
             sig = signature_verdict((signatures or {}).get(part["path"].lower()), signers or [], reason)
         part["signature"] = sig
@@ -412,7 +416,9 @@ def hooks(definition, measurements):
 
 def summary(parts):
     """The row of the agent list: how many parts were found, expected and unread, the
-    protection of the first running process part, and the loudest signature verdict.
+    protection of the first running process part, and the loudest signature verdict. With
+    no process running the protection says "no process running" only when the process list
+    was read; an unreadable list says "not read" and why.
     A part nobody has run a signature check on counts as `unread` there."""
     found = sum(1 for p in parts if p["state"] in ("running", "loaded", "present"))
     protection = decode_protection(None)
@@ -421,6 +427,10 @@ def summary(parts):
         if part["kind"] == "process" and part["state"] == "running":
             protection = part["protection"]
             break
+    else:
+        unread = next((p for p in parts if p["kind"] == "process" and p["state"] == "unread"), None)
+        if unread:
+            protection["word"] = f"not read: {unread.get('unread_reason')}"
     verdicts = {(p.get("signature") or {}).get("verdict", "unread") for p in parts}
     loudest = next((v for v in VERDICT_ORDER if v in verdicts), "n/a")
     return {"found": found, "expected": sum(1 for p in parts if p["state"] == "expected"),
