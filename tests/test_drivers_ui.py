@@ -359,6 +359,17 @@ def test_only_the_posture_banner_may_be_red():
     assert not offenders, "red outside the posture banner:\n" + "\n".join(offenders)
 
 
+def test_the_capable_and_unread_posture_rules_use_no_red():
+    offenders = []
+    for sheet in (STYLE_CSS, THEME_CSS):
+        for selector, body in _rules(sheet).items():
+            if "drivers-posture" not in selector or not re.search(r'data-stance="(capable|unread)"', selector):
+                continue
+            offenders += [f"{os.path.basename(sheet)} {selector}: {c}" for c in RED_COLOURS if c in body]
+    assert not offenders, offenders
+    assert [s for s in _rules(STYLE_CSS) if 'data-stance="capable"' in s], "the capable rules are missing"
+
+
 # --- The three causes of `unknown` ----------------------------------------------
 
 @needs_node
@@ -540,11 +551,12 @@ def _banner(posture):
 
 @needs_node
 def test_the_js_table_and_the_python_table_agree():
-    r = _run_node([], "out(DRIVER_POSTURE.map(s => [s.key, s.group, s.workbench, s.means]));")
+    r = _run_node([], "out(DRIVER_POSTURE.map(s => [s.key, s.group, s.workbench, s.means, s.label]));")
     assert len(r) == len(driver_posture.SWITCHES)
-    assert {key: (group, workbench) for key, group, workbench, _ in r} == \
+    assert {key: (group, workbench) for key, group, workbench, _, _ in r} == \
         {k: (v["group"], v["workbench"]) for k, v in driver_posture.SWITCHES.items()}
-    assert {key: means for key, _, _, means in r} == {k: v["means"] for k, v in driver_posture.SWITCHES.items()}
+    assert {key: means for key, _, _, means, _ in r} == {k: v["means"] for k, v in driver_posture.SWITCHES.items()}
+    assert {key: label for key, _, _, _, label in r} == {k: v["label"] for k, v in driver_posture.SWITCHES.items()}
 
 
 JUNK = ("False", 0, 1, "", [], {}, "on")
@@ -641,6 +653,51 @@ def test_the_detonation_banner_says_what_it_said_before():
     html = _banner(_posture())
     assert 'class="drivers-posture-box" data-stance="detonation"' in html
     assert "none of the six switches is away from it" in html
+    assert "could not be read" not in html
+
+
+UNREAD_TAIL = "could not be read, and a switch nothing read is not &quot;off&quot;."
+
+
+@needs_node
+def test_a_detonation_banner_with_a_switch_nothing_read_does_not_say_all_six_were_looked_at():
+    html = _banner(_posture(hvci=None))
+    assert 'class="drivers-posture-box" data-stance="detonation"' in html, html
+    assert "none of the six" not in html
+    assert "none of the switches that were read is away from it." in html
+    assert "HVCI " + UNREAD_TAIL in html, html
+    # and the chip says the same
+    assert re.search(r'drivers-posture-chip" data-stance="unread"[^>]*><span class="drivers-posture-name">HVCI</span>'
+                     r'<span class="drivers-posture-word">not read', html)
+
+
+@needs_node
+def test_a_capable_banner_with_a_switch_nothing_read_names_it():
+    html = _banner(_posture(hvci=False, blocklist=None))
+    said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
+    assert 'class="drivers-posture-box" data-stance="capable"' in html, html
+    assert driver_posture.SWITCHES["hvci"]["means"] in said
+    assert "A sample sees none of this; nothing is switched that it could read. " in said
+    assert "MS driver blocklist " + UNREAD_TAIL in said, said
+    assert "HVCI " + UNREAD_TAIL not in said, "an HVCI that was read is not an HVCI nothing read"
+
+
+@needs_node
+def test_no_banner_says_none_of_the_six_while_a_switch_is_unread():
+    cases = {k: p for k, p in _stance_cases().items() if isinstance(p, dict)}
+    r = _banners(cases)
+    wrong = []
+    for key, posture in cases.items():
+        unread = [n for n in driver_posture.SWITCHES if not isinstance(posture.get(n), bool)]
+        html = r[key]["html"]
+        if unread and "none of the six" in html:
+            wrong.append(key)
+        # the workbench sentence is the brief's own and names what a sample sees; its chips name the rest
+        if unread and r[key]["stance"] != "workbench":
+            labels = [driver_posture.SWITCHES[n]["label"] for n in unread]
+            said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
+            wrong += [f"{key}: {label} not named" for label in labels if label not in said]
+    assert not wrong, wrong
 
 
 @needs_node

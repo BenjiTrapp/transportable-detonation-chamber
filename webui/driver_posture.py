@@ -41,7 +41,7 @@ SWITCHES = {
         "means": "HVCI is off: drivers that memory integrity would refuse can load",
     },
     "blocklist": {
-        "group": "capable", "workbench": False, "label": "Vulnerable-driver blocklist",
+        "group": "capable", "workbench": False, "label": "MS driver blocklist",
         "means": "the vulnerable-driver blocklist is off: drivers Microsoft denies can load",
     },
 }

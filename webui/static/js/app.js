@@ -33149,12 +33149,16 @@ function driverPostureStance(posture) {
 
 // The sentence of the banner. {visible}, {capable} and {unread} are the `means` of
 // the switches of that stance, joined by "; ", and the names of the ones nothing read.
+// A detonation or capable box with a switch nothing read cannot say that all six were
+// looked at: it says so of the ones that were, and names the others (`alsoUnread`).
 const DRIVER_POSTURE_SAID = {
     workbench: 'This box stands in the workbench posture: {visible}. A sample detonated now sees this and behaves '
         + 'differently, and its result carries the posture.',
     capable: 'This box can do workbench work: {capable}. A sample sees none of this; nothing is switched that it '
         + 'could read.',
     detonation: 'This box stands in the detonation posture: none of the six switches is away from it.',
+    alsoUnread: ' {unread} could not be read, and a switch nothing read is not "off".',
+    detonationUnread: 'This box stands in the detonation posture: none of the switches that were read is away from it.',
     unread: 'Whether a sample would see a difference is not known: {unread} could not be read, and a switch '
         + 'nothing read is not "off".',
 };
@@ -33186,7 +33190,9 @@ function driversPostureHtml(posture, error) {
     const stance = driverPostureStance(posture);
     const read = driverPostureChips(posture);
     const listed = (of, say, joiner) => read.filter(chip => chip.stance === of).map(say).join(joiner);
-    const said = DRIVER_POSTURE_SAID[stance]
+    const unreadAlso = stance === 'detonation' || stance === 'capable' ? read.some(chip => chip.stance === 'unread') : false;
+    const said = (DRIVER_POSTURE_SAID[stance === 'detonation' && unreadAlso ? 'detonationUnread' : stance]
+        + (unreadAlso ? DRIVER_POSTURE_SAID.alsoUnread : ''))
         .replace('{visible}', () => listed('workbench', chip => chip.means, '; '))
         .replace('{capable}', () => listed('capable', chip => chip.means, '; '))
         .replace('{unread}', () => listed('unread', chip => chip.label, ', '));
