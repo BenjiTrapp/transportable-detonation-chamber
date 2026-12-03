@@ -17312,8 +17312,10 @@ DRIVER_INVENTORY_TIMEOUT = 240   # s one run may take before the request gives u
 DRIVER_INVENTORY_GRACE = 5       # s more the thread is waited for, as the syscall scan is
 DRIVER_VERIFY_TIMEOUT = 180      # s for the one Get-AuthenticodeSignature run of a whole run
 DRIVER_VERIFY_KILL_WAIT = 10     # s its pipes are read for after it was killed, and no more
-# s one run's thread may take, checked before every phase and every file: a run past it
-# fails and frees the box, where a hung one used to keep every later POST a 409 for good
+# s one run's thread may take. Checked cooperatively, before every phase and every file it
+# reads and builds: a run past it fails at its next check and frees the box, where a hung
+# one used to keep every later POST a 409 for good. A single read that never returns is not
+# interrupted by it, and the store phase is not cut: what was built is stored whole.
 DRIVER_INVENTORY_DEADLINE = 900
 DRIVER_PROGRESS_EVERY = 25       # files between two publishes of a run's progress
 DRIVER_READ_MAX = 64 * 1024 * 1024    # a "driver" larger than this is not read into memory
@@ -18020,12 +18022,9 @@ def _driver_verify_run(args, **kwargs):
         try:
             proc.communicate(timeout=DRIVER_VERIFY_KILL_WAIT)
         except subprocess.TimeoutExpired:
-            for pipe in (proc.stdout, proc.stderr):
-                try:
-                    if pipe is not None:
-                        pipe.close()
-                except OSError:
-                    pass
+            # Abandoned, not closed: communicate's reader threads (daemon threads) are still
+            # blocked in a read of these pipes, and closing a buffered pipe waits for the
+            # lock that read holds - so a close() here would hang just as the read does.
             why += (f", and its pipes were still open {DRIVER_VERIFY_KILL_WAIT}s after it "
                     "was killed: reading them was given up")
         return None, why
@@ -18874,16 +18873,20 @@ class _DriverProgress:
 
     `enter` starts a phase of `total` rows; the instance itself is the `check` that
     driver_inventory.collect and driver_record.build call before every row. Both look at
-    the deadline, which is measured from `started`. A phase change is published at once,
-    the rows of a phase every DRIVER_PROGRESS_EVERY files.
+    the deadline, which is measured from `started` - cooperatively, so a run is stopped at
+    its next check and not inside a read. A phase entered with `deadline=False` is not
+    stopped at all: the store, where stopping would throw away what was built. A phase
+    change is published at once, the rows of a phase every DRIVER_PROGRESS_EVERY files.
     """
 
     def __init__(self, started, publish):
         self.started, self.publish = started, publish
         self.phase, self.done, self.total, self._next = None, 0, 0, 0
+        self.bound = True
 
-    def enter(self, phase, total):
+    def enter(self, phase, total, *, deadline=True):
         self.phase, self.done, self.total, self._next = phase, 0, total, 0
+        self.bound = deadline
         self._deadline()
         self.publish(phase=self.phase, progress=self.progress())
 
@@ -18897,10 +18900,10 @@ class _DriverProgress:
         return None if self.phase is None else {"done": self.done, "total": self.total}
 
     def _deadline(self):
-        if time.monotonic() - self.started > DRIVER_INVENTORY_DEADLINE:
+        if self.bound and time.monotonic() - self.started > DRIVER_INVENTORY_DEADLINE:
             raise _DriverDeadline(
-                f"the run passed its deadline of {DRIVER_INVENTORY_DEADLINE:g} s in phase "
-                f"{self.phase} after {self.done} of {self.total}")
+                f"the run was past its deadline of {DRIVER_INVENTORY_DEADLINE:g} s at its "
+                f"next check, in phase {self.phase} after {self.done} of {self.total}")
 
 
 class _DriverEnumerated(driver_inventory.SystemReader):
@@ -18936,8 +18939,9 @@ def _driver_inventory_job(reader, store):
     records are stored before the answer is returned, so that a request which gave up does
     not throw the work away, and the run's own state (what each source answered above all)
     is published at its start, at every phase and every DRIVER_PROGRESS_EVERY files of
-    one, and at its end. A run past DRIVER_INVENTORY_DEADLINE fails at its next phase or
-    file with where it stood, and the box is free again.
+    one, and at its end. A run past DRIVER_INVENTORY_DEADLINE fails at its next check -
+    before a phase or a file, never inside a read and never in the store - with where it
+    stood, and the box is free again.
     """
     started, analyzed_at = time.monotonic(), _driver_stamp()
     sources = _DriverSources(reader)
@@ -18965,7 +18969,7 @@ def _driver_inventory_job(reader, store):
         records = driver_record.build(found, read=sources.read_file, verify=verify,
                                       catalog=catalog, policy=policy, posture=posture,
                                       now=analyzed_at, check=progress)
-        progress.enter("store", len(records))
+        progress.enter("store", len(records), deadline=False)
         for record in records:
             progress()
             _driver_store(record, store)
@@ -19087,7 +19091,8 @@ def api_drivers_inventory():
 
     The run is on a thread of its own and the request gives up after
     DRIVER_INVENTORY_TIMEOUT with a 504; the run itself goes on and stores what it built,
-    until DRIVER_INVENTORY_DEADLINE, past which it fails and frees the box.
+    until DRIVER_INVENTORY_DEADLINE, past which it fails at its next check and frees the
+    box.
     A source that could not be enumerated is named in `sources` and costs only itself. A
     second run while one is going on is a 409, and a box that is not Windows a 501.
     """

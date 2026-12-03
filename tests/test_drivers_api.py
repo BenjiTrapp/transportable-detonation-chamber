@@ -1194,19 +1194,26 @@ def test_a_run_that_broke_names_what_broke_and_publishes_what_it_had(tdc, client
 
 
 class SlowMachine(FakeMachine):
-    """A box of `files` drivers on disk whose every read takes `per_file` seconds.
+    """A box of `files` drivers on disk, each with bytes of its own (so each is a record),
+    whose every read takes `per_file` seconds.
 
-    `hold_in_build` holds the first read past the inventory's own (one per file), which
-    is the first read of `driver_record.build`: `held` is set when it waits there, and
-    `release` lets it go on."""
+    The inventory reads every file once and `driver_record.build` once more, so read
+    number `files` is the first read of `build`. `on_read` maps a read's number to what
+    happens just before it. `hold_in_build` holds that first read of `build`: `held` is
+    set when it waits there, and `release` lets it go on."""
 
-    def __init__(self, *, per_file=0.0, files=20, hold_in_build=False):
+    def __init__(self, *, per_file=0.0, files=20, hold_in_build=False, on_read=None):
         paths = [rf"C:\Windows\System32\drivers\slow{at:02d}.sys" for at in range(files)]
-        super().__init__(files={path: TINY for path in paths}, disk=paths)
+        super().__init__(files={path: TINY + bytes([at]) for at, path in enumerate(paths)},
+                         disk=paths)
         self.per_file, self.count, self.hold_in_build = per_file, files, hold_in_build
+        self.on_read = dict(on_read or {})
         self.held, self.release = threading.Event(), threading.Event()
 
     def read_file(self, path):
+        hook = self.on_read.pop(len(self.reads), None)
+        if hook is not None:
+            hook()
         if self.hold_in_build and len(self.reads) == self.count:
             self.held.set()
             self.release.wait(10)
@@ -1231,19 +1238,31 @@ def wait_for_run(client, done, seconds=10):
     pytest.fail(f"the run never got there: {run}")
 
 
+def past_the_deadline(tdc, monkeypatch):
+    """What happens before a read that makes the run late: the deadline shrinks to 0.2 s
+    and the read takes longer than that, so the run's next check finds it past it - at a
+    point the test chose, however slow the runner is before it."""
+    def late():
+        monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0.2)
+        time.sleep(0.25)
+    return late
+
+
 def test_a_run_past_its_deadline_fails_names_its_phase_and_frees_the_lock(tdc, client, monkeypatch):
     """A run that hangs keeps the tab locked for good: every later POST is a 409 until the
-    web UI restarts. The thread has a deadline of its own now, checked before every phase
-    and every file, and a run past it fails with where it stood."""
-    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0.2)
-    install(tdc, monkeypatch, SlowMachine(per_file=0.1, files=20))      # 2 s of reading
+    web UI restarts. The thread has a deadline of its own now, checked cooperatively before
+    every phase and every file, and a run past it fails at its next check with where it
+    stood."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    # the third file's read is the late one; the check before the fourth finds it
+    install(tdc, monkeypatch, SlowMachine(files=20, on_read={2: past_the_deadline(tdc, monkeypatch)}))
     client.post("/api/drivers/inventory")
     run = wait_for_run(client, lambda r: r["state"] != "running")
-    assert run["state"] == "failed" and run["phase"] == "read" and run["progress"]["total"] == 20
-    assert 0 < run["progress"]["done"] < 20
-    assert "deadline" in run["detail"]
-    assert run["detail"] == ("the run passed its deadline of 0.2 s in phase read after %d of 20"
-                             % run["progress"]["done"])
+    assert run["state"] == "failed" and run["phase"] == "read"
+    assert run["progress"] == {"done": 3, "total": 20}
+    assert run["detail"] == ("the run was past its deadline of 0.2 s at its next check, "
+                             "in phase read after 3 of 20")
+    assert client.get("/api/drivers").get_json()["drivers"] == []
     assert tdc._driver_inventory_running is False
     assert client.post("/api/drivers/inventory").status_code != 409
 
@@ -1264,6 +1283,58 @@ def test_a_running_inventory_publishes_its_phase_and_progress(tdc, client, monke
     assert tdc._driver_inventory_wait(10)
     run = client.get("/api/drivers").get_json()["run"]
     assert run["state"] == "done" and run["phase"] == "done"
+
+
+def test_a_run_past_its_deadline_in_build_stores_nothing(tdc, client, monkeypatch):
+    """Stopped while it builds, a run stores none of what it built: a half-built inventory
+    is not stored as if it were the box."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    # read number 3 is the first of build; the check before its second row finds it late
+    install(tdc, monkeypatch, SlowMachine(files=3, on_read={3: past_the_deadline(tdc, monkeypatch)}))
+    assert client.post("/api/drivers/inventory").status_code == 500
+    run = client.get("/api/drivers").get_json()
+    assert run["run"]["state"] == "failed" and run["run"]["phase"] == "build"
+    assert run["run"]["progress"] == {"done": 1, "total": 3}
+    assert run["drivers"] == []
+
+
+def test_a_run_that_reached_its_store_stores_everything_past_its_deadline(tdc, client, monkeypatch):
+    """The store is not cut: storing is cheap, and stopping there would throw away what was
+    built and leave the store half refreshed."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    store = tdc._driver_store
+
+    def late_store(record, into):
+        monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0)
+        time.sleep(0.01)
+        return store(record, into)
+
+    monkeypatch.setattr(tdc, "_driver_store", late_store)
+    install(tdc, monkeypatch, SlowMachine(files=3))
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 200, answer.get_json()
+    listed = client.get("/api/drivers").get_json()
+    assert listed["run"]["state"] == "done" and listed["count"] == 3
+
+
+def test_progress_is_published_every_25_files_and_at_every_phase(tdc, client, monkeypatch):
+    """Often enough to see a run move, and not once per file of some 400."""
+    seen = []
+    publish = tdc._driver_run_publish
+
+    def recording(run):
+        seen.append((run["state"], run["phase"], (run["progress"] or {}).get("done")))
+        return publish(run)
+
+    monkeypatch.setattr(tdc, "_driver_run_publish", recording)
+    install(tdc, monkeypatch, SlowMachine(files=60))
+    assert client.post("/api/drivers/inventory").status_code == 200
+    assert seen == [("running", "enumerate", 0),
+                    ("running", "read", 0), ("running", "read", 25), ("running", "read", 50),
+                    ("running", "verify", 0),
+                    ("running", "build", 0), ("running", "build", 25), ("running", "build", 50),
+                    ("running", "store", 0), ("running", "store", 25), ("running", "store", 50),
+                    ("done", "done", 60)]
 
 
 class _BatchThatHangs:
@@ -1301,8 +1372,9 @@ def test_a_batch_that_outlives_its_timeout_is_killed_and_read_with_a_bound(tdc, 
 
 def test_a_batch_whose_pipes_stay_open_after_the_kill_gives_up_reading(tdc, monkeypatch):
     """A child of the batch that inherited the pipes keeps them open past the kill; the
-    read after it gives up after its own bound and says so."""
-    closed = []
+    read after it gives up after its own bound and says so. The pipes are abandoned and
+    not closed: communicate's reader threads still block in a read of them, and closing a
+    buffered pipe waits for the lock that read holds - it would hang as the read does."""
 
     class Stuck(_BatchThatHangs):
         def communicate(self, input=None, timeout=None):
@@ -1312,7 +1384,7 @@ def test_a_batch_whose_pipes_stay_open_after_the_kill_gives_up_reading(tdc, monk
 
     class Pipe:
         def close(self):
-            closed.append(self)
+            pytest.fail("a pipe a reader thread still reads was closed: that close() blocks")
 
     def stuck(args, **kwargs):
         batch = Stuck(args, **kwargs)
@@ -1322,8 +1394,9 @@ def test_a_batch_whose_pipes_stay_open_after_the_kill_gives_up_reading(tdc, monk
     monkeypatch.setattr(tdc.os, "name", "nt")
     monkeypatch.setattr(tdc.subprocess, "Popen", stuck)
     answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
-    assert answers == {} and "kill" in detail and "pipes" in detail
-    assert len(closed) == 2
+    assert answers == {} and detail == (
+        f"Get-AuthenticodeSignature did not answer within {tdc.DRIVER_VERIFY_TIMEOUT}s, and "
+        "its pipes were still open 10s after it was killed: reading them was given up")
 
 
 def test_a_batch_that_answers_is_decoded_as_run_cmd_decodes(tdc, monkeypatch):

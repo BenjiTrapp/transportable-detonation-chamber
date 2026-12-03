@@ -405,9 +405,12 @@ not a verdict about a file.
 The run has a thread of its own. `409` while one is going on, `501` where this
 is not Windows, and `504` after 240 s — **the run then carries on and stores
 what it built**, because the next one would take just as long. The thread itself
-has a deadline of 900 s, checked before every phase and every file: a run past it
-is `failed` with `detail` "the run passed its deadline of 900 s in phase <phase>
-after <done> of <total>", and the box is free for the next run. The `504` and the
+has a deadline of 900 s, checked cooperatively before every phase and every file
+it reads and builds: a run past it is `failed` at its next check, with `detail`
+"the run was past its deadline of 900 s at its next check, in phase <phase> after
+<done> of <total>", and the box is free for the next run. A single read that never
+returns is not interrupted, and a run that has reached `store` stores everything
+it built. The `504` and the
 `500` carry the `run` object as `GET /api/drivers` does, and the thread keeps it
 up to date afterwards.
 
