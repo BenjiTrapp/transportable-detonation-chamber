@@ -110,17 +110,24 @@ NOT_RUN = {"state": "not_run", "detail": None, "limits": [], "analyzed_at": None
 
 def build(found: list[driver_inventory.Found], *, read: Callable[[str], bytes],
           verify: Callable[[str], dict], catalog: driver_catalog.Catalog | None,
-          policy: driver_policy.Policy | None, posture: dict, now: str) -> list[dict]:
+          policy: driver_policy.Policy | None, posture: dict, now: str,
+          check: Callable[[], None] | None = None) -> list[dict]:
     """One record per file: the rows read, hashed, identified, verified and matched.
 
     Every row is read once and the records are merged over their SHA-256, so a file
     several sources claim is one record, and a row whose bytes could not be had is a
     record that says so. `verify` is asked only about a file whose bytes were there;
     `posture` is the state of the box the records are built under and `now` the time
-    they are stamped with.
+    they are stamped with. `check` is called before every row; what it raises ends the
+    run there.
     """
-    return merge([_record(row, read=read, verify=verify, catalog=catalog, policy=policy,
-                          posture=posture, now=now) for row in found])
+    records = []
+    for row in found:
+        if check is not None:
+            check()
+        records.append(_record(row, read=read, verify=verify, catalog=catalog, policy=policy,
+                               posture=posture, now=now))
+    return merge(records)
 
 
 def merge(records: list[dict]) -> list[dict]:

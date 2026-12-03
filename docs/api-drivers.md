@@ -175,6 +175,8 @@ one never reads as "nothing came up short":
 | `signatures` | What the Authenticode batch answered: `state` (`ok`, `partial`, `failed`), `asked`, `answered` and `detail` where a path has no answer. It is one PowerShell run with one timeout for every path of the run, so it fails for the whole box at once — and every record then carries no signer and a `detail`, which is *not asked* and not *no signer* |
 | `count`, `found`, `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count` | The counters of that run: records, rows before the merge, and the verdicts among them. `allowed: n` is "no rule matched for n of them" and is only readable with the `uncompared` of those records beside it |
 | `catalog`, `policy`, `posture` | What it was read against |
+| `phase` | Where the run stands: `enumerate`, `read`, `verify`, `build`, `store`, `done` |
+| `progress` | How far it is in that phase, `{"done", "total"}`, `total` being the rows of the phase. Published at every phase change and every 25 files |
 
 A run publishes this from its own thread, so a client that polls after a `504`
 still sees which source came up short. The records survive a restart of the web
@@ -402,7 +404,10 @@ not a verdict about a file.
 
 The run has a thread of its own. `409` while one is going on, `501` where this
 is not Windows, and `504` after 240 s — **the run then carries on and stores
-what it built**, because the next one would take just as long. The `504` and the
+what it built**, because the next one would take just as long. The thread itself
+has a deadline of 900 s, checked before every phase and every file: a run past it
+is `failed` with `detail` "the run passed its deadline of 900 s in phase <phase>
+after <done> of <total>", and the box is free for the next run. The `504` and the
 `500` carry the `run` object as `GET /api/drivers` does, and the thread keeps it
 up to date afterwards.
 

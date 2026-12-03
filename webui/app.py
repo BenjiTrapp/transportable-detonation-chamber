@@ -17311,6 +17311,11 @@ POLICY_FILE = LOLDRIVERS_DIR + r"\policy.xml"
 DRIVER_INVENTORY_TIMEOUT = 240   # s one run may take before the request gives up on it
 DRIVER_INVENTORY_GRACE = 5       # s more the thread is waited for, as the syscall scan is
 DRIVER_VERIFY_TIMEOUT = 180      # s for the one Get-AuthenticodeSignature run of a whole run
+DRIVER_VERIFY_KILL_WAIT = 10     # s its pipes are read for after it was killed, and no more
+# s one run's thread may take, checked before every phase and every file: a run past it
+# fails and frees the box, where a hung one used to keep every later POST a 409 for good
+DRIVER_INVENTORY_DEADLINE = 900
+DRIVER_PROGRESS_EVERY = 25       # files between two publishes of a run's progress
 DRIVER_READ_MAX = 64 * 1024 * 1024    # a "driver" larger than this is not read into memory
 POSTURE_TTL = 15                 # s a read posture is reused; the banner of the tab polls it
 _DRIVER_KEY = "driver"           # the store's tool name, so a record is "driver_<sha256>"
@@ -17334,9 +17339,13 @@ _DRIVER_SOURCE_OK = {"state": "ok", "count": 0, "skipped": 0, "detail": None}
 # as "nothing came up short" (review Important 1). `signatures` is the fourth source of a
 # run beside the three enumerations: one PowerShell run with one timeout answers for the
 # whole box, so a batch that failed takes the signer half of every record with it.
+#
+# `phase` is where the run stands (`enumerate`, `read`, `verify`, `build`, `store`, `done`)
+# and `progress` how far it is in it, `{"done", "total"}` with `total` the rows of the
+# phase - so a run that hangs or passes its deadline says where.
 _DRIVER_RUN_FIELDS = ("state", "analyzed_at", "took", "detail", "sources", "signatures",
                       "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
-                      "flag_count", "catalog", "policy", "posture")
+                      "flag_count", "catalog", "policy", "posture", "phase", "progress")
 DRIVER_WINDOWS_ONLY = "the drivers of this machine can only be read on Windows"
 POSTURE_WINDOWS_ONLY = "the posture of this machine can only be read on Windows"
 VERIFY_WINDOWS_ONLY = "a signature can only be verified on Windows"
@@ -17976,12 +17985,12 @@ def _driver_verify_batch(paths):
     except OSError as exc:
         return {}, f"the list of paths to verify could not be written: {exc}"
     try:
-        done = _run_cmd(["powershell", "-NoProfile", "-Command", _DRIVER_VERIFY_SCRIPT],
-                        timeout=DRIVER_VERIFY_TIMEOUT, stdin=subprocess.DEVNULL,
-                        env=dict(os.environ, TDC_DRIVER_PATHS=listing),
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        return {}, f"Get-AuthenticodeSignature did not answer within {DRIVER_VERIFY_TIMEOUT}s"
+        done, why = _driver_verify_run(
+            ["powershell", "-NoProfile", "-Command", _DRIVER_VERIFY_SCRIPT],
+            env=dict(os.environ, TDC_DRIVER_PATHS=listing),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if done is None:
+            return {}, why
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, f"Get-AuthenticodeSignature could not be run: {exc}"
     finally:
@@ -17990,6 +17999,38 @@ def _driver_verify_batch(paths):
         except OSError:
             pass
     return _driver_signatures(done)
+
+
+def _driver_verify_run(args, **kwargs):
+    """`(the CompletedProcess, None)` of the batch, or `(None, why there is none)`.
+
+    Not `_run_cmd`: `subprocess.run` kills a child that overran its timeout and then, on
+    Windows, reads its pipes with a `communicate()` that has no timeout - and a process
+    that inherited them keeps that read, and with it the whole inventory run, waiting for
+    good. Here the read after the kill has a bound of its own, and past it the pipes are
+    closed and given up. The output is decoded as `_run_cmd` decodes it.
+    """
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=DRIVER_VERIFY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        why = f"Get-AuthenticodeSignature did not answer within {DRIVER_VERIFY_TIMEOUT}s"
+        try:
+            proc.communicate(timeout=DRIVER_VERIFY_KILL_WAIT)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    if pipe is not None:
+                        pipe.close()
+                except OSError:
+                    pass
+            why += (f", and its pipes were still open {DRIVER_VERIFY_KILL_WAIT}s after it "
+                    "was killed: reading them was given up")
+        return None, why
+    return subprocess.CompletedProcess(args, proc.returncode, _decode_console(out),
+                                       _decode_console(err)), None
 
 
 def _driver_verify_paths(paths):
@@ -18823,6 +18864,69 @@ def _driver_run_state():
         return copy.deepcopy(_driver_last_run)
 
 
+class _DriverDeadline(Exception):
+    """A run past DRIVER_INVENTORY_DEADLINE, raised by the check before its next phase or
+    file. Its message is the run's `detail`: the phase it stood in and how far it was."""
+
+
+class _DriverProgress:
+    """Where one run stands, and the check that ends it at its deadline.
+
+    `enter` starts a phase of `total` rows; the instance itself is the `check` that
+    driver_inventory.collect and driver_record.build call before every row. Both look at
+    the deadline, which is measured from `started`. A phase change is published at once,
+    the rows of a phase every DRIVER_PROGRESS_EVERY files.
+    """
+
+    def __init__(self, started, publish):
+        self.started, self.publish = started, publish
+        self.phase, self.done, self.total, self._next = None, 0, 0, 0
+
+    def enter(self, phase, total):
+        self.phase, self.done, self.total, self._next = phase, 0, total, 0
+        self._deadline()
+        self.publish(phase=self.phase, progress=self.progress())
+
+    def __call__(self):
+        self.done, self._next = self._next, self._next + 1
+        self._deadline()
+        if self.done and self.done % DRIVER_PROGRESS_EVERY == 0:
+            self.publish(phase=self.phase, progress=self.progress())
+
+    def progress(self):
+        return None if self.phase is None else {"done": self.done, "total": self.total}
+
+    def _deadline(self):
+        if time.monotonic() - self.started > DRIVER_INVENTORY_DEADLINE:
+            raise _DriverDeadline(
+                f"the run passed its deadline of {DRIVER_INVENTORY_DEADLINE:g} s in phase "
+                f"{self.phase} after {self.done} of {self.total}")
+
+
+class _DriverEnumerated(driver_inventory.SystemReader):
+    """The three sources of one run as they answered in its `enumerate` phase, so that the
+    `read` phase knows how many files it has before it reads the first. Reading and
+    stat'ing go to the run's `_DriverSources` as before."""
+
+    def __init__(self, sources, listed):
+        self._sources, self._listed = sources, listed
+
+    def kernel_modules(self):
+        return self._listed["kernel_modules"]
+
+    def kernel_services(self):
+        return self._listed["kernel_services"]
+
+    def driver_files(self):
+        return self._listed["driver_files"]
+
+    def read_file(self, path):
+        return self._sources.read_file(path)
+
+    def stat(self, path):
+        return self._sources.stat(path)
+
+
 def _driver_inventory_job(reader, store):
     """One inventory run, on a thread of its own: the rows of the three sources, read,
     hashed, identified, verified and matched into records, and the records stored.
@@ -18831,31 +18935,48 @@ def _driver_inventory_job(reader, store):
     things are published as they happen, because the request may already be gone: the
     records are stored before the answer is returned, so that a request which gave up does
     not throw the work away, and the run's own state (what each source answered above all)
-    is published at its start and at its end.
+    is published at its start, at every phase and every DRIVER_PROGRESS_EVERY files of
+    one, and at its end. A run past DRIVER_INVENTORY_DEADLINE fails at its next phase or
+    file with where it stood, and the box is free again.
     """
     started, analyzed_at = time.monotonic(), _driver_stamp()
     sources = _DriverSources(reader)
     signatures = None
-    _driver_run_publish(_driver_run("running", analyzed_at=analyzed_at, sources=sources.report))
+    progress = _DriverProgress(started, lambda **where: _driver_run_publish(_driver_run(
+        "running", analyzed_at=analyzed_at, sources=sources.report, signatures=signatures,
+        **where)))
     try:
+        progress.enter("enumerate", len(DRIVER_ENUMERATIONS))
         catalog, catalog_state = _driver_catalog_state()
         policy, policy_state = _driver_policy_state()
         posture = _posture()
-        found = driver_inventory.collect(sources)
-        verify, signatures = _driver_verifier([row.path for row in found if row.state == "ok"],
-                                              read=sources.read_file)
+        listed = {}
+        for source in DRIVER_ENUMERATIONS:
+            progress()
+            listed[source] = getattr(sources, source)()
+        enumerated = _DriverEnumerated(sources, listed)
+        progress.enter("read", len({claim["path"].lower()
+                                    for claim in driver_inventory._claims(enumerated, (), ())}))
+        found = driver_inventory.collect(enumerated, check=progress)
+        ok = [row.path for row in found if row.state == "ok"]
+        progress.enter("verify", len(ok))
+        verify, signatures = _driver_verifier(ok, read=sources.read_file)
+        progress.enter("build", len(found))
         records = driver_record.build(found, read=sources.read_file, verify=verify,
                                       catalog=catalog, policy=policy, posture=posture,
-                                      now=analyzed_at)
+                                      now=analyzed_at, check=progress)
+        progress.enter("store", len(records))
         for record in records:
+            progress()
             _driver_store(record, store)
             _driver_log(record)
         rows = _driver_rows([_driver_with_code(record) for record in records])
     except BaseException as exc:
-        _driver_run_publish(_driver_run("failed", analyzed_at=analyzed_at,
-                                        sources=sources.report, signatures=signatures,
-                                        took=round(time.monotonic() - started, 2),
-                                        detail=f"{type(exc).__name__}: {exc}"))
+        _driver_run_publish(_driver_run(
+            "failed", analyzed_at=analyzed_at, sources=sources.report, signatures=signatures,
+            took=round(time.monotonic() - started, 2),
+            detail=str(exc) if isinstance(exc, _DriverDeadline) else f"{type(exc).__name__}: {exc}",
+            phase=progress.phase, progress=progress.progress()))
         raise
     answer = {"ok": True, "count": len(rows), "drivers": rows, "found": len(found),
               "sources": sources.report, "signatures": signatures,
@@ -18863,7 +18984,8 @@ def _driver_inventory_job(reader, store):
               "posture": posture, "analyzed_at": analyzed_at,
               "took": round(time.monotonic() - started, 2), **_driver_counters(rows)}
     _driver_run_publish(_driver_run(
-        "done", **{key: value for key, value in answer.items() if key in _DRIVER_RUN_FIELDS}))
+        "done", phase="done", progress={"done": len(records), "total": len(records)},
+        **{key: value for key, value in answer.items() if key in _DRIVER_RUN_FIELDS}))
     return answer
 
 
@@ -18964,7 +19086,8 @@ def api_drivers_inventory():
     `.sys` files of System32\\drivers, matched against the catalog and the deny rules.
 
     The run is on a thread of its own and the request gives up after
-    DRIVER_INVENTORY_TIMEOUT with a 504; the run itself goes on and stores what it built.
+    DRIVER_INVENTORY_TIMEOUT with a 504; the run itself goes on and stores what it built,
+    until DRIVER_INVENTORY_DEADLINE, past which it fails and frees the box.
     A source that could not be enumerated is named in `sources` and costs only itself. A
     second run while one is going on is a 409, and a box that is not Windows a 501.
     """

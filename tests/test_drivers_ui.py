@@ -1270,7 +1270,7 @@ def test_the_run_line_says_what_each_source_answered_even_while_it_still_runs():
     # client that polls after a 504 reads those as "not known yet", never as zero.
     running = dict({key: None for key in
                     ("took", "detail", "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
-                     "flag_count", "catalog", "policy", "posture", "signatures")},
+                     "flag_count", "catalog", "policy", "posture", "signatures", "phase", "progress")},
                    state="running", analyzed_at="2026-11-30T10:00:00+00:00", sources=sources)
     done = dict(running, state="done", took=96.4, count=402, found=604, known_vulnerable=2, blocked=1,
                 allowed=1, unknown=400, flag_count=0,

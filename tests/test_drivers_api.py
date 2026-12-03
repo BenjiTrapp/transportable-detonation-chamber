@@ -22,6 +22,8 @@ import json
 import ntpath
 import os
 import struct
+import subprocess
+import threading
 import time
 
 import pytest
@@ -1189,6 +1191,155 @@ def test_a_run_that_broke_names_what_broke_and_publishes_what_it_had(tdc, client
     assert run["state"] == "failed" and run["detail"] == "RuntimeError: pefile is gone"
     assert run["sources"]["driver_files"]["state"] == "failed"
     assert run["sources"]["kernel_modules"]["state"] == "ok" and run["count"] is None
+
+
+class SlowMachine(FakeMachine):
+    """A box of `files` drivers on disk whose every read takes `per_file` seconds.
+
+    `hold_in_build` holds the first read past the inventory's own (one per file), which
+    is the first read of `driver_record.build`: `held` is set when it waits there, and
+    `release` lets it go on."""
+
+    def __init__(self, *, per_file=0.0, files=20, hold_in_build=False):
+        paths = [rf"C:\Windows\System32\drivers\slow{at:02d}.sys" for at in range(files)]
+        super().__init__(files={path: TINY for path in paths}, disk=paths)
+        self.per_file, self.count, self.hold_in_build = per_file, files, hold_in_build
+        self.held, self.release = threading.Event(), threading.Event()
+
+    def read_file(self, path):
+        if self.hold_in_build and len(self.reads) == self.count:
+            self.held.set()
+            self.release.wait(10)
+        time.sleep(self.per_file)
+        return super().read_file(path)
+
+
+def install(tdc, monkeypatch, reader):
+    """`inventory`, and the signature batch answers for nothing at once, as off Windows."""
+    monkeypatch.setattr(tdc, "_driver_verify_batch", lambda paths: ({}, "not on this box"))
+    return inventory(tdc, monkeypatch, reader)
+
+
+def wait_for_run(client, done, seconds=10):
+    """The run of `GET /api/drivers` once `done(run)` holds; fails after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        run = client.get("/api/drivers").get_json()["run"]
+        if run is not None and done(run):
+            return run
+        time.sleep(0.02)
+    pytest.fail(f"the run never got there: {run}")
+
+
+def test_a_run_past_its_deadline_fails_names_its_phase_and_frees_the_lock(tdc, client, monkeypatch):
+    """A run that hangs keeps the tab locked for good: every later POST is a 409 until the
+    web UI restarts. The thread has a deadline of its own now, checked before every phase
+    and every file, and a run past it fails with where it stood."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0.2)
+    install(tdc, monkeypatch, SlowMachine(per_file=0.1, files=20))      # 2 s of reading
+    client.post("/api/drivers/inventory")
+    run = wait_for_run(client, lambda r: r["state"] != "running")
+    assert run["state"] == "failed" and run["phase"] == "read" and run["progress"]["total"] == 20
+    assert 0 < run["progress"]["done"] < 20
+    assert "deadline" in run["detail"]
+    assert run["detail"] == ("the run passed its deadline of 0.2 s in phase read after %d of 20"
+                             % run["progress"]["done"])
+    assert tdc._driver_inventory_running is False
+    assert client.post("/api/drivers/inventory").status_code != 409
+
+
+def test_a_running_inventory_publishes_its_phase_and_progress(tdc, client, monkeypatch):
+    """What the run is doing is readable while it does it, not only once it is over."""
+    reader = install(tdc, monkeypatch, SlowMachine(files=3, hold_in_build=True))
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
+    try:
+        assert client.post("/api/drivers/inventory").status_code == 504
+        assert reader.held.wait(10), "the run never reached build"
+        run = wait_for_run(client, lambda r: r["phase"] == "build")
+        assert run["state"] == "running" and run["progress"]["total"] == 3
+        assert 0 <= run["progress"]["done"] <= run["progress"]["total"]
+    finally:
+        reader.release.set()
+    assert tdc._driver_inventory_wait(10)
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "done" and run["phase"] == "done"
+
+
+class _BatchThatHangs:
+    """A `subprocess.Popen` whose child never answers within the timeout, and whose
+    pipes answer at once after it was killed. A `communicate()` without a timeout is
+    the unbounded wait on Windows this replaced, so it fails the test."""
+
+    made = []
+
+    def __init__(self, args, **kwargs):
+        self.args, self.kwargs, self.killed, self.timeouts = args, kwargs, False, []
+        _BatchThatHangs.made.append(self)
+
+    def communicate(self, input=None, timeout=None):
+        if timeout is None:
+            pytest.fail("communicate() without a timeout can wait forever on Windows")
+        self.timeouts.append(timeout)
+        if not self.killed:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return b"", b""
+
+    def kill(self):
+        self.killed = True
+
+
+def test_a_batch_that_outlives_its_timeout_is_killed_and_read_with_a_bound(tdc, monkeypatch):
+    _BatchThatHangs.made = []
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", _BatchThatHangs)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers == {} and f"did not answer within {tdc.DRIVER_VERIFY_TIMEOUT}s" in detail
+    (batch,) = _BatchThatHangs.made
+    assert batch.killed and batch.timeouts == [tdc.DRIVER_VERIFY_TIMEOUT, 10]
+
+
+def test_a_batch_whose_pipes_stay_open_after_the_kill_gives_up_reading(tdc, monkeypatch):
+    """A child of the batch that inherited the pipes keeps them open past the kill; the
+    read after it gives up after its own bound and says so."""
+    closed = []
+
+    class Stuck(_BatchThatHangs):
+        def communicate(self, input=None, timeout=None):
+            if timeout is None:
+                pytest.fail("communicate() without a timeout can wait forever on Windows")
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    class Pipe:
+        def close(self):
+            closed.append(self)
+
+    def stuck(args, **kwargs):
+        batch = Stuck(args, **kwargs)
+        batch.stdout, batch.stderr = Pipe(), Pipe()
+        return batch
+
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", stuck)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers == {} and "kill" in detail and "pipes" in detail
+    assert len(closed) == 2
+
+
+def test_a_batch_that_answers_is_decoded_as_run_cmd_decodes(tdc, monkeypatch):
+    class Answers(_BatchThatHangs):
+        returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            if timeout is None:
+                pytest.fail("communicate() without a timeout can wait forever on Windows")
+            out = json.dumps([{"path": r"C:\a.sys", "status": "Valid", "subject": "CN=Ä"}])
+            return out.encode("utf-8"), b""
+
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", Answers)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers[r"c:\a.sys"]["status"] == "Valid", (answers, detail)
 
 
 def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):

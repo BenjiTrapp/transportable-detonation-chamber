@@ -53,7 +53,7 @@ Three limits of this model:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -105,12 +105,14 @@ class Found:
     detail: str | None     # why, wherever the state is not "ok"
 
 
-def collect(reader: SystemReader, *, dropped: Sequence[str] = (), uploaded: Sequence[str] = ()) -> list[Found]:
+def collect(reader: SystemReader, *, dropped: Sequence[str] = (), uploaded: Sequence[str] = (),
+            check: Callable[[], None] | None = None) -> list[Found]:
     """One row per driver file: the loaded modules, the kernel services, the files
     on disk, and what a sample dropped or somebody uploaded.
 
     Rows come in the order the sources are read, each file once, and every file is
     read once - a file two sources claim is merged before anything opens it.
+    `check` is called before every row is read; what it raises ends the run there.
     """
     rows: dict[str, dict] = {}
     for claim in _claims(reader, dropped, uploaded):
@@ -118,6 +120,8 @@ def collect(reader: SystemReader, *, dropped: Sequence[str] = (), uploaded: Sequ
         rows[key] = _merged(rows[key], claim) if key in rows else claim
     out = []
     for claim in rows.values():
+        if check is not None:
+            check()
         state, detail = _reachable(reader, claim["path"])
         out.append(Found(path=claim["path"], source=claim["source"], service=claim["service"],
                          base=claim["base"], size=claim["size"], state=state, detail=detail))

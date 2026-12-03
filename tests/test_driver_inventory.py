@@ -240,3 +240,27 @@ def test_an_uploaded_file_nobody_else_knows_is_its_own_row():
     assert [(f.path, f.source, f.service, f.base) for f in found] == [
         (r"C:\temp\dropped.sys", "dropped", None, None),
         (r"C:\uploads\vuln.sys", "uploaded", None, None)]
+
+
+def test_collect_and_build_call_check_before_every_row():
+    """The inventory's deadline is cooperative: `check` is asked before each file is
+    read, so a run that has overstayed stops at the next file and not at the end."""
+    reader = FakeReader(files=[r"C:\a.sys", r"C:\b.sys"])
+    seen = []
+    collect(reader, check=lambda: seen.append(len(reader.reads)))
+    assert seen == [0, 1]                     # once before each row, before its read
+
+
+def test_a_check_that_raises_stops_collect_before_the_next_read():
+    reader = FakeReader(files=[r"C:\a.sys", r"C:\b.sys"])
+
+    def check():
+        if reader.reads:
+            raise TimeoutError("past the deadline")
+    try:
+        collect(reader, check=check)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("the check's exception was swallowed")
+    assert reader.reads == [r"C:\a.sys"]
