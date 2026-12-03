@@ -245,11 +245,21 @@ def test_the_submit_row_names_the_network_mode_in_the_reference_and_in_the_help(
     row = next(line for line in _doc("api.md").splitlines() if re.match(r"\|\s*POST\s*\|\s*`/api/submit`", line))
     help_row = next(line for line in HELP.splitlines() if "<code>/api/submit</code>" in line)
     for text in (row, help_row):
-        for part in ("netmode", "passthrough", "online", "isolated+passthrough"):
+        for part in ("netmode", "passthrough", "online", "isolated+passthrough", "acknowledge_posture",
+                     "posture_refused"):
             assert part in text, (part, text)
     for part in ("409", "400"):
         assert part in row, part
     assert "network_session" in row
+
+
+def test_the_results_row_names_the_posture_of_the_submission():
+    """Plan C1: /api/detonation/results carries `submission_posture`, in the reference and in the help."""
+    row = next(line for line in _doc("api.md").splitlines()
+               if re.match(r"\|\s*GET\s*\|\s*`/api/detonation/results`", line))
+    help_row = next(line for line in HELP.splitlines() if "<code>/api/detonation/results</code>" in line)
+    for text in (row, help_row):
+        assert "submission_posture" in text, text
 
 
 def test_help_modal_only_mentions_existing_routes():

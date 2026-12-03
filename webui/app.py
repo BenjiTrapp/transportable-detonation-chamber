@@ -889,8 +889,10 @@ def _sample_path_for(agent_path, pid, filename):
     return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
-def _record_submission(filename, sha256, size, target, results):
-    """Record a new submission in the history."""
+def _record_submission(filename, sha256, size, target, results, posture=None, posture_acknowledged=False):
+    """Record a new submission in the history. `posture` is the box's posture as the submission read it, in
+    `driver_posture.compact`'s form (None only for callers that read none); `posture_acknowledged` says whether the
+    submission acknowledged a workbench posture."""
     import datetime
     entry = {
         "id": hashlib.md5(f"{sha256}{time.time()}".encode()).hexdigest()[:12],
@@ -907,6 +909,8 @@ def _record_submission(filename, sha256, size, target, results):
         "ioc_feed": None,
         "verdict": None,
         "file_path": None,
+        "posture": posture,
+        "posture_acknowledged": bool(posture_acknowledged),
     }
     # Extract results
     if "agent" in results:
@@ -963,6 +967,26 @@ def _record_submission(filename, sha256, size, target, results):
     return entry
 
 
+def _submission_index(subs, sha256, pid):
+    """The index in `subs` (newest first) of the submission of the run of `sha256` as `pid`: the newest one of the
+    sample that ran as this PID, or, without a PID, one of the sample that ran without; None when there is none."""
+    sha = str(sha256 or "").strip().lower()
+    if not sha:
+        return None
+    run = str(pid or "").strip()
+    return next((i for i, sub in enumerate(subs)
+                 if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
+                 and str(sub.get("agent_pid") or "") == run), None)
+
+
+def _submission_for(sha256, pid):
+    """The submission of the run of `sha256` as `pid` (see `_submission_index`), or None."""
+    with submissions_lock:
+        subs = _load_submissions()
+    i = _submission_index(subs, sha256, pid)
+    return subs[i] if i is not None else None
+
+
 def _store_submission_verdict(sha256, pid, verdict):
     """Keep a detonation's verdict (label and score) on its submission, for
     the verdict history of the Submit tab: on the submission of the run it
@@ -976,15 +1000,11 @@ def _store_submission_verdict(sha256, pid, verdict):
     if not sha or not isinstance(verdict, dict):
         return False
     kept = {"label": verdict.get("label"), "score": verdict.get("score")}
-    run = str(pid or "").strip()
     with submissions_lock:
         subs = _load_submissions()
-        runs = [i for i, sub in enumerate(subs)
-                if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
-                and str(sub.get("agent_pid") or "") == run]
-        if not runs:
+        i = _submission_index(subs, sha, pid)
+        if i is None:
             return False
-        i = runs[0]                     # the list is newest first
         if subs[i].get("verdict") == kept:
             return False
         subs[i] = dict(subs[i], verdict=kept)
@@ -4176,7 +4196,7 @@ def _net_note_sample(pid, image):
                         "processes of its tree" % e)
 
 
-def _submit_isolated(params, target, filename, file_bytes, sha256):
+def _submit_isolated(params, target, filename, file_bytes, sha256, stamp):
     """An isolated submission (Ruling 187): the session's start is claimed now (409 and 400 as before, nothing run),
     the answer is 202 with the submission's `id`, and the session's start, the agent and the rest of the submission
     run in the background. Their result is GET /api/network/session's `submission` and, when the sample ran, the
@@ -4200,7 +4220,8 @@ def _submit_isolated(params, target, filename, file_bytes, sha256):
                 _net_submission = None
 
     return _net_accepted_or_release(
-        runner, body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes, sha256),
+        runner, body, lambda: _submit_isolated_run(runner, submission["id"], target, filename, file_bytes, sha256,
+                                     stamp),
         release=forget)
 
 
@@ -4214,12 +4235,12 @@ def _submit_finish(submission_id, phase, results, status, error=None):
                        status=status, error=error, ended=time.time())
 
 
-def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sha256):
+def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sha256, stamp):
     """The background half of an isolated submission (see `_submit_isolated_work`). Whatever ends it, the submission
     does not stay pending: one the work did not finish is marked failed with what ended it."""
     ended = None
     try:
-        _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256)
+        _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256, stamp)
     except BaseException as e:      # noqa: BLE001 - said in the submission, then raised for the thread's log
         ended = e
         raise
@@ -4233,7 +4254,7 @@ def _submit_isolated_run(runner, submission_id, target, filename, file_bytes, sh
                                      "Network tab and the submission history" % why)
 
 
-def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256):
+def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, sha256, stamp):
     """The session first: one that fails to start ends the submission and the sample is never run (Ruling 160); an
     agent that fails stops the session (502, as before)."""
     status, error = _net_run_start(runner)
@@ -4245,7 +4266,7 @@ def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, s
     network_session = _submit_session_summary(status)
     results = {"network_session": network_session}
     try:
-        results, code = _submit_run(results, target, filename, file_bytes, sha256, network_session)
+        results, code = _submit_run(results, target, filename, file_bytes, sha256, network_session, stamp)
     except Exception as e:
         net_runner._say(f"[network] the isolated submission failed: {type(e).__name__}: {e}")
         error = "the submission failed (%s: %s)" % (type(e).__name__, e)
@@ -4264,10 +4285,46 @@ def _submit_isolated_work(runner, submission_id, target, filename, file_bytes, s
         _submit_finish(submission_id, "failed", results, code, results.get("error"))
 
 
+_POSTURE_ACKNOWLEDGED = ("1", "true", "yes", "on")
+
+
+def _submit_posture_acknowledged(form):
+    """Whether the form's `acknowledge_posture` says yes: 1, true, yes or on, in any case; absent is no."""
+    return str(form.get("acknowledge_posture") or "").strip().lower() in _POSTURE_ACKNOWLEDGED
+
+
+def _submit_posture_refused(form, raw=None):
+    """The 409 of a submission in the workbench posture that did not acknowledge it, else None: a switch a sample
+    can see is on, and a sample detonated now behaves differently (decisions 3 and 4 of plan C1). `raw` is the
+    posture the request read (`_posture()` when not given). Only `workbench` refuses; `unread` goes through and is
+    named in the submission."""
+    if raw is None:
+        raw = _posture()
+    reading = driver_posture.stance(raw)
+    if reading["stance"] != "workbench" or _submit_posture_acknowledged(form):
+        return None
+    return jsonify({"error": driver_posture.refusal(raw), "posture_refused": True, "stance": "workbench",
+                    "visible": reading["visible"], "posture": raw | reading}), 409
+
+
+def _submit_posture_stamp(form, raw):
+    """What every submission record carries of the posture it was submitted in."""
+    return {"posture": driver_posture.compact(raw), "posture_acknowledged": _submit_posture_acknowledged(form)}
+
+
 @app.route("/api/submit", methods=["POST"])
 def api_submit():
     """Unified submission endpoint - sends to DetonatorAgent and optionally LitterBox.
     When LitterBox is targeted, also triggers static + dynamic analysis automatically."""
+    # The posture first, before the file is read or the network mode settled: a box in the workbench posture shows
+    # a sample what it would not see on a normal one, so it detonates only when the submission acknowledges it, and
+    # a refused submission leaves no trace. The posture is read once here and carried to the record.
+    raw_posture = _posture()
+    refused = _submit_posture_refused(request.form, raw_posture)
+    if refused:
+        return refused
+    stamp = _submit_posture_stamp(request.form, raw_posture)
+
     if "file" not in request.files:
         return jsonify({"error": "No file provided"}), 400
 
@@ -4286,14 +4343,15 @@ def api_submit():
     if refused:
         return refused
     if params:
-        return _submit_isolated(params, target, filename, file_bytes, file_sha256)
-    results, _code = _submit_run(results, target, filename, file_bytes, file_sha256, None)
+        return _submit_isolated(params, target, filename, file_bytes, file_sha256, stamp)
+    results, _code = _submit_run(results, target, filename, file_bytes, file_sha256, None, stamp)
     return jsonify(results)
 
 
-def _submit_run(results, target, filename, file_bytes, file_sha256, network_session):
+def _submit_run(results, target, filename, file_bytes, file_sha256, network_session, stamp):
     """The submission after its network mode was settled (and its session runs, `network_session` its summary, or
-    None for online): (results, 200), or (results, 502) for an isolated one whose agent did not start the sample."""
+    None for online): (results, 200), or (results, 502) for an isolated one whose agent did not start the sample.
+    `stamp` is what the submission record carries of the posture (`_submit_posture_stamp`)."""
     # Compute file hash and auto-feed to Rustinel IOC list
     ioc_result = _add_hash_to_ioc(file_sha256, filename)
     results["ioc_feed"] = ioc_result
@@ -4454,7 +4512,7 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
     }
 
     # Record submission in history
-    _record_submission(filename, file_sha256, len(file_bytes), target, results)
+    _record_submission(filename, file_sha256, len(file_bytes), target, results, **stamp)
 
     return results, 200
 
@@ -4754,6 +4812,17 @@ def api_detonation_results():
         _store_submission_verdict(sha256, pid, results["verdict"])
     except Exception as e:
         print(f"[submissions] could not keep the verdict of {sha256[:12] or pid or '?'}: {e}")
+
+    # The posture the box stood in when this run was submitted: the submission the verdict is kept on; None for no
+    # submission and for one recorded before submissions carried their posture. A history that cannot be read
+    # leaves the results as they are, as for the verdict.
+    try:
+        submission = _submission_for(sha256, pid)
+    except Exception as e:
+        print(f"[submissions] could not read the posture of {sha256[:12] or pid or '?'}: {e}")
+        submission = None
+    posture = submission.get("posture") if submission else None
+    results["submission_posture"] = posture if isinstance(posture, dict) else None
 
     return jsonify(results)
 
@@ -15962,7 +16031,7 @@ def _fw_refuse_address(ip):
     return firewall_fetch.refuse_address(ip, allow_lan=_fw_fetch_lan())
 
 
-def _submission_for(finding):
+def _fw_submission_for(finding):
     """The id of the submission whose process, or an ancestor of it, ran the loader; None if none did."""
     procs = _fw_store.processes()
     chain, pid = [], finding.get("origin_pid") if finding.get("origin_pid") is not None else finding.get("pid")
@@ -16245,7 +16314,7 @@ def _fetch_capture(pending, by="tdc"):
             "dst_port": port, "geo": firewall.geo_info(ip), "pid": finding.get("pid"),
             "image": finding.get("image"), "fetched_at": _fw_iso(time.time()), "origin": "fetch",
             "content_type": out["content_type"], "magic": out["magic"],
-            "submission_id": _submission_for(finding), "executed": False, "path": out["path"],
+            "submission_id": _fw_submission_for(finding), "executed": False, "path": out["path"],
             "status": out["status"], "redirects": out["redirects"], "user_agent": out["user_agent"],
             "user_agent_source": "loader" if agent else "default", "finding_id": finding.get("id"),
             "source": finding.get("source"), "allow_rules": list(rules), "allow_problem": problem,

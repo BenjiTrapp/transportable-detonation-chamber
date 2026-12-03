@@ -2089,3 +2089,233 @@ def test_the_dossier_carries_the_last_analysis_of_its_own_driver_only(tdc, clien
     assert client.get(f"/api/drivers/{sha}").get_json()["analysis"]["state"] == "done"
     other = inventory_with("tiny.sys")
     assert client.get(f"/api/drivers/{other}").get_json()["analysis"] is None
+
+
+# --- submit and the posture (plan C1, task 4) ---------------------------------------------------
+
+import io  # noqa: E402
+
+NORMAL = {"secure_boot": True, "hvci": False, "blocklist": True, "testsigning": False,
+          "kernel_debug": False, "makemeppl": False,
+          "detail": {name: "read in the test" for name in POSTURE_FIELDS}, "read_at": "2026-12-03T10:00:00+00:00"}
+SUBMIT_PID = 4812
+
+
+class _SubmitAgent:
+    ok, status_code, text = True, 200, ""
+
+    def json(self):
+        return {"pid": SUBMIT_PID, "file_path": "C:\\Users\\Public\\a.exe"}
+
+
+@pytest.fixture
+def submit_box(tdc, monkeypatch):
+    """A submission with everything outside the web UI faked as tests/test_net_ui.py's `submit_world` does, but
+    with the real `_record_submission` writing the test's own submissions.json: `calls` lists what the agent was
+    sent, `iocs` what the IOC feed was given, and `load()` reads the submissions back."""
+    box = type("Box", (), {})()
+    box.calls, box.iocs = [], []
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([], f)
+
+    def load():
+        with open(tdc.SUBMISSIONS_FILE) as f:
+            return json.load(f)
+
+    box.load = load
+    monkeypatch.setattr(tdc, "_load_submissions", load)
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: box.calls.append(url) or _SubmitAgent())
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (True, None))
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: None)
+    monkeypatch.setattr(tdc, "_exit_capture_disarm", lambda name: None)
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: box.iocs.append(a) or {"status": "test"})
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    return box
+
+
+def submit(client, data, **fields):
+    form = dict({"target": "agent"}, **fields)
+    form["file"] = (io.BytesIO(data), "a.exe")
+    return client.post("/api/submit", data=form, content_type="multipart/form-data")
+
+
+def no_file_was_kept(box):
+    """Nothing of a refused submission left the web UI: the agent was sent nothing, the IOC feed was given no
+    hash, and no submission was recorded."""
+    return box.calls == [] and box.iocs == [] and box.load() == []
+
+
+def test_submit_in_the_workbench_posture_without_acknowledgement_is_409(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 409
+    d = r.get_json()
+    assert d["posture_refused"] is True and d["visible"] == ["testsigning"] and "watermark" in d["error"]
+    assert tdc._load_submissions() == [] and no_file_was_kept(submit_box)
+
+
+def test_the_refusal_is_the_whole_posture_and_no_busy_answer(tdc, client, monkeypatch, submit_box):
+    raw = dict(NORMAL, testsigning=True, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    d = submit(client, b"MZ...").get_json()
+    assert set(d) == {"error", "posture_refused", "stance", "visible", "posture"} and "busy" not in d
+    assert d["stance"] == "workbench" and d["visible"] == ["testsigning", "makemeppl"]
+    assert d["posture"] == raw | tdc.driver_posture.stance(raw)
+    assert d["error"] == tdc.driver_posture.refusal(raw)
+
+
+@pytest.mark.parametrize("value", ["no", "0", "", "false", "acknowledged"])
+def test_anything_but_a_yes_is_no_acknowledgement(tdc, client, monkeypatch, submit_box, value):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=True))
+    r = submit(client, b"MZ...", acknowledge_posture=value)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True
+    assert no_file_was_kept(submit_box)
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_an_acknowledged_submission_goes_through_and_says_so(tdc, client, monkeypatch, submit_box, value):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", acknowledge_posture=" %s " % value)
+    assert r.status_code == 200, r.get_json()
+    assert submit_box.calls, "the acknowledged sample was never sent to the agent"
+    [sub] = submit_box.load()
+    assert sub["posture_acknowledged"] is True
+    assert sub["posture"]["stance"] == "workbench" and sub["posture"]["visible"] == ["testsigning"]
+    assert sub["posture"]["switches"]["testsigning"] is True
+    assert sub["posture"]["read_at"] == NORMAL["read_at"]
+
+
+def test_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch, submit_box):      # Review Focus 1
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 200, r.get_json()
+    [sub] = submit_box.load()
+    assert sub["posture"] == tdc.driver_posture.compact(NORMAL)
+    assert sub["posture"]["stance"] == "capable" and sub["posture_acknowledged"] is False
+
+
+def test_an_unread_switch_does_not_refuse_but_is_named(tdc, client, monkeypatch, submit_box): # Review Focus 2
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=None))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 200, r.get_json()
+    [sub] = submit_box.load()
+    assert sub["posture"]["stance"] == "unread" and sub["posture"]["unread"] == ["kernel_debug"]
+    assert sub["posture"]["switches"]["kernel_debug"] is None
+
+
+def test_the_posture_is_read_once_per_submission(tdc, client, monkeypatch, submit_box):
+    reads = []
+    monkeypatch.setattr(tdc, "_posture", lambda: reads.append(1) or copy.deepcopy(NORMAL))
+    assert submit(client, b"MZ...").status_code == 200
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("fields", [{"netmode": "isolated"}, {"netmode": "bogus"},
+                                    {"netmode": "online", "passthrough": "a.example"},
+                                    {"netmode": "isolated", "target": "litterbox"}])
+def test_the_posture_is_checked_before_the_network_mode(tdc, client, monkeypatch, submit_box, fields):  # Focus 4
+    """Werkbank and any netmode, a valid one or one that would be 400: the answer is posture_refused, not 400 and
+    not busy, and the network mode is never looked at."""
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, makemeppl=True))
+    monkeypatch.setattr(tdc, "_submit_network_mode", lambda *a: pytest.fail("the network mode was settled first"))
+    r = submit(client, b"MZ...", **fields)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True
+    assert no_file_was_kept(submit_box)
+
+
+@pytest.fixture
+def isolated_runner(tdc, tmp_path, monkeypatch):
+    """The module's network session runner on a fake machine, as tests/test_net_api.py's `machine` fixture builds
+    it; whatever is left running is stopped after the test."""
+    import net_runner
+    import net_system
+    from test_net_api import _Clock
+    runner = net_runner.SessionRunner(
+        ops=net_system.FakeSystemOps(), index=7, artifact_root=str(tmp_path / "network"),
+        state_path=str(tmp_path / "session_adapter.json"), ca_state_path=str(tmp_path / "session_ca.json"),
+        clock=_Clock(), store=lambda report: tdc._net_store_report(report), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    yield runner
+    assert tdc._net_jobs_wait(30)
+    if runner.status()["busy"]:
+        try:
+            runner.stop()
+        except Exception:
+            pass
+
+
+def test_an_isolated_submission_carries_its_posture(tdc, client, monkeypatch, submit_box, isolated_runner):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", netmode="isolated", acknowledge_posture="yes")
+    assert r.status_code == 202, r.get_json()
+    assert tdc._net_jobs_wait(30)
+    assert client.get("/api/network/session").get_json()["submission"]["phase"] == "done"
+    [sub] = submit_box.load()
+    assert sub["posture"] == tdc.driver_posture.compact(dict(NORMAL, testsigning=True))
+    assert sub["posture_acknowledged"] is True
+
+
+def _results_without_the_vm(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_fetch_many", lambda specs: {})
+    monkeypatch.setattr(tdc, "_litterbox_online", lambda: False)
+    monkeypatch.setattr(tdc, "_is_fibratus_running", lambda: False)
+    monkeypatch.setattr(tdc, "_is_rustinel_running", lambda: False)
+    monkeypatch.setattr(tdc, "_network_beaconing_for_pid", lambda pid: {"available": False})
+    monkeypatch.setattr(tdc, "_pipe_activity_for", lambda pid, sha256=None, at=None: {"available": False})
+
+
+def test_the_results_name_the_posture_of_their_submission(tdc, client, monkeypatch, submit_box):
+    _results_without_the_vm(tdc, monkeypatch)
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    assert submit(client, b"MZ...", acknowledge_posture="1").status_code == 200
+    sha = hashlib.sha256(b"MZ...").hexdigest()
+    d = client.get(f"/api/detonation/results?sha256={sha}&pid={SUBMIT_PID}").get_json()
+    assert d["submission_posture"]["stance"] == "workbench"
+    assert d["submission_posture"] == submit_box.load()[0]["posture"]
+
+
+def test_the_results_take_the_posture_of_the_submission_the_verdict_is_kept_on(tdc, client, monkeypatch,
+                                                                                submit_box):
+    """The newest submission of this sample that ran as this PID, the rule `_store_submission_verdict` keeps the
+    verdict by; one from before this plan has no posture, and no submission at all is None too."""
+    _results_without_the_vm(tdc, monkeypatch)
+    sha = "ab" * 32
+    workbench = tdc.driver_posture.compact(dict(NORMAL, testsigning=True))
+    capable = tdc.driver_posture.compact(NORMAL)
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([
+            {"id": "other-pid", "sha256": sha, "agent_pid": 7000, "posture": capable, "verdict": None},
+            {"id": "new", "sha256": sha.upper(), "agent_pid": 5000, "posture": workbench, "verdict": None},
+            {"id": "old", "sha256": sha, "agent_pid": 5000, "posture": capable, "verdict": None},
+            {"id": "before-c1", "sha256": "cd" * 32, "agent_pid": 5000, "verdict": None},
+        ], f)
+
+    def posture_of(sha256, pid):
+        return client.get(f"/api/detonation/results?sha256={sha256}&pid={pid}").get_json()["submission_posture"]
+
+    assert posture_of(sha, 5000) == workbench
+    assert posture_of(sha, 7000) == capable
+    assert posture_of("cd" * 32, 5000) is None
+    assert posture_of("ef" * 32, 5000) is None
+    assert posture_of(sha, 1234) is None
+    assert tdc._submission_for(sha, "5000")["id"] == "new"
+    assert submit_box.load()[1]["verdict"] is not None, "the verdict went to another submission than the posture"
+
+
+def test_a_submission_from_before_the_posture_still_lists(tdc, client, monkeypatch, submit_box):
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([{"id": "before-c1", "sha256": "cd" * 32, "agent_pid": 5000, "filename": "old.exe",
+                    "timestamp": "2026-11-01T10:00:00", "verdict": None}], f)
+    r = client.get("/api/submissions")
+    assert r.status_code == 200 and r.get_json()[0]["id"] == "before-c1"
+
+
+def test_a_history_that_cannot_be_read_leaves_the_results_without_a_posture(tdc, client, monkeypatch):
+    _results_without_the_vm(tdc, monkeypatch)
+
+    def unreadable():
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    monkeypatch.setattr(tdc, "_load_submissions", unreadable)
+    r = client.get(f"/api/detonation/results?sha256={'ab' * 32}&pid=5000")
+    assert r.status_code == 200 and r.get_json()["submission_posture"] is None
