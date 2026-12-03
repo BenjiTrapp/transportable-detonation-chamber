@@ -52,22 +52,29 @@ def _text(raw: bytes, offset: int, length: int) -> Optional[str]:
 def decode_filter_info(buf: bytes) -> Optional[Dict[str, Any]]:
     """One ``FILTER_AGGREGATE_STANDARD_INFORMATION`` as ``FilterFindFirst``/``FilterFindNext`` write it, or None.
 
-    A minifilter (Flags & 1) is 28 bytes of header, a legacy filter (Flags & 2) 20; the offsets count from the
-    start of the entry and the lengths are bytes. A buffer that is cut, an offset outside it, or a kind that is
-    neither is None - never an exception, since the entry comes from the kernel and the caller counts a None."""
+    A minifilter entry (Flags & 1) is a 24-byte header: NextEntryOffset u32 @0, Flags u32 @4, FrameID u32 @8,
+    NumberOfInstances u32 @12, then FilterNameLength, FilterNameBufferOffset, FilterAltitudeLength and
+    FilterAltitudeBufferOffset as u16 @16..22. There is no second Flags field. A legacy filter (Flags & 2) is the
+    same with the four u16 right after Flags (@8..14) and a header of 16. Offsets count from the start of the
+    entry, lengths are bytes, the text is UTF-16LE. The minifilter layout is measured on a real Windows box
+    (WdFilter, SysmonDrv, bfs, bindflt, UCPD); the legacy one is by analogy and unmeasured, since that box has
+    no legacy filter.
+
+    A buffer that is cut, an offset outside it, or a kind that is neither is None - never an exception, since the
+    entry comes from the kernel and the caller counts a None."""
     raw = bytes(buf)
     if len(raw) < 8:
         return None
     flags = struct.unpack_from("<I", raw, 4)[0]
     if flags & 1:
-        if len(raw) < 28:
+        if len(raw) < 24:
             return None
-        frame, instances, name_len, name_off, alt_len, alt_off = struct.unpack_from("<IIHHHH", raw, 12)
+        frame, instances, name_len, name_off, alt_len, alt_off = struct.unpack_from("<IIHHHH", raw, 8)
         legacy = False
     elif flags & 2:
-        if len(raw) < 20:
+        if len(raw) < 16:
             return None
-        name_len, name_off, alt_len, alt_off = struct.unpack_from("<HHHH", raw, 12)
+        name_len, name_off, alt_len, alt_off = struct.unpack_from("<HHHH", raw, 8)
         frame = instances = None
         legacy = True
     else:
@@ -327,7 +334,7 @@ class Win32EdrApi:
             nonlocal buf
             result = call(buf, len(buf))
             if (result & 0xFFFFFFFF) == HRESULT_INSUFFICIENT_BUFFER:
-                buf = ctypes.create_string_buffer(max(returned.value, len(buf)))
+                buf = ctypes.create_string_buffer(max(returned.value, 2 * len(buf)))
                 result = call(buf, len(buf))
             return result & 0xFFFFFFFF
 

@@ -12,21 +12,34 @@ import pytest
 import edr_system
 
 
-def filter_info(name, altitude, frame=0, instances=6):
-    n, a = name.encode("utf-16-le"), altitude.encode("utf-16-le")
-    head = struct.pack("<IIIIIHHHH", 0, 1, 0, frame, instances, len(n), 28, len(a), 28 + len(n))
-    return head + n + a
+# What FilterFindFirst/FilterFindNext (class 1) wrote on a real Windows box: the 24 header bytes in hex, and the
+# name and altitude as UTF-16LE after them. The header carries no second Flags field.
+REAL = {
+    "bindflt": ("00000000 01000000 00000000 00000000 0e001800 0c002600", "bindflt", "409800", 0, 0),
+    "WdFilter": ("00000000 01000000 00000000 06000000 10001800 0c002800", "WdFilter", "328010", 0, 6),
+    "SysmonDrv": ("00000000 01000000 00000000 04000000 12001800 0c002a00", "SysmonDrv", "385201", 0, 4),
+    "bfs": ("00000000 01000000 00000000 08000000 06001800 0c001e00", "bfs", "150000", 0, 8),
+    "UCPD": ("00000000 01000000 00000000 06000000 08001800 10002000", "UCPD", "385250.5", 0, 6),
+}
+
+
+def real_entry(key):
+    header, name, altitude, _, _ = REAL[key]
+    return bytes.fromhex(header.replace(" ", "")) + name.encode("utf-16-le") + altitude.encode("utf-16-le")
 
 
 def legacy_info(name, altitude=""):
     n, a = name.encode("utf-16-le"), altitude.encode("utf-16-le")
-    head = struct.pack("<IIIHHHH", 0, 2, 0, len(n), 20, len(a), 20 + len(n))
+    head = struct.pack("<IIHHHH", 0, 2, len(n), 16, len(a), 16 + len(n))
     return head + n + a
 
 
-def test_a_minifilter_entry_decodes():
-    assert edr_system.decode_filter_info(filter_info("WdFilter", "328010")) == {
-        "name": "WdFilter", "altitude": "328010", "frame": 0, "instances": 6, "legacy": False}
+@pytest.mark.parametrize("key", list(REAL))
+def test_a_minifilter_entry_decodes_as_the_box_writes_it(key):
+    _, name, altitude, frame, instances = REAL[key]
+    assert len(real_entry(key)) == {"bindflt": 50, "WdFilter": 52, "SysmonDrv": 54, "bfs": 42, "UCPD": 48}[key]
+    assert edr_system.decode_filter_info(real_entry(key)) == {
+        "name": name, "altitude": altitude, "frame": frame, "instances": instances, "legacy": False}
 
 
 def test_a_legacy_filter_entry_decodes_without_frame_and_instances():
@@ -34,18 +47,19 @@ def test_a_legacy_filter_entry_decodes_without_frame_and_instances():
         "name": "OldFilter", "altitude": "42", "frame": None, "instances": None, "legacy": True}
 
 
-@pytest.mark.parametrize("buf", [b"", b"\0" * 7, filter_info("WdFilter", "328010")[:30]])
+@pytest.mark.parametrize("buf", [b"", b"\0" * 7, real_entry("WdFilter")[:20], real_entry("WdFilter")[:30],
+                                 legacy_info("OldFilter", "42")[:12]])
 def test_a_cut_entry_is_none_not_an_exception(buf):
     assert edr_system.decode_filter_info(buf) is None
 
 
 def test_an_offset_outside_the_buffer_is_none():
-    head = struct.pack("<IIIIIHHHH", 0, 1, 0, 0, 1, 16, 4000, 0, 0)
+    head = struct.pack("<IIIIHHHH", 0, 1, 0, 1, 16, 4000, 0, 24)
     assert edr_system.decode_filter_info(head + b"\0" * 8) is None
 
 
 def test_an_entry_that_is_neither_minifilter_nor_legacy_is_none():
-    assert edr_system.decode_filter_info(struct.pack("<IIIIIHHHH", 0, 0, 0, 0, 0, 0, 28, 0, 28)) is None
+    assert edr_system.decode_filter_info(struct.pack("<IIIIHHHH", 0, 0, 0, 0, 0, 24, 0, 24)) is None
 
 
 def test_the_service_states_are_named():
