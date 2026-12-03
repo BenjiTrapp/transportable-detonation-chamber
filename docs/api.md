@@ -172,7 +172,9 @@ What each field of a record holds, what `allowed` and `unknown` do *not* say, an
 |--------|----------|-------------|
 | GET/POST | `/api/litterbox/<path>` | Proxy to LitterBox API (:1337): `<path>` is LitterBox's own route, tried at its root and then under `/api/`. A POST to `analyze/dynamic/...` (also as `api/analyze/dynamic/...`) runs the sample on this box, so it passes the posture gate of `/api/submit`: while the box stands in the workbench posture it is 409 (`posture_refused`, `error`, `stance`, `visible`, `posture`) and nothing is sent, unless `acknowledge_posture` (`1`, `true`, `yes` or `on`) comes as a query parameter, a form field or a JSON key |
 | GET/POST | `/api/agent/<path>` | Proxy to DetonatorAgent (:8080): `<path>` is the agent's route under its `/api/`. A POST to `execute` or `execute/...` runs the sample on this box and passes the same posture gate as `/api/submit`: 409 with `posture_refused` in the workbench posture unless `acknowledge_posture` comes as a query parameter, a form field or a JSON key |
-| GET/POST/PUT/DELETE | `/api/detonator/<path>` | Proxy to Detonator |
+| GET/POST/PUT/DELETE | `/api/detonator/<path>` | Proxy to Detonator: `<path>` is the Detonator's route under its `/api/`. The Detonator starts detonations through its submissions API, so every POST and PUT passes the posture gate of `/api/submit`: 409 with `posture_refused` in the workbench posture unless `acknowledge_posture` comes as a query parameter, a form field or a JSON key; GET and DELETE are not gated |
+
+The three passthroughs (`/api/litterbox/`, `/api/agent/`, `/api/detonator/`) resolve the dot segments of `<path>` (`.`, `..`, empty segments; `\` counts as `/`) before they check it, and send the resolved path, quoted, so the path the posture gate checked is the path that runs; a path with more `..` than segments before them is 400.
 
 Proxied responses are only relayed as data (JSON, text, binary); HTML is served as plain text.
 

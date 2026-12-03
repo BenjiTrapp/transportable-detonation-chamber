@@ -130,6 +130,7 @@ app = Flask(__name__)
 #     header still says evil.example, so only IP literals, localhost and the
 #     names in TDC_ALLOWED_HOSTS are served.
 from urllib.parse import urlparse as _urlparse
+from urllib.parse import quote as _url_quote
 import ipaddress as _ipaddress
 
 _ALLOWED_HOSTNAMES = {"localhost"} | {
@@ -4038,8 +4039,18 @@ def _proxied(r):
 
 @app.route("/api/detonator/<path:path>", methods=["GET", "POST", "PUT", "DELETE"])
 def proxy_detonator(path):
-    """Proxy requests to Detonator API."""
-    url = f"{DETONATOR_API}/api/{path}"
+    """Proxy requests to Detonator API. The Detonator starts detonations through its submissions API, so every POST
+    and PUT passes the posture gate (over-gating a write is safe); GET and DELETE do not. Its dot segments are
+    resolved first, and the resolved path is the one sent."""
+    try:
+        path = _proxy_path(path)
+    except _ProxyPathClimbs:
+        return _proxy_climbs_answer(path)
+    if request.method in ("POST", "PUT"):
+        refused = _proxy_posture_refused()
+        if refused:
+            return refused
+    url = _proxy_url(f"{DETONATOR_API}/api", path)
     try:
         if request.method == "GET":
             r = requests.get(url, params=request.args, timeout=10)
@@ -4106,13 +4117,44 @@ _LITTERBOX_DETONATING = ("analyze/dynamic",)
 _AGENT_DETONATING = ("execute",)
 
 
+class _ProxyPathClimbs(ValueError):
+    """A passthrough path with more `..` segments than segments before them: it names nothing below the service."""
+
+
+def _proxy_path(path):
+    """The passthrough `path` with its dot segments resolved, as `requests` resolves them before it sends: split at
+    `/` (and `\\`, which a Windows service may read as one), `.` and empty segments dropped, `..` taking the segment
+    before it. Raises _ProxyPathClimbs for a `..` with nothing left to take. Flask has already decoded `%2e`."""
+    parts = []
+    for segment in re.split(r"[/\\]", str(path or "")):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                raise _ProxyPathClimbs(path)
+            parts.pop()
+            continue
+        parts.append(segment)
+    return "/".join(parts)
+
+
+def _proxy_url(base, path):
+    """`base` and the resolved `path`, quoted: a `%` in it reaches the service as a `%`, never as what it encodes."""
+    return f"{base}/{_url_quote(path, safe='/')}"
+
+
 def _proxy_detonates(path, prefixes, api_prefix=False):
-    """Whether a POST to the passthrough `path` runs a sample: it starts with one of `prefixes`, compared without
-    case or leading slashes, and (`api_prefix`, LitterBox's fallback) with or without a leading `api/`."""
-    text = str(path or "").lstrip("/").lower()
+    """Whether a POST to the resolved passthrough `path` runs a sample: it starts with one of `prefixes` followed by
+    its end, a `/` or anything else no route name continues with (`execute;x`, not `executed`), compared without
+    case; with `api_prefix` (LitterBox's fallback) with or without a leading `api/`."""
+    text = path.lower()
     if api_prefix and text.startswith("api/"):
-        text = text[4:].lstrip("/")
-    return any(text == p or text.startswith(p + "/") for p in prefixes)
+        text = text[4:]
+    return any(re.match(re.escape(p) + r"(?![a-z0-9_-])", text) for p in prefixes)
+
+
+def _proxy_climbs_answer(path):
+    return jsonify({"error": "the path %r climbs above the service's root" % path}), 400
 
 
 def _request_posture_acknowledged():
@@ -4132,12 +4174,17 @@ def _proxy_posture_refused():
 
 @app.route("/api/agent/<path:path>", methods=["GET", "POST"])
 def proxy_agent(path):
-    """Proxy requests to DetonatorAgent API."""
+    """Proxy requests to DetonatorAgent API. The path that is checked is the path that is sent: its dot segments
+    resolved first."""
+    try:
+        path = _proxy_path(path)
+    except _ProxyPathClimbs:
+        return _proxy_climbs_answer(path)
     if request.method == "POST" and _proxy_detonates(path, _AGENT_DETONATING):
         refused = _proxy_posture_refused()
         if refused:
             return refused
-    url = f"{DETONATOR_AGENT_API}/api/{path}"
+    url = _proxy_url(f"{DETONATOR_AGENT_API}/api", path)
     try:
         if request.method == "GET":
             r = requests.get(url, params=request.args, timeout=10)
@@ -4151,22 +4198,28 @@ def proxy_agent(path):
 @app.route("/api/litterbox/<path:path>", methods=["GET", "POST"])
 def proxy_litterbox(path):
     """Proxy requests to LitterBox API.
-    Routes are passed through directly - LitterBox uses both /api/* and root-level routes."""
+    Routes are passed through directly - LitterBox uses both /api/* and root-level routes. The path that is
+    checked is the path that is sent: its dot segments resolved first."""
+    try:
+        path = _proxy_path(path)
+    except _ProxyPathClimbs:
+        return _proxy_climbs_answer(path)
     if request.method == "POST" and _proxy_detonates(path, _LITTERBOX_DETONATING, api_prefix=True):
         refused = _proxy_posture_refused()
         if refused:
             return refused
     # Try /api/ prefix first, fall back to root path if 404
-    url = f"{LITTERBOX_API}/{path}"
+    url = _proxy_url(LITTERBOX_API, path)
+    fallback = _proxy_url(f"{LITTERBOX_API}/api", path)
     try:
         if request.method == "GET":
             r = requests.get(url, params=request.args, timeout=10)
             if r.status_code == 404:
-                r = requests.get(f"{LITTERBOX_API}/api/{path}", params=request.args, timeout=10)
+                r = requests.get(fallback, params=request.args, timeout=10)
         else:
             r = requests.post(url, data=request.form, files=request.files, timeout=120)
             if r.status_code == 404:
-                r = requests.post(f"{LITTERBOX_API}/api/{path}", data=request.form, files=request.files, timeout=120)
+                r = requests.post(fallback, data=request.form, files=request.files, timeout=120)
         return _proxied(r)
     except requests.RequestException as e:
         return jsonify({"error": f"LitterBox unavailable: {e}"}), 502

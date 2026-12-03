@@ -2410,3 +2410,121 @@ def test_the_other_passthroughs_are_untouched(tdc, client, monkeypatch, passthro
     monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a passthrough that runs nothing read the posture"))
     r = client.open(route, method=method)
     assert r.status_code == 200 and [m for m, _ in passthrough.sent] == [method]
+
+
+# --- the path that is checked is the path that is proxied (dot segments, re-review) ------------
+
+class _Sent:
+    """What reached the faked service behind a proxy: (method, url) as `requests` would send it, its dot segments
+    resolved, as `requests` resolves them before it sends."""
+
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, method):
+        def send(url, **kw):
+            self.sent.append((method, tdc_requests().Request(method, url).prepare().url))
+            return _Relayed()
+        return send
+
+
+def tdc_requests():
+    import requests
+    return requests
+
+
+@pytest.fixture
+def relayed(tdc, monkeypatch):
+    sent = _Sent()
+    for method in ("get", "post", "put", "delete"):
+        monkeypatch.setattr(tdc.requests, method, sent(method.upper()))
+    return sent
+
+
+CLIMBING = [
+    ("/api/litterbox/foo/../analyze/dynamic/x", "/analyze/dynamic/x"),
+    ("/api/litterbox/api/../analyze/dynamic/x", "/analyze/dynamic/x"),
+    ("/api/litterbox/Analyze/Dynamic/x", "/Analyze/Dynamic/x"),
+    ("/api/litterbox/./analyze/./dynamic//x", "/analyze/dynamic/x"),
+    ("/api/agent/./execute/exec", "/api/execute/exec"),
+    ("/api/agent/x/%2e%2e/execute/exec", "/api/execute/exec"),
+    ("/api/agent/foo/../execute/exec", "/api/execute/exec"),
+    ("/api/agent/foo\\..\\execute\\exec", "/api/execute/exec"),
+    ("/api/agent/execute;x", "/api/execute%3Bx"),
+]
+
+
+@pytest.mark.parametrize("route,upstream", CLIMBING)
+def test_a_dot_segment_does_not_walk_past_the_gate(tdc, client, monkeypatch, relayed, route, upstream):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True and relayed.sent == []
+
+
+@pytest.mark.parametrize("route,upstream", CLIMBING)
+def test_the_path_that_was_checked_is_the_path_that_is_proxied(tdc, client, monkeypatch, relayed, route, upstream):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route + "?acknowledge_posture=1")
+    assert r.status_code == 200
+    method, url = relayed.sent[0]
+    assert method == "POST" and url.endswith(upstream), (url, upstream)
+
+
+@pytest.mark.parametrize("route", ["/api/litterbox/../../x", "/api/agent/../x", "/api/agent/a/../../x",
+                                   "/api/detonator/../../submissions", "/api/litterbox/x/%2e%2e/%2e%2e/y"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_path_that_climbs_above_the_root_is_400(tdc, client, monkeypatch, relayed, route, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    r = client.open(route, method=method)
+    assert r.status_code == 400 and relayed.sent == []
+
+
+def test_a_literal_percent_reaches_the_service_as_one(tdc, client, monkeypatch, relayed):
+    """A `%2e` that was `%252e` on the wire is no dot: it is sent quoted, so the service cannot decode it into one."""
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    assert client.get("/api/agent/x/%252e%252e/execute/exec").status_code == 200
+    assert relayed.sent[0][1].endswith("/api/x/%252e%252e/execute/exec")
+
+
+@pytest.mark.parametrize("route", ["/api/litterbox/analyze/dynamic/x", "/api/agent/execute/exec",
+                                   "/api/detonator/submissions"])
+def test_a_malformed_json_body_to_a_detonating_route_does_not_raise(tdc, client, monkeypatch, relayed, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route, data=b'{"acknowledge_posture": tru', content_type="application/json")
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True and relayed.sent == []
+
+
+# --- the Detonator proxy: every POST and PUT passes the gate --------------------------------------
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize("path", ["submissions", "profiles/1", "Foo/../submissions"])
+def test_a_detonator_write_in_the_workbench_posture_is_409(tdc, client, monkeypatch, relayed, method, path):
+    raw = dict(NORMAL, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    r = client.open(f"/api/detonator/{path}", method=method, json={"file": "x"})
+    assert r.status_code == 409 and relayed.sent == []
+    assert r.get_json() == {"error": tdc.driver_posture.refusal(raw), "posture_refused": True,
+                            "stance": "workbench", "visible": ["makemeppl"],
+                            "posture": raw | tdc.driver_posture.stance(raw)}
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_a_detonator_write_goes_through_when_acknowledged(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.open("/api/detonator/Foo/../submissions", method=method, json={"acknowledge_posture": "yes"})
+    assert r.status_code == 200
+    assert relayed.sent == [(method, tdc.DETONATOR_API + "/api/submissions")]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_a_detonator_write_on_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.open("/api/detonator/submissions", method=method, json={}).status_code == 200
+    assert [m for m, _ in relayed.sent] == [method]
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_a_detonator_read_or_delete_is_untouched(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a Detonator read or delete read the posture"))
+    assert client.open("/api/detonator/./submissions/1", method=method).status_code == 200
+    assert relayed.sent == [(method, tdc.DETONATOR_API + "/api/submissions/1")]
