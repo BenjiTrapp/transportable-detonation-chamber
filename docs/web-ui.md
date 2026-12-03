@@ -705,8 +705,12 @@ in its own process, not from this tab. A sample can be malicious and leave
 [syscalls.mp4](../static/syscalls.mp4). The map of all 1,991 syscalls of this
 build, filtered down to one name, NTSleuth's entry for it with the stub bytes
 and the parameters, the ntdoc link built for that syscall, the detonation's own
-measurement put on the map with the band above it, and the GRAPH view at the
-end. What it does **not** show is a live scan: the process tracker on that
+measurement put on the map with the band above it, and one query in the GRAPH
+view at the end: `shell32.dll` asked for `VirtualAlloc` draws
+`shell32.dll` → the api set → `kernelbase.dll!VirtualAlloc` →
+`ntdll.dll!NtAllocateVirtualMemory` at `0x18`, with the last step dashed and
+marked `curated`, because it is the hand-curated Win32-to-Nt table and not read
+from any binary — which the answer says in those words above the drawing. What it does **not** show is a live scan: the process tracker on that
 machine held no live process at the time (5,472 entries, every one with an exit
 time), so the live list was empty, and the honest way to show a measurement was
 the one the history had kept.
