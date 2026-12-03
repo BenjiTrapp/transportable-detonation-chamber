@@ -664,6 +664,53 @@ aside, the capture or the recorder dropped something, or the capture was cut.
   boot and not per detonation. See
   [Troubleshooting](troubleshooting.md#a-network-session-left-the-machine-changed).
 
+## Syscalls
+
+The map of every syscall of `ntdll.dll` and `win32u.dll`, one cell each, from
+the NTSleuth baseline of this build. **What the tab is for, what a measurement
+can and cannot prove, and every reading it refuses to make is
+[Syscall integrity](memory.md#syscall-integrity)**, which is far longer than
+this and is where the substance lives. This page is only the screen: what you
+see and how you drive it.
+
+![The SYSCALLS tab with the measurement of a detonated sample on the map: the PAST MEASUREMENT band says it was measured 2026-12-03 14:48:37 by the chamber's clock and is not a scan of now, PID 2208 (injectsim.exe), x64, build 26200.9974, no deviations of 490 stubs, CLEAN 0.00; the legend reads intact 490, hooked 0, patched 0, diverged 0, unreadable 0; the map shows the 490 ntdll.dll cells with one selected; DEVIATIONS says no deviations, every stub measured is as the baseline has it; KNOWN HOOKS is empty under the warning that recording hooks is only for a host you believe is clean; and DETAIL shows NtCreateFile as INTACT with number 0x55 (85), module ntdll.dll, RVA 0x2FC7A0, NTSTATUS, stdcall, the baseline stub bytes with 20 bytes compared and the note that the bytes read are not kept with a past measurement, eleven parameters with their types and SAL annotations, and the C signature with a COPY button](../static/syscalls.png)
+
+**Three things to drive.** The **filter** narrows the map and the catalog under
+it by name, number or module. A **cell** opens DETAIL beside it, which carries
+the baseline's entry for that syscall and, at its foot, a link to
+[ntdoc](https://ntdoc.m417z.com/) built for *that* name — for the cell above,
+`ntdoc.m417z.com/ntcreatefile` — and one to WinGraph. Both open in a new tab and
+need a network, which a chamber under isolation does not have. The two
+**dropdowns** are what gets drawn: the left one a live process to SCAN, the right
+one a measurement the history kept, a detonation's among them.
+
+**The picture above is a past measurement, and the band says so.** That is the
+shape of every replay here: the moment it was taken, by the chamber's clock and
+without a time zone, and that it is not a scan of now — the process may have
+changed since, or be gone. DETAIL adds what a replay cannot have, that the bytes
+read are not kept with it.
+
+**A map with no colour is a reading, not an empty screen.** Ten processes scanned
+on the project's VM on 03.12.2026, build 26200.9974: every readable one reads 490
+intact and nothing else — `fibratus`, `rustinel`, `svchost`, `SearchIndexer`, the
+web UI's own Python and the detonated sample itself; Defender's three services
+and Sysmon refused the read, and the tab says `cannot read process 4340` rather
+than calling them clean. The sample in the picture, `injectsim.exe`, is
+**MALICIOUS** on its detonation — from the memory evidence of a reflective load
+in its own process, not from this tab. A sample can be malicious and leave
+`ntdll` alone, and both readings belong side by side.
+
+▶ **Watch the tab** — 30 s, no sound:
+[syscalls.gif](../static/syscalls.gif), or
+[syscalls.mp4](../static/syscalls.mp4). The map of all 1,991 syscalls of this
+build, filtered down to one name, NTSleuth's entry for it with the stub bytes
+and the parameters, the ntdoc link built for that syscall, the detonation's own
+measurement put on the map with the band above it, and the GRAPH view at the
+end. What it does **not** show is a live scan: the process tracker on that
+machine held no live process at the time (5,472 entries, every one with an exit
+time), so the live list was empty, and the honest way to show a measurement was
+the one the history had kept.
+
 ## ETW Browser
 
 The ETW tab provides a multi-channel Windows Event Log viewer with automatic threat classification:
