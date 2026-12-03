@@ -107,3 +107,37 @@ def test_posture_route_carries_the_stance(tdc, client, monkeypatch):
     for name in SWITCHES:
         assert d[name] is NORMAL[name]
     assert d["detail"] and d["read_at"]
+
+
+JUNK = [0, 1, "0", "1", "False", "True", "", {}, {"a": 1}, [], 0.0]
+
+
+@pytest.mark.parametrize("junk", JUNK, ids=repr)
+@pytest.mark.parametrize("name", list(SWITCHES))
+def test_a_value_that_is_no_bool_is_unread(name, junk):
+    s = stance(dict(NORMAL, **{name: junk}))
+    assert s["unread"] == [name]
+    assert name not in s["visible"] and name not in s["capable"]
+
+
+@pytest.mark.parametrize("junk", JUNK, ids=repr)
+def test_a_junk_visible_switch_makes_the_stance_unread(junk):
+    assert stance(dict(NORMAL, kernel_debug=junk))["stance"] == "unread"
+
+
+def test_zero_for_secure_boot_is_not_off_and_so_not_capable():
+    s = stance(dict(NORMAL, secure_boot=0, hvci=True))
+    assert s["stance"] == "detonation"
+    assert s["capable"] == [] and s["unread"] == ["secure_boot"]
+
+
+def test_compact_shows_a_value_that_is_no_bool_as_none():
+    c = compact(dict(NORMAL, hvci="False", testsigning=1))
+    assert c["switches"]["hvci"] is None and c["switches"]["testsigning"] is None
+    assert c["unread"] == ["testsigning", "hvci"]
+
+
+@pytest.mark.parametrize("posture", [NORMAL, dict(NORMAL, kernel_debug=None), {}, dict(NORMAL, hvci=False)])
+def test_the_refusal_without_a_visible_switch_on_is_an_error(posture):
+    with pytest.raises(ValueError, match="workbench"):
+        refusal(posture)

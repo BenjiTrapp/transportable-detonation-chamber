@@ -14,7 +14,8 @@ The stance is decided in this order (STANCES):
   capable     else a `capable` switch stands on its workbench value
   detonation  everything else
 
-A switch nothing could read is None and is never "off". An unread `capable` switch is
+A switch nothing could read is None and is never "off"; a value that is no bool counts
+as unread too. An unread `capable` switch is
 listed in `unread` but colours nothing. A key missing from the mapping counts as None.
 """
 
@@ -48,9 +49,15 @@ SWITCHES = {
 STANCES = ("workbench", "unread", "capable", "detonation")
 
 
-def _on_workbench_value(posture, name):
+def _value(posture, name):
+    """True or False when the switch was read as one, else None: only a real bool is a
+    reading, so `0`, `"False"` or a dict is never taken for "off"."""
     value = posture.get(name)
-    return value is not None and bool(value) is SWITCHES[name]["workbench"]
+    return value if isinstance(value, bool) else None
+
+
+def _on_workbench_value(posture, name):
+    return _value(posture, name) is SWITCHES[name]["workbench"]
 
 
 def stance(posture):
@@ -61,7 +68,7 @@ def stance(posture):
                if s["group"] == "visible" and _on_workbench_value(posture, n)]
     capable = [n for n, s in SWITCHES.items()
                if s["group"] == "capable" and _on_workbench_value(posture, n)]
-    unread = [n for n in SWITCHES if posture.get(n) is None]
+    unread = [n for n in SWITCHES if _value(posture, n) is None]
     if visible:
         name = "workbench"
     elif any(SWITCHES[n]["group"] == "visible" for n in unread):
@@ -77,13 +84,17 @@ def compact(posture):
     """The form a submission carries: the stance, when it was read and the six values."""
     return stance(posture) | {
         "read_at": posture.get("read_at"),
-        "switches": {name: posture.get(name) for name in SWITCHES},
+        "switches": {name: _value(posture, name) for name in SWITCHES},
     }
 
 
 def refusal(posture):
-    """The sentence of the 409: every `visible` switch that is on and what it does to a sample."""
-    means = "; ".join(SWITCHES[name]["means"] for name in stance(posture)["visible"])
+    """The sentence of the 409: every `visible` switch that is on and what it does to a sample.
+    Only a workbench stance has a reason to refuse; any other raises ValueError."""
+    visible = stance(posture)["visible"]
+    if not visible:
+        raise ValueError("a refusal is only for the workbench stance: no visible switch is on")
+    means = "; ".join(SWITCHES[name]["means"] for name in visible)
     return (f"This box stands in the workbench posture: {means}. "
             "A sample detonated now sees this and behaves differently. "
             "Send acknowledge_posture to detonate anyway; the result will carry the posture.")
