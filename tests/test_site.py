@@ -270,6 +270,14 @@ def real_site(tmp_path_factory):
 # --- The addresses -----------------------------------------------------------
 
 
+
+def _utc_now():
+    """Now in UTC, naive, the way the generator reads it: ``utcnow()`` is deprecated from Python
+    3.12 on and ``scripts/build-wiki.py`` already says so at both of its own clock reads. The
+    tests compare against what the generator writes, so they read the clock the same way."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def test_page_url_names_the_folder_of_a_page():
     """One folder per page, and the guide's index is /guide/, not /readme/."""
     assert site.page_url("README.md") == "guide"
@@ -760,13 +768,14 @@ def test_the_badges_become_buttons_without_a_request_to_the_outside():
     assert '<a class="chip" href="%s">Documentation</a>' % SITE_URL in html
 
 
-def test_the_ten_features_become_cards_with_their_picture():
+def test_every_feature_becomes_a_card_with_its_picture():
     """One card per feature block of "## What it does": name, sentence, picture.
 
     The card look is presentation, not selection: the generator recognises the
     pattern, so the cards are the README's feature blocks in their order, each
-    with the screenshot that stands under it - ten of them today, and an
-    eleventh feature in the README is an eleventh card by itself.
+    with the screenshot that stands under it - twelve of them today, and a
+    thirteenth feature in the README is a thirteenth card by itself. The test was
+    named for ten until 04.12.2026, two features after that stopped being true.
     """
     features = _readme_features(README)
     assert len(features) >= 8, \
@@ -783,9 +792,28 @@ def test_the_ten_features_become_cards_with_their_picture():
     for card, (name, picture, sentence) in zip(cards, features):
         assert '<img src="assets/img/%s"' % picture in card, name
         assert '<h3 id="%s">%s</h3>' % (site.slug(name), site.esc(name)) in card, name
-        # The sentence under the name, not only the name
-        first = site.esc(sentence.strip().lstrip("\u2014- ").split("\n")[0])
-        assert first[:40] in card, "%s: %s" % (name, first[:40])
+        # The sentence under the name, not only the name - compared in words, which
+        # is the comparison this file already makes everywhere else (_words below,
+        # and the comment above it says why): the card renders the sentence through
+        # the generator's inline markup, so a backtick becomes <code> and a link
+        # becomes an anchor, while a literal underscore or asterisk is left alone.
+        # Words are what survives every one of those. Comparing the source text
+        # instead was what made this test red on a correct README: `.sys` in the
+        # Drivers sentence renders as <code>.sys</code> and could never match.
+        # A link keeps its label and loses its target; an image goes entirely, because a
+        # tag becomes a space in _shown_words and an alt text is therefore no word of the
+        # card - which is what _markdown_words' `front` flag says of a screenshot too.
+        # Every other marker needs no handling: _WORD is letters and digits, so a
+        # backtick, an asterisk and an underscore fall out by themselves. _MD_IMAGE runs
+        # first, because a link pattern matches an image's tail.
+        line = _MD_LINK.sub(r"\1", _MD_IMAGE.sub("", sentence.strip().lstrip("\u2014- ").split("\n")[0]))
+        said = _words(line)[:8]
+        assert len(said) >= 4, \
+            "%s: the feature's sentence reads as %r - too few words to hold the card to" % (name, said)
+        shown = _shown_words(card)      # a tag is a space, so its name is no word of the card
+        assert any(shown[i:i + len(said)] == said for i in range(len(shown))), \
+            "%s: the card does not say what its README sentence says.\n  wanted: %r\n  card:   %r" % (
+                name, said, shown[:24])
         # A card is a place a link can aim at, and headings() reports it
         assert (3, site.slug(name), name) in site.headings(html), name
     # The cards stand in one grid, in the section that holds them
@@ -1403,8 +1431,8 @@ def test_the_footer_carries_date_and_commit_and_no_local_path(real_site, tmp_pat
     assert stamp, "no build date in UTC"
     # UTC, not the clock of whoever built it (the suite runs under two zones)
     assert stamp.group(1) in (
-        (datetime.datetime.utcnow() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%d"),
-        datetime.datetime.utcnow().strftime("%Y-%m-%d"))
+        (_utc_now() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%d"),
+        _utc_now().strftime("%Y-%m-%d"))
     commit = site.short_commit()
     if commit:
         assert "commit <code>%s</code>" % commit in html
@@ -2066,6 +2094,15 @@ def _markdown_words(text, front=False):
     return _words(" ".join(out))
 
 
+def _shown_words(fragment):
+    """The words a piece of written HTML shows, in order.
+
+    A tag becomes a space and not nothing, so ``any <code>.sys</code> you`` reads as three words and not as
+    ``anysys``, and the tag's own name never becomes a word of the page. Entities come back to their characters.
+    """
+    return _words(html_module.unescape(_HTML_TAG.sub(" ", re.sub(r"<br\s*/?>", " ", fragment))))
+
+
 def _page_words(html):
     """The words the written page shows, in order: its prose and nothing else.
 
@@ -2077,9 +2114,7 @@ def _page_words(html):
     # ... to the *last* close: the front page's feature cards are articles of
     # their own inside it, so the first one would cut the page off at the
     # first card.
-    prose = html[start:html.rindex("</article>")]
-    prose = re.sub(r"<br\s*/?>", " ", prose)
-    return _words(html_module.unescape(_HTML_TAG.sub(" ", prose)))
+    return _shown_words(html[start:html.rindex("</article>")])
 
 
 def _page_alts(html):

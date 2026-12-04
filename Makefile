@@ -245,9 +245,28 @@ install: $(VENV_DIR)/bin/activate
 	@echo "  locally — the UI will show them as offline. Use 'make up' for full VM."
 	@echo ""
 
+# The interpreter the venv is built on has to meet the floor docs/setup.md states
+# (Python 3.10+), and a bare `python3` does not have to be it: on macOS it is the
+# system 3.9, and a venv built on that mixes real failures with phantom ones.
+# Measured on 03.12.2026 on a 3.9 venv: eight tests failed, and exactly one of them
+# was the venv's - tests/test_driver_record.py, because typing.get_type_hints cannot
+# evaluate `X | None` before 3.10. The other seven were defects of the code and of
+# two tests, and the phantom is what made all eight look like somebody else's. So an
+# interpreter that meets the floor is chosen, in the order below - a preference and
+# not "the newest": with 3.13 and 3.14 on the machine and no 3.12 it takes 3.13.
+#
+# 3.12 comes first and is not an accident: it is what the CI workflows pin and
+# what the guest runs, so a suite that passes here predicts the one that gates a
+# pull request. A newer interpreter is taken only when 3.12 is not on the machine;
+# it meets the floor, and nothing else here is run on it - except mcp-setup below,
+# which prefers 3.13 for its own venv.
 $(VENV_DIR)/bin/activate: webui/requirements.txt
 	@echo "[install] Creating Python virtual environment..."
-	python3 -m venv $(VENV_DIR)
+	@PY=$$(for p in python3.12 python3.13 python3.14 python3.11 python3.10 python3 python; do \
+		command -v $$p >/dev/null 2>&1 && $$p -c 'import sys; sys.exit(sys.version_info < (3, 10))' && { echo $$p; break; }; done); \
+	[ -n "$$PY" ] || { echo "[install] no Python >= 3.10 on PATH: this project needs 3.10+ (docs/setup.md), and the tests are run on it"; exit 1; }; \
+	echo "[install] using $$PY ($$($$PY -V 2>&1))"; \
+	$$PY -m venv $(VENV_DIR)
 	@echo "[install] Installing dependencies..."
 	$(PIP) install --upgrade pip -q
 	$(PIP) install -r webui/requirements.txt -q
@@ -559,8 +578,28 @@ loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (n
 	@echo "[loldrivers] into prebuilt/loldrivers; run 'make provision' afterwards to carry it up"
 	python3 scripts/fetch-loldrivers.py
 
+# An existing venv is not re-made by the target above - its stamp is newer than
+# requirements.txt - so the floor is read off the venv that is actually there, right
+# before the tests run. That is the machine the check is for: this repository's own
+# author ran a 3.9 venv for weeks and read seven real failures and one phantom out of
+# it, and the phantom was the one that made the seven look like somebody else's.
+.PHONY: venv-floor
+venv-floor: $(VENV_DIR)/bin/activate
+	@[ -x $(VENV_DIR)/bin/python ] || { \
+		echo "[venv] $(VENV_DIR)/bin/python is not there or not runnable, so its version was never read. Make it: make uninstall && make install"; \
+		exit 1; }
+	@$(VENV_DIR)/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { \
+		echo "[venv] $(VENV_DIR) runs $$($(VENV_DIR)/bin/python -V 2>&1), below the 3.10+ this project needs (docs/setup.md)."; \
+		echo "[venv] Tests on it fail for reasons that are not the code's. Rebuild it: make uninstall && make install"; \
+		exit 1; }
+	@if [ -x mcp/.venv/bin/python ]; then \
+		mcp/.venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { \
+			echo "[venv] mcp/.venv runs $$(mcp/.venv/bin/python -V 2>&1), below the 3.10+ this project needs."; \
+			echo "[venv] unit-test runs tests/test_mcp.py on it. Rebuild it: rm -rf mcp/.venv && make mcp-setup"; \
+			exit 1; }; fi
+
 .PHONY: unit-test
-unit-test: $(VENV_DIR)/bin/activate
+unit-test: venv-floor
 	@$(VENV_DIR)/bin/pip install -q -r requirements-dev.txt
 	@echo "[unit-test] web UI, frontend, docs"
 	@$(VENV_DIR)/bin/python -m pytest

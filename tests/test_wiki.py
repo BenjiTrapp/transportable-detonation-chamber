@@ -162,6 +162,14 @@ RESOURCE_SHAPES = [
 ]
 
 
+
+def _utc_now():
+    """Now in UTC, naive, the way the generator reads it: ``utcnow()`` is deprecated from Python
+    3.12 on and ``scripts/build-wiki.py`` already says so at both of its own clock reads. The
+    tests compare against what the generator writes, so they read the clock the same way."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def test_the_wiki_is_one_file_that_needs_no_network(real_wiki):
     html = _no_mermaid(real_wiki)
     chrome = _own_chrome(real_wiki)
@@ -730,9 +738,9 @@ def test_the_build_refuses_a_missing_or_changed_mermaid(tmp_path):
 
 
 def test_the_footer_carries_the_build_date(tmp_path):
-    before = datetime.datetime.utcnow() - datetime.timedelta(seconds=2)
+    before = _utc_now() - datetime.timedelta(seconds=2)
     html = _build(tmp_path, {"page.md": "# P\n\nWhat it answers.\n"})
-    after = datetime.datetime.utcnow() + datetime.timedelta(seconds=2)
+    after = _utc_now() + datetime.timedelta(seconds=2)
     footer = html[html.index('<footer'):html.index("</footer>")]
     assert re.search(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\b", footer), footer
     # Genuinely UTC, not the host's clock with a UTC label on it (round 1,

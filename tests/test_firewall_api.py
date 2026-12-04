@@ -737,9 +737,21 @@ def test_a_way_out_that_will_not_close_is_retried_recorded_and_shown(client, fw,
     state = client.get("/api/firewall/isolate").json
     assert [p["rule_id"] for p in state["fetch_paths_open"]] == names
     assert all(p["problem"] and p["since"] for p in state["fetch_paths_open"])
-    (event,) = client.get('/api/logs/search?q=path="/internal/firewall/allow"').json["events"]
-    assert event["fields"]["outcome"] == "still open" and event["fields"]["rule_id"] == names[0]
-    assert event["fields"]["status"] == 500
+    # One event per fetcher path, because that is how many rules there are, and how many
+    # paths there are depends on the interpreter: `_fw_fetcher_paths` keeps sys.executable
+    # and sys._base_executable both when they differ as *strings*. Measured on this
+    # machine: in the 3.12 venv they differ (the venv's python is a symlink to the base
+    # interpreter, so they name one file and the string dedupe still keeps both) and there
+    # are two; under macOS's own /usr/bin/python3 and in a venv built from it they are
+    # equal and there is one, which is why this failure stayed hidden on a 3.9 venv; and
+    # the CI runner installs without a venv at all. So the count is not a property of
+    # being in a venv - it is how the base interpreter was built. Asserting a single event
+    # held only where the two happen to coincide.
+    events = client.get('/api/logs/search?q=path="/internal/firewall/allow"').json["events"]
+    assert len(events) == len(names), "%d event(s) for %d fetcher path(s)" % (len(events), len(names))
+    assert {e["fields"]["rule_id"] for e in events} == set(names)
+    assert all(e["fields"]["outcome"] == "still open" for e in events)
+    assert all(e["fields"]["status"] == 500 for e in events)
     capture = client.get("/api/firewall/captures").json["captures"][0]
     assert capture["allow_closed"] is False and capture["close_problem"]
 

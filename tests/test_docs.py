@@ -15,14 +15,26 @@ import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
-README = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-APP = open(os.path.join(ROOT, "webui", "app.py"), encoding="utf-8").read()
-HELP = open(os.path.join(ROOT, "webui", "templates", "index.html"), encoding="utf-8").read()
+def _text(*parts):
+    """A file of the repository as text, with the handle closed.
+
+    The three reads below happen at import time, so a handle left open there is held for the whole session.
+    This closes those and ``_doc``; the other open reads of this file and of ten more test modules are not
+    touched - 104 of them, counted on 04.12.2026 - and no run of this suite reports a ResourceWarning for any
+    of them, because nothing here raises the default filter. So this is hygiene, not a fix for something the
+    suite was showing."""
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
+        return handle.read()
+
+
+README = _text("README.md")
+APP = _text("webui", "app.py")
+HELP = _text("webui", "templates", "index.html")
 
 
 def _doc(name):
     """One page of the guide under docs/."""
-    return open(os.path.join(DOCS, name), encoding="utf-8").read()
+    return _text("docs", name)
 
 
 def _norm(path):
