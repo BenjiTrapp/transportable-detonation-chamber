@@ -135,6 +135,21 @@ def test_hooks_say_how_many_measurements_were_looked_at_apart_from_how_many_hits
     assert (hooks(DEFENDER, [])["measurements"], hooks(DEFENDER, None)["measurements"]) == (0, 0)
 
 
+def _hook_owners(pattern, *owners):
+    agent = validate({"name": "Acme", "processes": ["a.exe"], "modules": [pattern]})
+    measurement = {"id": "s1", "at": "t", "process": "notepad.exe", "pid": 1,
+                   "deviations": [{"name": "NtOpenProcess", "target_owner": o, "pattern": "jmp", "state": "hooked"}
+                                  for o in owners]}
+    return [h["target_owner"] for h in hooks(agent, [measurement])["hits"]]
+
+
+def test_only_star_is_a_wildcard_in_modules():
+    assert _hook_owners("acme*.dll", "acmehook.dll", "ACMEx.DLL", "other.dll") == ["acmehook.dll", "ACMEx.DLL"]
+    assert _hook_owners("acme?.dll", "acmex.dll", "acme?.dll") == ["acme?.dll"]
+    assert _hook_owners("acme[1].dll", "acme1.dll", "acme[1].dll") == ["acme[1].dll"]
+    assert _hook_owners("a.b*.dll", "aXb1.dll", "a.b1.dll") == ["a.b1.dll"]
+
+
 @pytest.mark.parametrize("body", [
     {}, {"name": ""}, {"name": "x"}, {"name": "x", "drivers": [r"..\evil.sys"]},
     {"name": "x", "paths": [r"\\host\share\a.exe"]}, {"name": "x", "paths": ["relative.exe"]},

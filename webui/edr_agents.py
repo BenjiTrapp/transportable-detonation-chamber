@@ -33,7 +33,6 @@ What the parts have to get right:
   * Every part carries its basis, the sentence of the rule that found it.
 """
 
-import fnmatch
 import re
 import unicodedata
 
@@ -78,6 +77,11 @@ class DefinitionError(ValueError):
 
 def _has_control(text):
     return any(unicodedata.category(c) == "Cc" for c in text)
+
+
+def _module_pattern(pattern):
+    """A `modules` entry as a regex: `*` is the one wildcard, every other character is itself."""
+    return re.compile(".*".join(re.escape(piece) for piece in pattern.split("*")), re.I | re.S)
 
 
 def _basename(path):
@@ -413,12 +417,12 @@ def hooks(definition, measurements):
     if not measurements:
         return {"state": "no-measurement", "count": 0, "measurements": 0, "hits": [],
                 "detail": "no syscall measurement is stored"}
-    patterns = [m.lower() for m in definition.get("modules") or []]
+    patterns = [_module_pattern(m) for m in definition.get("modules") or []]
     hits = []
     for measurement in measurements:
         for deviation in measurement.get("deviations") or []:
-            owner = _basename(str(deviation.get("target_owner") or "")).lower()
-            if owner and any(fnmatch.fnmatch(owner, p) for p in patterns):
+            owner = _basename(str(deviation.get("target_owner") or ""))
+            if owner and any(p.fullmatch(owner) for p in patterns):
                 hits.append({"measurement": measurement.get("id"), "at": measurement.get("at"),
                              "process": measurement.get("process"), "pid": measurement.get("pid"),
                              "syscall": deviation.get("name"), "target_owner": deviation.get("target_owner"),

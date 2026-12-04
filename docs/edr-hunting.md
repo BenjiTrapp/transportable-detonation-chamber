@@ -60,10 +60,10 @@ The limits, which the form and the API refuse with a reason:
 
 - At most **32 entries per list** and **32 agents** in the store. Empty entries and repeats (without regard to case) are dropped before the count.
 - `processes`, `drivers`, `services`, `minifilters` and `modules` take **base names**: no `\`, no `/`, no `..`. A `*` is allowed in `modules` only.
-- A path is a **drive path** (`C:\…`). A `\\` path is refused, and so is a `..` part. A path is stored and compared, never opened by the definition.
+- A path is a **drive path** (`C:\…`). A `\\` path is refused, and so is a `..` part. A path you name is read-only to the tab: it is stat'ed on a drive of this box, and its signature is asked, so that a part can say *present*, *expected, not found* and *signed by*. A path that is not a file on a drive of this box (a share, a device) is never touched.
 - An entry with a control character is refused. The name is at most 80 characters.
 - A definition must name at least one process, driver, service, minifilter or path. One that names only signers or modules looks for nothing.
-- The `id` is made from the name (`a-z`, `0-9` and `-`, at most 40 characters), or you give it. `defender` is reserved.
+- The `id` is made from the name (`a-z`, `0-9` and `-`, at most 40 characters), or you give it. `defender` is reserved. **A save replaces**: a POST whose `id`, given or made from the name, is one a stored agent already has overwrites that agent. Two names that make the same id are one agent, so the second save is a replacement, not an addition.
 
 Own agents are stored in `webui/edr_results/agents.json`, a list, written whole or not at all (a temporary file, then a rename). The built-in agent is never in it. If the file cannot be read or holds a definition the rules above refuse, the tab lists Defender alone and says why in a notice; the next save would otherwise erase the file, so saving and deleting refuse until the file is fixed.
 
@@ -137,8 +137,8 @@ Only **stored measurements** are read, and only `modules` is matched. Nothing he
 
 **INSIDE** (memory, modules, a dump of the protected process) and **KERNEL** (callbacks, the dispatch table of the driver, from a kernel debugger) are **closed**, each with its reasons and no button, because a control that does nothing without the prerequisites costs the trust in everything else on the page. What they need:
 
-- INSIDE needs PPL, which plan E grants through MakeMePPL. No MakeMePPL artifact is installed on the box until plan E puts it there from `prebuilt/makemeppl/<arch>/` on the host.
-- KERNEL needs the local kernel debugger of plan D.
+- INSIDE needs PPL, granted through a MakeMePPL artifact (`prebuilt/makemeppl/<arch>/` on the host). None is installed on this box.
+- KERNEL needs a local kernel debugger, which needs Secure Boot off.
 - With **Secure Boot** on, both are refused outright: it refuses test signing and `bcdedit /debug on`. The reason comes from the posture of the box, and where Secure Boot could not be read the reason says *that*.
 
 **DEFINITION**, folded at the bottom, is the definition of the chosen agent: read only for Defender, an editable form with SAVE and DELETE for your own.
@@ -151,7 +151,7 @@ Four routes serve the tab; the rows are in [API Reference — EDR hunting](api.m
 |---|---|---|
 | GET | `/api/edr/agents` | every agent, Defender first, with its summary |
 | GET | `/api/edr/agents/<id>` | the dossier of one agent |
-| POST | `/api/edr/agents` | create an own agent, or replace one where the body names its `id` |
+| POST | `/api/edr/agents` | create an own agent; a body that names an existing `id`, or whose `name` makes the same id as a stored agent, replaces that agent |
 | DELETE | `/api/edr/agents/<id>` | delete an own agent |
 
 The list answers all agents out of **one** snapshot. The answers below are shortened, with the values of the box where there was a measurement (the protection `0x31`, the altitude `328010` and its 6 instances) and illustrative values elsewhere:
@@ -218,7 +218,7 @@ and answers `{"agent": {…}}`, the definition as stored. The errors:
 - **A path you name is *running* only when a process runs that exact image**, and otherwise *present*. On Windows, a path with no file at it is *expected, not found*; off Windows the tab does not look for `C:\` paths at all, and the part stays *present*.
 - **HOOKS reads stored measurements.** With no SCAN of the SYSCALLS tab behind it, it has nothing to say, and says that.
 - **BEHAVIOUR needs Sysmon.** It shows what Sysmon's log holds of the PID; a process that started before Sysmon, or that Sysmon's configuration does not watch, shows less.
-- **INSIDE and KERNEL are closed.** They open with plan E (MakeMePPL) and plan D (the local kernel debugger), and not with Secure Boot on.
+- **INSIDE and KERNEL are closed.** INSIDE needs a MakeMePPL artifact that is not installed on this box, and KERNEL needs a local kernel debugger, which needs Secure Boot off.
 - Reading the processes, services and minifilters is **Windows only**.
 
 **Next:** [Tool updates](updates.md)
