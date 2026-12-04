@@ -10,11 +10,13 @@ An **agent** is the definition of one product: the names its parts carry and the
 
 A part is found **by name**, never by signature. That is a measured choice, not a style. On the box (2026-12-03, UTM ARM64), `Get-AuthenticodeSignature` says:
 
-| File | Signer (CN) |
+| File | Signer (`CN=`, and `O=` of the subject) |
 |---|---|
-| `MsMpEng.exe`, `NisSrv.exe` (in `Platform\<version>`) | Microsoft Windows Publisher |
-| `WdFilter.sys`, `WdNisDrv.sys` (in `System32\drivers\wd`) | Microsoft Windows |
-| `WdBoot.sys` | Microsoft Windows Early Launch Anti-malware Publisher |
+| `MsMpEng.exe`, `NisSrv.exe` (in `Platform\<version>`) | Microsoft Windows Publisher, `O=Microsoft Corporation` |
+| `WdFilter.sys`, `WdNisDrv.sys` (in `System32\drivers\wd`) | Microsoft Windows, `O=Microsoft Corporation` |
+| `WdBoot.sys` | Microsoft Windows Early Launch Anti-malware Publisher, `O=Microsoft Corporation` |
+
+The `CN=` differs from file to file and the `O=` is the same on all of them. That is why Defender's `signers` is the one entry `Microsoft Corporation`: the `O=` of the subject matches every part, where a `CN=` would match one.
 
 Microsoft signs nearly every file of the box, so "signed by Microsoft" as a rule for *finding* parts would pull all of Windows into Defender. And the driver of a third-party EDR usually carries Microsoft's *attestation* signature (*Microsoft Windows Hardware Compatibility Publisher*), which names the signing programme and not the vendor. So the names find the parts, and the signature then **confirms** a part or **contradicts** it: a file under the right name signed by somebody else is a finding in its own right.
 
@@ -63,7 +65,7 @@ The limits, which the form and the API refuse with a reason:
 - A path is a **drive path** (`C:\…`). A `\\` path is refused, and so is a `..` part. A path you name is read-only to the tab: it is stat'ed on a drive of this box, and its signature is asked, so that a part can say *present*, *expected, not found* and *signed by*. A path that is not a file on a drive of this box (a share, a device) is never touched.
 - An entry with a control character is refused. The name is at most 80 characters.
 - A definition must name at least one process, driver, service, minifilter or path. One that names only signers or modules looks for nothing.
-- The `id` is made from the name (`a-z`, `0-9` and `-`, at most 40 characters), or you give it. `defender` is reserved. **A save replaces**: a POST whose `id`, given or made from the name, is one a stored agent already has overwrites that agent. Two names that make the same id are one agent, so the second save is a replacement, not an addition.
+- The `id` is made from the name (`a-z`, `0-9` and `-`, at most 40 characters), or you give it. `defender` is reserved. **Only an `id` replaces**: a POST whose body carries the `id` of a stored agent overwrites that agent (the tab sends it when you edit one of your own). A POST without an `id` never overwrites: where the id its name makes is already stored, the answer is a `409` that names that agent and says to send its `id` to replace it, or to choose another name. Two names that make the same id are therefore two saves asking for one place, and the second is refused, not applied.
 
 Own agents are stored in `webui/edr_results/agents.json`, a list, written whole or not at all (a temporary file, then a rename). The built-in agent is never in it. If the file cannot be read or holds a definition the rules above refuse, the tab lists Defender alone and says why in a notice; the next save would otherwise erase the file, so saving and deleting refuse until the file is fixed.
 
@@ -76,6 +78,7 @@ Every part has a state. Two of them look alike and are different sentences, whic
 | `running` | running | a process of that image runs; or a service is running |
 | `loaded` | loaded | a minifilter is loaded; or a driver is in the kernel (a service of it is running, or a DRIVERS record has a `base`, which only the kernel's module list gives) |
 | `present` | present, not running | the file or the service exists and does not run; a driver that is only registered, or only on disk, is this and not `loaded` |
+| `present` with a `state_reason` | present, state not read | the part was found, but what would say whether it runs was not read: the state of its service could not be queried (`state` is `null`), or the process list that would show a process of a path you named could not be read or left entries out. The reason is shown beside the part. It does not say *not running*, because nobody checked |
 | `expected` | expected, not found | the definition names it, the source that would show it **was read**, and it is not there. That is a finding, not an error |
 | `unread` | not read | the source that would show it **could not be read**, with the reason beside the part |
 
@@ -95,13 +98,15 @@ Each part that has a file is held against the `signers` of the definition. One A
 | `attested` | Microsoft attestation only | valid, and the signer is *Microsoft Windows Hardware Compatibility Publisher*, while the agent lists no Microsoft signer. It says the driver passed Microsoft's signing, not who made it |
 | `mismatch` | signed by someone else | valid, but by somebody else: *a file under this name signed by …*. It is a finding, and the loudest line of the dossier: the tab puts it first |
 | `unsigned` | unsigned | the file carries no signature |
-| `invalid` | signature invalid | a signature that is not `Valid`, with its status named |
-| `unread` | signature not checked | nobody checked, with the reason: the definition names no signer, the part was not found, no path was read for it, the batch failed, or the box is not Windows |
+| `invalid` | signature invalid | a signature whose check ended in a real failure (`HashMismatch`, `NotTrusted`, …), with its status named |
+| `unread` | signature not checked | nobody checked, or the check reached no answer, with the reason: the definition names no signer, the part was not found, no path was read for it, the batch failed, the box is not Windows, the status was `UnknownError` or `unknown` (the file may have gone between the stat and the check), or the signature was `Valid` and named no subject to compare |
 | `n/a` | – | a part with no file: a minifilter |
 
 **A signature nobody checked is `unread` and never `match`.** A verdict also never reads as a clean bill of health: *match* says the file is what its name says, not that it is harmless, and the tab does not paint it in a colour of success.
 
 A service `ImagePath` comes out of a registry that a detonated sample can write, so it is handled with care. The executable is cut out of it (the quoted part, or everything up to the first `.exe` or `.sys`), `%SystemRoot%` and `%windir%` are expanded, other `%VAR%` come from the environment of the web UI, and **an unknown `%VAR%` is left as it came**. A path that is not a file on a drive of this box — a share (`\\host\share\x.exe`, which opening would reach out to from inside the chamber) or a device — is **never opened and never verified**. The part keeps its path, because a service pointing at a share is a finding, and its signature says that the path was not opened. A path with no file at it says so too.
+
+A value that is **no absolute path at all** is not a share either, and is not called one. A process the tab could not open is listed by Toolhelp under its bare name (`MsMpEng.exe`), and a service whose `ImagePath` holds an unset `%VAR%` resolves to nothing: both stay visible as the part's *name*, the part has **no path**, and its signature says *no file path was read for this part*.
 
 ## The protection level
 
@@ -133,13 +138,13 @@ A dossier has five fixed sections and one folded one.
 | `found` | the deviations, each with the measurement, the process, the syscall, the owner and the pattern (the first 200, with the full count) |
 | `unread` | the scan history could not be read |
 
-Only **stored measurements** are read, and only `modules` is matched. Nothing here measures a process now. And *none names this agent* is a result, not a gap: Defender hooks next to nothing in user mode.
+Only **stored measurements** are read, and only `modules` is matched. Nothing here measures a process now. And *none names this agent* is a result, not a gap: Defender typically hooks next to nothing in user mode (that is not measured here).
 
 **INSIDE** (memory, modules, a dump of the protected process) and **KERNEL** (callbacks, the dispatch table of the driver, from a kernel debugger) are **closed**, each with its reasons and no button, because a control that does nothing without the prerequisites costs the trust in everything else on the page. What they need:
 
 - INSIDE needs PPL, granted through a MakeMePPL artifact (`prebuilt/makemeppl/<arch>/` on the host). None is installed on this box.
 - KERNEL needs a local kernel debugger, which needs Secure Boot off.
-- With **Secure Boot** on, both are refused outright: it refuses test signing and `bcdedit /debug on`. The reason comes from the posture of the box, and where Secure Boot could not be read the reason says *that*.
+- Both views are closed whatever the posture is. **Secure Boot** on only *adds a reason*: it refuses test signing and `bcdedit /debug on`. The reason comes from the posture of the box, and where Secure Boot could not be read the reason says *that*.
 
 **DEFINITION**, folded at the bottom, is the definition of the chosen agent: read only for Defender, an editable form with SAVE and DELETE for your own.
 
@@ -151,7 +156,7 @@ Four routes serve the tab; the rows are in [API Reference — EDR hunting](api.m
 |---|---|---|
 | GET | `/api/edr/agents` | every agent, Defender first, with its summary |
 | GET | `/api/edr/agents/<id>` | the dossier of one agent |
-| POST | `/api/edr/agents` | create an own agent; a body that names an existing `id`, or whose `name` makes the same id as a stored agent, replaces that agent |
+| POST | `/api/edr/agents` | create an own agent; a body that names an existing `id` replaces that agent, and one without an `id` whose `name` makes the id of a stored agent is refused with a `409` |
 | DELETE | `/api/edr/agents/<id>` | delete an own agent |
 
 The list answers all agents out of **one** snapshot. The answers below are shortened, with the values of the box where there was a measurement (the protection `0x31`, the altitude `328010` and its 6 instances) and illustrative values elsewhere:
@@ -171,7 +176,7 @@ The list answers all agents out of **one** snapshot. The answers below are short
 
 `sources` has one entry per source: `null`, or why it could not be read. A store of own agents that cannot be read adds `agents_error` and still lists Defender.
 
-The dossier carries the definition, the parts, the summary, `hooks`, `closed`, `read_at`, `sources` and `signature_error`. Two of its parts:
+The dossier carries the definition (as `agent`), the parts, the summary, `hooks`, `closed`, `read_at`, `sources` and `signature_error`. Two of its parts:
 
 ```json
 {
@@ -207,8 +212,8 @@ and answers `{"agent": {…}}`, the definition as stored. The errors:
 | Status | When |
 |---|---|
 | `400` | a definition that is not valid (the body says why), a store that already holds 32 agents, or an id that is not 1 to 40 characters of `a-z`, `0-9` and `-` |
-| `404` | an id nobody has; where the store cannot be read, a `404` that says *that*, with `agents_error`, because it is not known that there is no such agent |
-| `409` | the id `defender`, to replace or to delete: the built-in agent is not the store's |
+| `404` | an id nobody has; on a **GET** where the store cannot be read, a `404` that says *that*, with `agents_error`, because it is not known that there is no such agent (a DELETE on a broken store is a `500`) |
+| `409` | the id `defender`, to replace or to delete: the built-in agent is not the store's; or a save without an `id` whose name makes the id of a stored agent (the reason names that agent and says to send its `id`) |
 | `500` | saving or deleting where the store cannot be read (the file is left as it is, never overwritten) or written |
 
 ## Limitations
