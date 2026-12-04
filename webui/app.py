@@ -19282,7 +19282,8 @@ def _edr_image_path(value, system_root, env=None):
     arguments: `svchost.exe -k netsvcs -p`). Then `%VAR%` is expanded as Windows would, case
     blind: `%SystemRoot%` and `%windir%` to `system_root`, the others from `env` (the
     process's environment by default). A variable nobody knows stays as it is, and the path
-    is then answered as it came rather than joined to a root it may not belong to. What is
+    is then answered as it came rather than joined to a root it may not belong to (a part
+    built from it has no `path`: `edr_agents` keeps only an absolute one). What is
     left goes through `_driver_resolve_path`, which knows the bare-relative, `\\SystemRoot\\`
     and `\\??\\` shapes."""
     if not isinstance(value, str):
@@ -19447,7 +19448,7 @@ def _edr_absent(part):
     if part["kind"] != "path" or part["state"] != "present" or not _edr_files_readable():
         return part
     if _driver_local(part.get("path")) and _edr_file_state(part["path"]) is None:
-        return dict(part, state="expected")
+        return dict(part, state="expected", state_reason=None)
     return part
 
 
@@ -19542,12 +19543,16 @@ def api_edr_agent(agent_id):
 
 @app.route("/api/edr/agents", methods=["POST"])
 def api_edr_agent_save():
-    """An own agent created, or replaced where the body names its `id`. The store is read
-    first and written only when it could be read: a broken one is a 500 and stays as it is."""
+    """An own agent created, or replaced where the body names its `id`. A body without one
+    never replaces: where the id its name makes is already stored, that is a 409 naming the
+    agent and saying to send its `id`. The store is read first and written only when it could
+    be read: a broken one is a 500 and stays as it is."""
+    body = request.get_json(silent=True)
     try:
-        definition = edr_agents.validate(request.get_json(silent=True))
+        definition = edr_agents.validate(body)
     except edr_agents.DefinitionError as exc:
         return jsonify({"error": str(exc)}), 400
+    named_id = body.get("id") not in (None, "")
     if definition["id"] in edr_agents.RESERVED:
         return jsonify({"error": EDR_BUILTIN_REFUSED}), 409
     with _edr_agents_lock:
@@ -19556,6 +19561,11 @@ def api_edr_agent_save():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 500
         index = next((i for i, a in enumerate(agents) if a["id"] == definition["id"]), None)
+        if index is not None and not named_id:
+            # two names that make one id are two agents asking for one place: nothing is overwritten
+            # unless the body says which agent it means
+            return jsonify({"error": f"the agent `{agents[index]['id']}` ({agents[index]['name']}) already "
+                                     f"exists: send its `id` to replace it, or choose another name"}), 409
         if index is not None:
             agents[index] = definition
         elif len(agents) >= edr_agents.MAX_AGENTS:

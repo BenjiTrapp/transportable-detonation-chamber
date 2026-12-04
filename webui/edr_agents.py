@@ -60,6 +60,8 @@ VERDICT_ORDER = ("mismatch", "invalid", "unsigned", "unread", "attested", "match
 
 _ID_RE = re.compile(r"[a-z0-9-]{1,40}")
 _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
+# a signature status that says nothing was checked: Get-AuthenticodeSignature never got to an answer
+_UNCHECKED_STATUSES = frozenset({"unknownerror", "unknown"})
 _ATTESTATION_CN = "microsoft windows hardware compatibility publisher"
 _HOOK_CAP = 200
 
@@ -200,17 +202,29 @@ def _verdict(verdict, subject=None, matched=None, detail=None):
     return {"verdict": verdict, "subject": subject, "matched": matched, "detail": detail}
 
 
+def _file_path(value):
+    """`value` where it is an absolute path - a drive path, or a `\\\\` one (a share or a device, which
+    the caller refuses to open but which is a path that was read) - else None. A bare image name
+    (`MsMpEng.exe`, what Toolhelp lists when the process could not be opened) or an ImagePath left with an
+    unset `%VAR%` names no file this box can find: it is a name and not a path."""
+    if isinstance(value, str) and (_DRIVE_PATH_RE.match(value) or value.startswith("\\\\")):
+        return value
+    return None
+
+
 def signature_verdict(answer, signers, reason):
     """What a signature says about a part, against the signers the definition names.
 
     `answer` is an entry of `app._driver_signatures` (`signer`, `publisher` = the whole
     subject, `status`), or None when nobody checked, with `reason` saying why. The order:
     a definition without signers has nothing to hold the file against (`unread`); no
-    answer is `unread`; `NotSigned` is `unsigned`, any status but `Valid` is `invalid`
-    with the status named; a valid signature is `match` when `O=` or `CN=` of the subject
-    is a listed signer (the matched one is named), `attested` when it is Microsoft's
-    hardware-compatibility attestation and the agent names no Microsoft signer, and
-    `mismatch` - a finding - when somebody else signed it."""
+    answer is `unread`; `NotSigned` is `unsigned`; `UnknownError` and `unknown` (or no status) mean
+    the check never reached an answer, which is `unread` with the status named; any other
+    status but `Valid` is `invalid` with the status named. A valid signature that names no
+    subject has nothing to compare and is `unread`. Otherwise it is `match` when `O=` or
+    `CN=` of the subject is a listed signer (the matched one is named), `attested` when it
+    is Microsoft's hardware-compatibility attestation and the agent names no Microsoft
+    signer, and `mismatch` - a finding - when somebody else signed it."""
     if not signers:
         return _verdict("unread", detail="the definition names no signer")
     if not answer:
@@ -219,8 +233,13 @@ def signature_verdict(answer, signers, reason):
     status = answer.get("status")
     if status == "NotSigned":
         return _verdict("unsigned", subject, detail="the file carries no signature")
+    if not status or str(status).lower() in _UNCHECKED_STATUSES:
+        return _verdict("unread", subject, detail=f"the signature was not read: status {status or 'no status'}")
     if status != "Valid":
-        return _verdict("invalid", subject, detail=f"the signature is not valid: {status or 'no status'}")
+        return _verdict("invalid", subject, detail=f"the signature is not valid: {status}")
+    if not subject:
+        return _verdict("unread", detail="the signature is valid and was read, but it names no subject to hold "
+                                         "against the signers")
     names = _subject_names(answer.get("publisher"))
     if answer.get("signer"):
         names.append(("CN", answer["signer"]))
@@ -238,7 +257,7 @@ def signature_verdict(answer, signers, reason):
 def _part(kind, name, state, basis, **fields):
     part = {"kind": kind, "name": name, "state": state, "basis": basis, "path": None, "pid": None,
             "started": None, "protection": None, "sha256": None, "service_state": None, "altitude": None,
-            "frame": None, "instances": None, "unread_reason": None}
+            "frame": None, "instances": None, "unread_reason": None, "state_reason": None}
     part.update(fields)
     return part
 
@@ -261,7 +280,7 @@ def _left_out(snapshot, key):
 
 def _process_part(row, basis):
     image = row.get("image") or ""
-    return _part("process", _basename(image) or "?", "running", basis, path=image or None, pid=row.get("pid"),
+    return _part("process", _basename(image) or "?", "running", basis, path=_file_path(image), pid=row.get("pid"),
                  started=row.get("started"), protection=decode_protection(row.get("protection")))
 
 
@@ -292,12 +311,15 @@ def _driver_parts(name, snapshot, records):
         services = entry["services"]
         running = any(s.get("state") == "running" for s in services)
         service_state = services[0].get("state") if services else None
+        unknown = any(s.get("state") is None for s in services)
         for record in entry["records"] or [None]:
             loaded = running or bool(record and record.get("loaded"))
+            state_reason = (None if loaded or not unknown
+                            else "the state of the service was not read, so it is not known whether it runs")
             parts.append(_part("driver", _basename(entry["path"]), "loaded" if loaded else "present",
                                _driver_basis(name, [s.get("name") for s in services], record is not None),
-                               path=entry["path"], sha256=record.get("sha256") if record else None,
-                               service_state=service_state))
+                               path=_file_path(entry["path"]), sha256=record.get("sha256") if record else None,
+                               service_state=service_state, state_reason=state_reason))
     if parts:
         return parts
     basis = f"named in the definition: driver `{name}`"
@@ -338,9 +360,13 @@ def find_parts(definition, snapshot, records):
                 hits = [r for r in service_rows if (r.get("name") or "").lower() == name.lower()]
                 if hits:
                     for row in hits:
+                        state_reason = (None if row.get("state") is not None
+                                        else "the state of this service was not read, so it is not known "
+                                             "whether it runs")
                         parts.append(_part("service", row.get("name") or name,
                                            "running" if row.get("state") == "running" else "present", basis,
-                                           path=row.get("path"), service_state=row.get("state")))
+                                           path=_file_path(row.get("path")), service_state=row.get("state"),
+                                           state_reason=state_reason))
                 elif service_error or _left_out(snapshot, "services"):
                     parts.append(_part("service", name, "unread", basis,
                                        unread_reason=service_error or _left_out(snapshot, "services")))
@@ -370,7 +396,10 @@ def find_parts(definition, snapshot, records):
                         part.update(kind="path", path=name)
                         parts.append(part)
                 else:
-                    parts.append(_part("path", _basename(name), "present", basis, path=name))
+                    why = process_error or _left_out(snapshot, "processes")
+                    parts.append(_part("path", _basename(name), "present", basis, path=name,
+                                       state_reason=f"the process list was not read, so it is not known "
+                                                    f"whether the file runs: {why}" if why else None))
     return parts
 
 

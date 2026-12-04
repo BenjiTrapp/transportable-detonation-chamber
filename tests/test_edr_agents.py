@@ -239,3 +239,81 @@ def test_a_part_whose_path_was_not_read_is_unread_and_only_a_minifilter_is_not_a
     minifilter = next(p for p in parts if p["kind"] == "minifilter")
     assert service["signature"]["verdict"] == "unread" and service["signature"]["detail"] == "no file path was read for this part"
     assert minifilter["signature"]["verdict"] == "n/a"
+
+
+@pytest.mark.parametrize("status", ["UnknownError", "unknown", "UNKNOWNERROR", "Unknown", None, ""])
+def test_a_status_that_says_nothing_was_checked_is_unread_not_invalid(status):          # final review 2
+    v = signature_verdict({"status": status, "publisher": None}, ["Microsoft Corporation"], None)
+    assert v["verdict"] == "unread"
+    assert "not read" in v["detail"] and (status or "no status") in v["detail"]
+
+
+@pytest.mark.parametrize("status", ["HashMismatch", "NotTrusted", "NotSupportedFileFormat", "Incompatible"])
+def test_a_real_signature_failure_stays_invalid(status):
+    v = signature_verdict({"status": status, "publisher": "O=X"}, ["X"], None)
+    assert v["verdict"] == "invalid" and status in v["detail"]
+
+
+@pytest.mark.parametrize("answer", [{"status": "Valid"}, {"status": "Valid", "publisher": None, "signer": None},
+                                    {"status": "Valid", "publisher": "", "signer": ""}])
+def test_a_valid_signature_that_names_no_subject_is_unread_not_a_mismatch(answer):      # final review 5
+    v = signature_verdict(answer, ["Microsoft Corporation"], None)
+    assert v["verdict"] == "unread" and "no subject" in v["detail"] and "valid" in v["detail"]
+    assert v["subject"] is None and "None" not in v["detail"]
+
+
+def test_a_process_image_that_is_a_bare_name_is_a_name_and_no_path():                   # final review 3
+    bare = {"pid": 4340, "image": "MsMpEng.exe", "started": None, "protection": None}
+    parts = with_signatures(find_parts(DEFENDER, snap(processes=[bare]), []), {}, None, DEFENDER["signers"])
+    part = next(p for p in parts if p["kind"] == "process" and p["state"] == "running")
+    assert part["name"] == "MsMpEng.exe" and part["path"] is None
+    assert part["signature"] == {"verdict": "unread", "subject": None, "matched": None,
+                                 "detail": "no file path was read for this part"}
+
+
+def test_a_process_image_on_a_share_keeps_its_path():
+    unc = {"pid": 9, "image": r"\\host\share\MsMpEng.exe", "started": 1.0, "protection": 0}
+    part = next(p for p in find_parts(DEFENDER, snap(processes=[unc]), []) if p["state"] == "running")
+    assert part["path"] == r"\\host\share\MsMpEng.exe"
+
+
+def test_a_service_path_left_with_an_unset_variable_is_no_path():
+    svc = {"name": "WinDefend", "type": 16, "state": "running", "path": r"%NOSUCHVAR%\Defender\MsMpEng.exe"}
+    part = next(p for p in find_parts(DEFENDER, snap(services=[svc]), []) if p["kind"] == "service" and p["state"] == "running")
+    assert part["path"] is None
+    drv = {"name": "WdFilter", "type": 2, "state": "running", "path": r"%NOSUCHVAR%\wd\WdFilter.sys"}
+    driver = next(p for p in find_parts(DEFENDER, snap(services=[drv]), []) if p["kind"] == "driver" and p["state"] != "expected")
+    assert driver["name"] == "WdFilter.sys" and driver["path"] is None
+
+
+def test_a_service_whose_state_was_not_read_is_not_present_not_running():                # final review 4
+    svc = {"name": "WinDefend", "type": 16, "state": None, "path": r"C:\x\MsMpEng.exe"}
+    stopped = {"name": "WdNisSvc", "type": 16, "state": "stopped", "path": r"C:\x\NisSrv.exe"}
+    parts = {p["name"]: p for p in find_parts(DEFENDER, snap(services=[svc, stopped]), []) if p["kind"] == "service"}
+    unknown, known = parts["WinDefend"], parts["WdNisSvc"]
+    assert unknown["state"] == "present" and "not read" in unknown["state_reason"]
+    assert known["state"] == "present" and known["state_reason"] is None
+    assert unknown["service_state"] is None
+
+
+def test_a_driver_whose_service_state_was_not_read_says_so_unless_the_kernel_shows_it_loaded():
+    svc = {"name": "WdFilter", "type": 2, "state": None, "path": r"C:\Windows\System32\drivers\wd\WdFilter.sys"}
+    driver = next(p for p in find_parts(DEFENDER, snap(services=[svc]), []) if p["kind"] == "driver" and p["state"] != "expected")
+    assert driver["state"] == "present" and "not read" in driver["state_reason"]
+    record = {"sha256": "a" * 64, "path": svc["path"], "name": "WdFilter.sys", "loaded": {"base": 1}}
+    loaded = next(p for p in find_parts(DEFENDER, snap(services=[svc]), [record]) if p["kind"] == "driver" and p["state"] != "expected")
+    assert loaded["state"] == "loaded" and loaded["state_reason"] is None
+    stopped = dict(svc, state="stopped")
+    quiet = next(p for p in find_parts(DEFENDER, snap(services=[stopped]), []) if p["kind"] == "driver" and p["state"] != "expected")
+    assert quiet["state"] == "present" and quiet["state_reason"] is None
+
+
+def test_a_named_path_is_present_only_where_the_process_list_was_read():
+    d = validate({"name": "Acme", "paths": [r"C:\Acme\agent.exe"]})
+    read = find_parts(d, snap(), [])[0]
+    assert read["state"] == "present" and read["state_reason"] is None
+    failed = find_parts(d, snap(errors={"processes": "Toolhelp32: access denied"}), [])[0]
+    assert failed["state"] == "present" and "access denied" in failed["state_reason"]
+    left = snap()
+    left["processes"]["skipped"] = {"count": 1, "detail": None}
+    assert "left out" in find_parts(d, left, [])[0]["state_reason"]

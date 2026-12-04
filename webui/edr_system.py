@@ -250,6 +250,8 @@ class Win32EdrApi:
         return rows
 
     def _process_row(self, pid: int, listed_name: str) -> Dict[str, Any]:
+        # `image` is the full path where the process could be opened, else the bare name Toolhelp lists;
+        # `edr_agents` takes only an absolute one for the part's path and keeps the other as its name
         row = {"pid": pid, "image": listed_name, "started": None, "protection": None}
         handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:

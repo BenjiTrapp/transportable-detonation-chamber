@@ -454,3 +454,50 @@ def test_the_adapted_records_are_one_entry_per_path_with_the_basename(tdc):
     assert all(r["sha256"] for r in records)
     assert [r["loaded"]["base"] for r in records if r["name"] == "WdFilter.sys"] == [5, 5]
     assert [r["loaded"] for r in records if r["name"] == "Other.sys"] == [None]
+
+
+def test_a_save_without_an_id_never_replaces_the_agent_its_name_makes_the_id_of(box, client, tdc):    # final review 1
+    client.post("/api/edr/agents", json={"name": "Acme EDR", "processes": ["acme.exe"]})
+    before = open(tdc.EDR_AGENTS_FILE, "rb").read()
+    r = client.post("/api/edr/agents", json={"name": "ACME  edr!", "drivers": ["other.sys"]})
+    assert r.status_code == 409
+    reason = r.get_json()["error"]
+    assert "acme-edr" in reason and "Acme EDR" in reason and "`id`" in reason and "replace" in reason
+    assert open(tdc.EDR_AGENTS_FILE, "rb").read() == before
+    assert client.post("/api/edr/agents", json={"id": "acme-edr", "name": "ACME edr", "drivers": ["other.sys"]}).status_code == 200
+    stored = tdc._edr_agents_load()
+    assert [(a["id"], a["name"], a["drivers"]) for a in stored] == [("acme-edr", "ACME edr", ["other.sys"])]
+
+
+def test_an_empty_id_counts_as_no_id(box, client):
+    client.post("/api/edr/agents", json={"name": "One", "processes": ["one.exe"]})
+    for body_id in ("", None):
+        assert client.post("/api/edr/agents", json={"id": body_id, "name": "One", "processes": ["x.exe"]}).status_code == 409
+
+
+class UnreadableBox(Box):
+    def processes(self): return [{"pid": 4340, "image": "MsMpEng.exe", "started": None, "protection": None}]
+    def services(self): return [{"name": "WinDefend", "type": 16, "image_path": r"%NOSUCHVAR_TDC%\Defender\MsMpEng.exe",
+                                 "state": None}]
+
+
+def test_a_part_whose_path_was_not_read_is_not_told_it_was_a_share(box, client, monkeypatch, tdc):    # final review 3 and 4
+    monkeypatch.setattr(tdc, "_edr_system_api", UnreadableBox())
+    d = client.get("/api/edr/agents/defender").get_json()["dossier"]
+    process = next(p for p in d["parts"] if p["kind"] == "process" and p["state"] == "running")
+    service = next(p for p in d["parts"] if p["kind"] == "service" and p["name"] == "WinDefend")
+    assert process["name"] == "MsMpEng.exe" and process["path"] is None
+    assert service["path"] is None
+    for part in (process, service):
+        assert part["signature"]["verdict"] == "unread"
+        assert part["signature"]["detail"] == "no file path was read for this part"
+    assert service["state"] == "present" and "not read" in service["state_reason"]
+    assert process["protection"]["word"] == "not read"
+
+
+def test_the_store_and_its_temporary_files_are_ignored_by_git():                          # final review 6
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    names = ["webui/edr_results/agents.json", "webui/edr_results/.agents-abc123.tmp"]
+    done = subprocess.run(["git", "check-ignore", "--no-index", *names], cwd=root, capture_output=True, text=True)
+    assert done.stdout.split() == names, done.stdout + done.stderr

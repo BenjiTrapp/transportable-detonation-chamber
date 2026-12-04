@@ -44,6 +44,8 @@ webui/driver_results/
 # and the code pass of each beside it (webui/driver_code/ was its first name)
 webui/driver_code_results/
 webui/driver_code/
+# The own agents of the EDR HUNTING tab, and the .agents-*.tmp a write leaves if it did not finish
+webui/edr_results/
 webui/rizin_projects/
 # A write of submissions.json that did not finish (the file itself is in the repository)
 webui/submissions.json.tmp
