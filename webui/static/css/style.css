@@ -2806,6 +2806,26 @@ body.hex-resizing {
 }
 
 /* --- Detail Panel --- */
+/* The closed panel waits at translateX(100%), right of the window, and that put a page's worth of
+   scrollable overflow beside the whole app: anything that scrolls an element into view (a click that
+   a browser tool or a script makes, a focus) moved the page sideways under the top bar and showed the
+   empty panel, in every tab. The panel stays where it was (a fixed box of the window's size is its
+   containing block, as the window was) and this box clips it, which a fixed box does not carry into
+   the page's scrollable overflow. It lets every click through, and the open panel takes its own. */
+.detail-clip {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    overflow: hidden;
+    overflow: clip;
+    pointer-events: none;
+    z-index: 100;
+}
+.detail-clip > .detail-panel:not(.hidden) {
+    pointer-events: auto;
+}
 .detail-panel {
     position: absolute;
     top: 0;

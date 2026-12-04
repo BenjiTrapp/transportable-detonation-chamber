@@ -107,6 +107,7 @@ const answer = (url, status, data) => { answers[url] = { status, data }; };
 globalThis.switchTab = name => { jumps.push(['switchTab', name]); };
 globalThis.driverOpenDetail = id => { jumps.push(['driverOpenDetail', id]); return true; };
 globalThis.openProcessDetail = pid => { jumps.push(['openProcessDetail', pid]); };
+globalThis.showDetail = () => { jumps.push(['showDetail']); };
 globalThis.openLogsTab = (...args) => { jumps.push(['openLogsTab', ...args]); return true; };
 globalThis.showToast = (...args) => { toasts.push(args); };
 globalThis.confirm = () => true;
@@ -329,7 +330,7 @@ def test_the_help_guide_carries_the_tab_and_the_readme_names_it():
 @needs_node
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 112), ("theme-cyberpunk.css", 44), ("app.js", 190)):
+    for asset, version in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 191)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -935,6 +936,55 @@ def test_a_behaviour_that_arrives_after_another_process_was_chosen_is_dropped():
       out({ pid: edrState.behaviourPid });
     """ % (json.dumps(_dossier()), json.dumps(EVENTS)), PRELUDE)
     assert r == {"pid": "2"}
+
+
+@needs_node
+def test_behaviour_opens_no_detail_drawer_and_hands_the_page_no_process_link():
+    """Pressing BEHAVIOUR read Sysmon and drew events, and nothing else: no `showDetail`, no
+    `openProcessDetail`. What a reader saw as the drawer opening was the page scrolling sideways
+    (see the test of `.detail-clip`), but the block must not be able to open it either."""
+    r = _run_async(r"""
+      edrState.dossier = %s;
+      answer('/api/sysmon?pid=4242&max=50', 200, %s);
+      edrRender();
+      await edrShowBehaviour('4242');
+      const html = [els['edr-parts'].innerHTML, els['edr-behaviour'].innerHTML, els['edr-hooks'].innerHTML].join('');
+      out({ jumps, handlers: [...html.matchAll(/ on\w+="([^"(]+)\(/g)].map(m => m[1]),
+            attrs: [...html.matchAll(/ (data-[\w-]*pid[\w-]*|data-focus[\w-]*|data-sig[\w-]*)=/g)].map(m => m[1]) });
+    """ % (json.dumps(_dossier()), json.dumps(EVENTS)), PRELUDE)
+    assert r["jumps"] == [], r["jumps"]
+    assert r["handlers"] and set(r["handlers"]) <= {"edrShowBehaviour", "edrOpenProcess", "edrOpenLogs", "edrOpenDriver"}
+    assert r["attrs"] == [], "a data-pid on the page's own process links is what its generic handlers react to"
+    block = re.sub(r"//[^\n]*", "", _block())
+    assert "showDetail(" not in block and "closeDetail(" not in block
+    assert block.count("openProcessDetail(") == 1, "only edrOpenProcess opens an instance dossier"
+
+
+@needs_node
+def test_open_process_still_opens_the_instance_dossier_of_a_known_pid():
+    r = _run_async("""
+      state.processes = { '4242': { pid: 4242 } };
+      edrOpenProcess('4242');
+      out(jumps);
+    """, PRELUDE)
+    assert r == [["openProcessDetail", "4242"]]
+
+
+def test_the_closed_detail_panel_cannot_push_the_page_sideways():
+    """The closed panel waits at translateX(100%), right of the window. In the page's own scrollable
+    overflow that is a screen's width, and whatever scrolls an element into view (a click made by a
+    script or a browser tool, a focus) moved the page left under the top bar and showed the empty
+    panel, in every tab - DRIVERS' REFRESH as much as BEHAVIOUR. It sits in a fixed box that clips."""
+    html = _read(INDEX_HTML)
+    clip = html[html.index('<div class="detail-clip">'):]
+    assert clip.index('id="detail-panel"') < clip.index("</div>\n    </div>"), "the panel is inside the clipping box"
+    assert re.search(r'<div class="detail-clip">\s*<div id="detail-panel" class="detail-panel hidden">', html)
+    rules = _rules(STYLE_CSS)
+    body = rules[".detail-clip"]
+    for declaration in ("position: fixed", "overflow: clip", "pointer-events: none"):
+        assert declaration in body, declaration
+    assert "pointer-events: auto" in rules[".detail-clip > .detail-panel:not(.hidden)"]
+    assert "translateX(100%)" in rules[".detail-panel.hidden"], "the panel still slides in from the right"
 
 
 @needs_node
