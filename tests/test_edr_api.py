@@ -9,6 +9,9 @@ import os
 
 import pytest
 
+import driver_inventory
+import driver_record
+
 
 class Box:  # the reader of a test: Defender as the real box has it (design, "Gemessen")
     def processes(self): return [{"pid": 4340, "image": r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MsMpEng.exe", "started": 1.0, "protection": 0x31}]
@@ -388,3 +391,66 @@ def test_a_bad_id_is_400_and_an_unknown_one_404(box, client, bad):
 
 def test_a_bad_id_is_400_on_delete_too(box, client):
     assert client.delete("/api/edr/agents/x_y").status_code == 400
+
+
+def stored_drivers(tdc, *rows):
+    """Records as DRIVERS stores them - `paths` a list, no `path`, `loaded` a dict wherever a service or a base is
+    known - built through `driver_record.build` from inventory rows, not written by hand."""
+    found = [driver_inventory.Found(path=path, source="disk", service=service, base=base, size=size, state="ok",
+                                    detail=None) for path, service, base, size in rows]
+    records = driver_record.build(found, read=lambda path: b"MZ" + path.rsplit("\\", 1)[-1].lower().encode(),
+                                  verify=lambda path: dict(driver_record._UNVERIFIED), catalog=None, policy=None,
+                                  posture={}, now="2026-12-04T00:00:00+00:00")
+    for record in records:
+        tdc._driver_store(record, tdc._driver_records)
+    return records
+
+
+def defender_driver_parts(client):
+    d = client.get("/api/edr/agents/defender").get_json()["dossier"]
+    return [p for p in d["parts"] if p["kind"] == "driver"], d
+
+
+def test_a_driver_only_on_disk_is_present_by_the_driver_inventory_not_expected(box, client, tdc):
+    [record] = stored_drivers(tdc, (r"C:\Windows\System32\drivers\WdBoot.sys", None, None, None))
+    assert "path" not in record and record["paths"] == [r"C:\Windows\System32\drivers\WdBoot.sys"]
+    parts, d = defender_driver_parts(client)
+    boot = next(p for p in parts if p["name"] == "WdBoot.sys")
+    assert boot["state"] == "present" and boot["path"] == r"C:\Windows\System32\drivers\WdBoot.sys"
+    assert boot["sha256"] == record["sha256"]
+    assert boot["basis"].endswith("the driver inventory") and "service" not in boot["basis"]
+    listed = client.get("/api/edr/agents").get_json()["agents"][0]["summary"]
+    assert listed["found"] == d["summary"]["found"]
+
+
+def test_a_registered_driver_is_loaded_only_where_the_module_list_gave_a_base(box, client, tdc):
+    stored_drivers(tdc, (r"C:\Windows\System32\drivers\WdNisDrv.sys", "WdNisDrv", None, None),
+                   (r"C:\Windows\System32\drivers\WdBoot.sys", "WdBoot", 0xFFFFF80000000000, 0x9000))
+    parts, _ = defender_driver_parts(client)
+    nis = next(p for p in parts if p["name"] == "WdNisDrv.sys")
+    boot = next(p for p in parts if p["name"] == "WdBoot.sys")
+    assert nis["state"] == "present" and boot["state"] == "loaded"
+
+
+def test_a_record_with_two_paths_is_one_part_per_path(box, client, tdc):
+    [record] = stored_drivers(tdc, (r"C:\a\WdFilter.sys", None, None, None), (r"C:\b\WdFilter.sys", None, None, None))
+    assert len(record["paths"]) == 2          # the same bytes under two names: one record
+    parts, _ = defender_driver_parts(client)
+    by_path = {p["path"]: p for p in parts if p["name"] == "WdFilter.sys"}
+    assert {r"C:\a\WdFilter.sys", r"C:\b\WdFilter.sys"} <= set(by_path)
+    for path in (r"C:\a\WdFilter.sys", r"C:\b\WdFilter.sys"):
+        assert by_path[path]["state"] == "present" and by_path[path]["sha256"] == record["sha256"]
+
+
+def test_the_adapted_records_are_one_entry_per_path_with_the_basename(tdc):
+    stored_drivers(tdc, (r"C:\a\WdFilter.sys", "WdFilter", 5, 6), (r"C:\b\WdFilter.sys", None, None, None),
+                   (r"C:\b\Other.sys", None, None, None))
+    assert sorted(len(r["paths"]) for r in tdc._driver_stored()) == [1, 2]
+    records, error = tdc._edr_records()
+    assert error is None
+    assert sorted((r["name"], r["path"]) for r in records) == [
+        ("Other.sys", r"C:\b\Other.sys"), ("WdFilter.sys", r"C:\a\WdFilter.sys"),
+        ("WdFilter.sys", r"C:\b\WdFilter.sys")]
+    assert all(r["sha256"] for r in records)
+    assert [r["loaded"]["base"] for r in records if r["name"] == "WdFilter.sys"] == [5, 5]
+    assert [r["loaded"] for r in records if r["name"] == "Other.sys"] == [None]

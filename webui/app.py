@@ -19412,11 +19412,26 @@ def _edr_measurements():
 
 
 def _edr_records():
-    """`(the DRIVERS records, why there are none or None)`."""
+    """`(the DRIVERS records as `edr_agents.find_parts` reads them, why there are none or None)`.
+
+    A stored record (`driver_record`) is one file by its bytes and holds `paths`, a list, and
+    no `path`: it is adapted to one entry per path, `{sha256, name, path, loaded}`. `loaded`
+    is the record's own dict only where it has a `base`, which only the kernel's module list
+    gives; a service alone is a driver that is registered, not one that is in the kernel."""
     try:
-        return _driver_stored(), None
+        stored = _driver_stored()
     except Exception as exc:
         return [], f"the driver records could not be read: {type(exc).__name__}: {exc}"
+    entries = []
+    for record in stored:
+        loaded = record.get("loaded")
+        loaded = loaded if isinstance(loaded, dict) and loaded.get("base") is not None else None
+        paths = record.get("paths")
+        for path in paths if isinstance(paths, list) else []:
+            if isinstance(path, str) and path:
+                entries.append({"sha256": record.get("sha256"), "name": ntpath.basename(path),
+                                "path": path, "loaded": loaded})
+    return entries, None
 
 
 def _edr_sources(snapshot, records_error):
