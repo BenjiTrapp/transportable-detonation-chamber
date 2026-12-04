@@ -113,6 +113,10 @@ import driver_inventory
 import driver_policy
 import driver_record
 import driver_static
+# EDR HUNTING tab: an agent as a set of parts, and what the box has to find them in. Neither
+# knows Flask; the store, the signature cache and the routes are in "EDR HUNTING".
+import edr_agents
+import edr_system
 
 app = Flask(__name__)
 
@@ -19176,6 +19180,401 @@ def api_driver_rizin_copy(sha256):
         return jsonify({"error": DRIVER_CHANGED}), 409
     except OSError as exc:
         return jsonify({"error": str(exc)}), 501 if str(exc) == DRIVER_WINDOWS_ONLY else 500
+
+
+# --- EDR HUNTING ---
+# The tab says what an EDR is on this box: its processes with their protection, its drivers,
+# services and minifilter, each found by a name the definition lists and then held against
+# the signers the definition names. edr_agents decides every part and every verdict and
+# edr_system reads the box; what is here is the store of the user's own agents, the path of
+# a service's ImagePath, the signature cache and the routes.
+#
+# Every ImagePath comes out of a registry a detonated sample can write. A path is stat'ed or
+# handed to the Authenticode batch only where `_driver_local` lets it: a share would be an
+# SMB reach-out from inside the chamber. Such a part keeps its path - it is a finding - and
+# its signature says why it was not checked.
+
+EDR_RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "edr_results")
+EDR_AGENTS_FILE = os.path.join(EDR_RESULTS_DIR, "agents.json")
+EDR_SIGNATURE_CACHE_MAX = 4096      # answers kept before the cache starts over
+EDR_BUILTIN_REFUSED = "the built-in agent cannot be replaced"
+EDR_BAD_ID = "an agent id is 1 to 40 characters of a-z, 0-9 and -"
+EDR_FILE_GONE = "there is no file at this path, so its signature was not checked"
+_EDR_ID_RE = re.compile(r"[a-z0-9-]{1,40}")
+_EDR_QUOTED_RE = re.compile(r'^"([^"]*)"')
+_EDR_IMAGE_RE = re.compile(r"^(.*?\.(?:exe|sys))(?=\s|$)", re.I)
+_EDR_VAR_RE = re.compile(r"%([^%\\/]+)%")
+
+_edr_system_api = None          # a test's own reader; None is edr_system's Win32 one
+_edr_signature_cache = {}       # (path lower case, size, mtime_ns) -> the batch's answer
+_edr_signature_lock = threading.Lock()
+_edr_agents_lock = threading.Lock()
+
+
+def _edr_agents_load():
+    """The user's own agents, as stored. A missing file is none; a file that cannot be read,
+    is not JSON, is not a list or holds a definition `edr_agents.validate` refuses is a
+    `ValueError` with the reason - never `[]`, which would let the next save erase it."""
+    path = EDR_AGENTS_FILE
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} could not be read: {exc}") from exc
+    try:
+        stored = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{path} is not JSON: {exc}") from exc
+    if not isinstance(stored, list):
+        raise ValueError(f"{path} does not hold a list of agents")
+    if len(stored) > edr_agents.MAX_AGENTS:
+        raise ValueError(f"{path} holds {len(stored)} agents; the most is {edr_agents.MAX_AGENTS}")
+    agents, seen = [], set()
+    for index, entry in enumerate(stored, 1):
+        try:
+            agent = edr_agents.validate(entry)
+        except edr_agents.DefinitionError as exc:
+            raise ValueError(f"{path}: agent {index}: {exc}") from exc
+        if agent["id"] in edr_agents.RESERVED:
+            raise ValueError(f"{path}: agent {index} has the id of the built-in agent")
+        if agent["id"] in seen:
+            raise ValueError(f"{path}: agent {index} has the id `{agent['id']}` of an earlier one")
+        seen.add(agent["id"])
+        agents.append(agent)
+    return agents
+
+
+def _edr_agents_save(agents):
+    """The agents written whole or not at all: a temporary file beside the store, then
+    `os.replace`, so a crash leaves the old file and never half of the new one."""
+    directory = os.path.dirname(EDR_AGENTS_FILE)
+    os.makedirs(directory, exist_ok=True)
+    handle, temp = tempfile.mkstemp(prefix=".agents-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            json.dump(agents, fh, indent=2)
+        os.replace(temp, EDR_AGENTS_FILE)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _edr_agents_all():
+    """`(Defender and then the own agents, why the own ones are missing or None)`. A broken
+    store costs the own agents and not the built-in one."""
+    try:
+        own, error = _edr_agents_load(), None
+    except ValueError as exc:
+        own, error = [], str(exc)
+    return [copy.deepcopy(edr_agents.DEFENDER)] + own, error
+
+
+def _edr_image_path(value, system_root, env=None):
+    """The file a service's ImagePath starts, as the file system can open it, or None.
+
+    The executable is cut out first - the quoted part, else everything up to and including
+    the first `.exe` or `.sys` that a blank or the end follows (a user service carries its
+    arguments: `svchost.exe -k netsvcs -p`). Then `%VAR%` is expanded as Windows would, case
+    blind: `%SystemRoot%` and `%windir%` to `system_root`, the others from `env` (the
+    process's environment by default). A variable nobody knows stays as it is, and the path
+    is then answered as it came rather than joined to a root it may not belong to. What is
+    left goes through `_driver_resolve_path`, which knows the bare-relative, `\\SystemRoot\\`
+    and `\\??\\` shapes."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    quoted = _EDR_QUOTED_RE.match(text)
+    if quoted:
+        image = quoted.group(1).strip()
+    else:
+        cut = _EDR_IMAGE_RE.match(text)
+        image = cut.group(1).strip() if cut else text
+    if not image:
+        return None
+    environ = {str(k).upper(): v for k, v in (os.environ if env is None else env).items()}
+    unknown = []
+
+    def expand(match):
+        name = match.group(1).upper()
+        if name in ("SYSTEMROOT", "WINDIR"):
+            return system_root
+        if environ.get(name):
+            return environ[name]
+        unknown.append(match.group(0))
+        return match.group(0)
+
+    image = _EDR_VAR_RE.sub(expand, image)
+    if unknown:
+        return image
+    return _driver_resolve_path(image, system_root) or None
+
+
+def _edr_snapshot():
+    """`edr_system.snapshot()` with a `path` on every service row: its ImagePath resolved,
+    or None where it names none. A source's `error` and `skipped` stay as they were."""
+    snapshot = edr_system.snapshot(api=_edr_system_api)
+    root = _driver_system_root()
+    services = snapshot.get("services")
+    if isinstance(services, dict):
+        services["rows"] = [dict(row, path=_edr_image_path(row.get("image_path"), root))
+                            for row in services.get("rows") or []]
+    return snapshot
+
+
+def _edr_file_state(path):
+    """`(size, mtime_ns)` of the file at `path`, None where there is none. A path that is no
+    file on a drive of this box is None without being touched (`_driver_local`)."""
+    if not isinstance(path, str) or not _driver_local(path):
+        return None
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def _edr_files_readable():
+    """Whether a missing file here says the file is missing: off Windows a `C:\\` path is
+    looked for in the wrong place, and its absence says nothing about the box."""
+    return os.name == "nt"
+
+
+def _edr_signatures(paths):
+    """`({path lower case: the Authenticode answer}, why a path has none or None)`.
+
+    An answer is kept per path, size and mtime, so a file that changed is asked again;
+    what is not kept goes in one `_driver_verify_batch`. A path with no file state (gone,
+    or not one that may be opened) is not asked and has no answer. Only answers are
+    kept: a path the batch did not answer is asked again next time."""
+    answers, wanted = {}, {}
+    for path in paths:
+        low = (path or "").lower()
+        if not low or low in answers or low in wanted:
+            continue
+        state = _edr_file_state(path)
+        if state is None:
+            continue
+        key = (low,) + tuple(state)
+        with _edr_signature_lock:
+            cached = _edr_signature_cache.get(key)
+        if cached is not None:
+            answers[low] = cached
+        else:
+            wanted[low] = (path, key)
+    if not wanted:
+        return answers, None
+    found, reason = _driver_verify_batch([path for path, _ in wanted.values()])
+    unanswered = False
+    with _edr_signature_lock:
+        if len(_edr_signature_cache) + len(wanted) > EDR_SIGNATURE_CACHE_MAX:
+            _edr_signature_cache.clear()
+        for low, (_, key) in wanted.items():
+            answer = (found or {}).get(low)
+            if answer:
+                _edr_signature_cache[key] = answer
+                answers[low] = answer
+            else:
+                unanswered = True
+    return answers, (reason or "the signature was not checked") if unanswered else None
+
+
+def _edr_measurements():
+    """The syscall measurements of the scan history, as `edr_agents.hooks` reads them:
+    `{id, at, process, pid, deviations}`. None where the history could not be read."""
+    try:
+        out = []
+        for entry in _load_scan_history():
+            if not isinstance(entry, dict) or (entry.get("tool") or "") != "Syscalls":
+                continue
+            result = entry.get("result")
+            if not isinstance(result, dict):
+                continue
+            process = str(result.get("process") or "")
+            deviations = result.get("deviations")
+            out.append({
+                "id": entry.get("id") or "",
+                "at": entry.get("timestamp") or "",
+                "process": ntpath.basename(process.replace("/", "\\")) or (entry.get("filename") or ""),
+                "pid": result.get("pid"),
+                "deviations": [d for d in deviations if isinstance(d, dict)] if isinstance(deviations, list) else [],
+            })
+        return out
+    except Exception:
+        _log_logger.debug("the scan history could not be read for EDR HUNTING", exc_info=True)
+        return None
+
+
+def _edr_records():
+    """`(the DRIVERS records, why there are none or None)`."""
+    try:
+        return _driver_stored(), None
+    except Exception as exc:
+        return [], f"the driver records could not be read: {type(exc).__name__}: {exc}"
+
+
+def _edr_sources(snapshot, records_error):
+    sources = {name: ((snapshot or {}).get(name) or {}).get("error")
+               for name in ("processes", "services", "minifilters")}
+    sources["drivers"] = records_error
+    return sources
+
+
+def _edr_absent(part):
+    """A path the user named is `present` in `find_parts`, which opens nothing: here it
+    becomes `expected` where the box was looked at and has no file there."""
+    if part["kind"] != "path" or part["state"] != "present" or not _edr_files_readable():
+        return part
+    if _driver_local(part.get("path")) and _edr_file_state(part["path"]) is None:
+        return dict(part, state="expected")
+    return part
+
+
+def _edr_unchecked(part, answers, signers):
+    """A signature the batch was never asked about says why, instead of the batch's reason:
+    the path may not be opened, or there is no file at it."""
+    sig = part.get("signature") or {}
+    path = part.get("path")
+    if (not signers or sig.get("verdict") != "unread" or not path
+            or part["state"] in ("expected", "unread") or path.lower() in answers):
+        return part
+    if not _driver_local(path):
+        detail = DRIVER_PATH_REFUSED
+    elif _edr_files_readable() and _edr_file_state(path) is None:
+        detail = EDR_FILE_GONE
+    else:
+        return part
+    return dict(part, signature=dict(sig, detail=detail))
+
+
+def _edr_resolve(definitions, snapshot, records, records_error):
+    """`([(definition, parts with signatures)], the batch's reason)` for all definitions
+    at once: one snapshot, one signature batch. Where the driver records could not be read,
+    a driver no service names is unread, not expected."""
+    found = []
+    for definition in definitions:
+        parts = [_edr_absent(p) for p in edr_agents.find_parts(definition, snapshot, records)]
+        if records_error:
+            parts = [dict(p, state="unread", unread_reason=records_error)
+                     if p["kind"] == "driver" and p["state"] == "expected" else p for p in parts]
+        found.append(parts)
+    paths = [p["path"] for parts in found for p in parts
+             if p.get("path") and p["state"] not in ("expected", "unread")]
+    answers, reason = _edr_signatures(paths)
+    out = []
+    for definition, parts in zip(definitions, found):
+        signers = definition.get("signers") or []
+        signed = edr_agents.with_signatures(parts, answers, reason, signers)
+        out.append((definition, [_edr_unchecked(p, answers, signers) for p in signed]))
+    return out, reason
+
+
+def _edr_dossier(definition):
+    """Everything the tab says about one agent, with what each sentence rests on."""
+    snapshot = _edr_snapshot()
+    records, records_error = _edr_records()
+    [(definition, parts)], reason = _edr_resolve([definition], snapshot, records, records_error)
+    return {"agent": definition, "parts": parts, "summary": edr_agents.summary(parts),
+            "hooks": edr_agents.hooks(definition, _edr_measurements()),
+            "closed": edr_agents.closed_sections(_posture()),
+            "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error),
+            "signature_error": reason}
+
+
+@app.route("/api/edr/agents", methods=["GET"])
+def api_edr_agents():
+    """Every agent with its summary, Defender first, all of them out of one snapshot. A
+    store that cannot be read still lists Defender and names why the own agents are not
+    there in `agents_error`."""
+    agents, error = _edr_agents_all()
+    snapshot = _edr_snapshot()
+    records, records_error = _edr_records()
+    resolved, _ = _edr_resolve(agents, snapshot, records, records_error)
+    body = {"agents": [{"id": d["id"], "name": d["name"], "builtin": bool(d.get("builtin")),
+                        "summary": edr_agents.summary(parts)} for d, parts in resolved],
+            "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error)}
+    if error:
+        body["agents_error"] = error
+    return jsonify(body)
+
+
+@app.route("/api/edr/agents/<agent_id>", methods=["GET"])
+def api_edr_agent(agent_id):
+    """The dossier of one agent. A store that cannot be read costs the own agents, never
+    Defender, and no GET answers 500 for it: Defender's dossier carries `agents_error`, and
+    an id that is not Defender's is a 404 that says it could not be read, not that it is not there."""
+    if not _EDR_ID_RE.fullmatch(agent_id or ""):
+        return jsonify({"error": EDR_BAD_ID}), 400
+    agents, error = _edr_agents_all()
+    definition = next((a for a in agents if a["id"] == agent_id), None)
+    if definition is None:
+        if error:
+            # the store could not be read, so it is not known that there is no such agent
+            return jsonify({"error": f"agent `{agent_id}` could not be read: the store of own agents is broken",
+                            "agents_error": error}), 404
+        return jsonify({"error": f"no agent `{agent_id}`"}), 404
+    body = {"dossier": _edr_dossier(definition)}
+    if error:
+        body["agents_error"] = error
+    return jsonify(body)
+
+
+@app.route("/api/edr/agents", methods=["POST"])
+def api_edr_agent_save():
+    """An own agent created, or replaced where the body names its `id`. The store is read
+    first and written only when it could be read: a broken one is a 500 and stays as it is."""
+    try:
+        definition = edr_agents.validate(request.get_json(silent=True))
+    except edr_agents.DefinitionError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if definition["id"] in edr_agents.RESERVED:
+        return jsonify({"error": EDR_BUILTIN_REFUSED}), 409
+    with _edr_agents_lock:
+        try:
+            agents = _edr_agents_load()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 500
+        index = next((i for i, a in enumerate(agents) if a["id"] == definition["id"]), None)
+        if index is not None:
+            agents[index] = definition
+        elif len(agents) >= edr_agents.MAX_AGENTS:
+            return jsonify({"error": f"the store holds {edr_agents.MAX_AGENTS} agents, the most there may "
+                                     f"be: delete one first"}), 400
+        else:
+            agents.append(definition)
+        try:
+            _edr_agents_save(agents)
+        except OSError as exc:
+            return jsonify({"error": f"the agents could not be saved: {exc}"}), 500
+    return jsonify({"agent": definition})
+
+
+@app.route("/api/edr/agents/<agent_id>", methods=["DELETE"])
+def api_edr_agent_delete(agent_id):
+    """An own agent deleted; the built-in one is not the store's to delete."""
+    if not _EDR_ID_RE.fullmatch(agent_id or ""):
+        return jsonify({"error": EDR_BAD_ID}), 400
+    if agent_id in edr_agents.RESERVED:
+        return jsonify({"error": "the built-in agent cannot be deleted"}), 409
+    with _edr_agents_lock:
+        try:
+            agents = _edr_agents_load()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 500
+        kept = [a for a in agents if a["id"] != agent_id]
+        if len(kept) == len(agents):
+            return jsonify({"error": f"no agent `{agent_id}`"}), 404
+        try:
+            _edr_agents_save(kept)
+        except OSError as exc:
+            return jsonify({"error": f"the agents could not be saved: {exc}"}), 500
+    return jsonify({"deleted": agent_id})
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------
