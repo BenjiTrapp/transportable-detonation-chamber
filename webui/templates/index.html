@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=111">
+    <link rel="stylesheet" href="/static/css/style.css?v=112">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=43">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=44">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -96,6 +96,7 @@
                     <button class="tab" data-tab="rizin">Rizin</button>
                     <button class="tab" data-tab="syscalls">SYSCALLS</button>
                     <button class="tab" data-tab="drivers">DRIVERS</button>
+                    <button class="tab" data-tab="edr">EDR HUNTING</button>
                     <button class="tab" data-tab="litterbox">LitterBox</button>
                     <button class="tab" data-tab="submit">Submit</button>
                 </nav>
@@ -1605,6 +1606,67 @@
                 </div>
             </div>
 
+            <!-- EDR Hunting Tab -->
+            <div class="tab-content" id="tab-edr">
+                <div class="content-header">
+                    <span class="workbench-eyebrow">Kernel Workbench</span>
+                    <h2 data-info="An EDR as a product: its processes, drivers, services and minifilter, each found by a name the definition lists and held against the signers it names. The banner under this line says which posture the box stands in.">EDR hunting</h2>
+                    <div class="header-actions">
+                        <button type="button" class="btn btn-sm" id="edr-refresh" onclick="edrRefresh()" title="Read the agents, the posture and the open dossier again">Refresh</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="edr-new" onclick="edrNew()" title="Define an agent of your own: the names its processes, drivers and services carry and the signers its files should have">NEW AGENT</button>
+                    </div>
+                </div>
+                <div class="drivers-posture" id="edr-posture" role="status"></div>
+                <div class="edr-notice" id="edr-notice" role="status" hidden></div>
+                <div class="edr-work" id="edr-work">
+                    <div class="edr-list">
+                        <div class="edr-list-head" id="edr-list-head">AGENTS</div>
+                        <div class="edr-rows" id="edr-rows"></div>
+                    </div>
+                    <div class="edr-dossier" id="edr-dossier">
+                        <section class="drivers-panel" id="edr-parts-panel" aria-label="Parts">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="Every part the definition names, with the rule that found it, its state and the verdict of its signature. A mismatch stands first: a file under the right name signed by someone else.">PARTS</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-parts"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-behaviour-panel" aria-label="Behaviour">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="What Sysmon recorded of a running process of this agent, chosen in PARTS and counted by event ID. It reads the event log and changes nothing.">BEHAVIOUR</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-behaviour"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-hooks-panel" aria-label="Hooks">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="What this agent hooks in other processes, as far as the stored syscall measurements say. The section names which of the three answers it rests on.">HOOKS</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-hooks"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-inside-panel" aria-label="Inside view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The view into the memory and the modules of this agent. It is closed, and the reasons are the state of this box.">INSIDE</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-inside"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-kernel-panel" aria-label="Kernel view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The kernel callbacks of this agent and the dispatch table of its driver. It is closed, and the reasons are the state of this box.">KERNEL</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-kernel"></div>
+                        </section>
+                    </div>
+                </div>
+                <details class="edr-fold" id="edr-fold">
+                    <summary class="edr-fold-summary">Fold or open the definition of the chosen agent</summary>
+                    <section class="drivers-panel" id="edr-definition-panel" aria-label="Definition">
+                        <div class="drivers-panel-head">
+                            <h3 class="drivers-panel-title" data-info="The names this agent is looked for by and the signers its files are held against. The built-in agent is read only; an own one can be changed or deleted.">DEFINITION</h3>
+                        </div>
+                        <div class="drivers-panel-body" id="edr-definition"></div>
+                    </section>
+                </details>
+            </div>
+
             <!-- ETW Browser Tab -->
             <div class="tab-content" id="tab-etw">
                 <div class="content-header">
@@ -1913,6 +1975,10 @@
                             <p>The banner at the top is the posture of the box, read as it <em>is</em>: Secure Boot, HVCI, the Microsoft vulnerable-driver blocklist, test signing, kernel debugging and whether MakeMePPL is <em>loaded</em> (a module in the kernel now, not a service that is registered). It turns red when the box stands in the <strong>workbench</strong> posture &mdash; one of those switches away from a detonation chamber &mdash; because a sample detonated in it behaves differently, and every finding below was taken in it; each record keeps its own copy of the posture, and the dossier shows it. A switch nothing could read is named as not read, never as off. The dossier on the right has four sections: <em>Identity</em> and <em>Static</em> are filled here; <em>Dynamic</em> and <em>Kernel</em> name the plan that fills them. Nothing in this tab loads, unloads or installs a driver, and nothing changes the blocklist.</p>
                         </div>
                         <div class="help-guide-item">
+                            <h4>EDR HUNTING</h4>
+                            <p>An EDR is a bundle, not a file: a protected process, its driver, its minifilter and its services. An <em>agent</em> is the definition of one product, the names its processes, drivers, services and minifilters carry and the signers its files should have; Microsoft Defender is built in and read only, and NEW AGENT defines one of your own (never found by a list of products: you name what you installed). The left list has one row per agent: how many parts were found, how many are <em>expected, not found</em> and how many were <em>not read</em>, the protection level of its main process and the loudest signature verdict. PARTS lists every part with the rule that found it, its state and the verdict of its signature, and a file under the right name that somebody else signed stands first. The two states are different sentences: <em>expected, not found</em> says the source was read and does not have the part (a finding), <em>not read</em> says nobody could look and gives the reason. A signature that nobody checked reads <em>signature not checked</em>, never <em>signed by</em>, and a Microsoft attestation signature says only that the driver passed Microsoft's signing. BEHAVIOUR lists what Sysmon recorded of a running process you choose in PARTS, counted by event ID. HOOKS lists the deviations of the stored syscall measurements that point into a module of the agent, and says whether there is no measurement, none names the agent, or the history could not be read; a quiet result is a result. INSIDE and KERNEL are closed, with their reasons and no button. The banner at the top is the one of DRIVERS. Nothing here loads, unloads or ends anything.</p>
+                        </div>
+                        <div class="help-guide-item">
                             <h4>LitterBox</h4>
                             <p>Files in the LitterBox sandbox with static, dynamic and EDR results.</p>
                         </div>
@@ -2189,6 +2255,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=189"></script>
+    <script src="/static/js/app.js?v=190"></script>
 </body>
 </html>

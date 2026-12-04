@@ -498,6 +498,7 @@ function switchTab(tabName) {
     }
     if (tabName === 'syscalls') syscallsTabShown();
     if (tabName === 'drivers') driversTabShown();
+    if (tabName === 'edr') edrTabShown();
 }
 
 // Fetch scanner/EMBER tool availability and update badges + dashboard state.
@@ -34188,4 +34189,674 @@ async function driversRunInventory() {
 function driversTabShown() {
     renderDrivers();
     driversRefresh();
+}
+
+// =============================================
+// EDR HUNTING
+// =============================================
+// An EDR is a product, not a file: a protected process, its driver, its
+// minifilter and its services. An agent is the definition of one (the names its
+// parts carry and the signers its files should have), /api/edr/agents resolves
+// it against the box, and this tab says what was found and what each sentence
+// rests on. The banner is the one of DRIVERS - driversPostureHtml over the same
+// /api/posture - because no finding here is readable without it, and this tab
+// works out no posture of its own.
+//
+// Four ways of saying a thing wrongly, which most of this block is written against:
+//   * `expected` and `unread` are two different sentences. `expected` says the
+//     source was read and does not have the part - a finding. `unread` says nobody
+//     could look, and carries the reason. Neither is worded as the other.
+//   * a signature nobody checked is "signature not checked", never "signed by".
+//     A mismatch - a file under the right name signed by someone else - stands first.
+//   * `match` and `attested` are not painted in a success colour: a signature that
+//     matches says the file is what its name says, not that it is harmless.
+//   * INSIDE and KERNEL show their reasons and no button: a control that does
+//     nothing without PPL costs the trust in everything else on the page.
+//
+// Every name, path, signer, reason and event of this tab comes off the box (a
+// service writes its own ImagePath, a process its own image), so all of it goes
+// through escapeHtml.
+const EDR_STATE_WORDS = {
+    running: 'running', loaded: 'loaded', present: 'present, not running',
+    expected: 'expected, not found', unread: 'not read',
+};
+const EDR_VERDICT_WORDS = {
+    match: 'signed by {matched}', attested: 'Microsoft attestation only', mismatch: 'signed by someone else',
+    unsigned: 'unsigned', invalid: 'signature invalid', unread: 'signature not checked', 'n/a': '–',
+};
+const EDR_HOOK_WORDS = {
+    'no-measurement': 'No syscall measurement is stored. A SCAN in SYSCALLS of a process this agent watches is what '
+        + 'would show its hooks.',
+    'none-names-this-agent': '{count} stored measurements, none with a hook into a module of this agent.',
+    unread: 'The scan history could not be read: {detail}',
+};
+// The lists of a definition, in the order the form and the read-only view show them
+const EDR_DEFINITION_FIELDS = [
+    { key: 'processes', label: 'Process names', hint: 'MsMpEng.exe' },
+    { key: 'drivers', label: 'Driver names', hint: 'WdFilter.sys' },
+    { key: 'services', label: 'Service names', hint: 'WinDefend' },
+    { key: 'minifilters', label: 'Minifilter names', hint: 'WdFilter' },
+    { key: 'paths', label: 'Paths named by you', hint: 'C:\\Program Files\\Acme\\agent.exe' },
+    { key: 'signers', label: 'Signers (O= or CN= of the subject)', hint: 'Microsoft Corporation' },
+    { key: 'modules', label: 'Hook modules (* allowed)', hint: 'mpclient.dll' },
+];
+const EDR_BEHAVIOUR_MAX = 50;       // events asked of /api/sysmon, which cuts at its own limit as well
+
+let edrState = {
+    agents: [], selected: '', dossier: null, dossierError: '', posture: null, postureError: '',
+    behaviour: null, behaviourPid: '', behaviourError: '', editing: '', error: '', notice: '',
+    agentsError: '', loaded: false,
+};
+
+async function edrApi(url, options) {
+    try {
+        const resp = await fetch(url, options);
+        let data = null;
+        try { data = await resp.json(); } catch { data = null; }
+        return { ok: resp.ok, status: resp.status, data: data !== null && typeof data === 'object' ? data : {} };
+    } catch (e) {
+        return { ok: false, status: 0, data: { error: e && e.message ? e.message : 'Connection lost' } };
+    }
+}
+
+function edrErrorText(result) {
+    const text = result.data && typeof result.data.error === 'string' ? result.data.error : '';
+    return text || `The server answered with status ${result.status}.`;
+}
+
+// --- The words ----------------------------------------------------------------
+
+function edrStateWord(state) {
+    const key = String(state ?? '');
+    return Object.prototype.hasOwnProperty.call(EDR_STATE_WORDS, key) ? EDR_STATE_WORDS[key] : key;
+}
+
+// The verdict of a signature as a key. A part without one was not checked: that is
+// `unread`, and the one thing it must never become is a match.
+function edrVerdictKey(signature) {
+    const verdict = signature && typeof signature === 'object' ? signature.verdict : '';
+    return verdict ? String(verdict) : 'unread';
+}
+
+function edrVerdictWord(signature) {
+    const sig = signature && typeof signature === 'object' ? signature : {};
+    const key = edrVerdictKey(sig);
+    if (!Object.prototype.hasOwnProperty.call(EDR_VERDICT_WORDS, key)) return key;
+    const matched = sig.matched ? String(sig.matched) : 'a listed signer';
+    return EDR_VERDICT_WORDS[key].replace('{matched}', () => matched);
+}
+
+// The mismatch stands first and the rest keep the order the dossier came in.
+function edrSortedParts(parts) {
+    const list = Array.isArray(parts) ? parts.filter(part => part && typeof part === 'object') : [];
+    const loud = part => edrVerdictKey(part.signature) === 'mismatch';
+    return [...list.filter(loud), ...list.filter(part => !loud(part))];
+}
+
+function edrEmptyHtml(text) {
+    return `<p class="edr-empty">${escapeHtml(text)}</p>`;
+}
+
+function edrFactHtml(name, value) {
+    return `<span class="edr-fact"><span class="edr-fact-name">${escapeHtml(name)}</span> `
+        + `<span class="edr-fact-value">${escapeHtml(value)}</span></span>`;
+}
+
+function edrHasPid(part) {
+    return (part.kind === 'process' || part.kind === 'path') && part.state === 'running'
+        && Number.isInteger(part.pid) && part.pid >= 0;
+}
+
+// What each kind of part carries beyond its name: the facts the box read of it.
+function edrFactsHtml(part) {
+    const facts = [];
+    if (edrHasPid(part)) {
+        facts.push(edrFactHtml('PID', String(part.pid)));
+        facts.push(edrFactHtml('started', typeof part.started === 'number'
+            ? formatAlertTime(part.started * 1000) : 'not read'));
+    }
+    if (part.protection && typeof part.protection === 'object') {
+        const raw = part.protection.raw ? ` (${part.protection.raw})` : '';
+        facts.push(edrFactHtml('protection', `${part.protection.word || 'not read'}${raw}`));
+    }
+    if (part.kind === 'service' || part.kind === 'driver') {
+        if (part.service_state) facts.push(edrFactHtml('service', String(part.service_state)));
+    }
+    if (part.kind === 'minifilter') {
+        if (part.altitude !== null && part.altitude !== undefined) facts.push(edrFactHtml('altitude', String(part.altitude)));
+        if (part.frame !== null && part.frame !== undefined) facts.push(edrFactHtml('frame', String(part.frame)));
+        if (part.instances !== null && part.instances !== undefined) facts.push(edrFactHtml('instances', String(part.instances)));
+    }
+    if (part.path) facts.push(`<span class="edr-fact edr-fact-path"><span class="edr-fact-name">path</span> `
+        + `<code class="edr-fact-value">${escapeHtml(part.path)}</code></span>`);
+    return facts.join('');
+}
+
+// The line a driver part ends in: its record in DRIVERS where the inventory has one,
+// else the sentence that says it has not. A part that was not found has no file, so
+// it has neither.
+function edrDriverLinkHtml(part) {
+    if (part.kind !== 'driver' || part.state === 'expected' || part.state === 'unread') return '';
+    const sha = String(part.sha256 || '');
+    if (/^[0-9a-f]{64}$/i.test(sha)) {
+        return `<button type="button" class="edr-link" onclick="edrOpenDriver(${jsArg(sha)})" `
+            + 'title="Open the record of this file in DRIVERS">in DRIVERS ▸</button>';
+    }
+    return '<span class="edr-muted">not in the driver inventory yet</span>';
+}
+
+function edrSignatureHtml(part) {
+    const sig = part.signature && typeof part.signature === 'object' ? part.signature : {};
+    const key = edrVerdictKey(sig);
+    const detail = typeof sig.detail === 'string' && sig.detail && sig.detail !== part.unread_reason ? sig.detail : '';
+    const subject = sig.subject && key !== 'unread' && key !== 'n/a' && !detail.includes(String(sig.subject))
+        ? ` <code class="edr-subject">${escapeHtml(sig.subject)}</code>` : '';
+    return `<div class="edr-part-sig edr-verdict-${cssToken(key)}">`
+        + `<span class="edr-verdict-word">${escapeHtml(edrVerdictWord(sig))}</span>`
+        + (detail ? ` <span class="edr-muted">${escapeHtml(detail)}</span>` : '') + subject + '</div>';
+}
+
+function edrPartHtml(part) {
+    const state = String(part.state ?? '');
+    const reason = state === 'unread'
+        ? `<div class="edr-part-reason">${escapeHtml(part.unread_reason || 'no reason was given')}</div>` : '';
+    const behaviour = edrHasPid(part)
+        ? `<button type="button" class="edr-link" onclick="edrShowBehaviour(${jsArg(String(part.pid))})" `
+          + `aria-pressed="${edrState.behaviourPid === String(part.pid) ? 'true' : 'false'}" `
+          + 'title="What Sysmon recorded of this process">BEHAVIOUR ▸</button>' : '';
+    const link = edrDriverLinkHtml(part);
+    return `<li class="edr-part edr-part-${cssToken(state)}" data-verdict="${cssToken(edrVerdictKey(part.signature))}">`
+        + '<div class="edr-part-head">'
+        + `<span class="edr-kind">${escapeHtml(part.kind)}</span>`
+        + `<span class="edr-part-name">${escapeHtml(part.name)}</span>`
+        + `<span class="edr-state edr-state-${cssToken(state)}">${escapeHtml(edrStateWord(state))}</span>`
+        + (behaviour || link ? `<span class="edr-part-links">${behaviour}${link}</span>` : '') + '</div>'
+        + reason
+        + `<div class="edr-part-basis">${escapeHtml(part.basis)}</div>`
+        + edrSignatureHtml(part)
+        + (edrFactsHtml(part) ? `<div class="edr-part-facts">${edrFactsHtml(part)}</div>` : '') + '</li>';
+}
+
+function edrCountsWord(summary, parts) {
+    const found = summary && typeof summary === 'object' ? summary
+        : { found: parts.filter(p => ['running', 'loaded', 'present'].includes(p.state)).length,
+            expected: parts.filter(p => p.state === 'expected').length,
+            unread: parts.filter(p => p.state === 'unread').length };
+    return `${found.found} found · ${found.expected} expected, not found · ${found.unread} not read`;
+}
+
+function edrPartsHtml(dossier) {
+    if (!dossier || typeof dossier !== 'object') return edrEmptyHtml('Choose an agent.');
+    const parts = edrSortedParts(dossier.parts);
+    const sources = dossier.sources && typeof dossier.sources === 'object' ? dossier.sources : {};
+    const unreadSources = Object.keys(sources).filter(name => sources[name])
+        .map(name => `${name}: ${sources[name]}`);
+    const notes = [];
+    if (dossier.read_at) notes.push(`read ${formatAlertTime(dossier.read_at)}`);
+    if (unreadSources.length) notes.push(`not read: ${unreadSources.join('; ')}`);
+    if (dossier.signature_error) notes.push(`signatures: ${dossier.signature_error}`);
+    return `<div class="edr-counts">${escapeHtml(edrCountsWord(dossier.summary, parts))}</div>`
+        + (parts.length ? `<ul class="edr-parts">${parts.map(edrPartHtml).join('')}</ul>`
+            : edrEmptyHtml('The definition of this agent names nothing to look for.'))
+        + (notes.length ? `<div class="edr-sources edr-muted">${escapeHtml(notes.join(' · '))}</div>` : '');
+}
+
+// --- BEHAVIOUR ----------------------------------------------------------------
+
+// The one line of an event that says what it did, whatever its type.
+function edrEventDetail(ev) {
+    const address = ev.dst_ip ? `${ev.dst_ip}${ev.dst_port ? `:${ev.dst_port}` : ''}` : '';
+    return [ev.target, ev.commandline, ev.query, ev.loaded_image, address, ev.details, ev.result]
+        .find(value => value !== null && value !== undefined && value !== '') || '';
+}
+
+function edrEventCounts(events) {
+    const counts = new Map();
+    for (const ev of events) {
+        const id = ev.event_id;
+        const entry = counts.get(id) || { id, count: 0, type: String(ev.type ?? '') };
+        entry.count += 1;
+        counts.set(id, entry);
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || Number(a.id) - Number(b.id));
+}
+
+function edrBehaviourEventsHtml(pid) {
+    if (edrState.behaviourError) return edrEmptyHtml(edrState.behaviourError);
+    const events = edrState.behaviour;
+    if (events === null) return edrEmptyHtml(`Reading what Sysmon recorded of PID ${pid}…`);
+    if (!events.length) {
+        return edrEmptyHtml(`No Sysmon event of PID ${pid} was returned: Sysmon may not be running here, or its log `
+            + 'holds none of this process.');
+    }
+    const counts = edrEventCounts(events).map(entry =>
+        `<span class="edr-eid"><strong>EID ${escapeHtml(entry.id)}</strong> <span>${entry.count}</span> `
+        + `<span class="edr-muted">${escapeHtml(entry.type)}</span></span>`).join('');
+    const rows = events.slice(0, EDR_BEHAVIOUR_MAX).map(ev => '<li class="edr-event">'
+        + `<span class="edr-event-time">${escapeHtml(formatAlertTime(ev.timestamp))}</span>`
+        + `<span class="edr-event-type">EID ${escapeHtml(ev.event_id)} ${escapeHtml(ev.type)}</span>`
+        + `<span class="edr-event-detail">${escapeHtml(edrEventDetail(ev))}</span></li>`).join('');
+    return `<div class="edr-eids">${counts}</div><ul class="edr-events">${rows}</ul>`;
+}
+
+function edrBehaviourHtml(dossier) {
+    if (!dossier || typeof dossier !== 'object') return edrEmptyHtml('Choose an agent.');
+    const parts = Array.isArray(dossier.parts) ? dossier.parts : [];
+    const pid = edrState.behaviourPid;
+    if (pid) {
+        const part = parts.find(item => item && String(item.pid) === pid);
+        return '<div class="edr-behaviour-head">'
+            + `<span class="edr-behaviour-who">PID ${escapeHtml(pid)}${part ? ` · ${escapeHtml(part.name)}` : ''}</span>`
+            + `<button type="button" class="edr-link" onclick="edrOpenProcess(${jsArg(pid)})" `
+            + 'title="The instance dossier of this process">Open process</button>'
+            + `<button type="button" class="edr-link" onclick="edrOpenLogs(${jsArg(pid)})" `
+            + 'title="Search this process in LOGS">in LOGS ▸</button></div>' + edrBehaviourEventsHtml(pid);
+    }
+    if (parts.some(edrHasPid)) return edrEmptyHtml('Choose a running process in PARTS to see what Sysmon recorded of it.');
+    const unread = parts.filter(part => part && part.kind === 'process' && part.state === 'unread');
+    if (unread.length) {
+        return edrEmptyHtml('The processes of this box could not be read, so it is not known whether a process of '
+            + `this agent is running: ${[...new Set(unread.map(part => part.unread_reason || 'no reason was given'))].join('; ')}`);
+    }
+    return edrEmptyHtml('No process of this agent is running, so there is nothing of it for Sysmon to have recorded.');
+}
+
+// --- HOOKS --------------------------------------------------------------------
+
+function edrHookHitHtml(hit) {
+    return '<li class="edr-hit">'
+        + `<span class="edr-hit-at">${escapeHtml(hit.at ? formatAlertTime(hit.at) : '')}</span>`
+        + `<span class="edr-hit-process">${escapeHtml(hit.process)}${hit.pid !== null && hit.pid !== undefined ? ` (PID ${escapeHtml(hit.pid)})` : ''}</span>`
+        + `<span class="edr-hit-syscall">${escapeHtml(hit.syscall)}</span>`
+        + `<span class="edr-hit-owner">${escapeHtml(hit.target_owner)}</span>`
+        + `<span class="edr-hit-pattern">${escapeHtml(hit.pattern)}</span>`
+        + `<span class="edr-hit-state">${escapeHtml(hit.state)}</span>`
+        + `<span class="edr-hit-measurement edr-muted">${escapeHtml(hit.measurement)}</span></li>`;
+}
+
+// What the answer rests on is named: no measurement stored, measurements stored and
+// none naming this agent, the hits themselves, or a history that could not be read.
+// "none names this agent" is a result, not a gap, and is not worded as one.
+function edrHooksHtml(hooks) {
+    if (!hooks || typeof hooks !== 'object') return edrEmptyHtml('Choose an agent.');
+    const detail = String(hooks.detail ?? '');
+    if (hooks.state === 'no-measurement') return edrEmptyHtml(EDR_HOOK_WORDS['no-measurement']);
+    if (hooks.state === 'unread') {
+        return edrEmptyHtml(EDR_HOOK_WORDS.unread.replace('{detail}', () => detail));
+    }
+    if (hooks.state === 'none-names-this-agent') {
+        // `count` of this answer is the number of hits, which is none here: the number of
+        // measurements is in the sentence the server wrote
+        const found = /^(\d+) measurement/.exec(detail);
+        const n = found ? Number(found[1]) : null;
+        const text = EDR_HOOK_WORDS['none-names-this-agent'].replace('{count} stored measurements',
+            () => (n === null ? 'Stored measurements exist' : `${n} stored measurement${n === 1 ? '' : 's'}`));
+        const note = /\(([^)]*)\)\s*$/.exec(detail);
+        return `<p class="edr-empty">${escapeHtml(text)}${note ? ` <span class="edr-muted">(${escapeHtml(note[1])})</span>` : ''}</p>`;
+    }
+    if (hooks.state === 'found') {
+        const hits = Array.isArray(hooks.hits) ? hooks.hits.filter(hit => hit && typeof hit === 'object') : [];
+        const cut = Number.isInteger(hooks.count) && hooks.count > hits.length
+            ? `<p class="edr-muted">Showing the first ${hits.length} of ${hooks.count}.</p>` : '';
+        return `<p class="edr-hooks-said">${escapeHtml(detail)}</p><ul class="edr-hits">${hits.map(edrHookHitHtml).join('')}</ul>${cut}`;
+    }
+    return edrEmptyHtml(`The state of this answer is not known: ${String(hooks.state ?? '')}`);
+}
+
+// --- INSIDE and KERNEL: closed, with their reasons and no control ---------------
+
+function edrClosedHtml(closed, view) {
+    const reasons = closed && typeof closed === 'object' ? closed : {};
+    return (view ? [view] : ['inside', 'kernel']).map(name => {
+        const list = (Array.isArray(reasons[name]) ? reasons[name] : []).filter(text => typeof text === 'string' && text);
+        return `<div class="edr-closed" data-view="${cssToken(name)}"><p class="edr-closed-said">Closed.</p>`
+            + (list.length ? `<ul class="edr-reasons">${list.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`
+                : '<p class="edr-muted">The server gave no reason.</p>') + '</div>';
+    }).join('');
+}
+
+// --- DEFINITION ---------------------------------------------------------------
+
+function edrDefinitionHtml(agent) {
+    const given = agent && typeof agent === 'object' ? agent : null;
+    const list = field => (given && Array.isArray(given[field.key]) ? given[field.key] : []);
+    if (given && given.builtin === true) {
+        const rows = EDR_DEFINITION_FIELDS.map(field => {
+            const values = list(field);
+            return `<dt class="edr-def-name">${escapeHtml(field.label)}</dt><dd class="edr-def-value">`
+                + (values.length ? values.map(value => `<code>${escapeHtml(value)}</code>`).join(' ')
+                    : '<span class="edr-muted">none</span>') + '</dd>';
+        }).join('');
+        return '<p class="edr-muted">This is the built-in agent: its definition is read only. Define an agent of your '
+            + 'own with NEW AGENT.</p>'
+            + `<p class="edr-def-title">${escapeHtml(given.name)} <span class="edr-built">built-in</span></p>`
+            + `<dl class="edr-def">${rows}</dl>`;
+    }
+    const fields = EDR_DEFINITION_FIELDS.map(field => `<label class="edr-field"><span class="edr-field-name">${escapeHtml(field.label)}</span>`
+        + `<textarea id="edr-def-${field.key}" rows="3" spellcheck="false" autocomplete="off" `
+        + `placeholder="${escapeHtml(field.hint)}">${escapeHtml(list(field).join('\n'))}</textarea></label>`).join('');
+    const remove = given && given.id
+        ? `<button type="button" class="btn btn-sm" onclick="edrDelete(${jsArg(given.id)})" `
+          + 'title="Remove this definition from the store; nothing on the box is touched">DELETE</button>' : '';
+    return '<p class="edr-muted">One entry to a line. Names are base names without a path; the signers are the O= or CN= '
+        + 'of the certificate subject a part should carry. The signature checks the parts the names found, and never '
+        + 'finds one.</p>'
+        + '<div class="edr-form"><label class="edr-field"><span class="edr-field-name">Name</span>'
+        + `<input type="text" id="edr-def-name" maxlength="80" autocomplete="off" spellcheck="false" value="${escapeHtml(given ? given.name : '')}"></label>`
+        + `${fields}<div class="edr-form-actions"><button type="button" class="btn btn-sm btn-primary" onclick="edrSave()" `
+        + `title="Store this definition">SAVE</button>${remove}</div></div>`;
+}
+
+// --- The list -----------------------------------------------------------------
+
+function edrRowHtml(agent, selected) {
+    const summary = agent.summary && typeof agent.summary === 'object' ? agent.summary : null;
+    const protection = summary && summary.protection && typeof summary.protection === 'object'
+        ? String(summary.protection.word || 'not read') : '';
+    const verdict = summary ? edrVerdictWord({ verdict: summary.loudest }) : '';
+    const counts = summary ? edrCountsWord(summary, []) : 'not counted';
+    const builtin = agent.builtin === true ? ' <span class="edr-built">built-in</span>' : '';
+    const label = `${agent.name}${agent.builtin === true ? ', built-in' : ''}: ${counts}`;
+    return `<button type="button" class="edr-row${selected ? ' selected' : ''}" data-id="${escapeHtml(agent.id)}" `
+        + `aria-pressed="${selected ? 'true' : 'false'}" aria-label="${escapeHtml(label)}" onclick="edrOpen(${jsArg(agent.id)})">`
+        + `<span class="edr-row-name">${escapeHtml(agent.name)}${builtin}</span>`
+        + `<span class="edr-row-counts">${escapeHtml(counts)}</span>`
+        + (summary ? `<span class="edr-row-protection" title="${escapeHtml(protection)}">${escapeHtml(protection)}</span>`
+            + `<span class="edr-row-verdict edr-verdict-${cssToken(edrVerdictKey({ verdict: summary.loudest }))}">${escapeHtml(verdict)}</span>` : '')
+        + '</button>';
+}
+
+// --- Rendering ----------------------------------------------------------------
+
+function edrRenderPosture() {
+    const host = document.getElementById('edr-posture');
+    if (host) host.innerHTML = driversPostureHtml(edrState.posture, edrState.postureError);
+}
+
+// What the tab has to say beside its panels, as text: the store of own agents that
+// could not be read (Defender stays) and the last thing a SAVE or DELETE answered.
+function edrRenderNotice() {
+    const host = document.getElementById('edr-notice');
+    if (!host) return;
+    const lines = [];
+    if (edrState.agentsError) {
+        lines.push('The own agents could not be read, so only the built-in one is listed: ' + edrState.agentsError);
+    }
+    if (edrState.notice) lines.push(edrState.notice);
+    host.textContent = lines.join('\n');
+    host.hidden = !lines.length;
+}
+
+function edrRenderRows() {
+    const host = document.getElementById('edr-rows');
+    const head = document.getElementById('edr-list-head');
+    if (head) head.textContent = edrState.agents.length ? `AGENTS · ${edrState.agents.length}` : 'AGENTS';
+    if (!host) return;
+    if (edrState.error) host.innerHTML = edrEmptyHtml(edrState.error);
+    else if (!edrState.loaded) host.innerHTML = edrEmptyHtml('Reading the agents of this box…');
+    else if (!edrState.agents.length) host.innerHTML = edrEmptyHtml('No agent is defined.');
+    else host.innerHTML = edrState.agents.map(agent => edrRowHtml(agent, agent.id === edrState.selected)).join('');
+}
+
+function edrRenderBehaviour() {
+    const host = document.getElementById('edr-behaviour');
+    if (host) host.innerHTML = edrState.dossier ? edrBehaviourHtml(edrState.dossier) : edrDossierWaitingHtml();
+}
+
+// What a panel of the dossier says while there is none
+function edrDossierWaitingHtml() {
+    if (edrState.dossierError) return edrEmptyHtml('No dossier.');
+    if (edrState.editing === 'new') return edrEmptyHtml('Save the new agent to see its parts.');
+    return edrEmptyHtml(edrState.selected ? 'Reading the dossier of this agent…' : 'Choose an agent.');
+}
+
+// The form is drawn again only when another agent is shown: a refresh must not take
+// what was typed into it.
+function edrRenderDefinition() {
+    const host = document.getElementById('edr-definition');
+    if (!host) return;
+    const key = edrState.editing === 'new' ? ':new' : edrState.dossier && edrState.dossier.agent
+        ? String(edrState.dossier.agent.id) : '';
+    if (host.dataset.agent === key && host.innerHTML) return;
+    host.dataset.agent = key;
+    if (edrState.editing === 'new') host.innerHTML = edrDefinitionHtml(null);
+    else host.innerHTML = edrState.dossier ? edrDefinitionHtml(edrState.dossier.agent) : edrDossierWaitingHtml();
+}
+
+function edrRenderDossier() {
+    const dossier = edrState.dossier;
+    const parts = document.getElementById('edr-parts');
+    if (parts) {
+        parts.innerHTML = dossier ? edrPartsHtml(dossier)
+            : edrState.dossierError ? edrEmptyHtml(`The dossier of this agent could not be read: ${edrState.dossierError}`)
+                : edrDossierWaitingHtml();
+    }
+    edrRenderBehaviour();
+    const hooks = document.getElementById('edr-hooks');
+    if (hooks) hooks.innerHTML = dossier ? edrHooksHtml(dossier.hooks) : edrDossierWaitingHtml();
+    for (const view of ['inside', 'kernel']) {
+        const host = document.getElementById(`edr-${view}`);
+        if (host) host.innerHTML = dossier ? edrClosedHtml(dossier.closed, view) : edrDossierWaitingHtml();
+    }
+    edrRenderDefinition();
+}
+
+function edrRender() {
+    edrRenderPosture();
+    edrRenderNotice();
+    edrRenderRows();
+    edrRenderDossier();
+}
+
+// --- Loading ------------------------------------------------------------------
+
+async function edrLoadAgents() {
+    const r = await edrApi('/api/edr/agents');
+    if (r.ok) {
+        edrState.agents = Array.isArray(r.data.agents) ? r.data.agents.filter(a => a && typeof a === 'object') : [];
+        edrState.agentsError = typeof r.data.agents_error === 'string' ? r.data.agents_error : '';
+        edrState.error = '';
+        edrState.loaded = true;
+    } else {
+        edrState.error = edrErrorText(r);
+    }
+    return r.ok;
+}
+
+async function edrLoadPosture() {
+    const r = await edrApi('/api/posture');
+    edrState.postureError = r.ok ? '' : edrErrorText(r);
+    if (r.ok) edrState.posture = r.data;
+    return r.ok;
+}
+
+// An agent was chosen: its dossier. Another agent opened meanwhile makes the answer
+// stale, and it is dropped. The process chosen in BEHAVIOUR is kept while the same
+// agent is read again, and asked of Sysmon again.
+async function edrOpen(id) {
+    const key = String(id ?? '');
+    const same = edrState.selected === key;
+    edrState.selected = key;
+    edrState.editing = '';
+    edrState.dossierError = '';
+    if (!same) {
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+        edrState.behaviourError = '';
+    }
+    edrRender();
+    const r = await edrApi(`/api/edr/agents/${encodeURIComponent(key)}`);
+    if (edrState.selected !== key) return false;
+    if (typeof r.data.agents_error === 'string') edrState.agentsError = r.data.agents_error;
+    if (r.ok && r.data.dossier && typeof r.data.dossier === 'object') {
+        edrState.dossier = r.data.dossier;
+    } else {
+        edrState.dossier = null;
+        edrState.dossierError = r.ok ? 'The server answered without a dossier.' : edrErrorText(r);
+    }
+    edrRender();
+    if (edrState.dossier && same && edrState.behaviourPid) edrShowBehaviour(edrState.behaviourPid);
+    return !!edrState.dossier;
+}
+
+// Read everything again: the agents, the posture and the dossier that is open.
+async function edrRefresh() {
+    const answers = await Promise.all([edrLoadAgents(), edrLoadPosture()]);
+    const known = edrState.agents.some(agent => agent.id === edrState.selected);
+    if (edrState.loaded && edrState.agents.length && edrState.editing !== 'new' && !known) {
+        edrState.selected = edrState.agents[0].id;
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+    }
+    edrRender();
+    if (edrState.selected) await edrOpen(edrState.selected);
+    return answers.every(Boolean);
+}
+
+function edrTabShown() {
+    edrRender();
+    edrRefresh();
+}
+
+// --- BEHAVIOUR: what Sysmon recorded of one process -----------------------------
+
+async function edrShowBehaviour(pid) {
+    const key = String(pid ?? '');
+    edrState.behaviourPid = key;
+    edrState.behaviour = null;
+    edrState.behaviourError = '';
+    edrRenderBehaviour();
+    const r = await edrApi(`/api/sysmon?pid=${encodeURIComponent(key)}&max=${EDR_BEHAVIOUR_MAX}`);
+    if (edrState.behaviourPid !== key) return false;
+    const events = Array.isArray(r.data) ? r.data : [];
+    if (r.ok && events.length === 1 && events[0] && typeof events[0].error === 'string') {
+        edrState.behaviour = [];
+        edrState.behaviourError = events[0].error;
+    } else if (r.ok && Array.isArray(r.data)) {
+        edrState.behaviour = events.filter(ev => ev && typeof ev === 'object');
+    } else {
+        edrState.behaviour = [];
+        edrState.behaviourError = edrErrorText(r);
+    }
+    edrRenderBehaviour();
+    return !edrState.behaviourError;
+}
+
+// The instance dossier of the process. A PID TDC has no instance of is not opened: the
+// dossier would be empty, and the toast says why.
+function edrOpenProcess(pid) {
+    const key = String(pid ?? '');
+    const known = typeof state === 'object' && state && state.processes && state.processes[key];
+    if (!known) {
+        showToast('info', 'No instance dossier', `TDC's process list has no instance with PID ${key}, so there is `
+            + 'no instance dossier to open. What Sysmon recorded of it is in BEHAVIOUR.');
+        return false;
+    }
+    openProcessDetail(key);
+    return true;
+}
+
+// The search of LOGS for this process: by its image where the dossier knows it, else by its PID alone.
+function edrOpenLogs(pid) {
+    const key = String(pid ?? '');
+    const parts = edrState.dossier && Array.isArray(edrState.dossier.parts) ? edrState.dossier.parts : [];
+    const part = parts.find(item => item && String(item.pid) === key && item.path);
+    return openLogsTab((part ? `image=${logsQuote(part.path)} ` : '') + `pid=${logsQuote(key)}`);
+}
+
+// A driver part's record in DRIVERS: the tab opens, and the record with it. DRIVERS reads the
+// records itself, and shows the one chosen as soon as they are there.
+async function edrOpenDriver(sha256) {
+    switchTab('drivers');
+    return driverOpenDetail(sha256);
+}
+
+// --- DEFINITION: NEW AGENT, SAVE, DELETE ----------------------------------------
+
+function edrFieldValue(name) {
+    const field = document.getElementById(`edr-def-${name}`);
+    return field ? String(field.value ?? '') : '';
+}
+
+function edrLines(text) {
+    return String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+}
+
+function edrForgetDefinition() {
+    const host = document.getElementById('edr-definition');
+    if (host) host.dataset.agent = '';
+}
+
+function edrNew() {
+    edrState.editing = 'new';
+    edrState.selected = '';
+    edrState.dossier = null;
+    edrState.dossierError = '';
+    edrState.behaviour = null;
+    edrState.behaviourPid = '';
+    edrState.behaviourError = '';
+    edrState.notice = '';
+    edrForgetDefinition();
+    const fold = document.getElementById('edr-fold');
+    if (fold) fold.open = true;
+    edrRender();
+    const name = document.getElementById('edr-def-name');
+    if (name && typeof name.focus === 'function') name.focus();
+    return true;
+}
+
+// The definition as typed, to the store. A refusal is said in the notice and the form is
+// left as it was: what was typed is not drawn over.
+async function edrSave() {
+    const body = { name: edrFieldValue('name').trim() };
+    for (const field of EDR_DEFINITION_FIELDS) body[field.key] = edrLines(edrFieldValue(field.key));
+    const own = edrState.editing === 'new' ? null : edrState.dossier && edrState.dossier.agent;
+    if (own && own.id && own.builtin !== true) body.id = own.id;
+    const r = await edrApi('/api/edr/agents', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+        edrState.notice = edrErrorText(r);
+        edrRenderNotice();
+        showToast('error', 'The agent was not saved', edrState.notice);
+        return false;
+    }
+    const saved = r.data.agent && typeof r.data.agent === 'object' ? r.data.agent : null;
+    edrState.notice = '';
+    edrState.editing = '';
+    edrState.selected = saved ? String(saved.id) : edrState.selected;
+    edrState.dossier = null;
+    edrForgetDefinition();
+    await edrRefresh();
+    return true;
+}
+
+async function edrDelete(id) {
+    const key = String(id ?? '');
+    const known = edrState.dossier && edrState.dossier.agent && edrState.dossier.agent.id === key
+        ? edrState.dossier.agent : edrState.agents.find(agent => agent.id === key);
+    const name = known && known.name ? known.name : key;
+    if (typeof confirm !== 'function'
+        || !confirm(`Delete the agent '${name}'? Its definition is removed from the store. Nothing on the box is touched.`)) {
+        return false;
+    }
+    const r = await edrApi(`/api/edr/agents/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    if (!r.ok) {
+        edrState.notice = edrErrorText(r);
+        edrRenderNotice();
+        showToast('error', 'The agent was not deleted', edrState.notice);
+        return false;
+    }
+    edrState.notice = '';
+    if (edrState.selected === key) {
+        edrState.selected = '';
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+    }
+    edrForgetDefinition();
+    await edrRefresh();
+    return true;
 }
