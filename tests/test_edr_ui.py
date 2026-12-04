@@ -378,6 +378,32 @@ def test_the_banner_is_the_drivers_banner():
         assert name in json.dumps(posture)
 
 
+REAL_BOX = {"secure_boot": True, "hvci": False, "blocklist": True, "testsigning": False, "kernel_debug": False,
+            "makemeppl": False}
+
+
+@needs_node
+def test_both_tabs_carry_the_same_eyebrow_and_the_same_banner():
+    for tab in ("drivers", "edr"):
+        markup = _tab_markup(tab)
+        assert 'class="workbench-eyebrow">Kernel Workbench<' in markup, tab
+        header = markup[markup.index('<div class="content-header">'):]
+        assert header.index("workbench-eyebrow") < header.index("<h2"), tab
+    posture = _posture(**REAL_BOX)
+    r = _run_node(EDR_FUNCTIONS + ["driversRenderPosture"], """(async () => {
+      globalThis.driversState = { posture: %s, postureError: '' };
+      els['drivers-posture'] = { innerHTML: '' };
+      answer('/api/posture', 200, %s);
+      answer('/api/edr/agents', 200, %s);
+      answer('/api/edr/agents/defender', 200, { dossier: %s });
+      await edrRefresh();
+      driversRenderPosture();
+      out({ edr: els['edr-posture'].innerHTML, drivers: els['drivers-posture'].innerHTML });
+    })();""" % (json.dumps(posture), json.dumps(posture), json.dumps(_agents()), json.dumps(_dossier())), PRELUDE)
+    assert r["edr"] and r["edr"] == r["drivers"]
+    # 6b adds the assertion that this banner carries data-stance="capable" (it needs C1)
+
+
 @needs_node
 def test_a_posture_that_could_not_be_read_goes_to_the_banner_as_its_error():
     r = _run_async("""
