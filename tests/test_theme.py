@@ -113,7 +113,7 @@ def _literal(line, m):
 
 
 def test_style_css_has_no_literal_colors_outside_root():
-    css = _without_first_root_block(_strip_comments(open(STYLE_CSS, encoding="utf-8").read()))
+    css = _without_first_root_block(_strip_comments(_raw(STYLE_CSS)))
     hits = [
         f"line {lineno}: {_literal(line, m)}"
         for lineno, line in enumerate(css.split("\n"), 1)
@@ -160,7 +160,13 @@ def test_style_css_colour_variables_are_defined():
 
 
 def _raw(path):
-    return open(path, encoding="utf-8").read()
+    """The bytes of a file as text, with the handle closed. Ten UI test modules read through this one.
+
+    Hygiene and nothing more: 3.9 and 3.12 carry the same default ResourceWarning filter (measured), and no run
+    of this suite reports one either way. Four more open reads of this file and about a hundred across the other
+    test modules are untouched."""
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
 
 
 def _read(path):
@@ -2067,7 +2073,8 @@ def _repo_texts():
         full = os.path.join(ROOT, path)
         if not os.path.isfile(full):            # deleted, not staged yet
             continue
-        data = open(full, "rb").read()
+        with open(full, "rb") as handle:
+            data = handle.read()
         if data[:2] in (b"\xff\xfe", b"\xfe\xff"):      # UTF-16 text (PowerShell, .reg)
             data = data.decode("utf-16", "replace").encode()
         elif b"\0" in data:                     # images and other binary files
