@@ -202,8 +202,8 @@ def edr_definition_html(agent):
     return _html("edrDefinitionHtml", agent)
 
 
-def edr_hooks_html(hooks):
-    return _html("edrHooksHtml", hooks)
+def edr_hooks_html(hooks, agent=None):
+    return _html("edrHooksHtml", hooks, agent)
 
 
 def edr_behaviour_html(dossier, pid="", events=None, error=""):
@@ -367,7 +367,6 @@ def _agents(*rows, **what):
 
 
 @needs_node
-@needs_node
 def test_the_banner_is_the_drivers_banner():
     """edrRefresh writes driversPostureHtml(posture) into #edr-posture, nothing of its own."""
     posture = _posture(testsigning=True)
@@ -379,7 +378,6 @@ def test_the_banner_is_the_drivers_banner():
         assert name in json.dumps(posture)
 
 
-@needs_node
 @needs_node
 def test_a_posture_that_could_not_be_read_goes_to_the_banner_as_its_error():
     r = _run_async("""
@@ -393,7 +391,6 @@ def test_a_posture_that_could_not_be_read_goes_to_the_banner_as_its_error():
 
 # --- The words ----------------------------------------------------------------------------
 
-@needs_node
 @needs_node
 def test_the_state_and_verdict_words_are_the_ones_of_the_design():
     r = _run_node([], "out({ states: EDR_STATE_WORDS, verdicts: EDR_VERDICT_WORDS, hooks: EDR_HOOK_WORDS });")
@@ -410,7 +407,6 @@ def test_the_state_and_verdict_words_are_the_ones_of_the_design():
 
 
 @needs_node
-@needs_node
 def test_a_mismatch_is_the_loudest_line_of_the_dossier():
     html = edr_parts_html(DOSSIER_WITH_MISMATCH_LAST)
     assert html.index("signed by someone else") < html.index("signed by Microsoft Corporation")
@@ -421,7 +417,6 @@ def test_a_mismatch_is_the_loudest_line_of_the_dossier():
     assert names == ["B.exe", "A.exe", "C.exe"], names
 
 
-@needs_node
 @needs_node
 def test_expected_and_unread_are_two_words():
     html = edr_parts_html(DOSSIER_EXPECTED_AND_UNREAD)
@@ -435,7 +430,6 @@ def test_expected_and_unread_are_two_words():
 
 
 @needs_node
-@needs_node
 def test_an_unchecked_signature_never_reads_as_signed():
     html = edr_parts_html(DOSSIER_UNREAD_SIGNATURES)
     assert "signature not checked" in html
@@ -443,7 +437,6 @@ def test_an_unchecked_signature_never_reads_as_signed():
     assert "edr-verdict-unread" in html and "edr-verdict-match" not in html
 
 
-@needs_node
 @needs_node
 def test_every_verdict_has_its_own_words_and_a_match_names_who_matched():
     words = {}
@@ -458,7 +451,6 @@ def test_every_verdict_has_its_own_words_and_a_match_names_who_matched():
     assert "why" in edr_parts_html(_dossier(_part(signature=_sig("invalid", detail="why"))))
 
 
-@needs_node
 @needs_node
 def test_every_part_names_the_rule_that_found_it_and_its_state():
     parts = [_part(), _part(kind="service", name="WinDefend", state="present", pid=None, path=r"C:\x\svc.exe",
@@ -481,7 +473,6 @@ def test_every_part_names_the_rule_that_found_it_and_its_state():
     assert "not read" in unread and ">none<" not in unread
 
 
-@needs_node
 @needs_node
 def test_text_from_the_box_reaches_the_page_escaped():
     hostile = "<img src=x onerror=alert(1)>"
@@ -530,7 +521,6 @@ def test_a_driver_part_links_to_its_drivers_record():
 
 
 @needs_node
-@needs_node
 def test_opening_a_drivers_record_switches_to_drivers_and_asks_for_that_record():
     r = _run_async("""
       const first = await edrOpenDriver(%s);
@@ -565,7 +555,6 @@ def test_a_new_agent_has_an_empty_form_with_save_and_no_delete():
 
 
 @needs_node
-@needs_node
 def test_save_posts_the_definition_and_opens_the_agent_it_stored():
     r = _run_async("""
       els['edr-def-name'] = { value: ' Acme EDR ' };
@@ -596,7 +585,6 @@ def test_save_posts_the_definition_and_opens_the_agent_it_stored():
 
 
 @needs_node
-@needs_node
 def test_saving_an_own_agent_keeps_its_id():
     r = _run_async("""
       els['edr-def-name'] = { value: 'Acme EDR' };
@@ -611,7 +599,6 @@ def test_saving_an_own_agent_keeps_its_id():
     assert r["id"] == "acme-edr" and r["name"] == "Acme EDR"
 
 
-@needs_node
 @needs_node
 def test_a_definition_the_server_refuses_says_why_and_keeps_what_was_typed():
     r = _run_async("""
@@ -628,7 +615,6 @@ def test_a_definition_the_server_refuses_says_why_and_keeps_what_was_typed():
     assert r["editing"] == "new" and r["form"] == "what was typed", "the form is not drawn again over the text"
 
 
-@needs_node
 @needs_node
 def test_delete_asks_first_and_only_deletes_an_own_agent():
     r = _run_async("""
@@ -655,7 +641,6 @@ def test_delete_asks_first_and_only_deletes_an_own_agent():
 # --- The dossier: opening, sources and notices -------------------------------------------------
 
 @needs_node
-@needs_node
 def test_opening_an_agent_asks_for_its_dossier_and_writes_the_five_sections():
     r = _run_async("""
       answer('/api/edr/agents/defender', 200, { dossier: %s });
@@ -673,7 +658,6 @@ def test_opening_an_agent_asks_for_its_dossier_and_writes_the_five_sections():
 
 
 @needs_node
-@needs_node
 def test_the_dossier_that_cannot_be_read_says_so_and_not_that_there_are_no_parts():
     r = _run_async("""
       answer('/api/edr/agents/acme-edr', 404, { error: 'agent `acme-edr` could not be read: the store of own agents is broken',
@@ -687,7 +671,6 @@ def test_the_dossier_that_cannot_be_read_says_so_and_not_that_there_are_no_parts
     assert "agents.json is not JSON" in r["notice"]
 
 
-@needs_node
 @needs_node
 def test_a_broken_store_is_a_notice_and_defender_stays():
     store = "/x/agents.json is not JSON: Expecting value"
@@ -705,7 +688,6 @@ def test_a_broken_store_is_a_notice_and_defender_stays():
 
 
 @needs_node
-@needs_node
 def test_a_notice_that_no_longer_holds_is_taken_away():
     r = _run_async("""
       edrState.agentsError = 'the store is broken';
@@ -720,7 +702,6 @@ def test_a_notice_that_no_longer_holds_is_taken_away():
 
 
 @needs_node
-@needs_node
 def test_the_refresh_opens_defender_first_and_a_selection_stays():
     first = _refresh()
     assert first["state"]["selected"] == "defender"
@@ -730,7 +711,6 @@ def test_the_refresh_opens_defender_first_and_a_selection_stays():
     assert kept["state"]["selected"] == "defender"
 
 
-@needs_node
 @needs_node
 def test_a_dossier_that_arrives_after_another_agent_was_chosen_is_dropped():
     r = _run_async("""
@@ -762,7 +742,6 @@ def test_the_parts_panel_says_how_many_were_found_expected_and_not_read():
 
 
 @needs_node
-@needs_node
 def test_the_agents_list_says_what_each_agent_is_made_of():
     rows = _agents({"id": "defender", "name": "Microsoft Defender", "builtin": True,
                     "summary": {"found": 5, "expected": 1, "unread": 2, "loudest": "unread",
@@ -788,7 +767,6 @@ def test_the_agents_list_says_what_each_agent_is_made_of():
 
 
 @needs_node
-@needs_node
 def test_an_empty_list_says_what_it_is_and_the_list_that_cannot_be_read_says_why():
     r = _run_async("""
       edrRenderRows();
@@ -801,9 +779,32 @@ def test_an_empty_list_says_what_it_is_and_the_list_that_cannot_be_read_says_why
     assert "status 500" in r["after"] and "No agent" not in r["after"]
 
 
+@needs_node
+def test_a_failed_dossier_load_leaves_no_waiting_text_in_the_definition():
+    r = _run_async("""
+      answer('/api/edr/agents/acme-edr', 500, { error: 'the store exploded' });
+      const ok = await edrOpen('acme-edr');
+      out({ ok, definition: els['edr-definition'].innerHTML, parts: els['edr-parts'].innerHTML,
+            hooks: els['edr-hooks'].innerHTML });
+    """, PRELUDE)
+    assert r["ok"] is False and "the store exploded" in r["parts"]
+    for where in ("definition", "hooks"):
+        assert "Reading the dossier" not in r[where], where
+    assert "No dossier" in r["definition"]
+    # and a dossier that arrives later still draws the form over the waiting text
+    r = _run_async("""
+      globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ dossier: %s }) });
+      edrState.selected = 'acme-edr';
+      edrRender();
+      const waiting = els['edr-definition'].innerHTML;
+      await edrOpen('acme-edr');
+      out({ waiting, after: els['edr-definition'].innerHTML });
+    """ % json.dumps(_dossier(agent=OWN)), PRELUDE)
+    assert "Reading the dossier" in r["waiting"] and "edrSave(" in r["after"]
+
+
 # --- BEHAVIOUR -------------------------------------------------------------------------------
 
-@needs_node
 @needs_node
 def test_behaviour_without_a_chosen_process_says_how_to_choose_one():
     html = edr_behaviour_html(_dossier())
@@ -811,7 +812,6 @@ def test_behaviour_without_a_chosen_process_says_how_to_choose_one():
     assert "edrShowBehaviour(" not in html or "button" not in html.split("Choose")[0]
 
 
-@needs_node
 @needs_node
 def test_behaviour_without_a_running_process_says_there_is_nothing_to_record():
     gone = _dossier(_part(state="expected", pid=None, path=None, protection=None,
@@ -822,7 +822,6 @@ def test_behaviour_without_a_running_process_says_there_is_nothing_to_record():
 
 
 @needs_node
-@needs_node
 def test_behaviour_of_a_process_list_nobody_could_read_does_not_say_none_is_running():
     unread = _dossier(_part(state="unread", pid=None, path=None, protection=None, unread_reason="access denied",
                             signature=_sig("unread", detail="access denied")))
@@ -831,7 +830,6 @@ def test_behaviour_of_a_process_list_nobody_could_read_does_not_say_none_is_runn
     assert "could not be read" in html and "access denied" in html
 
 
-@needs_node
 @needs_node
 def test_a_running_process_part_offers_its_behaviour_and_nothing_else_does():
     html = edr_parts_html(_dossier(_part(), _part(name="NisSrv.exe", pid=77),
@@ -850,7 +848,6 @@ EVENTS = [{"timestamp": "2026-12-03T10:00:03+00:00", "event_id": 3, "type": "Net
 
 
 @needs_node
-@needs_node
 def test_behaviour_counts_the_events_by_eid_and_lists_them_escaped():
     html = edr_behaviour_html(_dossier(), pid="4242", events=EVENTS)
     text = _texts(html)
@@ -865,7 +862,6 @@ def test_behaviour_counts_the_events_by_eid_and_lists_them_escaped():
 
 
 @needs_node
-@needs_node
 def test_behaviour_that_could_not_be_read_or_is_empty_says_which():
     waiting = edr_behaviour_html(_dossier(), pid="4242", events=None)
     assert "Reading" in waiting and "4242" in waiting
@@ -875,7 +871,6 @@ def test_behaviour_that_could_not_be_read_or_is_empty_says_which():
     assert "Sysmon not available locally" in failed and "No Sysmon event" not in failed
 
 
-@needs_node
 @needs_node
 def test_choosing_a_process_asks_sysmon_for_its_pid_and_keeps_the_error_apart():
     r = _run_async("""
@@ -900,7 +895,6 @@ def test_choosing_a_process_asks_sysmon_for_its_pid_and_keeps_the_error_apart():
 
 
 @needs_node
-@needs_node
 def test_a_behaviour_that_arrives_after_another_process_was_chosen_is_dropped():
     r = _run_async("""
       edrState.dossier = %s;
@@ -917,7 +911,6 @@ def test_a_behaviour_that_arrives_after_another_process_was_chosen_is_dropped():
     assert r == {"pid": "2"}
 
 
-@needs_node
 @needs_node
 def test_the_two_jumps_of_behaviour_go_where_they_say():
     r = _run_async("""
@@ -941,24 +934,32 @@ def test_the_two_jumps_of_behaviour_go_where_they_say():
 # --- HOOKS ------------------------------------------------------------------------------------
 
 @needs_node
-@needs_node
 def test_hooks_say_what_each_state_rests_on():
     none = edr_hooks_html({"state": "no-measurement", "count": 0, "hits": [], "detail": "no syscall measurement is stored"})
     assert "No syscall measurement is stored. A SCAN in SYSCALLS of a process this agent watches is what would " \
            "show its hooks." in none
-    names = edr_hooks_html({"state": "none-names-this-agent", "count": 0, "hits": [],
-                            "detail": "3 measurements, none names this agent"})
+    names = edr_hooks_html({"state": "none-names-this-agent", "count": 0, "measurements": 3, "hits": [],
+                            "detail": "3 measurements, none names this agent"}, DEFENDER)
     assert "3 stored measurements, none with a hook into a module of this agent." in names
-    one = edr_hooks_html({"state": "none-names-this-agent", "count": 0, "hits": [],
-                          "detail": "1 measurement, none names this agent (the definition names no hook module)"})
-    assert "1 stored measurement, none" in one and "the definition names no hook module" in one
-    unread = edr_hooks_html({"state": "unread", "count": 0, "hits": [], "detail": "the scan history could not be read"})
-    assert "The scan history could not be read: the scan history could not be read" in unread
+    assert "names no hook module" not in names
+    one = edr_hooks_html({"state": "none-names-this-agent", "count": 0, "measurements": 1, "hits": [],
+                          "detail": "wording the page does not read"}, dict(DEFENDER, modules=[]))
+    assert "1 stored measurement, none" in one and "1 stored measurements" not in one
+    assert "the definition names no hook module" in one
+    # the number is the server's `measurements`, never taken out of the sentence of `detail`
+    assert "7 stored measurements" in edr_hooks_html({"state": "none-names-this-agent", "count": 0, "measurements": 7,
+                                                      "hits": [], "detail": "3 measurements, none names this agent"})
+    # one phrase once: the server's own sentence is not said twice, and a detail that adds something follows
+    said = {"state": "unread", "count": 0, "measurements": 0, "hits": []}
+    for detail in ("the scan history could not be read", "The scan history could not be read."):
+        text = _texts(edr_hooks_html(dict(said, detail=detail)))
+        assert text.lower().count("the scan history could not be read") == 1, text
+    more = _texts(edr_hooks_html(dict(said, detail="disk gone <b>")))
+    assert more.count("The scan history could not be read") == 1 and "disk gone" in more and "<b>" not in more
     # a quiet result is not worded as a gap and a gap is not worded as a result
     assert "No syscall measurement" not in names and "none with a hook" not in none
 
 
-@needs_node
 @needs_node
 def test_hooks_that_were_found_name_measurement_process_syscall_and_pattern_escaped():
     hits = [{"measurement": "m1", "at": "2026-12-03T09:00:00+00:00", "process": "<img src=x>.exe", "pid": 12,

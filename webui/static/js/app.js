@@ -34477,22 +34477,27 @@ function edrHookHitHtml(hit) {
 // What the answer rests on is named: no measurement stored, measurements stored and
 // none naming this agent, the hits themselves, or a history that could not be read.
 // "none names this agent" is a result, not a gap, and is not worded as one.
-function edrHooksHtml(hooks) {
+function edrHooksHtml(hooks, agent) {
     if (!hooks || typeof hooks !== 'object') return edrEmptyHtml('Choose an agent.');
     const detail = String(hooks.detail ?? '');
     if (hooks.state === 'no-measurement') return edrEmptyHtml(EDR_HOOK_WORDS['no-measurement']);
     if (hooks.state === 'unread') {
+        // the server's own sentence says the same thing as the lead: it is not said twice
+        const lead = 'The scan history could not be read';
+        const bare = detail.trim().replace(/[.\s]+$/, '').toLowerCase();
+        if (!bare || bare === lead.toLowerCase()) return edrEmptyHtml(`${lead}.`);
+        if (bare.startsWith(lead.toLowerCase())) return edrEmptyHtml(detail);
         return edrEmptyHtml(EDR_HOOK_WORDS.unread.replace('{detail}', () => detail));
     }
     if (hooks.state === 'none-names-this-agent') {
-        // `count` of this answer is the number of hits, which is none here: the number of
-        // measurements is in the sentence the server wrote
-        const found = /^(\d+) measurement/.exec(detail);
-        const n = found ? Number(found[1]) : null;
+        // `count` is the number of hits, which is none here; `measurements` is how many were looked at
+        const n = hooks.measurements;
+        if (!Number.isInteger(n) || n < 1) return edrEmptyHtml(detail);
         const text = EDR_HOOK_WORDS['none-names-this-agent'].replace('{count} stored measurements',
-            () => (n === null ? 'Stored measurements exist' : `${n} stored measurement${n === 1 ? '' : 's'}`));
-        const note = /\(([^)]*)\)\s*$/.exec(detail);
-        return `<p class="edr-empty">${escapeHtml(text)}${note ? ` <span class="edr-muted">(${escapeHtml(note[1])})</span>` : ''}</p>`;
+            () => `${n} stored measurement${n === 1 ? '' : 's'}`);
+        const modules = agent && typeof agent === 'object' && Array.isArray(agent.modules) ? agent.modules : null;
+        const note = modules && !modules.length ? ' <span class="edr-muted">(the definition names no hook module)</span>' : '';
+        return `<p class="edr-empty">${escapeHtml(text)}${note}</p>`;
     }
     if (hooks.state === 'found') {
         const hits = Array.isArray(hooks.hits) ? hooks.hits.filter(hit => hit && typeof hit === 'object') : [];
@@ -34615,8 +34620,10 @@ function edrDossierWaitingHtml() {
 function edrRenderDefinition() {
     const host = document.getElementById('edr-definition');
     if (!host) return;
+    // waiting and failed are keys of their own: a form is redrawn when what stands in its place changes
     const key = edrState.editing === 'new' ? ':new' : edrState.dossier && edrState.dossier.agent
-        ? String(edrState.dossier.agent.id) : '';
+        ? String(edrState.dossier.agent.id)
+        : edrState.dossierError ? `:error:${edrState.dossierError}` : `:waiting:${edrState.selected}`;
     if (host.dataset.agent === key && host.innerHTML) return;
     host.dataset.agent = key;
     if (edrState.editing === 'new') host.innerHTML = edrDefinitionHtml(null);
@@ -34633,7 +34640,7 @@ function edrRenderDossier() {
     }
     edrRenderBehaviour();
     const hooks = document.getElementById('edr-hooks');
-    if (hooks) hooks.innerHTML = dossier ? edrHooksHtml(dossier.hooks) : edrDossierWaitingHtml();
+    if (hooks) hooks.innerHTML = dossier ? edrHooksHtml(dossier.hooks, dossier.agent) : edrDossierWaitingHtml();
     for (const view of ['inside', 'kernel']) {
         const host = document.getElementById(`edr-${view}`);
         if (host) host.innerHTML = dossier ? edrClosedHtml(dossier.closed, view) : edrDossierWaitingHtml();

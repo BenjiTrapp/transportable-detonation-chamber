@@ -123,6 +123,18 @@ def test_hooks_tell_no_measurement_from_none_naming_this_agent():
     assert hooks(DEFENDER, None)["state"] == "unread"
 
 
+def test_hooks_say_how_many_measurements_were_looked_at_apart_from_how_many_hits():
+    one = {"id": "s1", "at": "t", "process": "notepad.exe", "pid": 1,
+           "deviations": [{"name": "NtOpenProcess", "target_owner": "acmehook.dll", "pattern": "jmp", "state": "hooked"}]}
+    two = dict(one, id="s2")
+    quiet = hooks(DEFENDER, [one, two])
+    assert (quiet["state"], quiet["count"], quiet["measurements"]) == ("none-names-this-agent", 0, 2)
+    acme = validate({"name": "Acme", "processes": ["a.exe"], "modules": ["acme*.dll"]})
+    found = hooks(acme, [one, two])
+    assert (found["state"], found["count"], found["measurements"]) == ("found", 2, 2)
+    assert (hooks(DEFENDER, [])["measurements"], hooks(DEFENDER, None)["measurements"]) == (0, 0)
+
+
 @pytest.mark.parametrize("body", [
     {}, {"name": ""}, {"name": "x"}, {"name": "x", "drivers": [r"..\evil.sys"]},
     {"name": "x", "paths": [r"\\host\share\a.exe"]}, {"name": "x", "paths": ["relative.exe"]},

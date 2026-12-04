@@ -404,11 +404,15 @@ def hooks(definition, measurements):
     `none-names-this-agent` (measurements exist and no deviation points at a module of this
     agent, which for a user-mode-quiet product like Defender is a result and not a gap),
     `found`, or `unread` when the history could not be read (`measurements` None). `count`
-    is the full number of hits; `hits` is cut at 200."""
+    is the full number of hits; `hits` is cut at 200. `measurements` is how many stored
+    measurements were looked at: 0 where there is none and where the history could not be
+    read, which `state` tells apart."""
     if measurements is None:
-        return {"state": "unread", "count": 0, "hits": [], "detail": "the scan history could not be read"}
+        return {"state": "unread", "count": 0, "measurements": 0, "hits": [],
+                "detail": "the scan history could not be read"}
     if not measurements:
-        return {"state": "no-measurement", "count": 0, "hits": [], "detail": "no syscall measurement is stored"}
+        return {"state": "no-measurement", "count": 0, "measurements": 0, "hits": [],
+                "detail": "no syscall measurement is stored"}
     patterns = [m.lower() for m in definition.get("modules") or []]
     hits = []
     for measurement in measurements:
@@ -425,8 +429,9 @@ def hooks(definition, measurements):
         detail = f"{count} measurement{plural}, none names this agent"
         if not patterns:
             detail += " (the definition names no hook module)"
-        return {"state": "none-names-this-agent", "count": 0, "hits": [], "detail": detail}
-    return {"state": "found", "count": len(hits), "hits": hits[:_HOOK_CAP],
+        return {"state": "none-names-this-agent", "count": 0, "measurements": count, "hits": [],
+                "detail": detail}
+    return {"state": "found", "count": len(hits), "measurements": count, "hits": hits[:_HOOK_CAP],
             "detail": f"{len(hits)} deviation{'s' if len(hits) != 1 else ''} in {count} measurement{plural}"}
 
 
