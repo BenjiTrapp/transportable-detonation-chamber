@@ -375,6 +375,17 @@ press in the tab. `tdc_driver_analyze` takes a digest and never a path. The
 routes are in
 [API Reference — Drivers](api-drivers.md).
 
+## Kernel Workbench
+
+DRIVERS and the **EDR HUNTING** tab behind it are one workbench and carry one
+heading, *Kernel Workbench*, and one banner, the posture of the box (see above).
+They ask about different things. A driver record here is a **file**, identified
+by its SHA-256. An EDR is a **bundle** — a protected process, its driver, its
+minifilter, its services — so its tab answers about a *product*: which parts the
+box has, found by name and checked by signature. The drivers of such a product
+are the same records as here, and its part list links to them. The page is
+[EDR hunting](edr-hunting.md).
+
 ## Limitations
 
 - **A page-hash rule matches nothing**, and no field can say that it was one:
@@ -433,4 +444,4 @@ routes are in
   with the reason, and it has no dossier, because a missing digest is not an
   identity.
 
-**Next:** [Tool updates](updates.md)
+**Next:** [EDR hunting](edr-hunting.md)

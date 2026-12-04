@@ -177,7 +177,7 @@ and a patched copy for the Submit tab ([Rizin](docs/rizin.md)).
   <img src="static/rizin.png" alt="The Rizin tab with pipesim.exe: the function list, the disassembly at the instruction that loads the pipe name, the control flow graph of that function and a console session that found the string and followed its reference" width="88%">
 </p>
 
-**Drivers** — every driver of the box, and any driver file you hand it, as one record with its BYOVD answer against the LOLDrivers catalog and a Code Integrity policy and with what reading its file found, from imports and strings in every inventory to DriverEntry, the IOCTL handler and its codes through rizin on request, each finding with an address and Open in Rizin ([Drivers](docs/drivers.md)).
+**Drivers** — every driver of the box, and any driver file you hand it, as one record with its BYOVD answer against the LOLDrivers catalog and a Code Integrity policy and with what reading its file found, from imports and strings in every inventory to DriverEntry, the IOCTL handler and its codes through rizin on request, each finding with an address and Open in Rizin ([Drivers](docs/drivers.md)); its neighbour, the EDR HUNTING tab, asks the same box about a product instead of a file: a protected process, its driver, minifilter and services, found by name and checked by signature ([EDR hunting](docs/edr-hunting.md)).
 
 <p align="center">
   <img src="static/drivers_static.png" alt="The DRIVERS tab on the development Mac with the driver test fixtures, each analysed through its path: five uploaded records with their static-findings counts, and the dossier of code_x64_gs.sys - IDENTITY with a signature that cannot be verified off Windows, STATIC with both passes done and what the imports pass did not read, and the loudest finding, a high ioctl_code 0x22200f (METHOD_NEITHER, FILE_ANY_ACCESS) at 0x140001237 with Open in Rizin and its evidence opened; below, FINDINGS with the BYOVD answer and the static findings line by line, and CATALOG with the catalog and the policy read" width="88%">
@@ -370,6 +370,7 @@ is built from `main` on every push - one address per page, and a search.
 | [Logs](docs/logs.md) | How do I search the logs of the VM, and save a search? |
 | [Firewall](docs/firewall.md) | Whom does the sample talk to, and how do I cut it off? |
 | [Drivers](docs/drivers.md) | Is this driver a known-vulnerable one, and is it blocked on this box? |
+| [EDR hunting](docs/edr-hunting.md) | Which parts of an EDR does this box have, and does their signature say what their name says? |
 | [Tool updates](docs/updates.md) | How do the tools on the VM stay current? |
 | [Web UI](docs/web-ui.md) | What do the themes, the charts and every tab look like? |
 | [API](docs/api.md) | Which routes and MCP tools can I call? |
