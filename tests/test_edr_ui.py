@@ -137,7 +137,7 @@ def _part(**what):
             "started": 1764700000.0, "protection": {"raw": "0x31", "type": "light", "signer": "antimalware",
                                                     "word": "PPL Antimalware"},
             "sha256": None, "service_state": None, "altitude": None, "frame": None, "instances": None,
-            "unread_reason": None, "signature": _sig()}
+            "unread_reason": None, "state_reason": None, "signature": _sig()}
     part.update(what)
     return part
 
@@ -330,7 +330,7 @@ def test_the_help_guide_carries_the_tab_and_the_readme_names_it():
 @needs_node
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 191)):
+    for asset, version in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 192)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -431,6 +431,18 @@ def test_the_state_and_verdict_words_are_the_ones_of_the_design():
                           "is what would show its hooks.",
         "none-names-this-agent": "{count} stored measurements, none with a hook into a module of this agent.",
         "unread": "The scan history could not be read: {detail}"}
+
+
+@needs_node
+def test_a_found_part_whose_state_was_not_read_is_not_said_to_be_stopped():
+    reason = "the state of this service was not read, so it is not known whether it runs"
+    unknown = edr_parts_html(_dossier(_part(kind="service", name="WinDefend", state="present", pid=None,
+                                            started=None, protection=None, state_reason=reason)))
+    assert "present, state not read" in unknown and reason in unknown
+    assert "present, not running" not in unknown
+    known = edr_parts_html(_dossier(_part(kind="service", name="WinDefend", state="present", pid=None,
+                                          started=None, protection=None, service_state="stopped")))
+    assert "present, not running" in known and "state not read" not in known
 
 
 @needs_node

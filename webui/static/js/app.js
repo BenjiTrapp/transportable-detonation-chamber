@@ -34266,8 +34266,11 @@ function edrErrorText(result) {
 
 // --- The words ----------------------------------------------------------------
 
-function edrStateWord(state) {
+// `present` with a `state_reason` is a part that was found whose state could not be read: it
+// does not say "not running", which nobody checked.
+function edrStateWord(state, stateReason) {
     const key = String(state ?? '');
+    if (key === 'present' && stateReason) return 'present, state not read';
     return Object.prototype.hasOwnProperty.call(EDR_STATE_WORDS, key) ? EDR_STATE_WORDS[key] : key;
 }
 
@@ -34359,7 +34362,8 @@ function edrSignatureHtml(part) {
 function edrPartHtml(part) {
     const state = String(part.state ?? '');
     const reason = state === 'unread'
-        ? `<div class="edr-part-reason">${escapeHtml(part.unread_reason || 'no reason was given')}</div>` : '';
+        ? `<div class="edr-part-reason">${escapeHtml(part.unread_reason || 'no reason was given')}</div>`
+        : (part.state_reason ? `<div class="edr-part-reason">${escapeHtml(part.state_reason)}</div>` : '');
     const behaviour = edrHasPid(part)
         ? `<button type="button" class="edr-link" onclick="edrShowBehaviour(${jsArg(String(part.pid))})" `
           + `aria-pressed="${edrState.behaviourPid === String(part.pid) ? 'true' : 'false'}" `
@@ -34369,7 +34373,7 @@ function edrPartHtml(part) {
         + '<div class="edr-part-head">'
         + `<span class="edr-kind">${escapeHtml(part.kind)}</span>`
         + `<span class="edr-part-name">${escapeHtml(part.name)}</span>`
-        + `<span class="edr-state edr-state-${cssToken(state)}">${escapeHtml(edrStateWord(state))}</span>`
+        + `<span class="edr-state edr-state-${cssToken(state)}">${escapeHtml(edrStateWord(state, part.state_reason))}</span>`
         + (behaviour || link ? `<span class="edr-part-links">${behaviour}${link}</span>` : '') + '</div>'
         + reason
         + `<div class="edr-part-basis">${escapeHtml(part.basis)}</div>`
