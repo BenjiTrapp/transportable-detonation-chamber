@@ -210,13 +210,13 @@ def test_the_wiki_is_one_file_that_needs_no_network(real_wiki):
 
 def test_the_navigation_follows_the_index(real_wiki):
     order = wiki.page_order(_read("docs", "README.md"))
-    # The index and eighteen pages, the set the design fixes (FIREWALL added one, the
+    # The index and nineteen pages, the set the design fixes (FIREWALL added one, the
     # RIZIN tab's API rows another when they outgrew docs/api.md, the DRIVERS tab
-    # two: the tab's page and its API page, and EDR HUNTING one). A pin, not a floor - but one that says
-    # what to do (round 4, Minor 2): a page added to the guide is a change of that
-    # design, so this number moves with it.
-    assert order[0] == "README.md" and len(order) == 19, \
-        "the guide is the index and eighteen pages; it has %d. If docs/ gained " \
+    # two: the tab's page and its API page, EDR HUNTING one, and the kernel views one).
+    # A pin, not a floor - but one that says what to do (round 4, Minor 2): a page added
+    # to the guide is a change of that design, so this number moves with it.
+    assert order[0] == "README.md" and len(order) == 20, \
+        "the guide is the index and nineteen pages; it has %d. If docs/ gained " \
         "or lost a page on purpose, update this number: %s" % (len(order), order)
     nav = real_wiki[real_wiki.index('<nav id="toc"'):real_wiki.index("</nav>")]
     pages = re.findall(r'<a class="toc-page" href="#([^"]+)"', nav)
@@ -371,7 +371,7 @@ def test_page_order_reads_the_index():
     order = wiki.page_order(_read("docs", "README.md"))
     assert order == ["README.md", "setup.md", "installation.md", "configuration.md",
                      "workflow.md", "memory.md", "pipes.md", "rizin.md", "logs.md",
-                     "firewall.md", "drivers.md", "edr-hunting.md", "updates.md", "web-ui.md", "api.md",
+                     "firewall.md", "drivers.md", "edr-hunting.md", "kernel-views.md", "updates.md", "web-ui.md", "api.md",
                      "api-rizin.md", "api-drivers.md",
                      "development.md", "troubleshooting.md"], order
     # A link that is not a page of the guide is not a page of the wiki
@@ -561,7 +561,7 @@ def test_the_search_index_keeps_names_whole(real_wiki):
     assert [r for r in records if "**" in r["t"]] == [], "a bold marker in a hit"
     # Every page of the guide has lines in the index, and a long row is in it
     # whole: the rows of docs/api-rizin.md run past 1800 characters
-    assert len({r["p"] for r in records}) == 19
+    assert len({r["p"] for r in records}) == 20
     assert max(len(r["t"]) for r in records) <= wiki.MAX_SEARCH_LINE
 
 

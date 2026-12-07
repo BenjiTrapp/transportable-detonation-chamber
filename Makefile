@@ -613,6 +613,15 @@ venv-floor: $(VENV_DIR)/bin/activate
 # _NT_SYMBOL_PATH in the VM points at it with no server fallback. A Windows update moves the
 # kernel and the store stops matching: /api/kd/status then says `symbols: stale` and this is
 # run again.
+# The x86_64 workbench VM: the one way to the upstream MakeMePPL artifact on an Apple Silicon
+# host, and therefore to the inside view of a protected process. It runs under emulation (an
+# order of magnitude slower) and is a workbench, NOT a detonation chamber. Installing Windows
+# in it is the caller's, and has not been tried end to end - see docs/kernel-views.md.
+.PHONY: workbench-vm
+workbench-vm:  ## Create an emulated x86_64 Windows workbench VM (macOS; ISO=path/to/windows-x64.iso)
+	@test -n "$(ISO)" || (echo "[workbench-vm] ISO=path/to/windows-x64.iso is needed" && exit 2)
+	bash scripts/create-workbench-vm-macos.sh --iso "$(ISO)"
+
 .PHONY: symbols
 symbols:  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
 	@test -n "$(KERNEL)" || (echo "[symbols] KERNEL=path/to/ntoskrnl.exe is needed: copy it off the box first" && exit 2)

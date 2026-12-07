@@ -371,6 +371,7 @@ is built from `main` on every push - one address per page, and a search.
 | [Firewall](docs/firewall.md) | Whom does the sample talk to, and how do I cut it off? |
 | [Drivers](docs/drivers.md) | Is this driver a known-vulnerable one, and is it blocked on this box? |
 | [EDR hunting](docs/edr-hunting.md) | Which parts of an EDR does this box have, and does their signature say what their name says? |
+| [Kernel views](docs/kernel-views.md) | What does a local kernel debugger say about this driver, and what does the inside view of a protected process wait for? |
 | [Tool updates](docs/updates.md) | How do the tools on the VM stay current? |
 | [Web UI](docs/web-ui.md) | What do the themes, the charts and every tab look like? |
 | [API](docs/api.md) | Which routes and MCP tools can I call? |

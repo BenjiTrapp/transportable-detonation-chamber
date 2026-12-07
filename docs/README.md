@@ -40,12 +40,15 @@ tools, in the order you meet them:
    the LOLDrivers catalog and the deny rules, and the posture a finding was taken in.
 8. **[EDR hunting](edr-hunting.md)** — an EDR as a product: its protected process,
    driver, minifilter and services, found by name and checked by signature.
-9. **[Tool updates](updates.md)** — checking, installing and pinning the VM's tools.
-10. **[Web UI](web-ui.md)** — the two themes, the charts of every tab, the
+9. **[Kernel views](kernel-views.md)** — what a local kernel debugger says about a
+   driver and the callbacks of the box, and what the inside view of a protected
+   process waits for.
+10. **[Tool updates](updates.md)** — checking, installing and pinning the VM's tools.
+11. **[Web UI](web-ui.md)** — the two themes, the charts of every tab, the
     [network analysis](web-ui.md#network-analysis), the
     [fake internet](web-ui.md#fake-internet-the-isolated-session) and the
     screenshots.
-11. **[API](api.md)** — every REST route and every MCP tool; the RIZIN tab's
+12. **[API](api.md)** — every REST route and every MCP tool; the RIZIN tab's
     routes and the driver routes have pages of their own.
 
 ## All pages
@@ -63,6 +66,7 @@ tools, in the order you meet them:
 | [firewall.md](firewall.md) | Whom does the sample talk to, and how do I cut it off? |
 | [drivers.md](drivers.md) | Is this driver a known-vulnerable one, and is it blocked on this box? |
 | [edr-hunting.md](edr-hunting.md) | Which parts of an EDR does this box have, and does their signature say what their name says? |
+| [kernel-views.md](kernel-views.md) | What does a local kernel debugger say about this driver, and what does the inside view of a protected process wait for? |
 | [updates.md](updates.md) | How do the tools on the VM stay current? |
 | [web-ui.md](web-ui.md) | What do the themes, the charts and every tab look like? |
 | [api.md](api.md) | Which routes and MCP tools can I call? |

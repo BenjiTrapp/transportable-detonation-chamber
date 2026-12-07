@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers','symbols',
+        'site','site-serve','submit','loldrivers','symbols','workbench-vm',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -160,6 +160,16 @@ switch ($Target) {
         } else {
             Write-Host "[unit-test] MCP tests skipped (mcp\.venv not found)" -ForegroundColor Yellow
         }
+    }
+
+    'workbench-vm' {
+        # The emulated x86_64 workbench VM is a macOS path: on Windows an x64 VM is a normal
+        # Hyper-V VM, with no emulation and no script of ours.
+        Write-Host "[workbench-vm] On Windows an x64 workbench is a normal Hyper-V VM:" -ForegroundColor Cyan
+        Write-Host "    make a Gen2 VM, 'Set-VMFirmware -EnableSecureBoot Off' while it is off," -ForegroundColor Gray
+        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1," -ForegroundColor Gray
+        Write-Host "    install-makemeppl.ps1 and set-workbench-mode.ps1 -On in it." -ForegroundColor Gray
+        Write-Host "    That box is a workbench, not a detonation chamber." -ForegroundColor Yellow
     }
 
     'symbols' {

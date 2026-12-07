@@ -226,4 +226,4 @@ and answers `{"agent": {…}}`, the definition as stored. The errors:
 - **INSIDE and KERNEL are closed.** INSIDE needs a MakeMePPL artifact that is not installed on this box, and KERNEL needs a local kernel debugger, which needs Secure Boot off.
 - Reading the processes, services and minifilters is **Windows only**.
 
-**Next:** [Tool updates](updates.md)
+**Next:** [Kernel views](kernel-views.md)
