@@ -75,7 +75,9 @@ def test_the_probe_satisfies_the_house_rules():
     documented = re.search(r"(?is)exit codes?:(.*?)(?:\n#\s*\n|\n[^#])", head)
     assert documented, "the exit codes are not documented"
     codes = set(re.findall(r"^#\s+(\d+)\b", documented.group(1), re.M))
-    assert codes >= {"0", "1"}, codes
+    assert "0" in codes, codes
+    # Every exit the code takes is documented - and this script takes only 0, because it runs
+    # as a provisioner on every boot (see test_the_probe_is_provisioned_without_failing_the_provision).
     used = set(re.findall(r"\bexit\s+(\d+)", _code(script)))
     assert used and used <= codes, (used, codes)
 
@@ -190,12 +192,21 @@ def test_the_probe_reaches_the_vm():
 
 
 def test_the_probe_is_provisioned_without_failing_the_provision():
+    """It runs on every boot, so no path of it may exit non-zero.
+
+    The first version of this test only checked that `privileged: true` and `-Force` were in
+    the block, and the script exited 1 when the marker could not be written - which would
+    have failed `vagrant up` for good on such a box.
+    """
     for name in ("Vagrantfile", "Vagrantfile.utm"):
         text = read(name)
         start = text.index('path: "scripts/%s"' % NAME)
         block = text[text.rindex("config.vm.provision", 0, start):start + 200]
         assert "privileged: true" in block, name
         assert '"-Force"' in block, name
+    code = _code()
+    assert not re.search(r"\bexit\s+[1-9]", code), "a provisioner that runs always may not fail"
+    assert re.search(r"\bexit\s+0", code)
 
 
 @pytest.mark.skipif(not (shutil.which("pwsh") or os.path.exists("/opt/homebrew/bin/pwsh")), reason="pwsh not installed")
@@ -277,3 +288,19 @@ def test_the_installer_reaches_the_vm():
         assert text.count(marker) == 1, where
         webui = "scripts/install-webui.ps1" if where.startswith("Vagrantfile") else '"install-webui.ps1"'
         assert text.index(marker) < text.index(webui), where
+
+
+def test_the_installer_checks_the_download_before_it_runs_it_elevated():
+    """It came over a redirect and runs elevated; Microsoft signs it, so that is checked.
+
+    And the temporary path is unique: as a provisioner this runs as SYSTEM, where $env:TEMP is
+    C:\\Windows\\Temp - a directory a detonated sample can write, so a fixed name there is
+    somebody else's file by the time it is run.
+    """
+    code = _code(_installer())
+    assert "Get-AuthenticodeSignature" in code
+    assert 'O=Microsoft Corporation' in code
+    check = code.index("Get-AuthenticodeSignature")
+    assert check < code.index("Start-Process"), "checked before it is run"
+    assert "NewGuid" in code, "the download goes to a path of its own"
+    assert 'Join-Path $env:TEMP "winsdksetup.exe"' not in code

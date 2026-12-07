@@ -44,7 +44,9 @@ One session for the whole box, because the kernel allows one local debugger. A s
 
 Commands go through a **positive** allowlist of read-only commands. The reason is in Microsoft's own page: a local session may write to kernel memory, and a write to the wrong place corrupts kernel structures and usually stops the machine. A deny list would be a list of every way to crash this box, and the first one forgotten is a bugcheck. So a command reaches `kd` only when its first token is named, verbatim — everything that writes, breaks in, executes, dumps or escapes to a shell is refused with a sentence, and `kd` never sees it.
 
-What a local session cannot do at all, which the panel says out loud rather than offering: no execution (`g`, `p`, `t`), no breakpoints, no registers, no stacks (`k`), no dump, no `.crash`. Those are the debugger's limits, not the allowlist's.
+What a local session cannot do at all, which the panel says out loud rather than offering: no execution (`g`, `p`, `t`), no breakpoints, no registers, no stacks (`k`), no dump, no `.crash`. Those are the debugger's limits, not the allowlist's. `q` is refused too, for a different reason: the session ends the debugger itself, and a `q` typed into the console would end it under an answer somebody is waiting for — CLOSE is the way.
+
+One gap the console has by construction: a command typed there is checked against the allowlist, not against the symbol state. `dps nt!PspCreateProcessNotifyRoutine L40` typed by hand on a box with no symbol store runs, and kd answers with its own "could not resolve" — where the button for the same query refuses with the symbol reason instead. The console is the raw way in; the buttons are the guided one.
 
 ### The named queries
 
@@ -58,7 +60,7 @@ What a local session cannot do at all, which the panel says out loud rather than
 | Image-load callbacks | `dps nt!PspLoadImageNotifyRoutine L40` | **yes** |
 | Protection of a process, from the kernel | `dt nt!_EPROCESS <address> Protection` | **yes** |
 
-The callbacks are the EDR question user mode cannot answer: which routines hang in the kernel and whose they are. In `EDR HUNTING` they stand under the agent's KERNEL section, matched against the agent's own `modules`.
+The callbacks are the EDR question user mode cannot answer: which routines hang in the kernel and whose they are. In `EDR HUNTING` the three callback queries stand under the agent's KERNEL section — but what comes back is the **box-wide array as kd dumps it**, with the module each entry resolves to beside the address. Nothing filters it by the agent: reading which of those entries belong to the agent you chose is yours, by the module names in the answer. The protection of the agent's own process needs its `_EPROCESS` address, which nothing in that tab has; the panel says so and points at `!process 0 0` in the KD panel.
 
 A driver object is named by its **service**, not by its file, so the KERNEL panel of `DRIVERS` asks about the chosen record's service name. A record without one says to choose another driver rather than guessing a name.
 
@@ -72,7 +74,9 @@ The box has no real internet, so the store is built on the host:
 make symbols KERNEL=path/to/ntoskrnl.exe
 ```
 
-The PDB signature is **read out of that kernel**, never guessed from a build number: two boxes on the same build can carry different kernels, and a store built from a guess reports symbols that belong to someone else's kernel. The store lands in `prebuilt/symbols` and travels into the VM like `prebuilt/` does; `_NT_SYMBOL_PATH` there points at it with no server fallback.
+The PDB signature is **read out of that kernel**, never guessed from a build number: two boxes on the same build can carry different kernels, and a store built from a guess reports symbols that belong to someone else's kernel.
+
+The store lands in `prebuilt/symbols` on the host and travels into the VM with `prebuilt/`, which the Vagrant paths put at `C:\vagrant\prebuilt`. The web UI looks there, then in `C:\tdc\prebuilt\symbols`, then in `C:\tools\kd\symbols` for a box where somebody copied it by hand, and the first one with a `store.json` wins. When a session opens, that directory is handed to `kd` as `_NT_SYMBOL_PATH` — **the local store only**, with no `srv*` and no `msdl.microsoft.com` behind it: the box has no real internet, and a debugger reaching for a symbol server would hang on every command instead of saying it has no symbols. Where there is no store, the variable is cleared rather than inherited.
 
 | Symbol state | What it means |
 |---|---|

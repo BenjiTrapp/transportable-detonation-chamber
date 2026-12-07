@@ -200,3 +200,45 @@ def test_describe_says_what_is_there_without_opening_anything(kd, log):
     out = kd.describe()
     assert out["session"] is None and out["exe"]
     assert log.read() == "", "describing starts no debugger"
+
+
+# --- the symbols the session tells kd about -------------------------------------------------
+
+def test_the_session_tells_kd_where_the_symbols_are_and_nowhere_else(log, tmp_path, monkeypatch):
+    """`_NT_SYMBOL_PATH` is the local store, with no symbol server behind it.
+
+    The box has no real internet: a debugger that reached for msdl.microsoft.com would hang on
+    every command instead of saying it has no symbols.
+    """
+    seen = tmp_path / "env.txt"
+    monkeypatch.setenv("FAKE_KD_ENV_LOG", str(seen))
+    manager = sessions(symbol_path=r"C:\vagrant\prebuilt\symbols")
+    try:
+        manager.open()
+    finally:
+        manager.close_all()
+    written = seen.read_text()
+    assert r"C:\vagrant\prebuilt\symbols" in written
+    for forbidden in ("srv*", "msdl.microsoft.com", "http"):
+        assert forbidden not in written, forbidden
+
+
+def test_a_box_without_a_store_gets_no_inherited_symbol_path(log, tmp_path, monkeypatch):
+    """An inherited `_NT_SYMBOL_PATH` is whoever started the web UI, not this box's answer."""
+    seen = tmp_path / "env.txt"
+    monkeypatch.setenv("FAKE_KD_ENV_LOG", str(seen))
+    monkeypatch.setenv("_NT_SYMBOL_PATH", "srv*https://msdl.microsoft.com/download/symbols")
+    manager = sessions()
+    try:
+        manager.open()
+    finally:
+        manager.close_all()
+    assert seen.read_text().strip() in ("", "None")
+
+
+def test_describe_says_which_store_the_session_would_use(log):
+    manager = sessions(symbol_path=r"C:\x\symbols")
+    try:
+        assert manager.describe()["symbol_path"] == r"C:\x\symbols"
+    finally:
+        manager.close_all()

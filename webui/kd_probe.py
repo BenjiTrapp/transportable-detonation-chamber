@@ -84,6 +84,37 @@ def marker_build_matches(marker, build):
     return False
 
 
+def marker_posture_matches(marker, posture):
+    """Whether the box still stands as it stood when the probe measured. None where unknown.
+
+    A `works` marker belongs to a posture: turn Secure Boot back on, or boot without the
+    kernel debugger, and the measurement is about a box that no longer exists. Left alone, the
+    status would say `works` beside a live `kernel_debug: false`, `open` would start kd anyway
+    and the user would get a 500 where a named state belonged. So a mismatch demotes the
+    marker to `unprobed` **in place**, exactly as a build mismatch does.
+
+    Only a `works` marker is re-judged: a refusal already says what was in the way, and a
+    posture that has since changed does not make that refusal a measurement of anything else.
+    """
+    if not isinstance(marker, dict) or marker.get("verdict") != "works":
+        return None
+    live = posture if isinstance(posture, dict) else {}
+    pairs = (("secure_boot", live.get("secure_boot")), ("debug", live.get("kernel_debug")))
+    moved = []
+    for field, now in pairs:
+        then = marker.get(field)
+        if not isinstance(then, bool) or not isinstance(now, bool):
+            return None
+        if then != now:
+            moved.append(field.replace("_", " "))
+    if not moved:
+        return True
+    marker["verdict"] = "unprobed"
+    marker["reason"] = (f"the posture of this box moved since the measurement ({', '.join(moved)}): run "
+                        f"{PROBE_SCRIPT} again with -Force")
+    return False
+
+
 def symbol_state(expected, found):
     """`{state, expected, found, reason}` for the kernel's PDB.
 
@@ -132,12 +163,16 @@ def queries_available(marker, symbols):
         f"the state of the symbol store is unknown: run `{SYMBOL_TARGET}` on the host")
     out = {}
     for name, query in kd_session.QUERIES.items():
+        # The label travels with the answer: the browser should not have to invent a name for
+        # a query by taking the underscores out of its key.
+        entry = {"label": query["label"], "argument": query["argument"]}
         if verdict != "works":
-            out[name] = {"available": False, "reason": probe_reason}
+            entry.update(available=False, reason=probe_reason)
         elif query["needs_symbols"] and symbols.get("state") != "ok":
-            out[name] = {"available": False, "reason": f"this query needs the kernel's symbols: {symbol_reason}"}
+            entry.update(available=False, reason=f"this query needs the kernel's symbols: {symbol_reason}")
         else:
-            out[name] = {"available": True, "reason": None}
+            entry.update(available=True, reason=None)
+        out[name] = entry
     return out
 
 

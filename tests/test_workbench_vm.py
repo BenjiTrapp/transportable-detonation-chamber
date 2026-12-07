@@ -35,10 +35,41 @@ def test_the_script_emulates_and_never_virtualises():
     assert "qemu-system-x86_64" in text
 
 
+def _code():
+    """The script without comment lines: a comment cannot satisfy a check about what it runs."""
+    return "\n".join(line for line in _script().splitlines() if not line.strip().startswith("#"))
+
+
 def test_the_firmware_has_no_secure_boot_and_the_vm_no_tpm():
+    """The design's two hard requirements for this VM, checked against what it runs.
+
+    The first version of this test looked for the token `secboot`, which is not even in
+    Homebrew QEMU's secure-firmware file name, and satisfied the TPM half with a regex that
+    the prose comment "No TPM device either" already matched. Both could have been switched on
+    without a test noticing.
+    """
+    code = _code()
+    firmware = re.findall(r"edk2-[\w.-]+\.fd", code)
+    assert firmware, "the script names its firmware"
+    for name in firmware:
+        assert "secure" not in name and "secboot" not in name, name
+    for forbidden in ("-tpmdev", "tpm-tis", "tpm-crb", "swtpm"):
+        assert forbidden not in code, forbidden
+
+
+def test_the_disk_and_the_network_are_what_windows_setup_can_see():
+    """Windows Setup ships no virtio driver: a virtio system disk ends the install at
+    "no drives were found", and a virtio NIC leaves step 3 (WinRM) without a network."""
+    code = _code()
+    assert "virtio" not in code, "Windows Setup cannot see a virtio device"
+    assert "ide-hd" in code and "e1000" in code
+
+
+def test_the_script_names_the_windows_11_refusal_and_the_deploy_port():
+    """A route whose first steps are known-blocked is a route nobody can walk."""
     text = _script()
-    assert "secboot" not in text or re.search(r"#[^\n]*secboot", text), "the secure-boot firmware is not used"
-    assert re.search(r"(?i)no tpm|without a tpm|tpm.{0,20}(off|none)", text), "a TPM would bring Secure Boot back"
+    assert "BypassTPMCheck" in text, "Windows 11 Setup refuses a box with no TPM and no Secure Boot"
+    assert "5986" in text and "deploy-utm.py" in text, "WinRM is forwarded, so the deploy needs the port"
 
 
 def test_the_script_installs_no_windows():

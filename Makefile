@@ -610,7 +610,7 @@ venv-floor: $(VENV_DIR)/bin/activate
 # The kernel's own PDB for the KERNEL views. The signature is read out of the box's
 # ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
 # running. The store lands in prebuilt/symbols and goes into the VM like prebuilt/ does, and
-# _NT_SYMBOL_PATH in the VM points at it with no server fallback. A Windows update moves the
+# web UI hands that directory to kd as _NT_SYMBOL_PATH, with no server fallback. A Windows update moves the
 # kernel and the store stops matching: /api/kd/status then says `symbols: stale` and this is
 # run again.
 # The x86_64 workbench VM: the one way to the upstream MakeMePPL artifact on an Apple Silicon

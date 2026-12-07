@@ -75,7 +75,7 @@ class KdTooLarge(RuntimeError):
 #   lm                             the loaded modules (locally: the kernel itself)
 #   .sympath                       the symbol path, without an argument (reading it)
 #   .echo                          writes the frame marker a session reads answers up to
-#   version, q                     what is running, and ending the session
+#   version                        what is running
 #   !drvobj/!devobj/!object        driver, device and object directory
 #   !fltkd.filters                 the minifilter stack
 #   !process                       processes as the kernel holds them
@@ -83,13 +83,14 @@ class KdTooLarge(RuntimeError):
 # `!thread` is deliberately absent: it is a stack question, and a local session has no stacks.
 ALLOWED = frozenset({
     "dt", "dps", "dp", "dq", "dd", "db", "du", "dc", "x", "ln", "lm",
-    ".sympath", ".echo", "version", "q",
+    ".sympath", ".echo", "version",
     "!drvobj", "!devobj", "!object", "!fltkd.filters", "!process",
 })
 
-# The extensions whose commands may appear above. Nothing loads them: `.load` and `.loadby`
-# are not on the allowlist, so an extension is either already in the debugger or unavailable.
-EXTENSIONS = frozenset({"kdexts", "fltkd"})
+# An extension's command is named **individually** above (`!fltkd.filters`), never by its
+# extension: a rule that let every command of a named extension through would widen this gate
+# by whatever that extension carries. Nothing loads one either - `.load` and `.loadby` are not
+# on the list - so an extension is already in the debugger or unavailable.
 
 # The attack list, published so the documentation shows it and the tests hold it: each entry
 # must be refused. One entry per class - write, breakpoint, execute, register, stack, dump,
@@ -205,6 +206,11 @@ def _check_one(statement):
     """One statement: its first token has to be named in `ALLOWED`, verbatim."""
     token = statement.split()[0]
     folded = token.casefold()
+    # `q` is refused before the membership test only so that its refusal can say the useful
+    # thing: the session ends the debugger itself, and a `q` from the console would end it
+    # under an answer somebody is waiting for.
+    if folded == "q":
+        raise KdRefused("use CLOSE to end the session; `q` here would end the debugger mid-answer")
     if folded not in {entry.casefold() for entry in ALLOWED}:
         raise KdRefused(f"'{token}' is not on the read-only allowlist of this session")
     if folded == _SYMPATH_READ_ONLY and statement.strip().casefold() != _SYMPATH_READ_ONLY:
@@ -266,6 +272,17 @@ class _Job:
             return
         import ctypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # A HANDLE is pointer-sized: without these, ctypes truncates it to a 32-bit int,
+        # which happens to work while handles are small and is silently wrong when they
+        # are not.
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                     ctypes.c_void_p, ctypes.c_uint32]
         handle = kernel32.CreateJobObjectW(None, None)
         if not handle:
             return
@@ -324,8 +341,9 @@ class KdSessions:
 
     def __init__(self, exe=None, idle_seconds=IDLE_SECONDS, command_timeout=COMMAND_TIMEOUT,
                  query_timeout=QUERY_TIMEOUT, start_timeout=START_TIMEOUT, answer_max=ANSWER_MAX,
-                 gate_wait=GATE_WAIT):
+                 gate_wait=GATE_WAIT, symbol_path=None):
         self.exe = self._command(exe)
+        self.symbol_path = symbol_path if isinstance(symbol_path, str) and symbol_path.strip() else None
         self.idle_seconds = float(idle_seconds)
         self.command_timeout = float(command_timeout)
         self.query_timeout = float(query_timeout)
@@ -353,6 +371,7 @@ class KdSessions:
             session = self._session
             return {"session": session.sid if session else None,
                     "exe": " ".join(self.exe),
+                    "symbol_path": self.symbol_path,
                     "started_at": session.started_at if session else None,
                     "banner": session.banner if session else None}
 
@@ -365,15 +384,35 @@ class KdSessions:
                 raise KdBusy("a local kernel debugging session is already open, and the kernel allows only one")
             sid = _MARKER_PREFIX + uuid.uuid4().hex[:12]
             process = self._start()
-            banner = self._banner(process)
+            try:
+                banner = self._banner(process)
+            except Exception:
+                # A kd that started and then refused holds the one local debugger slot the
+                # kernel allows. Without this, every POST that fails leaves another one.
+                self._kill(process)
+                self._close_streams(process)
+                raise
             session = _Session(sid, " ".join(self.exe), process, banner)
             self._session = session
             return {"session": sid, "exe": session.exe, "started_at": session.started_at, "banner": banner}
 
     def _start(self):
+        """kd, for local kernel debugging, told where the symbols are and nowhere else.
+
+        `_NT_SYMBOL_PATH` is set to the local store only - no `srv*` and no
+        `msdl.microsoft.com`. The box has no real internet, and a debugger that reached for a
+        symbol server would hang on every command instead of saying it has no symbols. Where
+        there is no store, the variable is cleared rather than inherited: an inherited one
+        from whoever started the web UI is not this box's answer.
+        """
+        env = dict(os.environ)
+        if self.symbol_path:
+            env["_NT_SYMBOL_PATH"] = self.symbol_path
+        else:
+            env.pop("_NT_SYMBOL_PATH", None)
         try:
             return subprocess.Popen(self.exe + ["-kl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1, env=env,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             raise KdDied(f"the kernel debugger could not be started ({self.exe[0]}): {exc}") from exc
@@ -478,8 +517,12 @@ class KdSessions:
                 return "".join(out).strip()
             size += len(line)
             if size > self.answer_max:
-                self._flush(session, marker, deadline)
-                raise KdTooLarge(f"the answer passed {self.answer_max} bytes and was not read; the session is open")
+                drained = self._flush(session, marker)
+                if drained:
+                    raise KdTooLarge(f"the answer passed {self.answer_max} bytes and was not read; "
+                                     "the session is open")
+                raise KdTooLarge(f"the answer passed {self.answer_max} bytes, and the rest of it could not be "
+                                 "read away; the session was ended so that the next answer is not this one's tail")
             out.append(line)
 
     def _line(self, session, deadline):
@@ -507,17 +550,25 @@ class KdSessions:
             return ""
         return reader["line"] or None
 
-    def _flush(self, session, marker, deadline):
-        """Read the rest of an over-cap answer away, so the next one starts clean."""
+    def _flush(self, session, marker):
+        """Read the rest of an over-cap answer away, so the next one starts clean.
+
+        It gets a deadline of its own: the caller's is usually spent by the time an answer
+        goes over the cap, and a flush that gives up at once would leave the rest of the
+        answer in the pipe for the next command to read as its own. True when the pipe is
+        clean again and the session may live; False when it was ended.
+        """
+        deadline = time.time() + self.command_timeout
         while time.time() < deadline:
             line = self._line(session, deadline)
             if line is None:
                 self._drop(session)
-                return
+                return False
             if marker in line:
                 session.used_at = time.time()
-                return
+                return True
         self._drop(session)
+        return False
 
     # --- holding and ending ----------------------------------------------------------
 
@@ -543,6 +594,10 @@ class KdSessions:
                 process.wait(timeout=5)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 self._kill(process)
+        self._close_streams(process)
+
+    @staticmethod
+    def _close_streams(process):
         for stream in (process.stdin, process.stdout):
             try:
                 if stream:

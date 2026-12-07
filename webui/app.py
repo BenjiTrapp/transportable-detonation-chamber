@@ -19618,26 +19618,63 @@ def api_edr_agent_delete(agent_id):
 
 KD_DIR = r"C:\tools\kd"
 KD_PROBE_FILE = KD_DIR + r"\probe.json"
-SYMBOL_DIR = KD_DIR + r"\symbols"
+# Where `make symbols` lands: the deploy paths carry the repo's prebuilt\ into the VM, and the
+# store goes with it. `C:\tools\kd\symbols` is read as well, so a box that copied it there by
+# hand works too - the first of the two that has a store.json wins.
+SYMBOL_DIRS = (r"C:\vagrant\prebuilt\symbols", r"C:\tdc\prebuilt\symbols", KD_DIR + r"\symbols")
+SYMBOL_DIR = SYMBOL_DIRS[0]
 # The native debugger of the OS architecture. kd -kl does not run under WOW64, so on arm64
 # this is the arm64 build - the one exception to TDC's "x64 under emulation" rule.
 KD_EXE = None
 KD_COMMAND_TIMEOUT = kd_session.COMMAND_TIMEOUT
 KD_QUERY_TIMEOUT = kd_session.QUERY_TIMEOUT
 KD_IDLE_SECONDS = kd_session.IDLE_SECONDS
+KD_REAP_INTERVAL = 60            # s; a session nobody used is ended by the reaper
 _kd_sessions = None
 _kd_guard = threading.Lock()
 
 
+def _kd_symbol_store():
+    """The symbol store this box has, or None. The first of SYMBOL_DIRS with a store.json."""
+    for directory in (SYMBOL_DIR,) + tuple(SYMBOL_DIRS):
+        if directory and os.path.isfile(os.path.join(directory, "store.json")):
+            return directory
+    return None
+
+
 def _kd_manager():
-    """The one session manager, built on first use (never by a status read)."""
+    """The one session manager, built on first use (never by a status read).
+
+    kd is told where the symbols are through `_NT_SYMBOL_PATH`, pointed at the local store
+    with **no** server fallback: the box has no real internet, and a debugger that silently
+    reached for msdl.microsoft.com would hang instead of saying it has no symbols.
+    """
     global _kd_sessions
     with _kd_guard:
         if _kd_sessions is None:
+            store = _kd_symbol_store()
             _kd_sessions = kd_session.KdSessions(exe=KD_EXE, idle_seconds=KD_IDLE_SECONDS,
                                                  command_timeout=KD_COMMAND_TIMEOUT,
-                                                 query_timeout=KD_QUERY_TIMEOUT)
+                                                 query_timeout=KD_QUERY_TIMEOUT,
+                                                 symbol_path=store)
+            atexit.register(_kd_sessions.close_all)
+            threading.Thread(target=_kd_reaper, args=(_kd_sessions,), daemon=True,
+                             name="kd-reaper").start()
         return _kd_sessions
+
+
+def _kd_reaper(manager):
+    """Ends a session nobody used for KD_IDLE_SECONDS.
+
+    Without this the one local debugger slot the kernel allows is held until the web UI goes,
+    and `idle_seconds` would be a number with no caller.
+    """
+    while True:
+        time.sleep(KD_REAP_INTERVAL)
+        try:
+            manager.reap()
+        except Exception as e:
+            print(f"[kd] reaping an idle session failed: {e}")
 
 
 def _kd_exe_text():
@@ -19654,7 +19691,14 @@ def _kd_exe_text():
 
 
 def _kd_marker():
-    """The marker of the probe, as text, or None when there is none to read."""
+    r"""The marker of the probe, as text, or None when there is none to read.
+
+    Off Windows there is nothing to read: `C:\tools\kd\probe.json` would open a file of that
+    literal name in the working directory, and a box that is not this one has not measured
+    anything about this one. A test points KD_PROBE_FILE at its own path and sets that aside.
+    """
+    if os.name != "nt" and KD_PROBE_FILE == KD_DIR + r"\probe.json":
+        return None
     try:
         with open(KD_PROBE_FILE, "r", encoding="utf-8") as handle:
             return handle.read()
@@ -19677,6 +19721,25 @@ def _kd_build():
         return None
 
 
+_kd_signature_cache = (0.0, None, None)   # (monotonic, the kernel's signature, the store's)
+
+
+def _kd_signatures():
+    """`(the kernel's PDB signature, the store's)`, both cached for POSTURE_TTL seconds.
+
+    Reading the signature means reading a ~14 MB `ntoskrnl.exe` and parsing it, and three
+    routes ask for it while the tab polls. Uncached that is seconds of work per poll, on a box
+    that may be detonating something.
+    """
+    global _kd_signature_cache
+    now = time.monotonic()
+    when, kernel, store = _kd_signature_cache
+    if when == 0.0 or (now - when) >= POSTURE_TTL:
+        kernel, store = _kd_signature(), _kd_store_signature()
+        _kd_signature_cache = (now or 1e-9, kernel, store)
+    return kernel, store
+
+
 def _kd_signature():
     """The PDB signature of this box's own kernel, or None when it cannot be read."""
     kernel = os.path.join(_driver_system_root(), "System32", "ntoskrnl.exe") if os.name == "nt" else None
@@ -19692,8 +19755,11 @@ def _kd_signature():
 
 def _kd_store_signature():
     """What the local symbol store says it holds, out of the record make symbols wrote."""
+    store = _kd_symbol_store()
+    if not store:
+        return None
     try:
-        with open(os.path.join(SYMBOL_DIR, "store.json"), "r", encoding="utf-8") as handle:
+        with open(os.path.join(store, "store.json"), "r", encoding="utf-8") as handle:
             record = json.load(handle)
     except (OSError, ValueError):
         return None
@@ -19740,9 +19806,11 @@ def _kd_state():
     """What `/api/kd/status` answers, and what the two asking routes check themselves."""
     marker = kd_probe.read_marker(_kd_marker())
     kd_probe.marker_build_matches(marker, _kd_build())
-    symbols = kd_probe.symbol_state(_kd_signature(), _kd_store_signature())
     posture = _posture()
-    return {"arch": marker.get("arch") or binary_graph.host_arch(),
+    kd_probe.marker_posture_matches(marker, posture)
+    kernel_signature, store_signature = _kd_signatures()
+    symbols = kd_probe.symbol_state(kernel_signature, store_signature)
+    return {"arch": binary_graph.host_arch(),
             "exe": _kd_exe_text(),
             "posture": {"secure_boot": posture.get("secure_boot"), "kernel_debug": posture.get("kernel_debug")},
             "probe": marker,

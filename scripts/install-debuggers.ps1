@@ -78,7 +78,10 @@ if ((Test-Path $kdExe) -and -not $Force) {
     exit 0
 }
 
-$temp = Join-Path $env:TEMP "winsdksetup.exe"
+# A unique path, not a fixed one: as a provisioner this runs as SYSTEM, where $env:TEMP is
+# C:\Windows\Temp - a directory a detonated sample can write. A fixed name there is somebody
+# else's file by the time this runs it elevated.
+$temp = Join-Path $env:TEMP ("winsdksetup-" + [guid]::NewGuid().ToString("N") + ".exe")
 try {
     Write-Host "[*] Downloading the Windows SDK installer..." -ForegroundColor Yellow
     Invoke-WebRequest -Uri $sdkUrl -OutFile $temp -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
@@ -88,6 +91,18 @@ try {
     if ($Force) { exit 1 }
     exit 0
 }
+
+# It came over a redirect and is about to run elevated: Microsoft signs it, so that is checked.
+$signature = Get-AuthenticodeSignature -LiteralPath $temp
+$subject = $signature.SignerCertificate.Subject
+if ($signature.Status -ne "Valid" -or $subject -notmatch "O=Microsoft Corporation") {
+    Write-Host "[!] The downloaded SDK installer is not validly signed by Microsoft" -ForegroundColor Red
+    Write-Host "    (status $($signature.Status), subject $subject). It is not run." -ForegroundColor Red
+    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    if ($Force) { exit 1 }
+    exit 0
+}
+Write-Host "[+] The installer is signed by $subject." -ForegroundColor Green
 
 try {
     Write-Host "[*] Installing the debuggers feature only (this takes a few minutes)..." -ForegroundColor Yellow

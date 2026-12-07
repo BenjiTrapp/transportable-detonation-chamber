@@ -2,9 +2,10 @@
 """Fetch the PDB of a box's own kernel into a local symbol store (run by `make symbols`).
 
 The box has no real internet (see the fake-internet design), so the symbol store is built
-here, on the host, and carried into the VM like `prebuilt/` is. `_NT_SYMBOL_PATH` in the VM
-points at that store, with no server fallback: a session either has the symbols or says it
-has not.
+here, on the host, and carried into the VM with `prebuilt/` (the Vagrant paths put it at
+`C:\vagrant\prebuilt`). The web UI finds the store there and hands that directory to `kd` as
+`_NT_SYMBOL_PATH` when a session opens, with no server fallback: a session either has the
+symbols or says it has not.
 
 **The signature is read, never guessed.** Which PDB a kernel needs is written in that kernel's
 own debug directory - a GUID and an age. A build number is not that answer: two boxes on the

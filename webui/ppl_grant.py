@@ -194,6 +194,42 @@ class HelperReader(syscall_scan.ProcessReader):
         return data if len(data) == size else None
 
     def region(self, addr):
+        """The region around `addr` as the seam declares it: a `syscall_scan.Region`.
+
+        The seam is a NamedTuple of **integers** (`state`, `type`, `protect` are the values
+        VirtualQueryEx answers with), and the inherited `owner_of` reads those attributes. A
+        dict of words here would raise on the first call and make every address ownerless -
+        "nobody owns this" where in fact every region is an image, which is the one answer
+        this project must never give by accident.
+        """
         answer = self._ask("region", str(addr))
         value = answer.get("region") if answer else None
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            return None
+        state, kind = _as_int(value.get("state")), _as_int(value.get("type"))
+        if state is None or kind is None:
+            return None
+        path = value.get("path")
+        return syscall_scan.Region(state=state, type=kind,
+                                   path=path if isinstance(path, str) and path else None,
+                                   base=_as_int(value.get("base")) or 0,
+                                   size=_as_int(value.get("size")) or 0,
+                                   protect=_as_int(value.get("protect")) or 0)
+
+
+def _as_int(value):
+    """An integer out of what a helper wrote: a number, or a hex or decimal string. None otherwise.
+
+    A helper's JSON carries what Windows answered; a value this cannot read is not guessed at.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+        except ValueError:
+            return None
+    return None

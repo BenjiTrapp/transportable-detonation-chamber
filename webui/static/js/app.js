@@ -34555,17 +34555,6 @@ function edrInsideHtml(closed, artifact) {
         + (files ? `<ul class="edr-reasons">${files}</ul>` : '') + why + '</div>';
 }
 
-// The kernel questions of an agent, where the kernel debugger can be asked at all: which
-// callbacks of the box belong to this agent's modules, and the protection of its process as
-// the kernel holds it. Where it cannot be asked, the KD panel of DRIVERS says why, and this
-// adds nothing - a control that answers nothing is worse than none.
-function edrKernelQuestionsHtml() {
-    if (typeof kdState !== 'object' || !kdState || !kdState.status) return '';
-    const probe = kdState.status.probe;
-    if (!probe || typeof probe !== 'object' || probe.verdict !== 'works') return '';
-    return kdQueriesHtml(kdState.status, ['process_callbacks', 'thread_callbacks', 'image_callbacks']);
-}
-
 function edrClosedHtml(closed, view) {
     const reasons = closed && typeof closed === 'object' ? closed : {};
     return (view ? [view] : ['inside', 'kernel']).map(name => {
@@ -34707,9 +34696,14 @@ function edrRenderDossier() {
         // KERNEL is the one of the two that can open today: where the probe cleared this box,
         // the callback questions of this agent stand under the reasons. INSIDE needs PPL and
         // stays closed, so it never grows a control.
-        host.innerHTML = view === 'inside'
-            ? edrInsideHtml((dossier.closed || {}).inside, edrState.ppl)
-            : edrClosedHtml(dossier.closed, view) + edrKernelQuestionsHtml();
+        if (view === 'inside') {
+            host.innerHTML = edrInsideHtml((dossier.closed || {}).inside, edrState.ppl);
+            continue;
+        }
+        // KERNEL belongs to the KERNEL VIEWS block: it owns the state, the questions and the
+        // answer, and an element with two writers loses whichever wrote first.
+        kdState.closed = dossier.closed;
+        kdRenderEdrPanel(dossier.closed);
     }
     edrRenderDefinition();
 }
@@ -34955,7 +34949,10 @@ async function edrDelete(id) {
 // "does not work"; a query the status calls unavailable is shown as its reason, never as a
 // button that would answer nothing.
 
-let kdState = { status: null, statusError: '', output: '', outputError: '', busy: false, notice: '' };
+let kdState = { status: null, statusError: '', output: '', outputError: '', busy: false, notice: '',
+    // the kernel reasons of the chosen agent, handed over by the EDR block so that this
+    // block is the only writer of #edr-kernel
+    closed: null };
 
 // One sentence per verdict. `unprobed` names the script, because the next step belongs to the
 // reader; the other three carry the reason the box itself gave.
@@ -34970,6 +34967,15 @@ const KD_VERDICT_SAID = {
 // and then answered nothing would cost the trust of everything else here.
 const KD_SAID_LOCAL = 'A local session reads memory. It cannot break in, step, show registers or stacks, '
     + 'or write a dump: those commands do not work locally and are not offered.';
+
+// Which named query needs what filled in, mirrored from kd_session.QUERIES. A test holds the
+// two tables equal: without this the panel sent the driver's service name to every query it
+// rendered, and `minifilters` - which takes no argument - answered 400 every time.
+const KD_QUERY_ARGUMENT = {
+    driver_object: 'name', device_object: 'address', minifilters: null,
+    process_callbacks: null, thread_callbacks: null, image_callbacks: null,
+    process_protection: 'address',
+};
 
 function kdQuery(status, name) {
     const queries = status && typeof status === 'object' && status.queries && typeof status.queries === 'object'
@@ -35032,13 +35038,22 @@ function kdQueriesHtml(status, only, argument) {
            'image_callbacks', 'process_protection'];
     const items = names.map(name => {
         const entry = kdQuery(status, name);
-        const label = escapeHtml(kdQueryLabel(name));
+        const label = escapeHtml(kdQueryLabel(name, status));
         if (!entry.available) {
             return `<li class="kd-query" data-query="${cssToken(name)}" data-available="false">`
                 + `<span class="kd-query-name">${label}</span>`
                 + `<span class="kd-muted">${escapeHtml(entry.reason || 'this query cannot be asked here')}</span></li>`;
         }
-        const arg = argument === undefined || argument === null ? '' : String(argument);
+        // Only a query that takes an argument gets one, and a query that needs one and has
+        // none is not offered: a button that answers 400 is a button that does nothing.
+        const wants = KD_QUERY_ARGUMENT[name] || null;
+        const arg = wants && argument !== undefined && argument !== null ? String(argument) : '';
+        if (wants && !arg) {
+            return `<li class="kd-query" data-query="${cssToken(name)}" data-available="false">`
+                + `<span class="kd-query-name">${label}</span>`
+                + `<span class="kd-muted">this query needs ${escapeHtml(wants === 'name' ? 'a driver name'
+                    : 'an address')}, and this panel has none for it</span></li>`;
+        }
         return `<li class="kd-query" data-query="${cssToken(name)}" data-available="true">`
             + `<button type="button" class="btn btn-sm" onclick="kdRunQuery(${jsArg(name)}, ${jsArg(arg)})" `
             + `title="Ask the open session">${label}</button></li>`;
@@ -35046,8 +35061,11 @@ function kdQueriesHtml(status, only, argument) {
     return `<ul class="kd-queries-list">${items}</ul>`;
 }
 
-function kdQueryLabel(name) {
-    return String(name || '').replace(/_/g, ' ');
+// The label the server carries for a query (kd_session.QUERIES[name]["label"]), and its
+// machine name only where the status has not been read yet.
+function kdQueryLabel(name, status) {
+    const entry = kdQuery(status, name);
+    return typeof entry.label === 'string' && entry.label ? entry.label : String(name || '').replace(/_/g, ' ');
 }
 
 // The answer, and above it what a local session cannot do.
@@ -35062,6 +35080,33 @@ function kdOutputHtml(state) {
 }
 
 // --- the page ------------------------------------------------------------------------------
+
+// The KERNEL section of EDR HUNTING: the reasons while the kernel cannot be asked, and the
+// agent's own questions with their answer where it can. One writer for this element - the EDR
+// block calls this instead of writing it itself, so that an answer has somewhere to land.
+// Before this, its buttons wrote into the DRIVERS tab and a click looked like nothing at all.
+function kdRenderEdrPanel(closed) {
+    const host = document.getElementById('edr-kernel');
+    if (!host) return;
+    const reasons = (closed && typeof closed === 'object' ? closed.kernel : null) || [];
+    if (!kdWorks()) {
+        host.innerHTML = kdEdrReasonsHtml(reasons) + kdClosedHtml(kdState.status);
+        return;
+    }
+    // It can be asked: the reasons would read as "closed" over working controls.
+    host.innerHTML = kdQueriesHtml(kdState.status,
+        ['process_callbacks', 'thread_callbacks', 'image_callbacks'])
+        + '<p class="kd-muted">The protection of this agent\'s process from the kernel needs its '
+        + '_EPROCESS address, which nothing in this tab has: ask `!process 0 0` in the KD panel of '
+        + 'DRIVERS and pass the address there.</p>'
+        + kdOutputHtml(kdState);
+}
+
+function kdEdrReasonsHtml(reasons) {
+    const list = (Array.isArray(reasons) ? reasons : []).filter(text => typeof text === 'string' && text);
+    return list.length
+        ? `<ul class="edr-reasons">${list.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>` : '';
+}
 
 function kdRender() {
     const state = document.getElementById('kd-state');
@@ -35078,6 +35123,7 @@ function kdRender() {
         notice.hidden = !kdState.notice;
     }
     kdRenderDriverPanel();
+    kdRenderEdrPanel(kdState.closed);
 }
 
 // The KERNEL panel of the DRIVERS dossier: the three driver questions for the chosen driver,

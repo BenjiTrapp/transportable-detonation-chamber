@@ -13,7 +13,8 @@ Two defects these tests exist against:
 import pytest
 
 import kd_session
-from kd_probe import PROBE_SCRIPT, VERDICTS, marker_build_matches, queries_available, read_marker, symbol_state
+from kd_probe import (PROBE_SCRIPT, VERDICTS, marker_build_matches, marker_posture_matches,
+                      queries_available, read_marker, symbol_state)
 
 WORKS = '{"verdict": "works", "reason": "kd answered with a driver object", "build": "26220.5770"}'
 SIG = {"guid": "3A2B1C4D5E6F7A8B9C0D1E2F3A4B5C6D", "age": 1, "name": "ntkrnlmp.pdb"}
@@ -142,3 +143,62 @@ def test_queries_available_never_raises_on_rubbish(marker, symbols):
 
 def test_unprobed_is_a_verdict_of_its_own_and_not_one_of_the_probe_s():
     assert VERDICTS == ("works", "refused", "unavailable", "error", "unprobed")
+
+
+# --- a measurement belongs to the posture it was made in ------------------------------------
+
+WORKS_POSTURE = ('{"verdict": "works", "reason": "kd answered with a driver object", '
+                 '"secure_boot": false, "debug": true}')
+
+
+def test_a_posture_that_matches_the_measurement_leaves_it_alone():
+    marker = read_marker(WORKS_POSTURE)
+    assert marker_posture_matches(marker, {"secure_boot": False, "kernel_debug": True}) is True
+    assert marker["verdict"] == "works"
+
+
+@pytest.mark.parametrize("posture", [{"secure_boot": True, "kernel_debug": True},
+                                     {"secure_boot": False, "kernel_debug": False},
+                                     {"secure_boot": True, "kernel_debug": False}])
+def test_a_posture_that_moved_makes_the_measurement_unprobed_again(posture):
+    """Turn Secure Boot back on and `works` is no longer a measurement of this box.
+
+    Without this the status says `works` beside a live `kernel_debug: false`, `open` starts kd
+    anyway, and the user gets a 500 where a named state belonged.
+    """
+    marker = read_marker(WORKS_POSTURE)
+    assert marker_posture_matches(marker, posture) is False
+    assert marker["verdict"] == "unprobed"
+    assert "posture" in marker["reason"] and PROBE_SCRIPT in marker["reason"]
+
+
+@pytest.mark.parametrize("posture", [{}, {"secure_boot": None, "kernel_debug": None}, None, "on"])
+def test_a_posture_nobody_read_is_not_a_mismatch(posture):
+    marker = read_marker(WORKS_POSTURE)
+    assert marker_posture_matches(marker, posture) is None
+    assert marker["verdict"] == "works"
+
+
+def test_a_marker_that_kept_no_posture_is_not_a_mismatch_either():
+    marker = read_marker('{"verdict": "works", "reason": "ok"}')
+    assert marker_posture_matches(marker, {"secure_boot": False, "kernel_debug": True}) is None
+    assert marker["verdict"] == "works"
+
+
+def test_a_marker_that_is_not_works_is_left_alone_by_the_posture_check():
+    marker = read_marker('{"verdict": "refused", "reason": "Secure Boot is on", "secure_boot": true}')
+    assert marker_posture_matches(marker, {"secure_boot": False, "kernel_debug": True}) is None
+    assert marker["verdict"] == "refused", "a refusal is not re-judged by a later posture"
+
+
+def test_every_query_answer_carries_its_label_and_what_it_needs_filled_in():
+    """The browser renders the label and decides whether to send an argument, from this.
+
+    Without it the panel took the underscores out of the key for a label, and sent the one
+    argument it had to every query it rendered - which made `minifilters` answer 400 for ever.
+    """
+    out = queries_available(read_marker(WORKS), symbol_state(SIG, SIG))
+    for name, entry in out.items():
+        assert set(entry) == {"label", "argument", "available", "reason"}, name
+        assert entry["label"] == kd_session.QUERIES[name]["label"]
+        assert entry["argument"] == kd_session.QUERIES[name]["argument"]

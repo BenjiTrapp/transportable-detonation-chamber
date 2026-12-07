@@ -50,6 +50,24 @@ param(
 $ErrorActionPreference = "Continue"
 Set-StrictMode -Version Latest
 
+# Takes back what a failed install left: the trusted certificate (a machine-wide root is not
+# something to leave behind on a box that detonates malware) and the copied binaries.
+function Remove-TrustAndFiles([string[]]$Stores, [string]$Thumbprint) {
+    foreach ($store in $Stores) {
+        try {
+            Get-ChildItem -Path $store -ErrorAction Stop |
+                Where-Object { $_.Thumbprint -eq $Thumbprint } |
+                Remove-Item -Force -ErrorAction Stop
+            Write-Host "    The certificate was removed from $store again." -ForegroundColor Gray
+        } catch {
+            Write-Host "[!] The certificate stays in $($store): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    foreach ($name in @("MakeMePPL.sys", "PplCtl.exe", "ppl_test.cer")) {
+        Remove-Item -LiteralPath (Join-Path "C:\tools\makemeppl" $name) -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "=== Installing the MakeMePPL artifact ===" -ForegroundColor Cyan
 
 $ServiceName = "MakeMePPL"
@@ -118,21 +136,67 @@ foreach ($name in $expected) {
 $driver = Join-Path $installDir "MakeMePPL.sys"
 $certificate = Join-Path $installDir "ppl_test.cer"
 
-# The certificate first, into both stores: without the publisher trusted, `sc start` answers
-# with a signature error however test signing stands.
+# This is about to make a certificate a machine-wide trusted root on a box that detonates
+# malware, out of a file under prebuilt\. So it is checked first: the certificate has to be
+# the one that signed this .sys, and the thumbprint and subject are printed so that whoever
+# reads the log can see what was trusted.
+try {
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certificate)
+} catch {
+    Write-Host "[!] $certificate is not a certificate: $($_.Exception.Message)" -ForegroundColor Red
+    if ($Force) { exit 1 }
+    exit 0
+}
+$signature = Get-AuthenticodeSignature -LiteralPath $driver
+$signer = $signature.SignerCertificate
+Write-Host "[*] The certificate to trust: $($cert.Subject)" -ForegroundColor Gray
+Write-Host "    Thumbprint: $($cert.Thumbprint)" -ForegroundColor Gray
+if (-not $signer) {
+    Write-Host "[!] MakeMePPL.sys carries no signature at all ($($signature.Status)), so this certificate is not" -ForegroundColor Red
+    Write-Host "    the one that signed it. Nothing is trusted and nothing is installed." -ForegroundColor Red
+    if ($Force) { exit 1 }
+    exit 0
+}
+if ($signer.Thumbprint -ne $cert.Thumbprint) {
+    Write-Host "[!] MakeMePPL.sys was signed by $($signer.Subject)" -ForegroundColor Red
+    Write-Host "    thumbprint $($signer.Thumbprint), which is not the certificate in this artifact." -ForegroundColor Red
+    Write-Host "    A root nobody checked would be trusted for everything on this box: refused." -ForegroundColor Red
+    if ($Force) { exit 1 }
+    exit 0
+}
+Write-Host "[+] MakeMePPL.sys is signed by exactly this certificate." -ForegroundColor Green
+
+# Only now, into both stores: without the publisher trusted, `sc start` answers with a
+# signature error however test signing stands.
+$trusted = @()
 foreach ($store in @("Cert:\LocalMachine\Root", "Cert:\LocalMachine\TrustedPublisher")) {
     try {
         Import-Certificate -FilePath $certificate -CertStoreLocation $store -ErrorAction Stop | Out-Null
+        $trusted += $store
         Write-Host "[+] The test certificate is trusted in $store." -ForegroundColor Green
     } catch {
         Write-Host "[!] The test certificate could not be imported into $($store): $($_.Exception.Message)" -ForegroundColor Red
+        Remove-TrustAndFiles $trusted $cert.Thumbprint
         if ($Force) { exit 1 }
         exit 0
     }
 }
 
-# A kernel driver service, on demand: nothing here starts it at boot.
+# A kernel driver service, on demand: nothing here starts it at boot. Under -Force an existing
+# service is removed first, or `sc create` would fail with "already exists" and `sc start`
+# would start the old binPath - an install that installs nothing.
+if ($existing) {
+    & sc.exe stop $ServiceName | Out-Null
+    & sc.exe delete $ServiceName | Out-Null
+    Start-Sleep -Seconds 1
+}
 & sc.exe create $ServiceName type= kernel start= demand binPath= $driver | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[!] The $ServiceName service could not be created (sc.exe exit $LASTEXITCODE)." -ForegroundColor Red
+    Remove-TrustAndFiles $trusted $cert.Thumbprint
+    if ($Force) { exit 1 }
+    exit 0
+}
 & sc.exe start $ServiceName | Out-Null
 Start-Sleep -Seconds 1
 $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -141,7 +205,8 @@ if (-not $service -or $service.Status -ne "Running") {
     Write-Host "    A test-signed driver needs test signing on and Secure Boot off; that is" -ForegroundColor Yellow
     Write-Host "    set-workbench-mode.ps1's business, not this script's." -ForegroundColor Yellow
     & sc.exe delete $ServiceName | Out-Null
-    Write-Host "    The half-registered service was removed again." -ForegroundColor Gray
+    Remove-TrustAndFiles $trusted $cert.Thumbprint
+    Write-Host "    The service, the trusted certificate and the copied files were removed again." -ForegroundColor Gray
     if ($Force) { exit 1 }
     exit 0
 }

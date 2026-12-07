@@ -177,7 +177,7 @@ switch ($Target) {
         # prebuilt\symbols. The signature is read out of the box's own
         # ntoskrnl.exe, so -File has to name that file: only the VM knows which
         # kernel is running. The store goes into the VM like prebuilt\ does, and
-        # _NT_SYMBOL_PATH there points at it without a server fallback.
+        # web UI hands that directory to kd as _NT_SYMBOL_PATH, without a server fallback.
         if (-not $File) {
             Write-Host "[symbols] -File path\to\ntoskrnl.exe is needed: copy it off the box first" -ForegroundColor Red
             exit 2

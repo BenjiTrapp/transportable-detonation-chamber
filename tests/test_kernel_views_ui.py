@@ -26,7 +26,7 @@ OUT = "const out = value => console.log(JSON.stringify(value));\n"
 
 KD_FUNCTION_NAME = re.compile(r"^(?:async )?function (kd\w*)\(", re.M)
 KD_FUNCTIONS = list(dict.fromkeys(KD_FUNCTION_NAME.findall(SOURCE)))
-BLOCK_CONSTS = ["KD_VERDICT_SAID", "KD_SAID_LOCAL"]
+BLOCK_CONSTS = ["KD_VERDICT_SAID", "KD_SAID_LOCAL", "KD_QUERY_ARGUMENT"]
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime"]
 ELEMENT_IDS = ["kd-state", "kd-queries", "kd-output", "kd-command", "kd-notice", "drivers-kernel-body"]
 
@@ -51,7 +51,18 @@ def _run_node(script, prelude=""):
 def status(verdict="works", reason="kd answered with a driver object", symbols="ok", queries=None, session=None,
            **extra):
     """A `/api/kd/status` answer, shaped as the route shapes it."""
-    available = {name: {"available": verdict == "works" and (symbols == "ok" or name in QUERIES[:3]),
+    labels = {"driver_object": "Driver object and dispatch table",
+              "device_object": "Device object and its security descriptor",
+              "minifilters": "Minifilter stack",
+              "process_callbacks": "Process-creation callbacks",
+              "thread_callbacks": "Thread-creation callbacks",
+              "image_callbacks": "Image-load callbacks",
+              "process_protection": "Protection of a process, from the kernel"}
+    arguments = {"driver_object": "name", "device_object": "address", "minifilters": None,
+                 "process_callbacks": None, "thread_callbacks": None, "image_callbacks": None,
+                 "process_protection": "address"}
+    available = {name: {"label": labels[name], "argument": arguments[name],
+                        "available": verdict == "works" and (symbols == "ok" or name in QUERIES[:3]),
                         "reason": None if verdict == "works" and (symbols == "ok" or name in QUERIES[:3])
                         else ("the symbol store is missing: run `make symbols` on the host"
                               if verdict == "works" else reason)}
@@ -118,12 +129,18 @@ def test_each_verdict_has_its_own_sentence(verdict, word):
 
 
 @needs_node
-def test_a_working_box_offers_the_queries_it_can_ask():
+def test_a_working_box_offers_every_query_it_can_actually_ask():
+    """Every query is listed; the ones that need an argument this call has none for are not
+    offered as controls. A button that would answer 400 is a button that does nothing."""
     html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status(symbols="ok")))
     for name in QUERIES:
-        assert "kdRunQuery(" in html
-        assert name in html, name
-    assert html.count("<button") >= len(QUERIES)
+        assert 'data-query="%s"' % name in html, name
+    offered = {"minifilters", "process_callbacks", "thread_callbacks", "image_callbacks"}
+    assert html.count("<button") == len(offered)
+    for name in offered:
+        assert "kdRunQuery(&quot;%s&quot;" % name in html, name
+    for name in ("driver_object", "device_object", "process_protection"):
+        assert "kdRunQuery(&quot;%s&quot;" % name not in html, name
 
 
 @needs_node
@@ -281,3 +298,65 @@ def test_inside_without_an_artifact_answer_still_shows_the_closed_reasons():
 def test_text_from_the_artifact_answer_reaches_the_page_escaped():
     html = _inside(dict(INSIDE_ARM64, dir="<img src=x onerror=alert(1)>"))
     assert "<img" not in html and "&lt;img" in html
+
+
+# --- a button that would answer 400 is not a button -----------------------------------------
+
+@needs_node
+def test_the_argument_table_of_the_block_is_the_server_s_own():
+    """`KD_QUERY_ARGUMENT` mirrors `kd_session.QUERIES`; a drift here is a broken button."""
+    import sys
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import kd_session
+    table = _run_node("out(KD_QUERY_ARGUMENT);")
+    assert table == {name: query["argument"] for name, query in kd_session.QUERIES.items()}
+
+
+@needs_node
+def test_a_query_that_takes_no_argument_is_offered_without_one():
+    """The DRIVERS panel has a service name, and `minifilters` takes none: it must not be sent."""
+    html = _run_node("out(kdQueriesHtml(%s, ['driver_object', 'minifilters'], 'WdFilter'));"
+                     % json.dumps(status()))
+    assert "kdRunQuery(&quot;driver_object&quot;, &quot;WdFilter&quot;)" in html
+    assert "kdRunQuery(&quot;minifilters&quot;, &quot;&quot;)" in html
+    assert "kdRunQuery(&quot;minifilters&quot;, &quot;WdFilter&quot;)" not in html
+
+
+@needs_node
+def test_a_query_that_needs_an_argument_and_has_none_is_not_offered():
+    html = _run_node("out(kdQueriesHtml(%s, ['device_object'], null));" % json.dumps(status()))
+    assert "kdRunQuery(" not in html
+    assert "needs an address" in html
+
+
+@needs_node
+def test_the_label_is_the_server_s_and_not_the_key_with_the_underscores_out():
+    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status()))
+    assert "Driver object and dispatch table" in html
+    assert "driver object<" not in html.lower()
+
+
+@needs_node
+def test_the_edr_kernel_panel_shows_the_answer_where_it_can_be_asked():
+    """Its buttons used to write into the DRIVERS tab, so a click looked like nothing at all."""
+    html = _run_node(
+        "kdState.status = %s; kdState.output = 'fffff800 WdFilter+0x5000';"
+        "els['edr-kernel'] = { id: 'edr-kernel', innerHTML: '' };"
+        "kdRenderEdrPanel({kernel: ['needs a local kernel debugger']});"
+        "out(els['edr-kernel'].innerHTML);" % json.dumps(status()),
+        prelude=EDR_PRELUDE)
+    assert "WdFilter+0x5000" in html, "the answer has somewhere to land"
+    assert "Closed." not in html, "it is not closed: it can be asked"
+    assert "_EPROCESS" in html, "the one query this panel cannot supply says why"
+
+
+@needs_node
+def test_the_edr_kernel_panel_says_closed_only_while_it_is():
+    html = _run_node(
+        "kdState.status = %s;"
+        "els['edr-kernel'] = { id: 'edr-kernel', innerHTML: '' };"
+        "kdRenderEdrPanel({kernel: ['needs a local kernel debugger']});"
+        "out(els['edr-kernel'].innerHTML);" % json.dumps(status(verdict="unprobed", reason="nothing measured")),
+        prelude=EDR_PRELUDE)
+    assert "needs a local kernel debugger" in html
+    assert "<button" not in html

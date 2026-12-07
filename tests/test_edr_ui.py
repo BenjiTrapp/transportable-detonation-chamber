@@ -42,13 +42,15 @@ BLOCK_CONSTS = ["EDR_STATE_WORDS", "EDR_VERDICT_WORDS", "EDR_HOOK_WORDS", "EDR_D
                 "EDR_BEHAVIOUR_MAX"]
 DRIVERS_CONSTS = ["DRIVER_POSTURE", "DRIVER_POSTURE_SAID"]
 # The state of the kernel debugger, which the KERNEL section reads
-KERNEL_CONSTS = ["kdState"]
+KERNEL_CONSTS = ["kdState", "KD_VERDICT_SAID", "KD_SAID_LOCAL", "KD_QUERY_ARGUMENT"]
 # What every function of the block may call besides itself: the helpers of the page
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "logsQuote", "driversPostureHtml",
            "driverPostureChips", "driverPostureStance",
-           # the KERNEL section of this tab shows the kernel debugger's own questions, and the
-           # state they rest on belongs to the KERNEL VIEWS block (kdState, kdQueriesHtml)
-           "kdQueriesHtml", "kdQuery", "kdQueryLabel"]
+           # The KERNEL section of this tab belongs to the KERNEL VIEWS block: it owns the
+           # state, the questions and the answer, so this block hands the reasons over and
+           # that block writes #edr-kernel. An element with two writers loses one of them.
+           "kdRenderEdrPanel", "kdEdrReasonsHtml", "kdQueriesHtml", "kdQuery", "kdQueryLabel",
+           "kdClosedHtml", "kdOutputHtml", "kdWorks", "kdStateHtml", "kdSwitchWord"]
 # The functions of the page the block calls and the tests replace with a recorder
 PAGE_CALLS = ["switchTab", "driverOpenDetail", "openProcessDetail", "openLogsTab", "showToast"]
 BUILTIN_CALLS = ["String", "Number", "Boolean", "parseInt", "fetch", "encodeURIComponent", "confirm", "Promise",

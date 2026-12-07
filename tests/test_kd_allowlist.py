@@ -15,8 +15,7 @@ it needs symbols, because without them it is not asked at all rather than answer
 
 import pytest
 
-from kd_session import (ALLOWED, EXTENSIONS, MAX_COMMAND, QUERIES, REFUSED_EXAMPLES, KdRefused, build_query,
-                        check_command)
+from kd_session import (ALLOWED, MAX_COMMAND, QUERIES, REFUSED_EXAMPLES, KdRefused, build_query, check_command)
 
 # What must never reach kd. Each entry is a real way to write, execute, stop, dump or escape,
 # or a way to smuggle one of those past a sloppy check.
@@ -46,7 +45,7 @@ ATTACKS = (
 
 # What the session exists for: reading.
 READS = (
-    "lm", "version", "q", "dt nt!_EPROCESS", "dt nt!_EPROCESS 0xffff8000 Protection",
+    "lm", "version", "dt nt!_EPROCESS", "dt nt!_EPROCESS 0xffff8000 Protection",
     "dps nt!PspCreateProcessNotifyRoutine L40", "dp 0xffff8000", "dq 0xffff8000 L4",
     "dd 0xffff8000", "db 0xffff8000", "du 0xffff8000", "dc 0xffff8000",
     "x nt!Psp*", "ln 0xffff8000", ".sympath", ".echo tdc-0001",
@@ -86,9 +85,13 @@ def test_no_execution_write_or_escape_token_is_on_the_allowlist():
     assert not (forbidden & {token.casefold() for token in ALLOWED})
 
 
-def test_an_extension_is_never_loaded_and_the_two_known_ones_are_named():
-    assert EXTENSIONS == frozenset({"kdexts", "fltkd"})
+def test_an_extension_is_never_loaded_and_its_commands_are_named_one_by_one():
+    """No rule lets a whole extension through: `!fltkd.filters` is named, `!fltkd.anything` is not."""
     assert not ({".load", ".loadby"} & {token.casefold() for token in ALLOWED})
+    check_command("!fltkd.filters")
+    for bad in ("!fltkd.instances", "!fltkd.volumes", "!kdexts.drvobj", "!sos.threads", "!mex.p"):
+        with pytest.raises(KdRefused):
+            check_command(bad)
 
 
 def test_every_query_is_itself_on_the_allowlist_and_names_its_symbol_need():
@@ -144,3 +147,14 @@ def test_a_built_query_puts_the_argument_where_it_belongs():
     assert build_query("driver_object", "WdFilter") == "!drvobj WdFilter 7"
     assert build_query("minifilters") == "!fltkd.filters"
     assert "0xffff8000" in build_query("process_protection", "0xffff8000")
+
+
+def test_q_is_refused_because_it_would_end_the_debugger_mid_answer():
+    """The session ends kd itself; a `q` typed into the console would end it under an answer."""
+    with pytest.raises(KdRefused) as exc:
+        check_command("q")
+    assert "CLOSE" in str(exc.value)
+    with pytest.raises(KdRefused):
+        check_command("lm; q")
+
+

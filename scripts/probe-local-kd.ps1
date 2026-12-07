@@ -28,9 +28,11 @@
 #   The marker is written to a temporary file next to it and moved over it, so a reader never sees half of one.
 #
 # Exit codes:
-#   0  the marker was written (whatever its verdict, error included: a probe that could not measure is a verdict,
-#      and it must not fail a provision), or a marker that was there was kept
-#   1  the marker could not be written
+#   0  always. The marker was written (whatever its verdict, error included: a probe that could not measure is a
+#      verdict, and it must not fail a provision), a marker that was there was kept, or the marker could not be
+#      written at all - and then the web UI reads `unprobed`, which is the honest state. This runs as a
+#      provisioner on every boot (run: "always"), so a non-zero exit here would fail `vagrant up` for good on a
+#      box whose C:\tools\kd is not writable.
 #
 # Run as Administrator.
 #
@@ -91,7 +93,10 @@ function Finish([string]$Verdict, [string]$Reason) {
         if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         Write-Host "[!] Could not write $($Marker): $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "    Verdict was $($Verdict): $Reason" -ForegroundColor Yellow
-        exit 1
+        Write-Host '    Without a marker the web UI reads unprobed, which is the honest state.' -ForegroundColor Gray
+        # Still 0: this runs as a provisioner on every boot (run: "always"), and a box whose
+        # marker cannot be written would otherwise never finish `vagrant up` again.
+        exit 0
     }
     $color = switch ($Verdict) { 'works' { 'Green' } 'error' { 'Red' } default { 'Yellow' } }
     Write-Host "[*] Verdict: $Verdict" -ForegroundColor $color

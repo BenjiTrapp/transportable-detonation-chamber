@@ -118,3 +118,39 @@ def test_the_script_reaches_the_vm():
 def test_the_artifact_directory_is_not_committed():
     assert "prebuilt/" in read(".gitignore")
     assert not glob.glob(os.path.join(ROOT, "prebuilt", "makemeppl", "*", "*.sys"))
+
+
+def test_the_certificate_is_checked_against_the_driver_before_it_is_trusted():
+    """A machine-wide trusted root, out of a file under prebuilt\\, on a box that detonates malware.
+
+    So the thumbprint of the certificate has to be the thumbprint that signed MakeMePPL.sys,
+    and both are printed. Without this the script trusted whatever lay there for everything on
+    the box.
+    """
+    code = _code()
+    assert "Get-AuthenticodeSignature" in code
+    assert re.search(r"SignerCertificate", code)
+    assert re.search(r"Thumbprint\s*-ne", code), "the two thumbprints are compared"
+    check = code.index("Thumbprint -ne") if "Thumbprint -ne" in code else code.index("Thumbprint  -ne")
+    assert check < code.index("Import-Certificate"), "checked before it is trusted"
+    assert "$($cert.Thumbprint)" in code and "$($cert.Subject)" in code, "both are printed"
+
+
+def test_a_failed_start_takes_back_the_trust_and_the_files():
+    code = _code()
+    assert "function Remove-TrustAndFiles" in code
+    assert code.count("Remove-TrustAndFiles ") >= 3, "every failure path after the import takes it back"
+    assert code.index("function Remove-TrustAndFiles") < code.index("Import-Certificate")
+    helper = code[code.index("function Remove-TrustAndFiles"):]
+    assert "Remove-Item" in helper and "MakeMePPL.sys" in helper
+
+
+def test_force_removes_the_old_service_so_that_an_install_installs():
+    """`sc create` fails with "already exists", and `sc start` would start the old binPath."""
+    code = _code()
+    assert re.search(r"if \(\$existing\) \{", code)
+    existing = code.index("if ($existing) {")
+    create = code.index("sc.exe create")
+    assert existing < create
+    assert "sc.exe delete" in code[existing:create]
+    assert re.search(r"\$LASTEXITCODE\s*-ne\s*0", code), "the exit code of sc create is read"

@@ -12,6 +12,8 @@ Environment:
   FAKE_KD_CRASH   "<first token>": die without an answer on it
   FAKE_KD_HUGE    "<first token>:<bytes>": answer with that many bytes
   FAKE_KD_NO_KL   set: refuse ``-kl`` the way a box without kernel debugging refuses it
+  FAKE_KD_ENV_LOG  the value of ``_NT_SYMBOL_PATH`` as this process inherited it is written
+                   there, so a test can see what the session told the debugger
 """
 
 import json
@@ -93,6 +95,10 @@ def answer(statement):
 
 def main():
     log("START " + json.dumps(sys.argv[1:]))
+    env_log = os.environ.get("FAKE_KD_ENV_LOG")
+    if env_log:
+        with open(env_log, "w", encoding="utf-8") as handle:
+            handle.write(str(os.environ.get("_NT_SYMBOL_PATH")))
     if "-kl" not in sys.argv[1:]:
         sys.stdout.write("Error: no debugging target was given\n")
         return 1

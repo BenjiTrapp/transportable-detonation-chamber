@@ -23,6 +23,15 @@
 # script, and prints what to do next. It installs no Windows: that is a Windows installer in
 # a window, with the keyboard of whoever is sitting there.
 #
+# Two things Windows Setup will say, named here because they decide whether the route walks:
+#   * the disk and the network are **IDE and e1000**, not virtio: Windows Setup ships no virtio
+#     driver, and a virtio system disk ends the install at "no drives were found". Slower, and
+#     it boots.
+#   * Windows **11** Setup refuses a machine without a TPM and without Secure Boot - which is
+#     exactly what this VM is. Either install Windows 10 x64, or use the Setup registry bypass
+#     (Shift+F10, `reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1`,
+#     and the same for BypassSecureBootCheck). This script does neither for you.
+#
 # NOT TESTED END TO END. Installing Windows x86_64 under TCG on Apple Silicon has not been
 # tried in this work: the script's inputs, its arguments and its dry run are tested, the
 # Windows installation is not. See docs/kernel-views.md.
@@ -68,6 +77,15 @@ say ""
 
 [ -n "$ISO" ] || die "--iso path/to/windows-x64.iso is needed: this creates the VM, Windows installs itself from that image"
 [ -f "$ISO" ] || die "$ISO is not a file"
+
+# These three end up inside the start script this writes, so they are numbers or nothing.
+for pair in "disk:$DISK_GB" "ram:$RAM_MB" "cpus:$CPUS"; do
+    case "${pair#*:}" in
+        ''|*[!0-9]*) die "--${pair%%:*} takes a number, not '${pair#*:}'" ;;
+    esac
+done
+case "$ISO" in *[\'\"\$\`]*) die "the path of the image carries a character this cannot put into a script: $ISO" ;; esac
+case "$DIR" in *[\'\"\$\`]*) die "the VM directory carries a character this cannot put into a script: $DIR" ;; esac
 
 QEMU="$(command -v qemu-system-x86_64 || true)"
 [ -n "$QEMU" ] || die "qemu-system-x86_64 is not installed (brew install qemu)"
@@ -116,7 +134,9 @@ mkdir -p "$DIR"
 if [ -n "$VARS_TEMPLATE" ]; then
     cp "$VARS_TEMPLATE" "$VARS"
 else
-    : > "$VARS"
+    # A zero-byte pflash image makes QEMU refuse to start at all, which would look like a bug
+    # in the VM rather than a missing file here.
+    die "no edk2 vars template found beside $FIRMWARE (edk2-i386-vars.fd); install qemu's firmware files"
 fi
 
 cat > "$RUN" <<RUNSH
@@ -136,10 +156,10 @@ exec "$QEMU" \\
     -drive "if=pflash,format=raw,readonly=on,file=$FIRMWARE" \\
     -drive "if=pflash,format=raw,file=$VARS" \\
     -drive "file=$DISK,if=none,id=sys,format=qcow2" \\
-    -device virtio-blk-pci,drive=sys \\
+    -device ide-hd,drive=sys,bus=ide.0 \\
     -netdev user,id=net0,hostfwd=tcp::9001-:9000,hostfwd=tcp::5986-:5985 \\
-    -device virtio-net-pci,netdev=net0 \\
-    -device virtio-gpu-pci \\
+    -device e1000,netdev=net0 \\
+    -device VGA \\
     -device qemu-xhci -device usb-tablet -device usb-kbd \\
     -display default,show-cursor=on \\
     "\${CDROM[@]}"
@@ -151,7 +171,8 @@ say "[+] The VM is created. What is left is yours to do:"
 say "    1. $RUN --install     and install Windows x64 in the window (this is slow)"
 say "    2. $RUN               from then on"
 say "    3. In the guest, turn WinRM on the way the chamber does (scripts/prepare-vagrant-winrm.ps1)"
-say "    4. On the host: make deploy VM_IP=127.0.0.1  (the ports are forwarded: 9001 -> 9000, 5986 -> 5985)"
+say "    4. On the host: python3 scripts/deploy-utm.py --vm-ip 127.0.0.1  (WinRM is forwarded to 5986, so"
+say "       pass that port; the web UI is on 9001). \`make deploy\` assumes WinRM on 5985 and will not reach it."
 say "    5. In the guest: install-debuggers.ps1, then install-makemeppl.ps1 with the artifact in"
 say "       prebuilt/makemeppl/x64/, then set-workbench-mode.ps1 -On, then reboot"
 say "    6. In the guest: scripts/probe-local-kd.ps1, which measures whether a local kd session opens"

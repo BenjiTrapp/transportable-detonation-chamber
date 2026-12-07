@@ -137,13 +137,14 @@ def test_the_helper_vouches_for_the_module_list_or_gives_none():
 def test_the_helper_reads_what_the_measurement_needs():
     answer = ('{"view": "x64", "build": "26100.1", "modules": [{"name": "ntdll.dll", "base": 1, "size": 2,'
               ' "path": "C:\\\\ntdll.dll"}], "complete": true, "read": "41424344",'
-              ' "region": {"base": 1, "size": 2, "state": "commit", "protect": "r-x", "type": "image",'
+              ' "region": {"base": 1, "size": 2, "state": 4096, "protect": 32, "type": "0x1000000",'
               ' "path": "C:\\\\ntdll.dll"}}')
     reader = HelperReader(run=lambda args: answer)
     assert reader.view() == "x64" and reader.build() == "26100.1"
     assert reader.modules()[0]["name"] == "ntdll.dll"
     assert reader.read(1, 4) == b"ABCD"
-    assert reader.region(1)["path"].endswith("ntdll.dll")
+    assert reader.region(1).path.endswith("ntdll.dll")
+    assert reader.region(1).state == 0x1000 and reader.region(1).type == 0x1000000
 
 
 @pytest.mark.parametrize("answer", ["", "not json", "[]", "null", '{"modules": "no"}'])
@@ -166,3 +167,22 @@ def test_a_short_read_is_none_because_the_caller_asked_for_exactly_that_many():
     reader = HelperReader(run=lambda args: '{"read": "4142"}')
     assert reader.read(1, 4) is None
     assert reader.read(1, 2) == b"AB"
+
+
+def test_the_region_is_the_seam_s_own_shape_so_owner_of_can_read_it():
+    """`owner_of` is inherited, and it reads `region().state` and `.type` as integers.
+
+    A dict of words would raise on the first call. MEM_COMMIT|MEM_IMAGE with a path is a
+    module, and its lower-case basename is the owner.
+    """
+    answer = ('{"region": {"state": 4096, "type": 16777216, "base": 1, "size": 2, "protect": 32,'
+              ' "path": "\\\\Device\\\\HarddiskVolume3\\\\Windows\\\\System32\\\\ntdll.dll"}}')
+    reader = HelperReader(run=lambda args: answer)
+    assert reader.owner_of(1) == "ntdll.dll"
+
+
+def test_a_region_whose_numbers_cannot_be_read_is_none_not_a_guess():
+    for value in ('{"region": {"state": "commit", "type": "image"}}', '{"region": {"state": 4096}}',
+                  '{"region": {}}', '{"region": null}'):
+        assert HelperReader(run=lambda args, v=value: v).region(1) is None
+        assert HelperReader(run=lambda args, v=value: v).owner_of(1) is None
