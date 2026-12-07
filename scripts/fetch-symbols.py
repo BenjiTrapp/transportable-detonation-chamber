@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the PDB of a box's own kernel into a local symbol store (run by `make symbols`).
+r"""Fetch the PDB of a box's own kernel into a local symbol store (run by `make symbols`).
 
 The box has no real internet (see the fake-internet design), so the symbol store is built
 here, on the host, and carried into the VM with `prebuilt/` (the Vagrant paths put it at
@@ -24,6 +24,15 @@ Without --kernel the script says where it expects one; copying the box's own
 C:\\Windows\\System32\\ntoskrnl.exe to the host is the caller's job (the deploy paths can
 fetch it, and the VM is the only place that knows which kernel is running).
 """
+
+# The CodeView record is read by webui/kd_probe.py, the one reader both callers use: the web UI
+# reads the box's kernel, this script reads the kernel a store is built from, and the symbol
+# state of a box is `ok` or `stale` by whether the two agree. Two parsers made that a coin toss.
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "webui"))
+import kd_probe
+from kd_probe import codeview_record  # noqa: F401 - the tests hold the two in step
 
 import argparse
 import json
@@ -57,50 +66,8 @@ def pdb_signature(data):
     None for anything that is not a PE, has no debug directory, or whose record is cut or of
     another kind. Never raises: the caller decides what a kernel without a signature is worth.
     """
-    try:
-        import pefile
-    except ImportError:          # pragma: no cover - pefile is a dependency of the web UI
-        return None
-    try:
-        parsed = pefile.PE(data=data, fast_load=True)
-    except Exception:
-        return None
-    try:
-        parsed.parse_data_directories(directories=[_DEBUG_DIRECTORY])
-        for entry in getattr(parsed, "DIRECTORY_ENTRY_DEBUG", None) or []:
-            if getattr(entry.struct, "Type", None) != _CODEVIEW:
-                continue
-            start = entry.struct.PointerToRawData
-            size = entry.struct.SizeOfData
-            record = parsed.__data__[start:start + size]
-            found = _codeview(bytes(record))
-            if found:
-                return found
-        return None
-    except Exception:
-        return None
-    finally:
-        parsed.close()
-
-
-def _codeview(record):
-    """The RSDS record: its GUID as the symbol server spells it, its age, its PDB name."""
-    if len(record) <= _RSDS_HEAD or record[:4] != b"RSDS":
-        return None
-    data1, data2, data3 = struct.unpack_from("<IHH", record, 4)
-    data4 = record[12:20]
-    age = struct.unpack_from("<I", record, 20)[0]
-    name = record[_RSDS_HEAD:].split(b"\0", 1)[0]
-    if not name:
-        return None
-    try:
-        pdb = os.path.basename(name.decode("utf-8").replace("\\", "/"))
-    except UnicodeDecodeError:
-        return None
-    if not pdb:
-        return None
-    guid = "%08X%04X%04X%s" % (data1, data2, data3, data4.hex().upper())
-    return {"pdb": pdb, "guid": guid, "age": age}
+    found = kd_probe.codeview_of_pe(data)
+    return found
 
 
 def symbol_key(signature):

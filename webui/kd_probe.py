@@ -16,6 +16,8 @@ Two rules carry the module:
 """
 
 import json
+import os
+import struct
 
 import kd_session
 
@@ -89,6 +91,79 @@ def marker_build_matches(marker, build):
     return False
 
 
+# "RSDS" + GUID (16 bytes) + age (4) + a NUL-terminated PDB name
+_RSDS_HEAD = 4 + 16 + 4
+
+
+def codeview_record(record):
+    """`{pdb, guid, age}` out of a PE's CodeView record, or None where it cannot be read.
+
+    **The one reader.** Two callers compare what they read here - the web UI reads the box's
+    kernel, `scripts/fetch-symbols.py` reads the kernel a store was built from - and the
+    symbol state of a box is `ok` or `stale` by whether the two agree. Two parsers made that
+    a coin toss: they disagreed on the key (`name` against `pdb`) and on what a name that is
+    not UTF-8 does (one replaced the bytes, the other refused).
+
+    The GUID is spelled as the symbol server spells it: the first three fields little-endian
+    and upper case, the last eight bytes as they lie.
+    """
+    if not isinstance(record, (bytes, bytearray)) or len(record) <= _RSDS_HEAD:
+        return None
+    record = bytes(record)
+    if record[:4] != b"RSDS":
+        return None
+    data1, data2, data3 = struct.unpack_from("<IHH", record, 4)
+    age = struct.unpack_from("<I", record, 20)[0]
+    name = record[_RSDS_HEAD:].split(b"\0", 1)[0]
+    if not name:
+        return None
+    try:
+        decoded = name.decode("utf-8")
+    except UnicodeDecodeError:
+        # A PDB name that is not UTF-8 is not a name this can hand to a symbol store path.
+        # Replacing the bytes would build a store under a name no kernel ever carried.
+        return None
+    pdb = os.path.basename(decoded.replace("\\", "/"))
+    if not pdb:
+        return None
+    return {"pdb": pdb, "guid": "%08X%04X%04X%s" % (data1, data2, data3, record[12:20].hex().upper()),
+            "age": age}
+
+
+def codeview_of_pe(data):
+    """`codeview_record` of the CodeView entry of a PE image, or None.
+
+    Both callers walked the debug directory themselves with the same twenty lines. `pefile` is
+    imported here rather than at module import, so this module stays importable on a host that
+    has no pefile - the verdicts and the symbol state do not need it.
+    """
+    try:
+        import pefile
+    except ImportError:
+        return None
+    try:
+        parsed = pefile.PE(data=data, fast_load=True)
+    except Exception:
+        return None
+    try:
+        parsed.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
+        for entry in getattr(parsed, "DIRECTORY_ENTRY_DEBUG", None) or []:
+            if getattr(entry.struct, "Type", None) != 2:        # IMAGE_DEBUG_TYPE_CODEVIEW
+                continue
+            start, size = entry.struct.PointerToRawData, entry.struct.SizeOfData
+            found = codeview_record(bytes(parsed.__data__[start:start + size]))
+            if found:
+                return found
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            parsed.close()
+        except Exception:
+            pass
+
+
 def marker_posture_matches(marker, posture):
     """Whether the box still stands as it stood when the probe measured. None where unknown.
 
@@ -124,7 +199,7 @@ def symbol_state(expected, found):
     """`{state, expected, found, reason}` for the kernel's PDB.
 
     `expected` is the signature out of this box's own `ntoskrnl.exe`, `found` the one the
-    local store carries; each is `{guid, age[, name]}` or None. `missing` is no store at all,
+    local store carries; each is `{guid, age[, pdb]}` or None. `missing` is no store at all,
     `stale` a store for another kernel, and `unread` means one of the two could not be read -
     which is not the same as a store that is absent.
     """
@@ -194,7 +269,7 @@ def _signature(value):
 
 
 def _name(value):
-    name = _text(value.get("name")) if isinstance(value, dict) else None
+    name = _text(value.get("pdb")) if isinstance(value, dict) else None
     return name or "the kernel's PDB"
 
 

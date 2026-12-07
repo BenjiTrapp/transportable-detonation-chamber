@@ -10,7 +10,13 @@ Environment:
                   ``START <argv as JSON>``
   FAKE_KD_SLOW    "<first token>:<seconds>": sleep that long before answering it
   FAKE_KD_CRASH   "<first token>": die without an answer on it
-  FAKE_KD_HUGE    "<first token>:<bytes>": answer with that many bytes
+  FAKE_KD_HUGE    "<first token>:<bytes>": answer with that many bytes, on one line
+  FAKE_KD_LINES   "<first token>:<lines>:<bytes per line>": answer with that many lines of
+                  that many bytes each. A real answer is many lines, and an over-cap answer
+                  read line by line is the case the one-line HUGE never reached
+  FAKE_KD_CUT     "<first token>:<lines>": answer that many lines of 1000 bytes and then die,
+                  without the marker. The over-cap flush then cannot finish, which is the
+                  branch that has to end the session rather than claim it lives
   FAKE_KD_NO_KL   set: refuse ``-kl`` the way a box without kernel debugging refuses it
   FAKE_KD_ENV_LOG  the value of ``_NT_SYMBOL_PATH`` as this process inherited it is written
                    there, so a test can see what the session told the debugger
@@ -88,6 +94,15 @@ def answer(statement):
     huge = knob("FAKE_KD_HUGE", token)
     if huge is not None:
         return "A" * int(huge) + "\n"
+    lines = knob("FAKE_KD_LINES", token)
+    if lines is not None:
+        count, width = (lines.split(":") + ["64"])[:2]
+        return "".join("A" * int(width) + "\n" for _ in range(int(count)))
+    cut = knob("FAKE_KD_CUT", token)
+    if cut is not None:
+        sys.stdout.write("".join("A" * 1000 + "\n" for _ in range(int(cut))))
+        sys.stdout.flush()
+        sys.exit(4)
     if token == "q":
         return ""
     return ANSWERS.get(token, f"Couldn't resolve error at '{statement}'\n")

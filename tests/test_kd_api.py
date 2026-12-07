@@ -48,6 +48,14 @@ def kdbox(tdc, tmp_path, monkeypatch):
         def asked(self):
             return self.log.read_text() if self.log.exists() else ""
 
+        def arch(self, value):
+            monkeypatch.setattr(tdc.binary_graph, "host_arch", lambda: value)
+
+        def exe(self, value):
+            """What `KD_EXE` is. None is the branch where the status names a default path."""
+            monkeypatch.setattr(tdc, "KD_EXE", value)
+            monkeypatch.delenv(tdc.kd_session.KD_EXE_ENV, raising=False)
+
     box = Box()
     yield box
     if tdc._kd_sessions is not None:
@@ -212,3 +220,24 @@ def test_a_marker_from_another_build_is_unprobed_again(kdbox, client, tdc, monke
 def test_a_marker_that_says_nothing_usable_is_unprobed(kdbox, client, text):
     kdbox.marker(text)
     assert client.get("/api/kd/status").get_json()["probe"]["verdict"] == "unprobed"
+
+
+@pytest.mark.parametrize("arch,where", [("arm64", "arm64"), ("x64", "x64")])
+def test_the_status_names_the_debugger_of_this_architecture_before_any_session(kdbox, client, arch, where):
+    """KV-4: the path was the arm64 one whatever the box was, and no test drove this branch.
+
+    `/api/kd/status` answers before any session exists, so this is the path a reader is told
+    to look at - and `install-debuggers.ps1` installs the one of the OS architecture.
+    """
+    kdbox.arch(arch)
+    kdbox.exe(None)
+    out = client.get("/api/kd/status").get_json()
+    assert out["arch"] == arch
+    assert out["exe"] and ("\\Debuggers\\%s\\" % where) in out["exe"], out["exe"]
+
+
+def test_an_architecture_nobody_read_names_no_debugger_path(kdbox, client):
+    kdbox.arch(None)
+    kdbox.exe(None)
+    out = client.get("/api/kd/status").get_json()
+    assert out["exe"] in (None, ""), out["exe"]

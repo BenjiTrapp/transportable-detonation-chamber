@@ -175,3 +175,39 @@ def test_the_make_targets_and_the_gitignore_are_there():
     assert "'symbols'" in read("make.ps1")
     assert "prebuilt/symbols/" in read(".gitignore")
     assert "make symbols" in read("docs", "installation.md")
+
+
+# --- the deferred minors ---------------------------------------------------------------------
+
+def test_one_reader_reads_the_codeview_record_for_both_callers():
+    """KV-3: `app._kd_codeview` and `fetch-symbols._codeview` each parsed the RSDS record.
+
+    They disagreed in two ways that decide a symbol state: the key (`name` against `pdb`) and
+    what a name that is not UTF-8 does (one replaced the bytes, the other refused). The symbol
+    state of a box is `ok` or `stale` by comparing what these two read, so two readers is a
+    coin toss by construction.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import kd_probe
+    record = (b"RSDS" + bytes(range(16)) + struct.pack("<I", 7)
+              + b"C:\\build\\ntkrnlmp.pdb\0")
+    out = kd_probe.codeview_record(record)
+    # The symbol server spells the GUID with the first three fields little-endian and upper
+    # case, and the last eight bytes as they lie: 00010203 04 05 / 06 07 -> 03020100 0504 0706.
+    assert out == {"pdb": "ntkrnlmp.pdb", "age": 7,
+                   "guid": "030201000504070608090A0B0C0D0E0F"}
+    # and the script reads it through the same function
+    assert _module().codeview_record is kd_probe.codeview_record
+
+
+@pytest.mark.parametrize("record", [
+    b"",
+    b"RSDS",
+    b"NB10" + bytes(range(16)) + struct.pack("<I", 1) + b"x.pdb\0",
+    b"RSDS" + bytes(range(16)) + struct.pack("<I", 1) + b"\0",
+    b"RSDS" + bytes(range(16)) + struct.pack("<I", 1) + b"\xff\xfe\\\0",
+])
+def test_a_record_the_one_reader_cannot_read_is_none_for_both(record):
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import kd_probe
+    assert kd_probe.codeview_record(record) is None

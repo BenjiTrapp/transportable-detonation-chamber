@@ -21,7 +21,9 @@ symbols, because `dps nt!Psp...` without `ntoskrnl.pdb` prints addresses nobody 
 such a query is not asked at all rather than answered with something unreadable.
 """
 
+import ntpath
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -34,7 +36,26 @@ MAX_COMMAND = 2000
 # `scripts\probe-local-kd.ps1` locates and `install-debuggers.ps1` installs; a test points the
 # variable at its own stand-in.
 KD_EXE_ENV = "TDC_KD"
-KD_EXE_DEFAULT = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\kd.exe"
+# Where the Windows SDK puts the debuggers, one directory per architecture.
+KD_EXE_DIR = r"C:\Program Files (x86)\Windows Kits\10\Debuggers"
+# What an architecture is called there. install-debuggers.ps1 installs the one of the OS
+# architecture, read out of the registry, and this has to name the same directory.
+KD_EXE_ARCHES = {"arm64": "arm64", "aarch64": "arm64",
+                 "x64": "x64", "amd64": "x64", "x86_64": "x64"}
+
+
+def default_exe(arch):
+    """The `kd.exe` of `arch`, or **None** for an architecture this does not know.
+
+    None rather than a guess: `/api/kd/status` shows this path before any session exists, and
+    an invented one is a claim about where a debugger is. It used to be the arm64 path whatever
+    the box was, so an x64 box was told to look in `Debuggers\arm64`.
+    """
+    if not isinstance(arch, str):
+        return None
+    where = KD_EXE_ARCHES.get(arch.strip().lower())
+    # ntpath, not os.path: this is a Windows path and the host may be a Mac
+    return ntpath.join(KD_EXE_DIR, where, "kd.exe") if where else None
 
 START_TIMEOUT = 120.0        # the banner of a fresh session
 COMMAND_TIMEOUT = 60.0       # one command from the console
@@ -361,7 +382,12 @@ class KdSessions:
         if isinstance(exe, str) and exe.strip():
             return [exe]
         named = os.environ.get(KD_EXE_ENV)
-        return [named] if named else [KD_EXE_DEFAULT]
+        if named:
+            return [named]
+        # The one of this box, where it is known. A manager without an exe is a manager that
+        # cannot start anything, and `describe()` then says so rather than naming a path.
+        guess = default_exe(platform.machine())
+        return [guess] if guess else []
 
     # --- what is there ---------------------------------------------------------------
 
@@ -495,20 +521,26 @@ class KdSessions:
             except (OSError, ValueError) as exc:
                 self._drop(session)
                 raise KdDied(f"the kernel debugger did not take the command: {exc}") from exc
-            answer = self._read(session, marker, timeout)
+            answer = self._read(session, marker, timeout, command)
             session.used_at = time.time()
             return answer
         finally:
             if session.lock.locked():
                 session.lock.release()
 
-    def _read(self, session, marker, timeout):
-        """Everything up to `marker`, bounded by the clock and by the cap."""
+    def _read(self, session, marker, timeout, command):
+        """Everything up to `marker`, bounded by the clock and by the cap.
+
+        `command` travels in only so that a message about a session that is already gone can
+        name the question that hung."""
         out, size, deadline = [], 0, time.time() + timeout
         while True:
             if time.time() >= deadline:
                 self._drop(session)
-                raise KdTimeout(f"the kernel debugger did not answer within {timeout:g} s; the session was ended")
+                # The command is named: a reader of the message otherwise has to guess which
+                # of the panel's questions hung, and the session is gone by then.
+                raise KdTimeout(f"the kernel debugger did not answer `{command}` within {timeout:g} s; "
+                                "the session was ended")
             line = self._line(session, deadline)
             if line is None:
                 self._drop(session)

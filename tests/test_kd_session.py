@@ -15,9 +15,11 @@ What these tests hold the session to, defect by defect:
 
 import os
 import sys
+import time
 
 import pytest
 
+import kd_session
 from kd_session import (KdBusy, KdDied, KdNotOpen, KdRefused, KdSessions, KdTooLarge, KdTimeout)
 
 FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_kd.py")
@@ -106,10 +108,17 @@ def test_a_refused_command_never_reaches_kd(kd, log):
 
 
 def test_a_refused_query_argument_never_reaches_kd(kd, log):
+    """KV-5: this asserted that the letter `g` is absent from the log, which almost any log
+    satisfies. What matters is that nothing of the refused argument was written at all."""
     sid = kd.open()["session"]
     with pytest.raises(KdRefused):
         kd.query(sid, "driver_object", "Wd; g")
-    assert "g" not in log.read().replace("!drvobj", "").replace(".echo", "")
+    written = log.read()
+    assert "Wd" not in written, "the argument reached kd"
+    assert "!drvobj" not in written, "the query was built and sent"
+    assert ";" not in written, "a second statement reached the debugger's line"
+    # and the session is still the one that was opened, with nothing of this in it
+    assert kd.describe()["session"] == sid
 
 
 def test_a_command_that_hangs_ends_the_session_with_a_reason(log, monkeypatch):
@@ -121,7 +130,11 @@ def test_a_command_that_hangs_ends_the_session_with_a_reason(log, monkeypatch):
             manager.command(sid, "lm")
     finally:
         manager.close_all()
-    assert "1" in str(exc.value) and manager.describe()["session"] is None
+    # KV-5: "1" is in almost any message. The timeout has to be named as a time.
+    said = str(exc.value)
+    assert "1.0 s" in said or "1 s" in said or "1.0 seconds" in said, said
+    assert "lm" in said, "the command that hung is named"
+    assert manager.describe()["session"] is None
 
 
 def test_an_answer_over_the_cap_is_named_and_the_session_lives(log, monkeypatch):
@@ -242,3 +255,140 @@ def test_describe_says_which_store_the_session_would_use(log):
         assert manager.describe()["symbol_path"] == r"C:\x\symbols"
     finally:
         manager.close_all()
+
+
+# --- the deferred minors: the paths no test drove -------------------------------------------
+
+def test_a_second_command_while_one_runs_is_refused_and_the_first_still_answers(log, monkeypatch):
+    """KV-1: `KdBusy` out of `_ask` and the whole `gate_wait` were never exercised.
+
+    One kd reads one command at a time. Two requests arriving together must not interleave
+    their writes into its stdin - the second would read the first's answer as its own - so the
+    second waits `gate_wait` and is then refused, and the first comes back whole.
+    """
+    import threading
+    monkeypatch.setenv("FAKE_KD_SLOW", "lm:1.5")
+    manager = sessions(command_timeout=10.0, gate_wait=0.2)
+    try:
+        sid = manager.open()["session"]
+        first, second = {}, {}
+
+        def slow():
+            try:
+                first["out"] = manager.command(sid, "lm")
+            except Exception as exc:                    # noqa: BLE001 - the test asserts on it
+                first["error"] = exc
+
+        def quick():
+            time.sleep(0.3)
+            try:
+                second["out"] = manager.command(sid, "version")
+            except Exception as exc:                    # noqa: BLE001
+                second["error"] = exc
+
+        threads = [threading.Thread(target=slow), threading.Thread(target=quick)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+    finally:
+        manager.close_all()
+    assert isinstance(second.get("error"), KdBusy), second
+    assert "answering another command" in str(second["error"])
+    assert "out" in first and first["out"], "the first command's answer was lost"
+    assert "Couldn't resolve" not in first["out"]
+
+
+def test_a_second_command_that_waits_long_enough_is_served(log, monkeypatch):
+    """The other side of `gate_wait`: it is a wait, not an immediate refusal."""
+    import threading
+    monkeypatch.setenv("FAKE_KD_SLOW", "lm:0.4")
+    manager = sessions(command_timeout=10.0, gate_wait=5.0)
+    try:
+        sid = manager.open()["session"]
+        out = {}
+
+        def slow():
+            manager.command(sid, "lm")
+
+        def patient():
+            time.sleep(0.1)
+            out["second"] = manager.command(sid, "version")
+
+        threads = [threading.Thread(target=slow), threading.Thread(target=patient)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+    finally:
+        manager.close_all()
+    assert out.get("second"), "a caller that waits long enough is served, not refused"
+
+
+def test_a_multi_line_answer_over_the_cap_ends_the_session_and_says_which(log, monkeypatch):
+    """KV-2: `fake_kd` answered on one line, so the line-by-line read over the cap was
+    reasoned about and never measured.
+
+    A real answer is many lines. Over the cap, the rest has to be read away before the next
+    command, or the next answer would begin with this one's tail; where that cannot be done,
+    the session is ended and the message says so instead of claiming it lives.
+    """
+    monkeypatch.setenv("FAKE_KD_LINES", "lm:400:1000")
+    manager = sessions(answer_max=5000, command_timeout=10.0)
+    try:
+        sid = manager.open()["session"]
+        with pytest.raises(KdTooLarge) as exc:
+            manager.command(sid, "lm")
+        said = str(exc.value)
+        assert "5000" in said
+        # Measured, not reasoned: the flush reads the remaining 395 lines away, so the session
+        # lives and the message says so.
+        assert "the session is open" in said, said
+        assert manager.describe()["session"] == sid
+        again = manager.command(sid, "version")
+        assert "A" * 100 not in again, "the next answer began with this one's tail"
+        assert "Kernel Version" in again
+    finally:
+        manager.close_all()
+
+
+def test_an_over_cap_answer_that_cannot_be_read_away_ends_the_session_and_says_that(log, monkeypatch):
+    """The other branch of the same cap, and the one that must not lie.
+
+    kd dies in the middle of an over-cap answer, so the rest can never be read away. Saying
+    "the session is open" there would send the next command into a dead process.
+    """
+    monkeypatch.setenv("FAKE_KD_CUT", "lm:40")
+    manager = sessions(answer_max=5000, command_timeout=5.0)
+    try:
+        sid = manager.open()["session"]
+        with pytest.raises(KdTooLarge) as exc:
+            manager.command(sid, "lm")
+        said = str(exc.value)
+        assert "could not be read away" in said, said
+        assert "the session was ended" in said, said
+        assert manager.describe()["session"] is None, "it said it ended the session"
+    finally:
+        manager.close_all()
+
+
+@pytest.mark.parametrize("arch,where", [
+    ("arm64", "arm64"), ("ARM64", "arm64"),
+    ("x64", "x64"), ("AMD64", "x64"), ("x86_64", "x64"),
+])
+def test_the_default_debugger_is_the_one_of_this_architecture(arch, where):
+    """KV-4: the default was the arm64 path, whatever the box is.
+
+    `/api/kd/status` shows it before any session exists, so an x64 box was told to look in
+    `Debuggers\\arm64` for a debugger that is not there - and `install-debuggers.ps1` installs
+    the one of the OS architecture.
+    """
+    out = kd_session.default_exe(arch)
+    assert out.endswith(r"\kd.exe")
+    assert "\\Debuggers\\%s\\" % where in out, out
+
+
+@pytest.mark.parametrize("arch", [None, "", "riscv64", 7])
+def test_an_architecture_nobody_read_gets_no_invented_path(arch):
+    """A path for an architecture nobody read would be a claim about where a debugger is."""
+    assert kd_session.default_exe(arch) is None

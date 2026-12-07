@@ -19738,7 +19738,9 @@ def _kd_exe_text():
         return " ".join(str(part) for part in exe)
     if isinstance(exe, str) and exe.strip():
         return exe
-    return os.environ.get(kd_session.KD_EXE_ENV) or kd_session.KD_EXE_DEFAULT
+    # The debugger of **this** box. None where the architecture could not be read: the status
+    # then names no path, because an invented one is a claim about where a debugger is.
+    return os.environ.get(kd_session.KD_EXE_ENV) or kd_session.default_exe(binary_graph.host_arch())
 
 
 def _kd_marker():
@@ -19801,7 +19803,7 @@ def _kd_signature():
             data = handle.read()
     except OSError:
         return None
-    return _kd_codeview(data)
+    return kd_probe.codeview_of_pe(data)
 
 
 def _kd_store_signature():
@@ -19819,38 +19821,7 @@ def _kd_store_signature():
     guid, age, pdb = record.get("guid"), record.get("age"), record.get("pdb")
     if not isinstance(guid, str) or not isinstance(age, int):
         return None
-    return {"guid": guid, "age": age, "name": pdb if isinstance(pdb, str) else None}
-
-
-def _kd_codeview(data):
-    """`{pdb, guid, age}` out of a PE's CodeView record, the way fetch-symbols.py reads it."""
-    try:
-        import pefile
-        parsed = pefile.PE(data=data, fast_load=True)
-    except Exception:
-        return None
-    try:
-        parsed.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
-        for entry in getattr(parsed, "DIRECTORY_ENTRY_DEBUG", None) or []:
-            if getattr(entry.struct, "Type", None) != 2:        # IMAGE_DEBUG_TYPE_CODEVIEW
-                continue
-            start, size = entry.struct.PointerToRawData, entry.struct.SizeOfData
-            record = bytes(parsed.__data__[start:start + size])
-            if len(record) <= 24 or record[:4] != b"RSDS":
-                continue
-            data1, data2, data3 = struct.unpack_from("<IHH", record, 4)
-            age = struct.unpack_from("<I", record, 20)[0]
-            name = record[24:].split(b"\0", 1)[0]
-            if not name:
-                continue
-            return {"guid": "%08X%04X%04X%s" % (data1, data2, data3, record[12:20].hex().upper()),
-                    "age": age,
-                    "name": os.path.basename(name.decode("utf-8", "replace").replace("\\", "/")) or None}
-        return None
-    except Exception:
-        return None
-    finally:
-        parsed.close()
+    return {"guid": guid, "age": age, "pdb": pdb if isinstance(pdb, str) else None}
 
 
 def _kd_state():
