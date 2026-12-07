@@ -498,6 +498,7 @@ transportable-detonation-chamber/
 │   ├── driver_record.py           # DRIVERS tab: the driver record keyed by SHA-256 - digests, signer, catalog hit and blocklist verdict in one row
 │   ├── edr_agents.py              # EDR HUNTING tab: an agent as a product - its parts found by name, checked by signature
 │   ├── kd_session.py              # KERNEL views: the read-only allowlist of a local kd session, and the named kernel queries
+│   ├── kd_probe.py                # KERNEL views: what the box measured about local kernel debugging, and the symbol state
 │   ├── edr_system.py              # EDR HUNTING tab: processes with their protection level, services and minifilters, read without a driver
 │   ├── driver_static.py           # DRIVERS tab: a driver's imports and strings read into findings, and its signature chain
 │   ├── driver_code.py             # DRIVERS tab: DriverEntry, the IOCTL handler and its codes, read from a rizin session's answers

@@ -465,6 +465,7 @@ switch ($Target) {
             Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             Copy-Item 'webui\edr_agents.py' -Destination 'C:\DetonationChamberUI\edr_agents.py' -ToSession $s -Force
             Copy-Item 'webui\kd_session.py' -Destination 'C:\DetonationChamberUI\kd_session.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_probe.py' -Destination 'C:\DetonationChamberUI\kd_probe.py' -ToSession $s -Force
             Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force
@@ -566,6 +567,7 @@ switch ($Target) {
             Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
             Copy-Item 'webui\edr_agents.py' -Destination 'C:\DetonationChamberUI\edr_agents.py' -ToSession $s -Force
             Copy-Item 'webui\kd_session.py' -Destination 'C:\DetonationChamberUI\kd_session.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_probe.py' -Destination 'C:\DetonationChamberUI\kd_probe.py' -ToSession $s -Force
             Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force

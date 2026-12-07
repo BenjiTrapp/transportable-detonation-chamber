@@ -1,0 +1,167 @@
+"""What this box has measured about local kernel debugging, and whether its symbols are usable.
+
+Pure logic: the caller brings the marker's text and the two PDB signatures, this module
+decides. Nothing here reads a file, starts a process or asks Windows anything, so every state
+below is reachable in a test without a box.
+
+Two rules carry the module:
+
+  * **A verdict is measured, never inferred.** `scripts\\probe-local-kd.ps1` measures on the
+    box and writes `probe.json`. No marker means `unprobed` - not "does not work". A marker
+    that cannot be read, or one measured against another Windows build, is `unprobed` too: an
+    answer about a kernel that is no longer running is not an answer about this one.
+  * **A question that cannot be asked is not answered.** `dps nt!Psp...` without
+    `ntoskrnl.pdb` prints addresses nobody can attribute, so such a query comes back as
+    unavailable with the symbol state as its reason, instead of an answer that looks empty.
+"""
+
+import json
+
+import kd_session
+
+# The four a probe may write, and the fifth this module answers with when there is nothing
+# trustworthy to report.
+VERDICTS = ("works", "refused", "unavailable", "error", "unprobed")
+MEASURED = VERDICTS[:4]
+
+PROBE_SCRIPT = r"scripts\probe-local-kd.ps1"
+SYMBOL_TARGET = "make symbols"
+
+_NO_MARKER = (f"nothing has measured local kernel debugging on this box yet: run {PROBE_SCRIPT} as "
+              "administrator. This tab does not guess the answer.")
+# What travels out of the marker as evidence, beside the verdict and its reason.
+_EVIDENCE = ("at", "build", "arch", "kd", "secure_boot", "debug", "elevated", "command", "output")
+
+
+def read_marker(text):
+    """The marker as the UI may use it: the verdict, its reason, the evidence, `stale_build`.
+
+    Anything unusable comes back `unprobed` with the reason. The one thing this must never do
+    is report a measurement nobody made.
+    """
+    answer = {field: None for field in _EVIDENCE}
+    answer.update(verdict="unprobed", reason=_NO_MARKER, stale_build=False)
+    if not isinstance(text, str) or not text.strip():
+        return answer
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not JSON ({exc}); run it again with -Force."
+        return answer
+    if not isinstance(raw, dict):
+        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not an object; run it again with -Force."
+        return answer
+    for field in _EVIDENCE:
+        if field in raw:
+            answer[field] = raw[field]
+    verdict = raw.get("verdict")
+    if verdict not in MEASURED:
+        answer["reason"] = (f"{PROBE_SCRIPT} left a marker whose verdict is {verdict!r}, and that is none of "
+                            f"{', '.join(MEASURED)}; run it again with -Force.")
+        return answer
+    answer["verdict"] = verdict
+    reason = raw.get("reason")
+    answer["reason"] = reason.strip() if isinstance(reason, str) and reason.strip() else "the marker gives no reason"
+    return answer
+
+
+def marker_build_matches(marker, build):
+    """Whether `marker` was measured on `build`. None where either side is unknown.
+
+    A marker from another build is turned into `unprobed` **in place**: a Windows update
+    moves the kernel, and the probe's answer belongs to the kernel it ran against.
+    """
+    measured = _text(marker.get("build")) if isinstance(marker, dict) else None
+    running = _text(build)
+    if measured is None or running is None:
+        return None
+    if measured == running:
+        return True
+    marker["stale_build"] = True
+    marker["verdict"] = "unprobed"
+    marker["reason"] = (f"local kernel debugging was measured on build {measured}, and this box runs {running}: "
+                        f"run {PROBE_SCRIPT} again with -Force.")
+    return False
+
+
+def symbol_state(expected, found):
+    """`{state, expected, found, reason}` for the kernel's PDB.
+
+    `expected` is the signature out of this box's own `ntoskrnl.exe`, `found` the one the
+    local store carries; each is `{guid, age[, name]}` or None. `missing` is no store at all,
+    `stale` a store for another kernel, and `unread` means one of the two could not be read -
+    which is not the same as a store that is absent.
+    """
+    answer = {"state": "unread", "expected": expected, "found": found, "reason": ""}
+    want = _signature(expected)
+    if want is None:
+        answer["reason"] = ("the PDB signature of this box's ntoskrnl.exe could not be read, so nothing can be said "
+                            "about the symbol store")
+        return answer
+    if found is None:
+        answer["state"] = "missing"
+        answer["reason"] = (f"no symbol store holds {_name(expected)} for this kernel ({_text_of(want)}): run "
+                            f"`{SYMBOL_TARGET}` on the host")
+        return answer
+    have = _signature(found)
+    if have is None:
+        answer["reason"] = "a symbol store is there, but its own signature could not be read"
+        return answer
+    if have == want:
+        answer["state"] = "ok"
+        answer["reason"] = f"the symbol store matches this kernel ({_text_of(want)})"
+        return answer
+    answer["state"] = "stale"
+    answer["reason"] = (f"the symbol store holds {_text_of(have)} and this kernel is {_text_of(want)}: run "
+                        f"`{SYMBOL_TARGET}` on the host again")
+    return answer
+
+
+def queries_available(marker, symbols):
+    """Per named query of `kd_session.QUERIES`: `{available, reason}`.
+
+    Two gates, in this order: a probe that does not say `works` closes every query, because
+    there is no session to ask at all; after that, a query that needs symbols stays closed
+    unless the store matches this kernel.
+    """
+    marker = marker if isinstance(marker, dict) else {}
+    symbols = symbols if isinstance(symbols, dict) else {}
+    verdict = marker.get("verdict")
+    probe_reason = _text(marker.get("reason")) or _NO_MARKER
+    symbol_reason = _text(symbols.get("reason")) or (
+        f"the state of the symbol store is unknown: run `{SYMBOL_TARGET}` on the host")
+    out = {}
+    for name, query in kd_session.QUERIES.items():
+        if verdict != "works":
+            out[name] = {"available": False, "reason": probe_reason}
+        elif query["needs_symbols"] and symbols.get("state") != "ok":
+            out[name] = {"available": False, "reason": f"this query needs the kernel's symbols: {symbol_reason}"}
+        else:
+            out[name] = {"available": True, "reason": None}
+    return out
+
+
+def _signature(value):
+    """`(guid, age)` of a signature dict, or None unless it carries both in a usable shape."""
+    if not isinstance(value, dict):
+        return None
+    guid, age = value.get("guid"), value.get("age")
+    if not isinstance(guid, str) or not guid.strip():
+        return None
+    if not isinstance(age, int) or isinstance(age, bool):
+        return None
+    return guid.strip().upper(), age
+
+
+def _name(value):
+    name = _text(value.get("name")) if isinstance(value, dict) else None
+    return name or "the kernel's PDB"
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _text_of(signature):
+    guid, age = signature
+    return f"{guid}{age}"
