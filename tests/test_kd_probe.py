@@ -202,3 +202,26 @@ def test_every_query_answer_carries_its_label_and_what_it_needs_filled_in():
         assert set(entry) == {"label", "argument", "available", "reason"}, name
         assert entry["label"] == kd_session.QUERIES[name]["label"]
         assert entry["argument"] == kd_session.QUERIES[name]["argument"]
+
+
+def test_the_instruction_is_a_command_that_actually_runs():
+    """The box's execution policy refuses a .ps1 called by name.
+
+    Measured on the real box: `& C:\\tdc\\scripts\\probe-local-kd.ps1` answers with a
+    PSSecurityException, so "run scripts\\probe-local-kd.ps1" was an instruction that did not
+    work. Every reason that asks for a measurement names the command that does.
+    """
+    from kd_probe import PROBE_COMMAND
+    assert "-ExecutionPolicy Bypass" in PROBE_COMMAND and "-File" in PROBE_COMMAND
+    assert PROBE_COMMAND.endswith("-Force")
+    reasons = [read_marker(None)["reason"],
+               read_marker("{not json")["reason"],
+               read_marker('{"verdict": "fine"}')["reason"]]
+    marker = read_marker(WORKS)
+    marker_build_matches(marker, "99999.1")
+    reasons.append(marker["reason"])
+    moved = read_marker(WORKS_POSTURE)
+    marker_posture_matches(moved, {"secure_boot": True, "kernel_debug": True})
+    reasons.append(moved["reason"])
+    for reason in reasons:
+        assert PROBE_COMMAND in reason, reason

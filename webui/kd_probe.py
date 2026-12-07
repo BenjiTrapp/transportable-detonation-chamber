@@ -27,7 +27,12 @@ MEASURED = VERDICTS[:4]
 PROBE_SCRIPT = r"scripts\probe-local-kd.ps1"
 SYMBOL_TARGET = "make symbols"
 
-_NO_MARKER = (f"nothing has measured local kernel debugging on this box yet: run {PROBE_SCRIPT} as "
+# How to run it, not just its name: the box's execution policy refuses a .ps1 called by name
+# (measured on the real box - `& C:\tdc\scripts\probe-local-kd.ps1` answers with a
+# PSSecurityException), and an instruction that does not work is worse than none.
+PROBE_COMMAND = (r"powershell -NoProfile -ExecutionPolicy Bypass -File "
+                 r"C:\tdc\scripts\probe-local-kd.ps1 -Force")
+_NO_MARKER = (f"nothing has measured local kernel debugging on this box yet: run `{PROBE_COMMAND}` as "
               "administrator. This tab does not guess the answer.")
 # What travels out of the marker as evidence, beside the verdict and its reason.
 _EVIDENCE = ("at", "build", "arch", "kd", "secure_boot", "debug", "elevated", "command", "output")
@@ -46,10 +51,10 @@ def read_marker(text):
     try:
         raw = json.loads(text)
     except ValueError as exc:
-        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not JSON ({exc}); run it again with -Force."
+        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not JSON ({exc}); run `{PROBE_COMMAND}` again."
         return answer
     if not isinstance(raw, dict):
-        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not an object; run it again with -Force."
+        answer["reason"] = f"{PROBE_SCRIPT} left a marker that is not an object; run `{PROBE_COMMAND}` again."
         return answer
     for field in _EVIDENCE:
         if field in raw:
@@ -57,7 +62,7 @@ def read_marker(text):
     verdict = raw.get("verdict")
     if verdict not in MEASURED:
         answer["reason"] = (f"{PROBE_SCRIPT} left a marker whose verdict is {verdict!r}, and that is none of "
-                            f"{', '.join(MEASURED)}; run it again with -Force.")
+                            f"{', '.join(MEASURED)}; run `{PROBE_COMMAND}` again.")
         return answer
     answer["verdict"] = verdict
     reason = raw.get("reason")
@@ -80,7 +85,7 @@ def marker_build_matches(marker, build):
     marker["stale_build"] = True
     marker["verdict"] = "unprobed"
     marker["reason"] = (f"local kernel debugging was measured on build {measured}, and this box runs {running}: "
-                        f"run {PROBE_SCRIPT} again with -Force.")
+                        f"run `{PROBE_COMMAND}` again.")
     return False
 
 
@@ -111,7 +116,7 @@ def marker_posture_matches(marker, posture):
         return True
     marker["verdict"] = "unprobed"
     marker["reason"] = (f"the posture of this box moved since the measurement ({', '.join(moved)}): run "
-                        f"{PROBE_SCRIPT} again with -Force")
+                        f"`{PROBE_COMMAND}` again")
     return False
 
 

@@ -131,7 +131,11 @@ $arch = if ($isArm64) { "arm64" } elseif ($osArch -eq "AMD64") { "x64" } elseif 
 
 try {
     $version = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
-    $build = "10.0.$($version.CurrentBuildNumber).$($version.UBR)"
+    # Exactly `CurrentBuildNumber.UBR`, which is what the web UI reads out of the same two
+    # registry values to compare a marker against this kernel. A "10.0." in front here made
+    # every marker read as measured on another build, and the UI then said `unprobed` on a box
+    # it had just measured - a comparison of two spellings of the same truth.
+    $build = "$($version.CurrentBuildNumber).$($version.UBR)"
 } catch { $build = $null }
 
 # --- 1. Administrator -----------------------------------------------------

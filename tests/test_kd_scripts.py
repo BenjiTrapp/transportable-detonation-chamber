@@ -304,3 +304,20 @@ def test_the_installer_checks_the_download_before_it_runs_it_elevated():
     assert check < code.index("Start-Process"), "checked before it is run"
     assert "NewGuid" in code, "the download goes to a path of its own"
     assert 'Join-Path $env:TEMP "winsdksetup.exe"' not in code
+
+
+def test_the_probe_and_the_web_ui_spell_the_build_the_same_way():
+    """Both read the truth; in two spellings the honest comparison lies.
+
+    The marker's build is compared against the running kernel's, and a "10.0." in front of
+    one of them made every marker read as measured on another build - so the UI said
+    `unprobed` on a box it had measured a second earlier. Measured on the real box.
+    """
+    probe = _code()
+    assert re.search(r'\$build\s*=\s*"\$\(\$version\.CurrentBuildNumber\)\.\$\(\$version\.UBR\)"', probe)
+    assert '"10.0.$(' not in probe
+    app = read("webui", "app.py")
+    server = re.search(r'return f"\{build\}\.\{revision\}"', app)
+    assert server, "the web UI builds it from CurrentBuildNumber and UBR"
+    for value in ("CurrentBuildNumber", "UBR"):
+        assert value in probe and value in app, value

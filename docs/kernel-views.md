@@ -8,7 +8,13 @@ Both sections are honest about their state rather than empty. A question this bo
 
 ## The measurement comes first
 
-Whether local kernel debugging works on a box is **measured on that box**, by `scripts\probe-local-kd.ps1`. Nothing in the web UI guesses it.
+Whether local kernel debugging works on a box is **measured on that box**, by `scripts\probe-local-kd.ps1`. Nothing in the web UI guesses it. In the VM it lands at `C:\tdc\scripts\`, and the box's execution policy refuses a `.ps1` called by name, so the command is:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\tdc\scripts\probe-local-kd.ps1 -Force
+```
+
+as Administrator. The panels name that command too, rather than only the file.
 
 The reason is that nobody knows. Microsoft's documentation of local kernel debugging says what a local session can and cannot do, but says nothing about the architecture, and the Windows SDK ships `Debuggers\arm64\kd.exe` without promising that `kd -kl` works there. So TDC measures instead of assuming, and reports what it measured.
 
@@ -22,7 +28,7 @@ The probe decides in this order and stops at the first negative:
 | 4 | a kernel debugger enabled for this boot, read from the kernel | `refused` |
 | 5 | `kd.exe -kl` answering one read command | `works`, or `refused` with what it printed |
 
-It writes `C:\tools\kd\probe.json` and **changes nothing**: no boot option, no registry value, no service. Turning Secure Boot off and `bcdedit /debug on` on belongs to `set-workbench-mode.ps1`; the probe only names it.
+It also runs as a provisioner on every boot, so a fresh box has a marker without anyone asking. It writes `C:\tools\kd\probe.json`, exits 0 on every path (a provisioner that runs always may not fail a boot), and **changes nothing**: no boot option, no registry value, no service. Turning Secure Boot off and `bcdedit /debug on` on belongs to `set-workbench-mode.ps1`; the probe only names it.
 
 The raw output of `bcdedit /enum` goes into the marker as evidence and is never parsed. This box answers in German, and a word like "on" or "Yes" says nothing there — the judgement comes from the kernel and the registry.
 
@@ -35,6 +41,8 @@ The raw output of `bcdedit /enum` goes into the marker as evidence and is never 
 | `unavailable` | no `kd.exe` for this architecture; `install-debuggers.ps1` installs it |
 | `error` | the probe could not finish (no elevation, for instance) |
 | `unprobed` | **nobody has measured.** Not "does not work" |
+
+A measurement also belongs to the box it was made on. A marker from another Windows build reads `unprobed` again, and so does one whose posture has moved since: turn Secure Boot back on and `works` is no longer a statement about this box.
 
 `unprobed` is also what you get from a marker that cannot be read, and from one measured against another Windows build: a Windows update moves the kernel, and an answer about a kernel that is no longer running is not an answer about this one.
 
