@@ -132,7 +132,8 @@ def test_each_verdict_has_its_own_sentence(verdict, word):
 def test_a_working_box_offers_every_query_it_can_actually_ask():
     """Every query is listed; the ones that need an argument this call has none for are not
     offered as controls. A button that would answer 400 is a button that does nothing."""
-    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status(symbols="ok")))
+    html = _run_node("kdState.status = %s; out(kdQueriesHtml(kdState.status));"
+                     % json.dumps(status(symbols="ok")))
     for name in QUERIES:
         assert 'data-query="%s"' % name in html, name
     offered = {"minifilters", "process_callbacks", "thread_callbacks", "image_callbacks"}
@@ -145,7 +146,8 @@ def test_a_working_box_offers_every_query_it_can_actually_ask():
 
 @needs_node
 def test_a_query_that_needs_symbols_shows_its_reason_instead_of_a_button():
-    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status(symbols="missing")))
+    html = _run_node("kdState.status = %s; out(kdQueriesHtml(kdState.status));"
+                     % json.dumps(status(symbols="missing")))
     assert "make symbols" in html
     # jsArg escapes for an HTML attribute, so the argument appears as &quot;name&quot;
     assert "kdRunQuery(&quot;process_callbacks&quot;" not in html
@@ -214,7 +216,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 194)):
+    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 195)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -315,7 +317,8 @@ def test_the_argument_table_of_the_block_is_the_server_s_own():
 @needs_node
 def test_a_query_that_takes_no_argument_is_offered_without_one():
     """The DRIVERS panel has a service name, and `minifilters` takes none: it must not be sent."""
-    html = _run_node("out(kdQueriesHtml(%s, ['driver_object', 'minifilters'], 'WdFilter'));"
+    html = _run_node("kdState.status = %s;"
+                     "out(kdQueriesHtml(kdState.status, ['driver_object', 'minifilters'], 'WdFilter'));"
                      % json.dumps(status()))
     assert "kdRunQuery(&quot;driver_object&quot;, &quot;WdFilter&quot;)" in html
     assert "kdRunQuery(&quot;minifilters&quot;, &quot;&quot;)" in html
@@ -324,14 +327,15 @@ def test_a_query_that_takes_no_argument_is_offered_without_one():
 
 @needs_node
 def test_a_query_that_needs_an_argument_and_has_none_is_not_offered():
-    html = _run_node("out(kdQueriesHtml(%s, ['device_object'], null));" % json.dumps(status()))
+    html = _run_node("kdState.status = %s;"
+                     "out(kdQueriesHtml(kdState.status, ['device_object'], null));" % json.dumps(status()))
     assert "kdRunQuery(" not in html
     assert "needs an address" in html
 
 
 @needs_node
 def test_the_label_is_the_server_s_and_not_the_key_with_the_underscores_out():
-    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status()))
+    html = _run_node("kdState.status = %s; out(kdQueriesHtml(kdState.status));" % json.dumps(status()))
     assert "Driver object and dispatch table" in html
     assert "driver object<" not in html.lower()
 
@@ -360,3 +364,26 @@ def test_the_edr_kernel_panel_says_closed_only_while_it_is():
         prelude=EDR_PRELUDE)
     assert "needs a local kernel debugger" in html
     assert "<button" not in html
+
+
+@needs_node
+def test_a_box_that_cannot_be_asked_says_why_once_and_not_once_per_query():
+    """Seven copies of one sentence is noise: the state box says it, the list stays out.
+
+    Measured in the browser against the real box, where a `refused` verdict printed the same
+    300 characters seven times under each other.
+    """
+    refused = status(verdict="refused", reason="Secure Boot is on (UEFISecureBootEnabled is 1)")
+    html = _run_node("kdState.status = %s; out(kdQueriesHtml(kdState.status));" % json.dumps(refused))
+    assert html == ""
+    said = _run_node("out(kdStateHtml(%s));" % json.dumps(refused))
+    assert said.count("UEFISecureBootEnabled") == 1, "the reason stands once, at the top"
+
+
+@needs_node
+def test_a_symbol_reason_still_stands_at_the_query_it_belongs_to():
+    """Per-query reasons are kept where they differ: four need symbols, three do not."""
+    html = _run_node("kdState.status = %s; out(kdQueriesHtml(kdState.status));"
+                     % json.dumps(status(symbols="missing")))
+    assert html.count("make symbols") == 4
+    assert "kdRunQuery(&quot;minifilters&quot;" in html

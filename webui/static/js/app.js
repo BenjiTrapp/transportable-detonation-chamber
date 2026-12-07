@@ -35036,6 +35036,12 @@ function kdQueriesHtml(status, only, argument) {
     const names = Array.isArray(only) && only.length ? only
         : ['driver_object', 'device_object', 'minifilters', 'process_callbacks', 'thread_callbacks',
            'image_callbacks', 'process_protection'];
+    // Where no query can be asked because the box was never measured or refuses, every one of
+    // them carries the same sentence - and the state box above has already said it once. Seven
+    // copies of one reason is noise a reader scrolls past, so the list stays out of the way.
+    // Measured in the browser against the real box, where it printed the same 300 characters
+    // seven times.
+    if (!kdWorks()) return '';
     const items = names.map(name => {
         const entry = kdQuery(status, name);
         const label = escapeHtml(kdQueryLabel(name, status));
