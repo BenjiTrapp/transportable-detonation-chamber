@@ -17375,6 +17375,13 @@ _UNC_PREFIX = "unc\\"            # ... and \??\UNC\host\share for a share
 # character in it. Every path of this tab comes out of a registry a detonated sample can
 # write, and three shapes of it are not a driver file at all - see `_driver_openable`.
 _LOCAL_PATH_RE = re.compile(r"[A-Za-z]:\\[^\x00-\x1f]*")
+# A path the user wrote with a variable in it. Nothing expands it - the web UI's own
+# environment is not the one the user meant - so nothing reached out to anything, and the
+# share/device sentence below would name a cause that did not happen.
+EDR_PATH_UNEXPANDED = ("this path holds a variable (`%NAME%`) that nothing here expands, so the file was "
+                       "never looked for: write the path out, as the box has it")
+_UNEXPANDED_RE = re.compile(r"%[^%\\/]+%")
+
 DRIVER_PATH_REFUSED = ("not a path on a drive of this box, so it was not opened: "
                        "a share would be reached out to and authenticated against from "
                        "inside the chamber, and a device is not a driver file")
@@ -17804,6 +17811,11 @@ def _driver_local(path):
     with a state and a reason, never a row that was quietly acted on.
     """
     return bool(_LOCAL_PATH_RE.fullmatch(path or ""))
+
+
+def _unexpanded_variable(path):
+    """Whether `path` carries a `%NAME%` nothing here expanded."""
+    return bool(_UNEXPANDED_RE.search(path or ""))
 
 
 def _driver_openable(path):
@@ -19211,6 +19223,8 @@ _EDR_VAR_RE = re.compile(r"%([^%\\/]+)%")
 _edr_system_api = None          # a test's own reader; None is edr_system's Win32 one
 _edr_signature_cache = {}       # (path lower case, size, mtime_ns) -> the batch's answer
 _edr_signature_lock = threading.Lock()
+# Held around one signature batch, so two cold readers do not each start a PowerShell run
+_edr_batch_lock = threading.Lock()
 _edr_agents_lock = threading.Lock()
 
 
@@ -19258,6 +19272,14 @@ def _edr_agents_save(agents):
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             json.dump(agents, fh, indent=2)
+            # Flushed to the disk before the replace, not after: `os.replace` is atomic for
+            # the name, not for the bytes, and a crash in between would publish a file whose
+            # content is not there yet - which `_edr_agents_load` then reads as a broken store.
+            fh.flush()
+            os.fsync(fh.fileno())
+        # 0600 on purpose, and not by accident of mkstemp: the store is written and read by
+        # the one user the web UI runs as, and nothing else on this box has business in it.
+        os.chmod(temp, 0o600)
         os.replace(temp, EDR_AGENTS_FILE)
     except BaseException:
         try:
@@ -19374,18 +19396,31 @@ def _edr_signatures(paths):
             wanted[low] = (path, key)
     if not wanted:
         return answers, None
-    found, reason = _driver_verify_batch([path for path, _ in wanted.values()])
-    unanswered = False
-    with _edr_signature_lock:
-        if len(_edr_signature_cache) + len(wanted) > EDR_SIGNATURE_CACHE_MAX:
-            _edr_signature_cache.clear()
-        for low, (_, key) in wanted.items():
-            answer = (found or {}).get(low)
-            if answer:
-                _edr_signature_cache[key] = answer
-                answers[low] = answer
-            else:
-                unanswered = True
+    # One batch at a time. A cold page is the expensive case, and two readers arriving
+    # together would each start a PowerShell run for the same files; the second's answers
+    # were then thrown away by the first's cache write. The cache is read again after the
+    # wait, so the second reader usually finds everything and asks nothing.
+    with _edr_batch_lock:
+        with _edr_signature_lock:
+            for low in list(wanted):
+                cached = _edr_signature_cache.get(wanted[low][1])
+                if cached is not None:
+                    answers[low] = cached
+                    del wanted[low]
+        if not wanted:
+            return answers, None
+        found, reason = _driver_verify_batch([path for path, _ in wanted.values()])
+        unanswered = False
+        with _edr_signature_lock:
+            if len(_edr_signature_cache) + len(wanted) > EDR_SIGNATURE_CACHE_MAX:
+                _edr_signature_cache.clear()
+            for low, (_, key) in wanted.items():
+                answer = (found or {}).get(low)
+                if answer:
+                    _edr_signature_cache[key] = answer
+                    answers[low] = answer
+                else:
+                    unanswered = True
     return answers, (reason or "the signature was not checked") if unanswered else None
 
 
@@ -19439,8 +19474,13 @@ def _edr_records():
 
 
 def _edr_sources(snapshot, records_error):
-    sources = {name: ((snapshot or {}).get(name) or {}).get("error")
-               for name in ("processes", "services", "minifilters")}
+    """Why each source could not answer for a name it does not hold: it failed, or it left
+    entries out. Both, because a part reads `unread` for either and a reader comparing the
+    parts against this block would otherwise find a reason with no origin here."""
+    sources = {}
+    for name in ("processes", "services", "minifilters"):
+        error = ((snapshot or {}).get(name) or {}).get("error")
+        sources[name] = error or edr_agents.left_out(snapshot, name)
     sources["drivers"] = records_error
     return sources
 
@@ -19463,7 +19503,9 @@ def _edr_unchecked(part, answers, signers):
     if (not signers or sig.get("verdict") != "unread" or not path
             or part["state"] in ("expected", "unread") or path.lower() in answers):
         return part
-    if not _driver_local(path):
+    if _unexpanded_variable(path):
+        detail = EDR_PATH_UNEXPANDED
+    elif not _driver_local(path):
         detail = DRIVER_PATH_REFUSED
     elif _edr_files_readable() and _edr_file_state(path) is None:
         detail = EDR_FILE_GONE
@@ -19546,10 +19588,19 @@ def api_edr_agent(agent_id):
 
 @app.route("/api/edr/agents", methods=["POST"])
 def api_edr_agent_save():
-    """An own agent created, or replaced where the body names its `id`. A body without one
-    never replaces: where the id its name makes is already stored, that is a 409 naming the
-    agent and saying to send its `id`. The store is read first and written only when it could
-    be read: a broken one is a 500 and stays as it is."""
+    """An own agent created or replaced. Which of the two, and under which id:
+
+      * the body names an `id`: that id decides. An agent stored under it is **replaced**
+        whole, and a free one is **created** under it - the name is then only a label, and
+        the id the name would have made is left alone.
+      * the body names none: the id is made from the name. A free one is created under it;
+        one that is taken is a **409** naming the agent and saying to send its `id`, because
+        two names that make one id are two agents asking for one place.
+
+    The store is read first and written only when it could be read: a broken one is a 500 and
+    stays exactly as it is. A GET of the same broken store answers 404 instead - it cannot say
+    that there is no such agent - and the difference is the difference between the questions,
+    not an accident."""
     body = request.get_json(silent=True)
     try:
         definition = edr_agents.validate(body)

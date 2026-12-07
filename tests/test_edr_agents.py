@@ -267,8 +267,13 @@ def test_a_process_image_that_is_a_bare_name_is_a_name_and_no_path():           
     parts = with_signatures(find_parts(DEFENDER, snap(processes=[bare]), []), {}, None, DEFENDER["signers"])
     part = next(p for p in parts if p["kind"] == "process" and p["state"] == "running")
     assert part["name"] == "MsMpEng.exe" and part["path"] is None
-    assert part["signature"] == {"verdict": "unread", "subject": None, "matched": None,
-                                 "detail": "no file path was read for this part"}
+    # The detail says which of the ways a path can be missing this is (EDR-14, and the first of
+    # Ruling 20's three): "no file path was read" sent a reader looking for a source that failed.
+    assert part["signature"]["verdict"] == "unread"
+    assert part["signature"]["subject"] is None and part["signature"]["matched"] is None
+    assert part["signature"]["detail"] == ("this names `MsMpEng.exe`, which is a name and not a path: "
+                                           "no file was looked for")
+    assert part["path_reason"] == part["signature"]["detail"]
 
 
 def test_a_process_image_on_a_share_keeps_its_path():

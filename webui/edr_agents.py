@@ -64,6 +64,7 @@ _NAME_FIELDS = ("processes", "drivers", "services", "minifilters", "modules")
 VERDICT_ORDER = ("mismatch", "invalid", "unsigned", "unread", "attested", "match", "n/a")
 
 _ID_RE = re.compile(r"[a-z0-9-]{1,40}")
+_UNEXPANDED_RE = re.compile(r"%[^%\\\\/]+%")
 _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 # a signature status that says nothing was checked: Get-AuthenticodeSignature never got to an answer
 _UNCHECKED_STATUSES = frozenset({"unknownerror", "unknown"})
@@ -219,6 +220,30 @@ def _file_path(value):
     return None
 
 
+def path_reason(value):
+    """Why `_file_path` would not take `value`, or None where it takes it or there was nothing.
+
+    Without this, every rejected value became the one sentence "no file path was read for this
+    part" - and for a `%VAR%` an ImagePath still carries, or a `\\Device\\HarddiskVolume3\\...`
+    path, that sentence is false: a path **was** read, and what it needs is a drive letter map
+    or an environment nothing here has. A reader who is told nothing was read goes looking for
+    a source that failed, and there is none.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if _file_path(value):
+        return None
+    if _UNEXPANDED_RE.search(value):
+        return (f"the path this names is `{value}`, which still holds a variable nothing here expands: "
+                "the file was never looked for")
+    if value.lower().startswith("\\device\\"):
+        return (f"the path this names is `{value}`, a device path that needs the drive letter map to "
+                "become a file name: nothing here guesses it")
+    if "\\" in value or "/" in value:
+        return f"the path this names is `{value}`, which is not an absolute path this box can open"
+    return f"this names `{value}`, which is a name and not a path: no file was looked for"
+
+
 def signature_verdict(answer, signers, reason):
     """What a signature says about a part, against the signers the definition names.
 
@@ -264,7 +289,9 @@ def signature_verdict(answer, signers, reason):
 def _part(kind, name, state, basis, **fields):
     part = {"kind": kind, "name": name, "state": state, "basis": basis, "path": None, "pid": None,
             "started": None, "protection": None, "sha256": None, "service_state": None, "altitude": None,
-            "frame": None, "instances": None, "unread_reason": None, "state_reason": None}
+            "frame": None, "instances": None, "unread_reason": None, "state_reason": None,
+            # why `path` is None although the source named something: see `path_reason`
+            "path_reason": None}
     part.update(fields)
     return part
 
@@ -274,7 +301,7 @@ def _source(snapshot, key):
     return source.get("rows") or [], source.get("error")
 
 
-def _left_out(snapshot, key):
+def left_out(snapshot, key):
     """Why a source that was read may still lack a part: "<source> left out <N> entries: <detail>", or None
     when it left nothing out. A part missing from such a source is unread, not expected."""
     skipped = ((snapshot or {}).get(key) or {}).get("skipped") or {}
@@ -287,7 +314,8 @@ def _left_out(snapshot, key):
 
 def _process_part(row, basis):
     image = row.get("image") or ""
-    return _part("process", _basename(image) or "?", "running", basis, path=_file_path(image), pid=row.get("pid"),
+    return _part("process", _basename(image) or "?", "running", basis, path=_file_path(image), path_reason=path_reason(image),
+                 pid=row.get("pid"),
                  started=row.get("started"), protection=decode_protection(row.get("protection")))
 
 
@@ -325,12 +353,13 @@ def _driver_parts(name, snapshot, records):
                             else "the state of the service was not read, so it is not known whether it runs")
             parts.append(_part("driver", _basename(entry["path"]), "loaded" if loaded else "present",
                                _driver_basis(name, [s.get("name") for s in services], record is not None),
-                               path=_file_path(entry["path"]), sha256=record.get("sha256") if record else None,
+                               path=_file_path(entry["path"]), path_reason=path_reason(entry["path"]),
+                               sha256=record.get("sha256") if record else None,
                                service_state=service_state, state_reason=state_reason))
     if parts:
         return parts
     basis = f"named in the definition: driver `{name}`"
-    unread = service_error or _left_out(snapshot, "services")
+    unread = service_error or left_out(snapshot, "services")
     if unread:
         return [_part("driver", name, "unread", basis, unread_reason=unread)]
     return [_part("driver", name, "expected", basis)]
@@ -354,9 +383,9 @@ def find_parts(definition, snapshot, records):
     # Why a source cannot answer for a name it does not hold: it failed, or it left entries
     # out. Read once per source - it was read twice per name before, in the condition of
     # every branch and again in its body.
-    process_why = process_error or _left_out(snapshot, "processes")
-    service_why = service_error or _left_out(snapshot, "services")
-    filter_why = filter_error or _left_out(snapshot, "minifilters")
+    process_why = process_error or left_out(snapshot, "processes")
+    service_why = service_error or left_out(snapshot, "services")
+    filter_why = filter_error or left_out(snapshot, "minifilters")
     parts = []
     for field in _FINDING_FIELDS:
         for name in definition.get(field) or []:
@@ -379,7 +408,8 @@ def find_parts(definition, snapshot, records):
                                              "whether it runs")
                         parts.append(_part("service", row.get("name") or name,
                                            "running" if row.get("state") == "running" else "present", basis,
-                                           path=_file_path(row.get("path")), service_state=row.get("state"),
+                                           path=_file_path(row.get("path")), path_reason=path_reason(row.get("path")),
+                                           service_state=row.get("state"),
                                            state_reason=state_reason))
                 elif service_why:
                     parts.append(_part("service", name, "unread", basis, unread_reason=service_why))
@@ -438,7 +468,8 @@ def with_signatures(parts, signatures, reason, signers):
             if part["kind"] == "minifilter":
                 sig = _verdict("n/a", detail="the part has no file")
             else:
-                sig = _verdict("unread", detail="no file path was read for this part")
+                sig = _verdict("unread", detail=part.get("path_reason")
+                               or "no file path was read for this part")
         else:
             sig = signature_verdict((signatures or {}).get(part["path"].lower()), signers or [], reason)
         part["signature"] = sig

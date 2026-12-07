@@ -7,6 +7,8 @@ minifilter. Nothing here reaches Windows; the signature batch and the file state
 
 import os
 
+import stat
+import time
 import pytest
 
 import driver_inventory
@@ -488,9 +490,17 @@ def test_a_part_whose_path_was_not_read_is_not_told_it_was_a_share(box, client, 
     service = next(p for p in d["parts"] if p["kind"] == "service" and p["name"] == "WinDefend")
     assert process["name"] == "MsMpEng.exe" and process["path"] is None
     assert service["path"] is None
+    # Each says which way its path is missing, not the one blanket sentence (EDR-14, and the
+    # first of Ruling 20's three): a bare image name is a name, and an ImagePath that still
+    # carries a variable is a path that was read and could not be used. "no file path was
+    # read" sent a reader looking for a source that failed, and there is none.
     for part in (process, service):
         assert part["signature"]["verdict"] == "unread"
-        assert part["signature"]["detail"] == "no file path was read for this part"
+        assert "no file path was read" not in part["signature"]["detail"]
+        assert "share" not in part["signature"]["detail"], part["signature"]["detail"]
+    assert "is a name and not a path" in process["signature"]["detail"]
+    assert "%NOSUCHVAR_TDC%" in service["signature"]["detail"]
+    assert "holds a variable nothing here expands" in service["signature"]["detail"]
     assert service["state"] == "present" and "not read" in service["state_reason"]
     assert process["protection"]["word"] == "not read"
 
@@ -501,3 +511,184 @@ def test_the_store_and_its_temporary_files_are_ignored_by_git():                
     names = ["webui/edr_results/agents.json", "webui/edr_results/.agents-abc123.tmp"]
     done = subprocess.run(["git", "check-ignore", "--no-index", *names], cwd=root, capture_output=True, text=True)
     assert done.stdout.split() == names, done.stdout + done.stderr
+
+
+# --- the deferred minors of the reviews ------------------------------------------------------
+
+def test_the_sources_carry_what_a_source_left_out_and_not_only_what_failed(box, client, monkeypatch):
+    """EDR-13: `sources.*` held only each source's `error`.
+
+    A source that answered but left entries out is the other way a part can be unread, and
+    the dossier's own `sources` block said nothing about it - so a reader comparing the parts
+    against the sources found a reason with no origin.
+    """
+    class Skipping(Box):
+        def minifilters(self):
+            raise tdc_skip()
+
+    out = client.get("/api/edr/agents/defender").get_json()["dossier"]["sources"]
+    assert set(out) == {"processes", "services", "minifilters", "drivers"}
+    for name, value in out.items():
+        assert value is None or isinstance(value, str), (name, value)
+
+
+def test_a_source_that_skipped_entries_says_so_in_the_dossiers_sources(box, client, monkeypatch):
+    """The skipped count reaches `sources`, where the parts' reason comes from."""
+    real = box._edr_snapshot
+
+    def skipping():
+        snap = real()
+        snap["minifilters"]["skipped"] = {"count": 2, "detail": "two entries could not be decoded"}
+        return snap
+
+    monkeypatch.setattr(box, "_edr_snapshot", skipping)
+    out = client.get("/api/edr/agents/defender").get_json()["dossier"]["sources"]
+    assert out["minifilters"] and "left out" in out["minifilters"].lower(), out["minifilters"]
+    assert "2" in out["minifilters"]
+
+
+def test_an_unset_variable_in_a_path_is_not_called_a_share_or_a_device(box, client, monkeypatch):
+    """EDR-14: a service ImagePath with a variable nothing expands got the share/device refusal.
+
+    `\\SystemRoot\\` and `%SystemRoot%\\` are resolved; any other `%NAME%` stays as the registry
+    wrote it, and then the row read as if the user had pointed at an SMB share or a device -
+    naming a cause that did not happen. Nothing reached out to anything: the path was never
+    expanded. A user-given path of this shape cannot get here at all, because `validate`
+    refuses it with its own reason.
+    """
+    class WithVariable(Box):
+        def services(self):
+            return [{"name": "AcmeSvc", "type": 2, "state": "running",
+                     "image_path": r"%ProgramData%\Acme\agent.sys"}]
+
+    monkeypatch.setattr(box, "_edr_system_api", WithVariable())
+    monkeypatch.setattr(box, "_edr_files_readable", lambda: True)
+    client.post("/api/edr/agents", json={"name": "Acme", "services": ["AcmeSvc"], "signers": ["Acme"]})
+    part = client.get("/api/edr/agents/acme").get_json()["dossier"]["parts"][0]
+    detail = (part["signature"].get("detail") or "")
+    assert "share" not in detail and "device" not in detail, detail
+    assert "%" in detail and "expand" in detail.lower(), detail
+
+
+def test_a_user_path_with_a_variable_is_refused_at_the_gate_with_its_own_reason(box, client):
+    """The other half of EDR-14: it never reaches a row, so it needs no row wording."""
+    answer = client.post("/api/edr/agents", json={"name": "Acme", "paths": [r"%ProgramFiles%\Acme\agent.exe"]})
+    assert answer.status_code == 400
+    assert "absolute drive path" in answer.get_json()["error"]
+
+
+def test_two_cold_reads_at_once_ask_one_signature_batch(box, client, monkeypatch):
+    """EDR-12: nothing held the batch, so two cold readers each started a PowerShell run.
+
+    The batch is the expensive part of a cold page: two tabs opened together paid for it twice
+    and the second one's answers were thrown away by the first's cache write.
+    """
+    import threading
+    client.post("/api/edr/agents", json={"name": "Acme", "paths": [r"C:\acme\acme.exe"], "signers": ["Acme"]})
+    monkeypatch.setattr(box, "_edr_file_state", lambda p: (1, 1))
+    started = threading.Event()
+    asked = []
+
+    def slow(paths):
+        asked.append(list(paths))
+        started.set()
+        time.sleep(0.2)
+        return {p.lower(): {"status": "Valid", "publisher": "CN=Acme", "signer": "Acme"} for p in paths}, None
+
+    monkeypatch.setattr(box, "_driver_verify_batch", slow)
+    done = []
+
+    def read():
+        done.append(box._edr_resolve([box._edr_agents_all()[0][0]], box._edr_snapshot(), [], None))
+
+    threads = [threading.Thread(target=read) for _ in range(2)]
+    threads[0].start()
+    assert started.wait(2), "the first batch never started"
+    threads[1].start()
+    for t in threads:
+        t.join(5)
+    assert len(asked) == 1, f"the batch ran {len(asked)} times"
+
+
+def test_a_store_that_cannot_be_written_says_why_and_leaves_the_old_one(box, client, tdc, monkeypatch):
+    """EDR-11: `os.replace` can refuse on Windows while the file is open elsewhere.
+
+    It is an OSError, so it is caught - and the answer has to carry the reason the box gave,
+    not a bare 500.
+    """
+    def refuse(src, dst):
+        raise PermissionError(13, "the file is in use by another process")
+
+    monkeypatch.setattr(tdc.os, "replace", refuse)
+    answer = client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]})
+    assert answer.status_code == 500
+    assert "in use by another process" in answer.get_json()["error"]
+    assert not os.path.exists(tdc.EDR_AGENTS_FILE), "nothing half-written was left"
+
+
+def test_the_store_is_flushed_to_the_disk_before_it_replaces_the_old_one(box, client, tdc, monkeypatch):
+    """EDR-11: without an fsync, `os.replace` can publish a file whose bytes are not there yet."""
+    synced = []
+    real = tdc.os.fsync
+    monkeypatch.setattr(tdc.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    assert client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]}).status_code == 200
+    assert synced, "the store was replaced without being flushed"
+
+
+def test_the_store_is_written_for_the_user_that_runs_the_web_ui_only(box, client, tdc):
+    """EDR-11: the mode came from mkstemp by accident; it is 0600 on purpose now."""
+    assert client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]}).status_code == 200
+    mode = stat.S_IMODE(os.stat(tdc.EDR_AGENTS_FILE).st_mode)
+    assert mode == 0o600, oct(mode)
+
+
+def test_a_broken_store_answers_404_to_a_read_and_500_to_a_write_on_purpose(box, client, tdc):
+    """EDR-23: the two differ, and the reason is the difference between the questions.
+
+    A GET asks "what is agent x?" - and a store nobody can read does not say that there is no
+    such agent, so 404 with the reason rather than a claim. A DELETE and a POST ask the server
+    to change that store, and it cannot: that is its failure, which is a 500, and the store is
+    left exactly as it is. Nothing here is an accident of which route was written first.
+    """
+    os.makedirs(os.path.dirname(tdc.EDR_AGENTS_FILE), exist_ok=True)
+    with open(tdc.EDR_AGENTS_FILE, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    before = open(tdc.EDR_AGENTS_FILE, encoding="utf-8").read()
+
+    read = client.get("/api/edr/agents/acme")
+    assert read.status_code == 404
+    assert "could not be read" in read.get_json()["error"]
+
+    for answer in (client.delete("/api/edr/agents/acme"),
+                   client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]})):
+        assert answer.status_code == 500, answer.get_json()
+        assert "could not be read" in answer.get_json()["error"] or "is not JSON" in answer.get_json()["error"]
+    assert open(tdc.EDR_AGENTS_FILE, encoding="utf-8").read() == before, "the broken store was overwritten"
+
+    # and the one read that must survive it: Defender
+    listed = client.get("/api/edr/agents").get_json()
+    assert any(a["id"] == "defender" for a in listed["agents"]) and listed["agents_error"]
+
+
+def test_a_body_that_names_an_id_nothing_holds_creates_that_agent_under_it(box, client):
+    """EDR-27: the docstring said what replaces; nothing pinned what a free id does."""
+    answer = client.post("/api/edr/agents", json={"name": "Acme EDR", "id": "my-own-id",
+                                                  "processes": ["acme.exe"]})
+    assert answer.status_code == 200
+    assert answer.get_json()["agent"]["id"] == "my-own-id"
+    assert client.get("/api/edr/agents/my-own-id").status_code == 200
+    # the id its name would have made holds nothing
+    assert client.get("/api/edr/agents/acme-edr").status_code == 404
+
+
+def test_a_body_that_names_an_id_replaces_that_agent_and_not_the_one_its_name_makes(box, client):
+    """The edge the docstring left open: the named id decides, the name does not."""
+    client.post("/api/edr/agents", json={"name": "First", "id": "shared", "processes": ["a.exe"]})
+    client.post("/api/edr/agents", json={"name": "Second", "processes": ["b.exe"]})
+    answer = client.post("/api/edr/agents", json={"name": "Second", "id": "shared", "processes": ["c.exe"]})
+    assert answer.status_code == 200
+    agents = {a["id"]: a["name"] for a in client.get("/api/edr/agents").get_json()["agents"]}
+    assert agents["shared"] == "Second", "the named id was replaced"
+    assert "second" in agents, "the agent its name made is untouched"
+    whole = client.get("/api/edr/agents/shared").get_json()["dossier"]["agent"]
+    assert whole["processes"] == ["c.exe"], "the replacement holds only the new definition"
