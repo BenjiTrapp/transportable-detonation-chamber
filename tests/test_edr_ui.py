@@ -1141,3 +1141,29 @@ def test_css_in_both_sheets_names_only_classes_the_markup_or_the_block_writes():
         for selector in _rules(sheet):
             used |= set(re.findall(r"\.(edr-[\w-]+)", selector))
     assert not sorted(used - written), "styled and never written: " + ", ".join(sorted(used - written))
+
+
+# --- the deferred minors of the reviews ------------------------------------------------------
+
+@needs_node
+def test_the_agent_row_names_the_signer_the_summary_carries():
+    """EDR-16: the row said "signed by a listed signer" while the dossier named the signer.
+
+    The row has only the summary, and the summary now carries the name where every matching
+    part matched one and the same signer.
+    """
+    html = _html("edrRowHtml", {"id": "acme", "name": "Acme", "builtin": False,
+                                "summary": {"found": 2, "expected": 0, "unread": 0,
+                                            "protection": {"word": "none"}, "loudest": "match",
+                                            "matched": "Acme Corp"}}, False)
+    assert "signed by Acme Corp" in html
+    assert "a listed signer" not in html
+
+
+@needs_node
+def test_the_agent_row_says_no_more_than_it_knows_where_two_signers_matched():
+    html = _html("edrRowHtml", {"id": "acme", "name": "Acme", "builtin": False,
+                                "summary": {"found": 2, "expected": 0, "unread": 0,
+                                            "protection": {"word": "none"}, "loudest": "match",
+                                            "matched": None}}, False)
+    assert "signed by a listed signer" in html

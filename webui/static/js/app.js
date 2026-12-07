@@ -34608,7 +34608,9 @@ function edrRowHtml(agent, selected) {
     const summary = agent.summary && typeof agent.summary === 'object' ? agent.summary : null;
     const protection = summary && summary.protection && typeof summary.protection === 'object'
         ? String(summary.protection.word || 'not read') : '';
-    const verdict = summary ? edrVerdictWord({ verdict: summary.loudest }) : '';
+    // The summary carries the signer where every matching part matched the same one; without
+    // it the row said "signed by a listed signer" while the dossier below named the signer.
+    const verdict = summary ? edrVerdictWord({ verdict: summary.loudest, matched: summary.matched }) : '';
     const counts = summary ? edrCountsWord(summary, []) : 'not counted';
     const builtin = agent.builtin === true ? ' <span class="edr-built">built-in</span>' : '';
     const label = `${agent.name}${agent.builtin === true ? ', built-in' : ''}: ${counts}`;

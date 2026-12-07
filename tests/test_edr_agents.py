@@ -442,3 +442,41 @@ def test_an_entry_exactly_at_the_cap_is_taken():
 
 def test_the_cap_is_long_enough_for_a_real_windows_path():
     assert MAX_ENTRY >= 260, "MAX_PATH; a cap that refused a real path would be a bug, not a guard"
+
+
+def test_the_summary_names_the_signer_every_matching_part_matched():
+    """EDR-16: the list row said "signed by a listed signer" where the dossier named it.
+
+    The row has the summary and nothing else, and the summary carried only the verdict. Where
+    every part that matched matched the same signer, the row can say which.
+    """
+    d = validate({"name": "Acme", "processes": ["a.exe", "b.exe"], "signers": ["Acme Corp"]})
+    rows = [{"pid": 1, "image": r"C:\a\a.exe", "started": 1.0, "protection": 0},
+            {"pid": 2, "image": r"C:\a\b.exe", "started": 1.0, "protection": 0}]
+    answers = {r"c:\a\a.exe": {"status": "Valid", "publisher": "O=Acme Corp", "signer": "Acme"},
+               r"c:\a\b.exe": {"status": "Valid", "publisher": "O=Acme Corp", "signer": "Acme"}}
+    parts = with_signatures(find_parts(d, snap(processes=rows), []), answers, None, d["signers"])
+    out = summary(parts)
+    assert out["loudest"] == "match"
+    assert out["matched"] == "Acme Corp"
+
+
+def test_the_summary_names_no_signer_where_two_parts_matched_two_different_ones():
+    """Two names is not one name: the row then says what it did before, and no more."""
+    d = validate({"name": "Acme", "processes": ["a.exe", "b.exe"], "signers": ["Acme Corp", "Other Ltd"]})
+    rows = [{"pid": 1, "image": r"C:\a\a.exe", "started": 1.0, "protection": 0},
+            {"pid": 2, "image": r"C:\a\b.exe", "started": 1.0, "protection": 0}]
+    answers = {r"c:\a\a.exe": {"status": "Valid", "publisher": "O=Acme Corp", "signer": "Acme"},
+               r"c:\a\b.exe": {"status": "Valid", "publisher": "O=Other Ltd", "signer": "Other"}}
+    parts = with_signatures(find_parts(d, snap(processes=rows), []), answers, None, d["signers"])
+    out = summary(parts)
+    assert out["loudest"] == "match" and out["matched"] is None
+
+
+def test_the_summary_names_no_signer_where_the_loudest_is_not_a_match():
+    d = validate({"name": "Acme", "processes": ["a.exe"], "signers": ["Acme Corp"]})
+    rows = [{"pid": 1, "image": r"C:\a\a.exe", "started": 1.0, "protection": 0}]
+    answers = {r"c:\a\a.exe": {"status": "Valid", "publisher": "O=Someone Else", "signer": "Someone"}}
+    parts = with_signatures(find_parts(d, snap(processes=rows), []), answers, None, d["signers"])
+    out = summary(parts)
+    assert out["loudest"] == "mismatch" and out["matched"] is None

@@ -518,7 +518,8 @@ def hooks(definition, measurements):
 
 def summary(parts):
     """The row of the agent list: how many parts were found, expected and unread, the
-    protection of the first running process part, and the loudest signature verdict. With
+    protection of the first running process part, the loudest signature verdict and - where that
+    is `match` and every matching part matched one and the same signer - its name in `matched`. With
     no process running the protection says "no process running" only when the process list
     was read; an unreadable list says "not read" and why.
     A part nobody has run a signature check on counts as `unread` there."""
@@ -536,9 +537,19 @@ def summary(parts):
             protection["word"] = f"not read: {unread.get('unread_reason')}"
     verdicts = {(p.get("signature") or {}).get("verdict", "unread") for p in parts}
     loudest = next((v for v in VERDICT_ORDER if v in verdicts), "n/a")
+    # Which signer, where the loudest is a match and every matching part matched the same one.
+    # The list row has the summary and nothing else, and said "signed by a listed signer" where
+    # the dossier below it named the signer. Two names is not one name: then None, and the row
+    # says no more than it knows.
+    matched = None
+    if loudest == "match":
+        names = {(p.get("signature") or {}).get("matched") for p in parts
+                 if (p.get("signature") or {}).get("verdict") == "match"}
+        names.discard(None)
+        matched = next(iter(names)) if len(names) == 1 else None
     return {"found": found, "expected": sum(1 for p in parts if p["state"] == "expected"),
             "unread": sum(1 for p in parts if p["state"] == "unread"), "protection": protection,
-            "loudest": loudest}
+            "loudest": loudest, "matched": matched}
 
 
 def closed_sections(posture, artifact=None):

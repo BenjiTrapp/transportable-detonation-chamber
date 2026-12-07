@@ -99,7 +99,7 @@ Each part that has a file is held against the `signers` of the definition. One A
 | `mismatch` | signed by someone else | valid, but by somebody else: *a file under this name signed by …*. It is a finding, and the loudest line of the dossier: the tab puts it first |
 | `unsigned` | unsigned | the file carries no signature |
 | `invalid` | signature invalid | a signature whose check ended in a real failure (`HashMismatch`, `NotTrusted`, …), with its status named |
-| `unread` | signature not checked | nobody checked, or the check reached no answer, with the reason: the definition names no signer, the part was not found, no path was read for it, the batch failed, the box is not Windows, the status was `UnknownError` or `unknown` (the file may have gone between the stat and the check), or the signature was `Valid` and named no subject to compare |
+| `unread` | signature not checked | nobody checked, or the check reached no answer, with the reason: the definition names no signer, the part was not found, no path was read for it, the batch failed, the box is not Windows, the status was `UnknownError` or `unknown` — what the check answered, with no cause this tab knows — or the signature was `Valid` and named no subject to compare |
 | `n/a` | – | a part with no file: a minifilter |
 
 **A signature nobody checked is `unread` and never `match`.** A verdict also never reads as a clean bill of health: *match* says the file is what its name says, not that it is harmless, and the tab does not paint it in a colour of success.

@@ -2084,3 +2084,54 @@ def test_the_definition_limits_name_the_per_entry_cap():
     import edr_agents
     assert str(edr_agents.MAX_ENTRY) in page, "the tab's page names the cap"
     assert str(edr_agents.MAX_ENTRY) in api, "the route that refuses by it names it"
+
+
+def test_the_unread_row_does_not_guess_why_a_check_reached_no_answer():
+    """Ruling 20's third: "(the file may have gone between the stat and the check)" is a guess.
+
+    `UnknownError` is what Get-AuthenticodeSignature answered; nothing here knows why, and a
+    page that names a cause teaches a reader to look for it.
+    """
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    assert "may have gone between" not in page
+    assert "UnknownError" in page, "the status is still named"
+
+
+def test_the_api_page_says_what_a_path_that_was_read_and_not_used_answers():
+    """Ruling 20's second, and what Task 3 changed: "no file path was read" is no longer said
+    for a path that **was** read, so the page may not say it is."""
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "its signature says no file path was read" not in api
+    assert "path_reason" in api, "the field that says which way the path is missing is named"
+
+
+def test_the_api_page_does_not_claim_a_device_path_keeps_its_path():
+    """A `\\\\.\\PhysicalDrive0` keeps it; a single-backslash `\\Device\\HarddiskVolume3\\...` does not."""
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "(a share, a device) keeps its path" not in api
+
+
+def test_the_five_sentences_an_earlier_review_asked_for_are_there():
+    """EDR-20, 21, 22, 25, 26: all five were already corrected and nothing held them.
+
+    They are the sentences a reader takes a decision on, so each is pinned here rather than
+    left to the next edit.
+    """
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    # EDR-20: Secure Boot does not refuse the two views, it adds a reason
+    assert "only *adds a reason*" in page
+    assert "refused outright" not in page
+    # EDR-21: the dossier's key is `agent`
+    assert "the definition (as `agent`)" in page
+    # EDR-22: the organisation was what was measured, so it is named
+    assert "O=Microsoft Corporation" in page
+    # EDR-25: what Defender hooks in user mode is not measured here
+    assert "typically hooks next to nothing" in page and "not measured here" in page
+    # EDR-26: the closed views name what they need, never a plan letter
+    for forbidden in ("plan D", "plan E"):
+        assert forbidden not in page, forbidden
+
+
+def test_the_summary_row_names_the_matched_signer_in_the_api_page():
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "`matched`, the signer where that verdict is `match`" in api

@@ -225,7 +225,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 115), ("theme-cyberpunk.css", 45), ("app.js", 197)):
+    for asset, version in (("style.css", 115), ("theme-cyberpunk.css", 45), ("app.js", 198)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
