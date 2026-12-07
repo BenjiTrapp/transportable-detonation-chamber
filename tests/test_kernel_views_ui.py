@@ -197,7 +197,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 193)):
+    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 194)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -212,3 +212,72 @@ def test_the_edr_kernel_section_shows_the_same_named_state():
         {"kernel": ["The kernel view needs a local kernel debugger, which needs Secure Boot off."],
          "inside": ["needs PPL"]}))
     assert "kernel debugger" in html and "<button" not in html
+
+
+# --- INSIDE: the artifact this box waits for ------------------------------------------------
+#
+# The panel exists so that "closed" has a reason a reader can act on: the architecture, the
+# directory, and which of the three files are there. It never grows a control - on this box
+# there is nothing an artifact could be installed from.
+
+INSIDE_ARM64 = {
+    "arch": "arm64", "dir": "prebuilt/makemeppl/arm64", "state": "unsupported_arch",
+    "complete": False, "loaded": None, "build": "26220.5770", "build_supported": None,
+    "files": [{"name": "MakeMePPL.sys", "present": False}, {"name": "PplCtl.exe", "present": False},
+              {"name": "ppl_test.cer", "present": False}],
+    "reason": ("MakeMePPL is x64-only upstream (its README requires a Windows x64 test VM) and ships no "
+               "release, so there is no arm64 artifact to install; a kernel driver has no compatibility "
+               "mode on arm64"),
+}
+INSIDE_INCOMPLETE = dict(INSIDE_ARM64, arch="x64", dir="prebuilt/makemeppl/x64", state="incomplete",
+                         files=[{"name": "MakeMePPL.sys", "present": True},
+                                {"name": "PplCtl.exe", "present": False},
+                                {"name": "ppl_test.cer", "present": True}],
+                         reason="PplCtl.exe is missing from prebuilt/makemeppl/x64")
+
+
+def _inside(artifact, closed=("The inside view needs PPL, granted through a MakeMePPL artifact.",)):
+    from test_edr_ui import _run_node as edr_run
+    return edr_run(["edrInsideHtml"], "out(edrInsideHtml(%s, %s));" % (json.dumps(list(closed)),
+                                                                      json.dumps(artifact)))
+
+
+@needs_node
+def test_inside_names_the_architecture_the_directory_and_the_three_files():
+    html = _inside(INSIDE_ARM64)
+    assert "prebuilt/makemeppl/arm64" in html
+    for name in ("MakeMePPL.sys", "PplCtl.exe", "ppl_test.cer"):
+        assert name in html, name
+    assert "x64-only" in html
+
+
+@needs_node
+def test_inside_offers_no_button_at_all():
+    assert "<button" not in _inside(INSIDE_ARM64)
+    assert "<button" not in _inside(INSIDE_INCOMPLETE)
+
+
+@needs_node
+def test_inside_tells_a_file_that_is_there_from_one_that_is_not():
+    html = _inside(INSIDE_INCOMPLETE)
+    assert re.search(r"MakeMePPL\.sys.{0,80}there", html, re.S | re.I)
+    assert re.search(r"PplCtl\.exe.{0,80}missing", html, re.S | re.I)
+
+
+@needs_node
+def test_inside_never_says_the_driver_is_not_loaded_when_nobody_read_it():
+    html = _inside(INSIDE_ARM64)
+    assert "not read" in html.lower()
+    assert "not loaded" not in html.lower()
+
+
+@needs_node
+def test_inside_without_an_artifact_answer_still_shows_the_closed_reasons():
+    html = _inside(None)
+    assert "MakeMePPL artifact" in html and "<button" not in html
+
+
+@needs_node
+def test_text_from_the_artifact_answer_reaches_the_page_escaped():
+    html = _inside(dict(INSIDE_ARM64, dir="<img src=x onerror=alert(1)>"))
+    assert "<img" not in html and "&lt;img" in html

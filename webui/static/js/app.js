@@ -34249,6 +34249,9 @@ let edrState = {
     agents: [], selected: '', dossier: null, dossierError: '', posture: null, postureError: '',
     behaviour: null, behaviourPid: '', behaviourError: '', editing: '', error: '', notice: '',
     agentsError: '', loaded: false,
+    // What of the MakeMePPL artifact this box has, read once per refresh: INSIDE says what it
+    // waits for, and the reason comes from the server rather than from a sentence here.
+    ppl: null,
 };
 
 async function edrApi(url, options) {
@@ -34517,6 +34520,41 @@ function edrHooksHtml(hooks, agent) {
 
 // --- INSIDE and KERNEL: closed, with their reasons and no control ---------------
 
+// INSIDE: why the inside view of a protected process is closed, and what it waits for.
+// The reasons come from the server (one place writes them), and under them the artifact this
+// box would need: its architecture, its directory, and which of the three files are there.
+// No control: on an arm64 box there is nothing an artifact could be installed from, and a
+// button that answered nothing would cost the trust of everything else in this tab.
+function edrInsideHtml(closed, artifact) {
+    const reasons = (Array.isArray(closed) ? closed : []).filter(text => typeof text === 'string' && text);
+    const said = reasons.length
+        ? `<ul class="edr-reasons">${reasons.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`
+        : '<p class="edr-muted">The server gave no reason.</p>';
+    const read = artifact && typeof artifact === 'object' ? artifact : null;
+    if (!read) {
+        return `<div class="edr-closed" data-view="inside"><p class="edr-closed-said">Closed.</p>${said}</div>`;
+    }
+    const files = (Array.isArray(read.files) ? read.files : []).map(entry => {
+        const name = escapeHtml(String(entry && entry.name ? entry.name : ''));
+        const word = entry && entry.present ? 'is there' : 'is missing';
+        return `<li><code>${name}</code> <span class="edr-muted">${word}</span></li>`;
+    }).join('');
+    const facts = [
+        ['Architecture', read.arch || 'not read'],
+        ['Directory', read.dir || 'not read'],
+        ['State', read.state || 'not read'],
+        ['Driver', read.loaded === null || read.loaded === undefined ? 'not read'
+            : (read.loaded ? 'loaded' : 'not loaded')],
+    ].map(([label, value]) =>
+        `<div class="edr-fact"><span class="edr-fact-name">${escapeHtml(label)}</span> `
+        + `<span class="edr-fact-value">${escapeHtml(String(value))}</span></div>`).join('');
+    const why = read.reason
+        ? `<p class="edr-muted">${escapeHtml(String(read.reason))}</p>` : '';
+    return `<div class="edr-closed" data-view="inside"><p class="edr-closed-said">Closed.</p>${said}`
+        + `<div class="edr-part-facts">${facts}</div>`
+        + (files ? `<ul class="edr-reasons">${files}</ul>` : '') + why + '</div>';
+}
+
 // The kernel questions of an agent, where the kernel debugger can be asked at all: which
 // callbacks of the box belong to this agent's modules, and the protection of its process as
 // the kernel holds it. Where it cannot be asked, the KD panel of DRIVERS says why, and this
@@ -34669,8 +34707,9 @@ function edrRenderDossier() {
         // KERNEL is the one of the two that can open today: where the probe cleared this box,
         // the callback questions of this agent stand under the reasons. INSIDE needs PPL and
         // stays closed, so it never grows a control.
-        host.innerHTML = edrClosedHtml(dossier.closed, view)
-            + (view === 'kernel' ? edrKernelQuestionsHtml() : '');
+        host.innerHTML = view === 'inside'
+            ? edrInsideHtml((dossier.closed || {}).inside, edrState.ppl)
+            : edrClosedHtml(dossier.closed, view) + edrKernelQuestionsHtml();
     }
     edrRenderDefinition();
 }
@@ -34736,7 +34775,7 @@ async function edrOpen(id) {
 
 // Read everything again: the agents, the posture and the dossier that is open.
 async function edrRefresh() {
-    const answers = await Promise.all([edrLoadAgents(), edrLoadPosture()]);
+    const answers = await Promise.all([edrLoadAgents(), edrLoadPosture(), edrLoadPpl()]);
     const known = edrState.agents.some(agent => agent.id === edrState.selected);
     if (edrState.loaded && edrState.agents.length && edrState.editing !== 'new' && !known) {
         edrState.selected = edrState.agents[0].id;
@@ -34747,6 +34786,14 @@ async function edrRefresh() {
     edrRender();
     if (edrState.selected) await edrOpen(edrState.selected);
     return answers.every(Boolean);
+}
+
+// What the inside view waits for. A failure here is not an error of the tab: INSIDE then says
+// the closed reasons alone, which is what it said before this was read.
+async function edrLoadPpl() {
+    const answer = await edrApi('/api/ppl/status');
+    edrState.ppl = answer.ok && answer.data && typeof answer.data === 'object' ? answer.data.artifact : null;
+    return true;
 }
 
 function edrTabShown() {
