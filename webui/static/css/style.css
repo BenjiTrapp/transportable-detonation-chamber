@@ -15553,9 +15553,13 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .kd-state-box[data-verdict="works"] .kd-verdict {
     color: var(--text-primary);
 }
+/* A sentence that says nothing can be read is the quietest thing in the panel: the same tone
+   and size as the dossier's own placeholders (.drivers-muted). It read at 13.6px in
+   --text-secondary before it was looked at in a browser, which made it the loudest text on a
+   page whose findings were all quieter. */
 .kd-muted, .kd-fact-name {
-    color: var(--text-secondary);
-    font-size: 0.85rem;
+    color: var(--text-muted);
+    font-size: 11.5px;
 }
 .kd-facts {
     display: grid;
@@ -15567,7 +15571,7 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 }
 .kd-fact-value {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 11.5px;
     overflow-wrap: anywhere;
 }
 .kd-queries-list {
@@ -15585,7 +15589,7 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 }
 .kd-query-name {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 11.5px;
 }
 .kd-console {
     display: flex;
@@ -15601,16 +15605,16 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 }
 .kd-answer {
     font-family: var(--font-mono);
-    font-size: 0.82rem;
+    font-size: 11.5px;
 }
 .kd-error {
     color: var(--severity-medium);
-    font-size: 0.85rem;
+    font-size: 11.5px;
 }
 .kd-limits {
     margin: 0;
 }
 .kd-session {
-    font-size: 0.85rem;
+    font-size: 11.5px;
     color: var(--text-secondary);
 }

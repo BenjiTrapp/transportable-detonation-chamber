@@ -225,7 +225,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 197)):
+    for asset, version in (("style.css", 115), ("theme-cyberpunk.css", 45), ("app.js", 197)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -455,3 +455,23 @@ def test_inside_says_the_artifact_reason_once_even_though_two_places_carry_it():
 def test_inside_still_says_the_reason_where_the_closed_list_does_not_carry_it():
     html = _inside(INSIDE_INCOMPLETE, closed=("The inside view needs PPL.",))
     assert "PplCtl.exe is missing from prebuilt/makemeppl/x64" in html
+
+
+# --- the panel reads like the tab it sits in -------------------------------------------------
+
+def test_the_kd_text_is_sized_like_the_tab_and_not_louder_than_a_finding():
+    """A sentence that says nothing can be read is the quietest thing in the panel.
+
+    Seen in a browser against the real box: the closed reason of the KERNEL panel stood in
+    13.6px (`0.85rem` against a 16px root) where the tab writes 11.5-12px, and in
+    `--text-secondary` where every other placeholder of the dossier uses `--text-muted`. It was
+    the loudest text on a page whose findings were all quieter.
+    """
+    rules = _rules(STYLE_CSS)
+    assert "--text-muted" in rules[".kd-muted"], "a reason nobody can act on reads like a placeholder"
+    for selector, body in rules.items():
+        if "kd-" not in selector or "--kd-" in selector:
+            continue
+        assert "rem" not in body, f"{selector} sizes in rem; this tab writes px"
+    for selector in (".kd-muted", ".kd-fact-name"):
+        assert "11.5px" in rules[selector], selector
