@@ -342,6 +342,7 @@ SCRIPTS=(
     "build-binary-graph.ps1"
     "configure-logging.ps1"
     "configure-services.ps1"
+    "probe-local-kd.ps1"
 )
 
 run_provision_script() {

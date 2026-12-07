@@ -292,4 +292,13 @@ Vagrant.configure("2") do |config|
     path: "scripts/configure-services.ps1",
     privileged: true,
     run: "always"
+
+  # Measures whether local kernel debugging works on this box and writes C:\tools\kd\probe.json, which the web
+  # UI reads and never guesses. It changes nothing; -Force makes every provision measure again.
+  config.vm.provision "probe-kd",
+    type: "shell",
+    path: "scripts/probe-local-kd.ps1",
+    args: ["-Force"],
+    privileged: true,
+    run: "always"
 end

@@ -1,0 +1,207 @@
+"""The probe that measures, on the box, whether local kernel debugging works there.
+
+`scripts/probe-local-kd.ps1` writes `C:\\tools\\kd\\probe.json`; nothing else in the project may guess its verdict.
+Off Windows only the script's shape can be tested: what it reads, in which order it decides, what it never does,
+and that it reaches the VM. What it measures is measured on the box.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NAME = "probe-local-kd.ps1"
+REGISTRY_ARCH = r"HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+
+
+def read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _script():
+    return read("scripts", NAME)
+
+
+def _code(text=None):
+    """The script without comment lines, so a comment cannot satisfy a check."""
+    return "\n".join(line for line in (text or _script()).splitlines() if not line.strip().startswith("#"))
+
+
+def test_the_probe_changes_nothing():
+    text = _script()
+    for forbidden in ("bcdedit /set", "bcdedit /debug", "Set-ItemProperty", "New-ItemProperty", "Remove-ItemProperty",
+                      "sc.exe create", "New-Service", "Set-Service", "Start-Service", "reg add", "reg.exe add",
+                      "Set-NetFirewall", "Set-MpPreference", "Restart-Computer", "shutdown"):
+        assert forbidden not in text, forbidden
+
+
+def test_the_probe_only_enumerates_bcdedit():
+    code = _code()
+    found = [m.start() for m in re.finditer(r"bcdedit", code, re.I)]
+    assert found, "the raw bcdedit output belongs in the marker"
+    for start in found:
+        assert code[start:start + 16].lower().startswith("bcdedit /enum"), code[start:start + 40]
+
+
+def test_the_probe_does_not_call_or_duplicate_the_posture_script():
+    text = _script()
+    assert "set-workbench-mode.ps1" in text and "make workbench-prep" in text
+    for line in text.splitlines():
+        if "set-workbench-mode" in line and not line.strip().startswith("#"):
+            # named inside the sentence of the verdict, never a command
+            assert not re.match(r"\s*(&|\.\s|Invoke-|Start-Process|powershell)", line), line
+            assert "reason" in line.lower() or '"' in line or "'" in line, line
+
+
+def test_the_probe_satisfies_the_house_rules():
+    script = _script()
+    head = script[:script.index("param(")]
+    # header comment: purpose, source and licence; every line of it is a comment
+    assert head.startswith("# probe-local-kd.ps1")
+    assert all(line.startswith("#") or not line.strip() for line in head.splitlines())
+    assert re.search(r"(?im)^#\s*Source", head) and re.search(r"(?im)^#.*licen[cs]e", head)
+    assert re.search(r"(?im)^#\s*Run as Administrator", head)
+    # a param block with -Force
+    params = re.search(r"^param\s*\((.*?)^\)", script, re.S | re.M | re.I)
+    assert params, "no param( block"
+    assert re.search(r"\[switch\]\s*\$Force\b", params.group(1))
+    assert re.search(r"^\$ErrorActionPreference\s*=\s*\"(Stop|Continue)\"", script, re.M)
+    # exit codes documented in the header, and every exit in the code is one of them
+    documented = re.search(r"(?is)exit codes?:(.*?)(?:\n#\s*\n|\n[^#])", head)
+    assert documented, "the exit codes are not documented"
+    codes = set(re.findall(r"^#\s+(\d+)\b", documented.group(1), re.M))
+    assert codes >= {"0", "1"}, codes
+    used = set(re.findall(r"\bexit\s+(\d+)", _code(script)))
+    assert used and used <= codes, (used, codes)
+
+
+def test_the_probe_reads_the_architecture_from_the_registry():
+    script = _script()
+    assert re.search(REGISTRY_ARCH, script, re.I)
+    assert "PROCESSOR_ARCHITEW6432" in script
+    assert re.search(r"\$isArm64\s*=\s*\(\$osArch\s+-eq\s+\"ARM64\"\)", script)
+    assert not re.search(r'\$env:PROCESSOR_ARCHITECTURE\s+-eq\s+"ARM64"', script, re.I)
+
+
+def test_the_probe_decides_in_this_order():
+    text = _script()
+    order = [text.index(k) for k in ("IsInRole", "Debuggers", "UEFISecureBootEnabled", "KernelDebugger", "-kl")]
+    assert order == sorted(order)
+    assert len(set(order)) == 5
+
+
+def test_the_probe_ends_at_the_first_negative_with_the_right_verdict():
+    code = _code()
+    # one marker writer (Finish), called once per verdict, in the order of the checks
+    calls = [(m.start(), m.group(1)) for m in re.finditer(r"Finish\s+['\"](\w+)['\"]", code)]
+    verdicts = [v for _, v in calls]
+    assert set(verdicts) == {"works", "refused", "unavailable", "error"}
+    assert verdicts[0] == "error", "the elevation check is the first"
+    assert verdicts.index("unavailable") < verdicts.index("refused") < verdicts.index("works")
+    # the elevation check, then the debugger directory, then Secure Boot, then the kernel's own answer, then kd
+    assert (code.index("IsInRole") < code.index("Finish 'unavailable'") < code.index("UEFISecureBootEnabled")
+            < code.index("Finish 'refused'") < code.index("NtQuerySystemInformation") < code.index("-kl")
+            < code.index("Finish 'works'"))
+
+
+def test_the_probe_judges_the_debugger_state_from_the_kernel_not_from_words():
+    code = _code()
+    assert "ntdll.dll" in code and "NtQuerySystemInformation" in code
+    assert re.search(r"\b35\b", code), "SystemKernelDebuggerInformation is class 35"
+    assert "Add-Type" in code
+    # the box answers in German: bcdedit output is evidence for the reader, never input of a decision
+    assert "bcdedit" in code
+    for line in code.splitlines():
+        if re.search(r"bcdedit", line, re.I):
+            assert not re.search(r"-match|-like|-contains|Select-String|findstr|-eq\s*['\"]", line, re.I), line
+    assert not re.search(r"\$bcd\w*\s+-(match|like|contains|eq)\b", code, re.I)
+    assert not re.search(r"\$\w*bcd\w*\s*\|\s*(Select-String|Where-Object)", code, re.I)
+
+
+def test_the_probe_never_parses_bcdedit_words():
+    text = _script()
+    assert "bcdedit" in text and not re.search(r'bcdedit[^\n]*-match', text)
+    assert not re.search(r"\bsysteminfo(\.exe)?\b", _code(), re.I)
+
+
+def test_the_probe_runs_one_read_command_with_a_timeout_and_a_cap():
+    code = _code()
+    assert code.count("-kl") == 1
+    assert '-c "!drvobj Null 1;q"' in code
+    assert re.search(r"\$KdTimeoutMs\s*=\s*60000\b", code) and "WaitForExit($KdTimeoutMs)" in code
+    assert re.search(r"\b8192\b|8\s*\*\s*1024", code)
+    assert "Kill()" in code
+    # never through a shell
+    assert not re.search(r"\bInvoke-Expression\b|\biex\b|cmd(\.exe)?\s+/c", code, re.I)
+
+
+def test_the_probe_names_its_verdicts_and_its_fields():
+    script = _script()
+    for field in ("at", "build", "arch", "kd", "secure_boot", "debug", "elevated", "verdict", "reason", "command",
+                  "output"):
+        assert re.search(r"(?m)^\s*%s\s*=" % field, _code(script)), field
+    for verdict in ("works", "refused", "unavailable", "error"):
+        assert "'%s'" % verdict in script, verdict
+    assert "probe.json" in script and r"C:\tools\kd" in script
+
+
+def test_the_probe_names_the_expected_kd_for_the_os_architecture():
+    script = _script()
+    assert r"C:\Program Files (x86)\Windows Kits\10\Debuggers" in script
+    assert "kd.exe" in script and "install-debuggers.ps1" in script
+    assert re.search(r"\$isArm64", script) and "arm64" in script and "x64" in script
+
+
+def test_the_probe_refuses_with_secure_boot_on_and_says_which_script_and_target():
+    script = _script()
+    assert "set-workbench-mode.ps1" in script and "make workbench-prep" in script
+    # a value that is absent is not a measurement of "off"
+    assert re.search(r"secure_boot\s*=\s*\$secureBoot", script)
+    assert "$null" in script
+
+
+def test_the_probe_writes_its_marker_atomically_and_only_with_force_over_an_old_one():
+    code = _code()
+    assert "probe.json" in code
+    assert re.search(r"New-Item\s+-ItemType\s+Directory", code) and "-Force" in code
+    assert re.search(r"Move-Item\s+-LiteralPath\s+\$tmp\b[^\n]*-Force", code) or "[IO.File]::Replace" in code
+    assert "$tmp" in code and "Split-Path" in code, "the temporary file lies next to the marker"
+    assert re.search(r"^\s*if\s*\(.*Test-Path[^\n]*\$Marker[^\n]*-not\s+\$Force\b.*\)\s*\{", code, re.M)
+    assert "UTF8Encoding" in code and "$false" in code, "no byte order mark: Python reads it with plain utf-8"
+    assert re.search(r"ConvertTo-Json\s+-Depth", code)
+
+
+def test_the_probe_reaches_the_vm():
+    # the scripts directory goes up whole; the three provisioner paths name the probe once each, last, after the
+    # webui, so that a guided setup measures the box it has just finished
+    for where, marker in (("Vagrantfile", "scripts/" + NAME), ("Vagrantfile.utm", "scripts/" + NAME),
+                          ("scripts/setup-macos-utm.sh", '"%s"' % NAME)):
+        text = read(*where.split("/"))
+        assert text.count(marker) == 1, where
+        webui = "scripts/install-webui.ps1" if where.startswith("Vagrantfile") else '"install-webui.ps1"'
+        assert text.index(webui) < text.index(marker), where
+    utm = read("scripts", "deploy-utm.py")
+    assert 'os.path.join(REPO, "scripts", "%s")' % NAME in utm
+
+
+def test_the_probe_is_provisioned_without_failing_the_provision():
+    for name in ("Vagrantfile", "Vagrantfile.utm"):
+        text = read(name)
+        start = text.index('path: "scripts/%s"' % NAME)
+        block = text[text.rindex("config.vm.provision", 0, start):start + 200]
+        assert "privileged: true" in block, name
+        assert '"-Force"' in block, name
+
+
+@pytest.mark.skipif(not (shutil.which("pwsh") or os.path.exists("/opt/homebrew/bin/pwsh")), reason="pwsh not installed")
+def test_the_probe_parses():
+    pwsh = shutil.which("pwsh") or "/opt/homebrew/bin/pwsh"
+    path = os.path.join(ROOT, "scripts", NAME)
+    cmd = ("$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+           f"'{path}', [ref]$null, [ref]$e); if ($e) {{ $e | ForEach-Object {{ $_.Message }}; exit 1 }}")
+    proc = subprocess.run([pwsh, "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
