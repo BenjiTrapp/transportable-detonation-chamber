@@ -100,10 +100,19 @@ def test_the_kd_panel_sits_under_the_work_area_of_drivers():
     assert markup.index('id="drivers-work"') < markup.index('id="kd-state"')
 
 
-def test_the_console_input_says_what_it_takes():
+def test_the_console_input_says_what_it_takes_and_starts_closed():
+    """Nothing is known about the box until /api/kd/status answers, so it starts disabled.
+
+    An enabled field in the markup is open for the moment before the first read - and on a
+    box that refuses, for as long as the request takes.
+    """
     markup = _tab_markup("drivers")
     field = re.search(r'<input[^>]*id="kd-command"[^>]*>', markup).group(0)
     assert "aria-label" in field or "placeholder" in field
+    run = re.search(r'<button[^>]*id="kd-run"[^>]*>', markup).group(0)
+    for control in (field, run):
+        assert "disabled" in control, control
+        assert "title=" in control, control
 
 
 # --- the four verdicts ---------------------------------------------------------------------
@@ -216,7 +225,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 195)):
+    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 196)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -387,3 +396,40 @@ def test_a_symbol_reason_still_stands_at_the_query_it_belongs_to():
                      % json.dumps(status(symbols="missing")))
     assert html.count("make symbols") == 4
     assert "kdRunQuery(&quot;minifilters&quot;" in html
+
+
+# --- the console, on a box that cannot be asked ---------------------------------------------
+
+def _console(status_answer):
+    """`kdRender()` against a prepared status; the console's two controls afterwards."""
+    return _run_node(
+        "kdState.status = %s;"
+        "for (const id of ['kd-state', 'kd-queries', 'kd-output', 'kd-notice', 'kd-command', 'kd-run'])"
+        "  els[id] = { id, innerHTML: '', textContent: '', value: '', hidden: false, title: '', disabled: false };"
+        "kdRender();"
+        "out({command: els['kd-command'].disabled, run: els['kd-run'].disabled,"
+        "     title: els['kd-run'].title, placeholder: els['kd-command'].placeholder || ''});"
+        % json.dumps(status_answer),
+        prelude=EDR_PRELUDE)
+
+
+@needs_node
+def test_the_console_is_closed_while_the_box_cannot_be_asked():
+    """The seven query buttons went away for this; an enabled RUN beside them is the same defect.
+
+    Measured in the browser against the real box: with `refused` in the state box above, the
+    command field and RUN still stood there as if they worked.
+    """
+    for verdict in ("unprobed", "refused", "unavailable", "error"):
+        out = _console(status(verdict=verdict, reason="Secure Boot is on"))
+        assert out["command"] is True, verdict
+        assert out["run"] is True, verdict
+        assert "Secure Boot is on" in out["title"], (verdict, out["title"])
+
+
+@needs_node
+def test_the_console_is_open_where_a_session_can_be_opened():
+    out = _console(status())
+    assert out["command"] is False and out["run"] is False
+    assert "Secure Boot" not in out["title"]
+    assert out["title"], "the button still says what it does"

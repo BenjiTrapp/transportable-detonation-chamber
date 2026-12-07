@@ -35128,8 +35128,33 @@ function kdRender() {
         notice.textContent = kdState.notice || '';
         notice.hidden = !kdState.notice;
     }
+    kdRenderConsole();
     kdRenderDriverPanel();
     kdRenderEdrPanel(kdState.closed);
+}
+
+// The console is closed while this box cannot be asked, and says why on the control itself.
+// The query buttons go away for the same reason: a field and a RUN that stand there as if they
+// worked are the defect the whole panel exists against. Measured in the browser against the
+// real box, where `refused` left both of them enabled under the sentence that said no.
+function kdRenderConsole() {
+    const open = kdWorks();
+    const why = open ? 'Send this command to the open session'
+        : (kdReason() || 'local kernel debugging cannot be asked on this box');
+    for (const id of ['kd-command', 'kd-run']) {
+        const control = document.getElementById(id);
+        if (!control) continue;
+        control.disabled = !open;
+        control.title = why;
+    }
+}
+
+// The reason the box itself gave, out of the measurement. Empty while nothing has been read:
+// a sentence of ours here would be a guess about a box nobody asked.
+function kdReason() {
+    const probe = kdState.status && kdState.status.probe;
+    const reason = probe && typeof probe === 'object' ? probe.reason : null;
+    return typeof reason === 'string' && reason ? reason : '';
 }
 
 // The KERNEL panel of the DRIVERS dossier: the three driver questions for the chosen driver,

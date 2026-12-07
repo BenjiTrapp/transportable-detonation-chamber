@@ -54,6 +54,8 @@ Commands go through a **positive** allowlist of read-only commands. The reason i
 
 What a local session cannot do at all, which the panel says out loud rather than offering: no execution (`g`, `p`, `t`), no breakpoints, no registers, no stacks (`k`), no dump, no `.crash`. Those are the debugger's limits, not the allowlist's. `q` is refused too, for a different reason: the session ends the debugger itself, and a `q` typed into the console would end it under an answer somebody is waiting for — CLOSE is the way.
 
+While the box cannot be asked, the panel offers nothing: no query buttons, and the command field and RUN are disabled with the box's own reason on them. The reason itself stands once, in the state box at the top — not once per query, which is what it did before it was looked at in a browser.
+
 One gap the console has by construction: a command typed there is checked against the allowlist, not against the symbol state. `dps nt!PspCreateProcessNotifyRoutine L40` typed by hand on a box with no symbol store runs, and kd answers with its own "could not resolve" — where the button for the same query refuses with the symbol reason instead. The console is the raw way in; the buttons are the guided one.
 
 ### The named queries
