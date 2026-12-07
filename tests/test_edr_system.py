@@ -140,3 +140,75 @@ def test_a_fltlib_that_will_not_load_fails_only_the_minifilters(monkeypatch):
     s = edr_system.snapshot(api)
     assert s["processes"]["error"] is None and s["services"]["error"] is None
     assert "fltlib could not be loaded" in s["minifilters"]["error"] and s["minifilters"]["rows"] == []
+
+
+# --- the deferred minors: the three predicates the ctypes paths rest on ---------------------
+#
+# These checks could not be tested while they were expressions inside a Windows-only class.
+# That is what let them stand: a wrong success test is invisible until a box answers the one
+# status nobody tried. They are functions now, and these are the statuses.
+
+@pytest.mark.parametrize("status,ok", [
+    (0, True),                      # STATUS_SUCCESS
+    (0x00000103, True),             # STATUS_PENDING: severity 0, a success
+    (0x40000000, True),             # informational: NT_SUCCESS is true for it
+    (0x4000000D, True),             # STATUS_SOME_NOT_MAPPED, informational
+    (-1073741811, False),           # STATUS_INVALID_PARAMETER as c_int32 answers it
+    (-2147483643, False),           # STATUS_BUFFER_OVERFLOW: a warning, not a success
+])
+def test_nt_success_is_the_sign_of_the_status_and_not_equality_with_zero(status, ok):
+    """EDR-9: `status == 0` called every informational NTSTATUS a failure.
+
+    NT_SUCCESS is `status >= 0`: severity 0 (success) and 1 (informational) both pass, and the
+    value the call wrote is there to be read. Equality with zero threw it away.
+    """
+    assert edr_system._nt_success(status) is ok
+
+
+@pytest.mark.parametrize("result,ok", [
+    (0x00000000, True),             # S_OK
+    (0x00000001, True),             # S_FALSE: a success that means "nothing more"
+    (0x7FFFFFFF, True),             # severity bit clear
+    (0x80070103, False),            # HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS)
+    (0x8007007A, False),            # HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+    (0x80004005, False),            # E_FAIL
+])
+def test_an_hresult_succeeds_by_its_severity_bit_not_by_being_zero(result, ok):
+    """EDR-9, the other half: `result != 0` raised on S_FALSE, which is a success."""
+    assert edr_system._hresult_ok(result) is ok
+
+
+@pytest.mark.parametrize("needed,current,at_least", [
+    (8192, 4096, 8192),             # the box said how much it wants
+    (0, 4096, 8192),                # it said nothing: double, or the retry asks the same size again
+    (4096, 4096, 8192),             # it named the size that was just refused: double
+    (100, 4096, 8192),              # it named less than we had: double
+])
+def test_a_refused_buffer_always_grows(needed, current, at_least):
+    """EDR-8: a box that answers ERROR_INSUFFICIENT_BUFFER without a size, or with one no
+    larger than the buffer it just refused, would have been asked again at the same size -
+    the same refusal, for ever or not at all."""
+    assert edr_system._grow(needed, current) >= at_least
+    assert edr_system._grow(needed, current) > current
+
+
+@pytest.mark.parametrize("value,word", [
+    (4, "running"), (1, "stopped"), (None, None),
+])
+def test_a_service_state_that_is_mapped_keeps_its_word(value, word):
+    assert edr_system._service_word(value) == word
+
+
+# every value Windows documents is mapped (1-7); these are the ones a later Windows, or a
+# driver answering out of turn, could give
+@pytest.mark.parametrize("value", [0, 8, 99, 4294967295])
+def test_a_service_state_this_build_does_not_know_says_that_and_not_nothing(value):
+    """EDR-9: an unmapped dwCurrentState became None, which the part reads as "not read".
+
+    It **was** read. The box answered a number this build has no word for, and that is a
+    different statement from "nobody could ask".
+    """
+    word = edr_system._service_word(value)
+    assert word is not None, value
+    assert str(value) in word
+    assert word != "running"

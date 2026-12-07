@@ -336,12 +336,20 @@ def find_parts(definition, snapshot, records):
     `snapshot` is `edr_system.snapshot()` with the services' `path` resolved, `records` the
     DRIVERS records (`sha256`, `path`, `name`, `loaded`). A driver is found twice over - by
     the ImagePath of a service and by a record's path - and the two are one part when they
-    name the same path. Where the path is only named by the user, the state is `running`
-    with a process of that exact image and `present` otherwise: whether the file exists is
-    for the caller to decide by its signature, not for this module to open."""
+    name the same path. Where the path is only named by the user, the state is `running` with
+    a process of that exact image, `present` where the process list was read and holds none -
+    whether the file exists is for the caller to decide by its signature, not for this module
+    to open - and `unread` where the process list could not be read at all, because then
+    neither half is known and `present` would count as found on no evidence."""
     process_rows, process_error = _source(snapshot, "processes")
     service_rows, service_error = _source(snapshot, "services")
     filter_rows, filter_error = _source(snapshot, "minifilters")
+    # Why a source cannot answer for a name it does not hold: it failed, or it left entries
+    # out. Read once per source - it was read twice per name before, in the condition of
+    # every branch and again in its body.
+    process_why = process_error or _left_out(snapshot, "processes")
+    service_why = service_error or _left_out(snapshot, "services")
+    filter_why = filter_error or _left_out(snapshot, "minifilters")
     parts = []
     for field in _FINDING_FIELDS:
         for name in definition.get(field) or []:
@@ -350,9 +358,8 @@ def find_parts(definition, snapshot, records):
                 hits = [r for r in process_rows if _basename(r.get("image") or "").lower() == name.lower()]
                 if hits:
                     parts.extend(_process_part(r, basis) for r in hits)
-                elif process_error or _left_out(snapshot, "processes"):
-                    parts.append(_part("process", name, "unread", basis,
-                                       unread_reason=process_error or _left_out(snapshot, "processes")))
+                elif process_why:
+                    parts.append(_part("process", name, "unread", basis, unread_reason=process_why))
                 else:
                     parts.append(_part("process", name, "expected", basis))
             elif field == "services":
@@ -367,9 +374,8 @@ def find_parts(definition, snapshot, records):
                                            "running" if row.get("state") == "running" else "present", basis,
                                            path=_file_path(row.get("path")), service_state=row.get("state"),
                                            state_reason=state_reason))
-                elif service_error or _left_out(snapshot, "services"):
-                    parts.append(_part("service", name, "unread", basis,
-                                       unread_reason=service_error or _left_out(snapshot, "services")))
+                elif service_why:
+                    parts.append(_part("service", name, "unread", basis, unread_reason=service_why))
                 else:
                     parts.append(_part("service", name, "expected", basis))
             elif field == "drivers":
@@ -382,9 +388,8 @@ def find_parts(definition, snapshot, records):
                         parts.append(_part("minifilter", row.get("name") or name, "loaded", basis,
                                            altitude=row.get("altitude"), frame=row.get("frame"),
                                            instances=row.get("instances")))
-                elif filter_error or _left_out(snapshot, "minifilters"):
-                    parts.append(_part("minifilter", name, "unread", basis,
-                                       unread_reason=filter_error or _left_out(snapshot, "minifilters")))
+                elif filter_why:
+                    parts.append(_part("minifilter", name, "unread", basis, unread_reason=filter_why))
                 else:
                     parts.append(_part("minifilter", name, "expected", basis))
             else:
@@ -395,11 +400,16 @@ def find_parts(definition, snapshot, records):
                         part = _process_part(row, basis)
                         part.update(kind="path", path=name)
                         parts.append(part)
+                elif process_why:
+                    # Both halves unknown: nothing here opens the file (by design), and the
+                    # process list that would say whether it runs could not be read. `present`
+                    # counted it as found on no evidence at all.
+                    parts.append(_part("path", _basename(name), "unread", basis, path=name,
+                                       unread_reason=f"the process list was not read, so it is not known "
+                                                     f"whether this path runs, and nothing here opens the "
+                                                     f"file to see whether it is there: {process_why}"))
                 else:
-                    why = process_error or _left_out(snapshot, "processes")
-                    parts.append(_part("path", _basename(name), "present", basis, path=name,
-                                       state_reason=f"the process list was not read, so it is not known "
-                                                    f"whether the file runs: {why}" if why else None))
+                    parts.append(_part("path", _basename(name), "present", basis, path=name))
     return parts
 
 
@@ -479,7 +489,8 @@ def summary(parts):
     protection["word"] = "no process running"
     for part in parts:
         if part["kind"] == "process" and part["state"] == "running":
-            protection = part["protection"]
+            # A copy: a caller that edits the row it was handed would be editing the part.
+            protection = dict(part["protection"] or {}) or protection
             break
     else:
         unread = next((p for p in parts if p["kind"] == "process" and p["state"] == "unread"), None)

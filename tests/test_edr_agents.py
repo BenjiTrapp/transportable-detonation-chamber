@@ -309,11 +309,76 @@ def test_a_driver_whose_service_state_was_not_read_says_so_unless_the_kernel_sho
 
 
 def test_a_named_path_is_present_only_where_the_process_list_was_read():
+    """The name of this test was right and its assertions were not (EDR-7).
+
+    It pinned `present` on a source that failed - which is what let the finding stand: a path
+    is `present` only where the process list **was** read and holds no such process. Where it
+    could not be read, neither half is known (nothing here opens the file), and the answer is
+    `unread` with the reason.
+    """
     d = validate({"name": "Acme", "paths": [r"C:\Acme\agent.exe"]})
     read = find_parts(d, snap(), [])[0]
     assert read["state"] == "present" and read["state_reason"] is None
     failed = find_parts(d, snap(errors={"processes": "Toolhelp32: access denied"}), [])[0]
-    assert failed["state"] == "present" and "access denied" in failed["state_reason"]
+    assert failed["state"] == "unread" and "access denied" in failed["unread_reason"]
     left = snap()
     left["processes"]["skipped"] = {"count": 1, "detail": None}
-    assert "left out" in find_parts(d, left, [])[0]["state_reason"]
+    out = find_parts(d, left, [])[0]
+    assert out["state"] == "unread" and "left out" in out["unread_reason"]
+
+
+# --- the deferred minors of the reviews, each with the line it closes -----------------------
+#
+# Written before the code was looked at, so that a test which passes at once says the finding
+# was already closed and a test which fails says it was not.
+
+def test_a_valid_signature_that_names_no_subject_is_unread_and_never_signed_by_none():
+    """EDR-1: a Valid answer without publisher or signer read as `mismatch` "signed by None".
+
+    There is nothing to hold against the signers, which is `unread` - and "signed by None" is
+    a sentence about a subject that was never read.
+    """
+    out = signature_verdict({"status": "Valid", "publisher": None, "signer": None}, ["Microsoft"], None)
+    assert out["verdict"] == "unread"
+    assert "None" not in (out.get("detail") or ""), out
+    assert out.get("subject") is None
+
+
+def test_the_summary_hands_out_its_own_protection_and_not_the_parts():
+    """EDR-5: `summary` returned the part's protection dict, so a caller could edit the part."""
+    d = validate({"name": "Acme", "processes": ["MsMpEng.exe"]})
+    parts = find_parts(d, snap(processes=[MSMPENG]), [])
+    out = summary(parts)
+    assert out["protection"]["word"] == parts[0]["protection"]["word"]
+    out["protection"]["word"] = "edited by the caller"
+    assert parts[0]["protection"]["word"] != "edited by the caller", "the part was reachable through the summary"
+
+
+def test_a_user_path_is_unread_when_the_process_list_could_not_be_read():
+    """EDR-7: it read `present` - which `summary` counts as found - on no evidence at all.
+
+    Nothing opened the file (this module does not), and the process list that would have said
+    whether it runs errored. Both halves unknown is `unread`, with the reason.
+    """
+    d = validate({"name": "Acme", "paths": [r"C:\Program Files\Acme\agent.exe"]})
+    part = find_parts(d, snap(errors={"processes": "access denied"}), [])[0]
+    assert part["state"] == "unread", part
+    assert "access denied" in (part["unread_reason"] or "")
+    assert summary([part])["found"] == 0, "nothing was found, so nothing is counted as found"
+
+
+def test_a_user_path_without_a_running_process_is_still_present_where_the_list_was_read():
+    """The other half of EDR-7: a read list that simply holds no such process is evidence."""
+    d = validate({"name": "Acme", "paths": [r"C:\Program Files\Acme\agent.exe"]})
+    part = find_parts(d, snap(processes=[MSMPENG]), [])[0]
+    assert part["state"] == "present" and part["unread_reason"] is None
+
+
+def test_a_found_service_whose_run_state_was_not_read_says_so_beside_present():
+    """EDR-24: `present` alone would claim it does not run; the reason has to travel with it."""
+    row = {"name": "WinDefend", "type": 16, "state": None, "path": None}
+    d = validate({"name": "Acme", "services": ["WinDefend"]})
+    part = find_parts(d, snap(services=[row]), [])[0]
+    assert part["state"] == "present"
+    assert part["service_state"] is None
+    assert "not known whether it runs" in (part["state_reason"] or ""), part

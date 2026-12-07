@@ -42,6 +42,46 @@ class EdrSystemError(OSError):
     """A source of the snapshot that could not be read, with the reason."""
 
 
+def _nt_success(status: int) -> bool:
+    """`NT_SUCCESS(status)`: severity 0 (success) or 1 (informational).
+
+    Equality with zero was wrong here, not merely strict: an informational NTSTATUS means the
+    call did what was asked **and** has something to add, and the value it wrote is there to
+    be read. Throwing that away turns a reading into "could not read", which is the one thing
+    this project may not do by accident.
+    """
+    return status >= 0
+
+
+def _hresult_ok(result: int) -> bool:
+    """`SUCCEEDED(hr)` for an HRESULT already masked to 32 unsigned bits: the severity bit.
+
+    `S_FALSE` is 1 and is a success. `result != 0` raised on it.
+    """
+    return (result & 0x80000000) == 0
+
+
+def _grow(needed: int, current: int) -> int:
+    """The size to retry a refused buffer with: what the box asked for, or twice what we had.
+
+    A box that answers ERROR_INSUFFICIENT_BUFFER without a size - or with one no larger than
+    the buffer it just refused - would otherwise be asked again at the same size, and answer
+    the same refusal.
+    """
+    return max(int(needed or 0), 2 * current)
+
+
+def _service_word(value: Optional[int]) -> Optional[str]:
+    """The word for a service's `dwCurrentState`. **None only where nothing was read.**
+
+    A number this build has no word for is not "not read": the box answered. It is named with
+    its value, so a reader can see what was said and look it up.
+    """
+    if value is None:
+        return None
+    return SERVICE_STATES.get(value) or f"a state this build does not know ({value})"
+
+
 def _text(raw: bytes, offset: int, length: int) -> Optional[str]:
     """UTF-16LE text at `offset` (from the start of the entry), None when it lies outside the buffer."""
     if length % 2 or offset < 0 or offset + length > len(raw):
@@ -216,7 +256,7 @@ class Win32EdrApi:
         level = ctypes.c_ubyte(0)
         status = _ntdll.NtQueryInformationProcess(handle, PROCESS_PROTECTION_INFORMATION,
                                                   ctypes.byref(level), 1, None)
-        return level.value if status == 0 else None
+        return level.value if _nt_success(status) else None
 
     @staticmethod
     def _image(handle) -> Optional[str]:
@@ -314,7 +354,7 @@ class Win32EdrApi:
                     needed = ctypes.c_uint32(0)
                     if _advapi32.QueryServiceStatusEx(handle, SC_STATUS_PROCESS_INFO, ctypes.byref(status),
                                                       ctypes.sizeof(status), ctypes.byref(needed)):
-                        states[name] = SERVICE_STATES.get(status.dwCurrentState)
+                        states[name] = _service_word(status.dwCurrentState)
                     else:
                         unread += 1
                 finally:
@@ -336,7 +376,7 @@ class Win32EdrApi:
             nonlocal buf
             result = call(buf, len(buf))
             if (result & 0xFFFFFFFF) == HRESULT_INSUFFICIENT_BUFFER:
-                buf = ctypes.create_string_buffer(max(returned.value, 2 * len(buf)))
+                buf = ctypes.create_string_buffer(_grow(returned.value, len(buf)))
                 result = call(buf, len(buf))
             return result & 0xFFFFFFFF
 
@@ -344,7 +384,7 @@ class Win32EdrApi:
                                                           ctypes.byref(returned), ctypes.byref(handle)))
         if result == HRESULT_NO_MORE_ITEMS:
             return rows
-        if result != 0:
+        if not _hresult_ok(result):
             raise _hresult_error(result, "FilterFindFirst")
         try:
             while True:
@@ -357,7 +397,7 @@ class Win32EdrApi:
                                                                  b, n, ctypes.byref(returned)))
                 if result == HRESULT_NO_MORE_ITEMS:
                     break
-                if result != 0:
+                if not _hresult_ok(result):
                     raise _hresult_error(result, "FilterFindNext")
         finally:
             fltlib.FilterFindClose(handle)
