@@ -399,6 +399,7 @@ deploy:
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
 		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
@@ -484,6 +485,7 @@ deploy-app:
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
 		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
 		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
