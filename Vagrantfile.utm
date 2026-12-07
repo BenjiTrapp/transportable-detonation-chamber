@@ -274,6 +274,14 @@ Vagrant.configure("2") do |config|
     path: "scripts/install-debuggers.ps1",
     privileged: true
 
+  # The MakeMePPL artifact for the INSIDE view, if the host built one. Optional, and there is
+  # none for arm64 at all - the script says why. It starts no driver at boot and changes no
+  # boot option.
+  config.vm.provision "makemeppl",
+    type: "shell",
+    path: "scripts/install-makemeppl.ps1",
+    privileged: true
+
   config.vm.provision "loldrivers",
     type: "shell",
     path: "scripts/install-loldrivers.ps1",
