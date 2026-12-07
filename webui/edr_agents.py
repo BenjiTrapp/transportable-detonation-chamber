@@ -50,6 +50,11 @@ DEFENDER = {
 LIST_FIELDS = ("processes", "drivers", "services", "minifilters", "paths", "signers", "modules")
 MAX_ITEMS = 32
 MAX_AGENTS = 32
+# Characters in one entry. MAX_ITEMS caps how many a field holds; without this nothing
+# capped one of them, and a definition is user-written JSON that is stored and then
+# rendered into a page. 512 is well past the 260 of MAX_PATH, so no real path is refused:
+# a guard that turned away a legitimate path would be a bug and not a guard.
+MAX_ENTRY = 512
 RESERVED = frozenset({"defender"})
 
 # lines of the agent that find parts; signers and modules only judge them
@@ -115,6 +120,8 @@ def _clean_list(field, value):
             continue
         if _has_control(item):
             raise DefinitionError(f"{field} holds an entry with a control character")
+        if len(item) > MAX_ENTRY:
+            raise DefinitionError(f"{field} holds an entry of {len(item)} characters; the most is {MAX_ENTRY}")
         key = item.lower()
         if key in seen:
             continue

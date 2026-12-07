@@ -60,7 +60,7 @@ Three things measured on the box are normal and are not findings:
 
 The limits, which the form and the API refuse with a reason:
 
-- At most **32 entries per list** and **32 agents** in the store. Empty entries and repeats (without regard to case) are dropped before the count.
+- At most **32 entries per list**, **512 characters per entry** and **32 agents** in the store. Empty entries and repeats (without regard to case) are dropped before the count. 512 is well past the 260 of `MAX_PATH`, so no real path is refused.
 - `processes`, `drivers`, `services`, `minifilters` and `modules` take **base names**: no `\`, no `/`, no `..`. A `*` is allowed in `modules` only.
 - A path is a **drive path** (`C:\…`). A `\\` path is refused, and so is a `..` part. A path you name is read-only to the tab: it is stat'ed on a drive of this box, and its signature is asked, so that a part can say *present*, *expected, not found* and *signed by*. A path that is not a file on a drive of this box (a share, a device) is never touched.
 - An entry with a control character is refused. The name is at most 80 characters.

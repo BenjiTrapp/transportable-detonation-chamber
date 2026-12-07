@@ -9,8 +9,8 @@ are never mixed, and a signature nobody checked is never a match.
 
 import pytest
 
-from edr_agents import (DEFENDER, DefinitionError, agent_id, validate, decode_protection, signature_verdict,
-                        find_parts, with_signatures, hooks, summary, closed_sections)
+from edr_agents import (DEFENDER, MAX_ENTRY, DefinitionError, agent_id, validate, decode_protection,
+                        signature_verdict, find_parts, with_signatures, hooks, summary, closed_sections)
 
 
 def snap(processes=(), services=(), minifilters=(), errors=None):
@@ -382,3 +382,58 @@ def test_a_found_service_whose_run_state_was_not_read_says_so_beside_present():
     assert part["state"] == "present"
     assert part["service_state"] is None
     assert "not known whether it runs" in (part["state_reason"] or ""), part
+
+
+def test_a_hook_whose_owner_is_a_full_path_still_matches_the_module_it_names():
+    """EDR-3: the brief says `target_owner.lower()`, the code takes its base name.
+
+    The base name stays, and this is the case that decides it: a syscall measurement writes
+    `target_owner` as a lower-case base name already (`owner_from_region`), so the call is a
+    no-op for real data - and where a stored measurement carries a path, the deviation still
+    points at that module, so refusing to match it would lose a hit for nothing.
+    """
+    d = validate({"name": "Acme", "processes": ["MsMpEng.exe"], "modules": ["umppc*.dll"]})
+    for owner in ("umppc16000.dll", r"C:\Windows\System32\umppc16000.dll", "/usr/lib/umppc16000.dll"):
+        out = hooks(d, [{"id": "m1", "deviations": [{"target_owner": owner, "name": "NtOpenProcess"}]}])
+        assert out["state"] == "found", owner
+        assert out["hits"][0]["target_owner"] == owner, "the hit carries what was measured, not the base name"
+
+
+def test_a_hook_owner_of_another_module_is_not_a_hit():
+    d = validate({"name": "Acme", "processes": ["MsMpEng.exe"], "modules": ["umppc*.dll"]})
+    out = hooks(d, [{"id": "m1", "deviations": [{"target_owner": "amsi.dll"}]}])
+    assert out["state"] == "none-names-this-agent" and out["hits"] == []
+
+
+@pytest.mark.parametrize("field", ["processes", "services", "drivers", "minifilters", "modules"])
+def test_an_entry_longer_than_the_cap_is_refused_with_its_field(field):
+    """EDR-4: `MAX_ITEMS` capped how many entries a field holds, nothing capped one entry.
+
+    A definition is user-written JSON that is stored and then rendered into a page; a single
+    entry of a megabyte bloats both and nothing refused it.
+    """
+    with pytest.raises(DefinitionError) as exc:
+        validate({"name": "Acme", field: ["a" * (MAX_ENTRY + 1)]})
+    assert field in str(exc.value)
+    assert str(MAX_ENTRY) in str(exc.value), "the refusal says what the most is"
+
+
+def test_a_path_longer_than_the_cap_is_refused_for_its_length_and_not_its_shape():
+    """A path is checked for its shape too, so the length has to be refused first."""
+    path = "C:\\" + "a" * MAX_ENTRY + "\\x.exe"
+    with pytest.raises(DefinitionError) as exc:
+        validate({"name": "Acme", "paths": [path]})
+    assert str(MAX_ENTRY) in str(exc.value) and "characters" in str(exc.value), str(exc.value)[:120]
+
+
+def test_an_entry_exactly_at_the_cap_is_taken():
+    name = "a" * MAX_ENTRY
+    assert validate({"name": "Acme", "processes": [name]})["processes"] == [name]
+    # a path still has to look like a path, so this one is a real one of exactly that length
+    path = "C:\\" + "a" * (MAX_ENTRY - len("C:\\") - len("\\x.exe")) + "\\x.exe"
+    assert len(path) == MAX_ENTRY
+    assert validate({"name": "Acme", "paths": [path]})["paths"] == [path]
+
+
+def test_the_cap_is_long_enough_for_a_real_windows_path():
+    assert MAX_ENTRY >= 260, "MAX_PATH; a cap that refused a real path would be a bug, not a guard"

@@ -11,6 +11,7 @@ existing one.
 import ast
 import inspect
 import os
+import sys
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2073,3 +2074,13 @@ def test_the_docs_say_a_session_is_refused_under_isolated_or_cut_and_why():
         assert "DHCP" in joined and "198.18" in joined, name
         if name != spec:
             assert "refused" in joined, name
+
+
+def test_the_definition_limits_name_the_per_entry_cap():
+    """EDR-4: the pages said how many entries a list may hold and nothing about one entry."""
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import edr_agents
+    assert str(edr_agents.MAX_ENTRY) in page, "the tab's page names the cap"
+    assert str(edr_agents.MAX_ENTRY) in api, "the route that refuses by it names it"
