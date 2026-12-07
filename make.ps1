@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers',
+        'site','site-serve','submit','loldrivers','symbols',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -160,6 +160,19 @@ switch ($Target) {
         } else {
             Write-Host "[unit-test] MCP tests skipped (mcp\.venv not found)" -ForegroundColor Yellow
         }
+    }
+
+    'symbols' {
+        # The kernel's own PDB for the KERNEL views, fetched on the host into
+        # prebuilt\symbols. The signature is read out of the box's own
+        # ntoskrnl.exe, so -File has to name that file: only the VM knows which
+        # kernel is running. The store goes into the VM like prebuilt\ does, and
+        # _NT_SYMBOL_PATH there points at it without a server fallback.
+        if (-not $File) {
+            Write-Host "[symbols] -File path\to\ntoskrnl.exe is needed: copy it off the box first" -ForegroundColor Red
+            exit 2
+        }
+        python3 scripts\fetch-symbols.py --kernel $File --out prebuilt\symbols
     }
 
     'loldrivers' {

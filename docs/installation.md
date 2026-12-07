@@ -70,6 +70,7 @@ The project includes a cross-platform build system:
 | `logs` | Tail Web UI logs from VM |
 | `docs` | Build the offline wiki from `docs/` into `webui/static/wiki.html` |
 | `loldrivers` | Fetch the DRIVERS tab's two data files on the host into `prebuilt/loldrivers`: the LOLDrivers catalog and Microsoft's recommended driver block rules (needs internet). The Vagrant paths and `scripts/deploy-utm.py --install install-loldrivers.ps1` carry that folder into the VM; the guided UTM setup does not, and the installer downloads both inside the VM instead (see [Drivers](drivers.md#the-two-files-and-where-they-come-from)) |
+| `symbols` | Fetch the PDB of the box's own kernel into `prebuilt/symbols`, for the KERNEL views of the Kernel Workbench (needs internet; `make symbols KERNEL=path/to/ntoskrnl.exe`, `.\make.ps1 symbols -File path\to\ntoskrnl.exe`). The signature is read out of that kernel, never guessed; a Windows update makes the store stale, which `/api/kd/status` reports and this fixes |
 | `ssh` / `rdp` | Connect to VM |
 | `clean` | Destroy VM + remove .vagrant |
 | `clean-all` | Also remove cached Vagrant boxes |

@@ -605,6 +605,16 @@ venv-floor: $(VENV_DIR)/bin/activate
 			echo "[venv] mcp/.venv runs $$(mcp/.venv/bin/python -V 2>&1), below the 3.10+ this project needs."; \
 			echo "[venv] unit-test runs tests/test_mcp.py on it. Rebuild it: rm -rf mcp/.venv && make mcp-setup"; \
 			exit 1; }; fi
+# The kernel's own PDB for the KERNEL views. The signature is read out of the box's
+# ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
+# running. The store lands in prebuilt/symbols and goes into the VM like prebuilt/ does, and
+# _NT_SYMBOL_PATH in the VM points at it with no server fallback. A Windows update moves the
+# kernel and the store stops matching: /api/kd/status then says `symbols: stale` and this is
+# run again.
+.PHONY: symbols
+symbols:  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
+	@test -n "$(KERNEL)" || (echo "[symbols] KERNEL=path/to/ntoskrnl.exe is needed: copy it off the box first" && exit 2)
+	python3 scripts/fetch-symbols.py --kernel "$(KERNEL)" --out prebuilt/symbols
 
 .PHONY: unit-test
 unit-test: venv-floor
