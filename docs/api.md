@@ -177,6 +177,22 @@ An EDR as the box has it: an agent is a definition (`processes`, `drivers`, `ser
 | POST | `/api/edr/agents` | Create an own agent, or replace one where the body names its `id` (else the id is derived from `name`, and an agent that already has that id is **not** replaced: `409` naming it and saying to send its `id`). Answers `{agent}`, the definition as stored. `400 {error}` with the reason for a definition that is not valid (a list of more than 32 entries, a name with a path separator, a path that is not a drive path such as `C:\dir\file.exe`, nothing to look for) or when the store already holds 32 agents, `409` also for the id `defender`, `500` where the store cannot be read - it is then left as it is, never overwritten - or written |
 | DELETE | `/api/edr/agents/<id>` | Delete an own agent: `{deleted: id}`. `409` for the built-in agent, `404` for an unknown id, `400` for a malformed one, `500` where the store cannot be read (left as it is) or written |
 
+### Kernel debugger
+
+What a local kernel debugger says about a driver, a minifilter and the callbacks of the box - the questions user mode cannot answer. Whether local kernel debugging works here is **measured** by `scripts\probe-local-kd.ps1`, which writes `C:\tools\kd\probe.json`; these routes read that marker and never guess. No marker is `unprobed`, which is not "does not work", and a marker measured on another Windows build is `unprobed` again. Microsoft's documentation of local kernel debugging says nothing about the architecture, which is why it is measured rather than assumed.
+
+A session is one kd process for the whole box, because the kernel allows one: a second `open` is `409`. Commands go through a **positive** allowlist of read-only commands (a local session may write to kernel memory, and a write to the wrong place stops the machine), so everything that writes, breaks in, executes, dumps or escapes to a shell is refused with a sentence and kd never sees it. A local session has no breakpoints, no registers, no stacks and no dump at all - that is the debugger, not the allowlist.
+
+The named queries are the driver object and its dispatch table, the device object, the minifilter stack, the process-, thread- and image-load callbacks, and the protection of a process from the kernel's side. The last four need `ntoskrnl.pdb`: without a matching store they are **not asked**, because `dps nt!Psp...` without symbols prints addresses nobody can attribute. The store comes from the host (`make symbols`), and a Windows update makes it `stale` - a named state with both signatures, not an error.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/kd/status` | What this box can be asked, without opening anything: `arch`, `exe` (the debugger that would run), `posture` (`secure_boot`, `kernel_debug`), `probe` (the marker as measured: `verdict` `works`, `refused`, `unavailable`, `error` or `unprobed`, with `reason`, `stale_build` and the evidence the probe kept, including the raw `bcdedit` output it never parsed), `symbols` (`ok`, `stale`, `missing` or `unread`, with the expected and the found signature and the reason), `queries` (per named query: `available` and why not) and `session` |
+| POST | `/api/kd/open` | Open the one local session. `409` with `probe` while the verdict is not `works` - nothing is started then - `409 {busy}` where one is already open, `500` with what kd printed where it refuses (a box without kernel debugging says so there), `504` where it never announced itself |
+| POST | `/api/kd/query` | `{session, name, argument?}`: one named query, as `{name, command, output}`. `400` for a name that is not one of them or an argument that is not a driver name or an address, `409 {unavailable, reason}` where `status` says it cannot be asked - checked **before** kd is asked - `404` for a session that is not open, `504` on a timeout (the session is ended), `500` where kd died or the answer passed the cap |
+| POST | `/api/kd/command` | `{session, command}`: one command from the console, as `{output}`. `400 {refused}` with the reason for anything not on the read-only allowlist, and kd never sees it; otherwise the codes of `/api/kd/query` |
+| POST | `/api/kd/close` | Close the session: `{closed: id}`. `404` where none is open or the id is another one |
+
 ## Proxy Endpoints
 
 | Method | Endpoint | Description |

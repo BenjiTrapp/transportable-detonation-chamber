@@ -5,6 +5,7 @@ Off Windows only the script's shape can be tested: what it reads, in which order
 and that it reaches the VM. What it measures is measured on the box.
 """
 
+import glob
 import os
 import re
 import shutil
@@ -205,3 +206,74 @@ def test_the_probe_parses():
            f"'{path}', [ref]$null, [ref]$e); if ($e) {{ $e | ForEach-Object {{ $_.Message }}; exit 1 }}")
     proc = subprocess.run([pwsh, "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# --- install-debuggers.ps1 ----------------------------------------------------------------
+#
+# The Debugging Tools for Windows out of the Windows SDK. `kd -kl` does not run under WOW64,
+# so on arm64 the native arm64 build is the one that counts - the single exception to TDC's
+# "x64 under emulation" rule, and the reason this script reads the architecture like the
+# others do.
+
+INSTALLER = "install-debuggers.ps1"
+
+
+def _installer():
+    return read("scripts", INSTALLER)
+
+
+def test_the_installer_installs_only_the_debuggers_feature():
+    text = _installer()
+    assert "winsdksetup.exe" in text
+    assert "OptionId.WindowsDesktopDebuggers" in text
+    assert "/quiet" in text and "/norestart" in text
+    # nothing else of the SDK, and no Visual Studio
+    for forbidden in ("OptionId.DesktopCPPx64", "OptionId.WindowsSoftwareLogoToolkit", "vs_buildtools",
+                      "Install-WindowsFeature"):
+        assert forbidden not in text, forbidden
+
+
+def test_the_installer_names_the_native_debugger_of_the_architecture():
+    text = _installer()
+    assert re.search(REGISTRY_ARCH, text, re.I)
+    assert "PROCESSOR_ARCHITEW6432" in text
+    assert re.search(r"\$isArm64\s*=\s*\(\$osArch\s+-eq\s+\"ARM64\"\)", text)
+    assert not re.search(r'\$env:PROCESSOR_ARCHITECTURE\s+-eq\s+"ARM64"', text, re.I)
+    assert "arm64" in text and "x64" in text and "kd.exe" in text
+    assert r"Windows Kits\10\Debuggers" in text
+
+
+def test_the_installer_follows_the_house_rules():
+    text = _installer()
+    params = re.search(r"^param\s*\((.*?)^\)", text, re.S | re.M | re.I)
+    assert params and re.search(r"\[switch\]\s*\$Force\b", params.group(1))
+    assert "tdc-release.txt" in text and "Set-Content" in text
+    assert re.search(r"(?m)^\s*\}?\s*(?:if|elseif)\s*\(.*-not\s+\$Force\b.*\)\s*\{", text)
+    # an optional tool that cannot be downloaded does not fail a provision, unless -Force
+    assert "exit 0" in text and re.search(r"if\s*\(\s*\$Force\s*\)\s*\{\s*exit 1", text)
+
+
+def test_the_installer_changes_no_posture():
+    """It may *name* what else local kernel debugging needs; it may not set any of it.
+
+    Naming it is the point - the script tells the reader that Secure Boot and
+    `bcdedit /debug on` are still missing - so the check is on what the code runs, not on
+    what the prose mentions.
+    """
+    code = _code(_installer())
+    for forbidden in ("bcdedit /set", "dbgsettings", "Restart-Computer", "testsigning", "Set-ItemProperty"):
+        assert forbidden not in code, forbidden
+    for line in code.splitlines():
+        assert not re.match(r"\s*(&\s*)?bcdedit\b", line), line
+        assert not re.search(r"Start-Process[^\n]*bcdedit", line), line
+
+
+def test_the_installer_reaches_the_vm():
+    name = INSTALLER
+    assert os.path.join(ROOT, "scripts", name) in glob.glob(os.path.join(ROOT, "scripts", "install-*.ps1"))
+    for where, marker in (("Vagrantfile", "scripts/" + name), ("Vagrantfile.utm", "scripts/" + name),
+                          ("scripts/setup-macos-utm.sh", '"%s"' % name)):
+        text = read(*where.split("/"))
+        assert text.count(marker) == 1, where
+        webui = "scripts/install-webui.ps1" if where.startswith("Vagrantfile") else '"install-webui.ps1"'
+        assert text.index(marker) < text.index(webui), where

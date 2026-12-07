@@ -104,6 +104,8 @@ import firewall_fetch
 import firewall_rules
 import firewall_store
 import geoip
+import kd_probe
+import kd_session
 # DRIVERS tab: the deny rules of a CI policy, the LOLDrivers catalog, the drivers of this
 # machine and the record that joins the three. None of them knows Windows or Flask; what
 # this file adds around them is in the "Drivers (DRIVERS tab)" section.
@@ -19600,6 +19602,233 @@ def api_edr_agent_delete(agent_id):
         except OSError as exc:
             return jsonify({"error": f"the agents could not be saved: {exc}"}), 500
     return jsonify({"deleted": agent_id})
+
+
+# --- The kernel debugger (KERNEL of DRIVERS and EDR HUNTING) ------------
+#
+# Whether local kernel debugging works on this box is **measured**, by
+# scripts\probe-local-kd.ps1, and read from its marker here. Nothing in this
+# section guesses it: no marker is `unprobed`, which is not "does not work".
+#
+# The session itself is kd_session's; this adds the paths, the two PDB
+# signatures and the HTTP codes. A query that kd_probe says is unavailable is
+# refused here, **before** kd is asked, so that a question nobody could answer
+# never looks like an empty answer.
+
+KD_DIR = r"C:\tools\kd"
+KD_PROBE_FILE = KD_DIR + r"\probe.json"
+SYMBOL_DIR = KD_DIR + r"\symbols"
+# The native debugger of the OS architecture. kd -kl does not run under WOW64, so on arm64
+# this is the arm64 build - the one exception to TDC's "x64 under emulation" rule.
+KD_EXE = None
+KD_COMMAND_TIMEOUT = kd_session.COMMAND_TIMEOUT
+KD_QUERY_TIMEOUT = kd_session.QUERY_TIMEOUT
+KD_IDLE_SECONDS = kd_session.IDLE_SECONDS
+_kd_sessions = None
+_kd_guard = threading.Lock()
+
+
+def _kd_manager():
+    """The one session manager, built on first use (never by a status read)."""
+    global _kd_sessions
+    with _kd_guard:
+        if _kd_sessions is None:
+            _kd_sessions = kd_session.KdSessions(exe=KD_EXE, idle_seconds=KD_IDLE_SECONDS,
+                                                 command_timeout=KD_COMMAND_TIMEOUT,
+                                                 query_timeout=KD_QUERY_TIMEOUT)
+        return _kd_sessions
+
+
+def _kd_exe_text():
+    """What would be started, as text, whether or not it is installed."""
+    manager = _kd_sessions
+    if manager is not None:
+        return manager.describe()["exe"]
+    exe = KD_EXE
+    if isinstance(exe, (list, tuple)) and exe:
+        return " ".join(str(part) for part in exe)
+    if isinstance(exe, str) and exe.strip():
+        return exe
+    return os.environ.get(kd_session.KD_EXE_ENV) or kd_session.KD_EXE_DEFAULT
+
+
+def _kd_marker():
+    """The marker of the probe, as text, or None when there is none to read."""
+    try:
+        with open(KD_PROBE_FILE, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _kd_build():
+    """The build this box runs, as the probe writes it. None off Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as handle:
+            build, _ = winreg.QueryValueEx(handle, "CurrentBuildNumber")
+            revision, _ = winreg.QueryValueEx(handle, "UBR")
+        return f"{build}.{revision}"
+    except Exception:
+        return None
+
+
+def _kd_signature():
+    """The PDB signature of this box's own kernel, or None when it cannot be read."""
+    kernel = os.path.join(_driver_system_root(), "System32", "ntoskrnl.exe") if os.name == "nt" else None
+    if not kernel or not os.path.isfile(kernel):
+        return None
+    try:
+        with open(kernel, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return _kd_codeview(data)
+
+
+def _kd_store_signature():
+    """What the local symbol store says it holds, out of the record make symbols wrote."""
+    try:
+        with open(os.path.join(SYMBOL_DIR, "store.json"), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    guid, age, pdb = record.get("guid"), record.get("age"), record.get("pdb")
+    if not isinstance(guid, str) or not isinstance(age, int):
+        return None
+    return {"guid": guid, "age": age, "name": pdb if isinstance(pdb, str) else None}
+
+
+def _kd_codeview(data):
+    """`{pdb, guid, age}` out of a PE's CodeView record, the way fetch-symbols.py reads it."""
+    try:
+        import pefile
+        parsed = pefile.PE(data=data, fast_load=True)
+    except Exception:
+        return None
+    try:
+        parsed.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
+        for entry in getattr(parsed, "DIRECTORY_ENTRY_DEBUG", None) or []:
+            if getattr(entry.struct, "Type", None) != 2:        # IMAGE_DEBUG_TYPE_CODEVIEW
+                continue
+            start, size = entry.struct.PointerToRawData, entry.struct.SizeOfData
+            record = bytes(parsed.__data__[start:start + size])
+            if len(record) <= 24 or record[:4] != b"RSDS":
+                continue
+            data1, data2, data3 = struct.unpack_from("<IHH", record, 4)
+            age = struct.unpack_from("<I", record, 20)[0]
+            name = record[24:].split(b"\0", 1)[0]
+            if not name:
+                continue
+            return {"guid": "%08X%04X%04X%s" % (data1, data2, data3, record[12:20].hex().upper()),
+                    "age": age,
+                    "name": os.path.basename(name.decode("utf-8", "replace").replace("\\", "/")) or None}
+        return None
+    except Exception:
+        return None
+    finally:
+        parsed.close()
+
+
+def _kd_state():
+    """What `/api/kd/status` answers, and what the two asking routes check themselves."""
+    marker = kd_probe.read_marker(_kd_marker())
+    kd_probe.marker_build_matches(marker, _kd_build())
+    symbols = kd_probe.symbol_state(_kd_signature(), _kd_store_signature())
+    posture = _posture()
+    return {"arch": marker.get("arch") or binary_graph.host_arch(),
+            "exe": _kd_exe_text(),
+            "posture": {"secure_boot": posture.get("secure_boot"), "kernel_debug": posture.get("kernel_debug")},
+            "probe": marker,
+            "symbols": symbols,
+            "queries": kd_probe.queries_available(marker, symbols),
+            "session": (_kd_sessions.describe()["session"] if _kd_sessions is not None else None)}
+
+
+@app.route("/api/kd/status")
+def api_kd_status():
+    """The state of local kernel debugging on this box. It opens nothing and asks kd nothing.
+
+    `probe` is what scripts\\probe-local-kd.ps1 measured, `unprobed` where nothing has;
+    `symbols` tells a store that matches from one that is stale, missing or unreadable; and
+    `queries` says, per named query, whether it can be asked and why not.
+    """
+    return jsonify(_kd_state())
+
+
+@app.route("/api/kd/open", methods=["POST"])
+def api_kd_open():
+    """Open the one local session, but only where the probe measured that it works."""
+    state = _kd_state()
+    if state["probe"]["verdict"] != "works":
+        return jsonify({"error": state["probe"]["reason"], "probe": state["probe"]}), 409
+    try:
+        return jsonify(_kd_manager().open())
+    except kd_session.KdBusy as exc:
+        return jsonify({"error": str(exc), "busy": True}), 409
+    except kd_session.KdTimeout as exc:
+        return jsonify({"error": str(exc)}), 504
+    except kd_session.KdDied as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/kd/query", methods=["POST"])
+def api_kd_query():
+    """One named query. Refused with 409 where the state says it cannot be asked."""
+    body = request.get_json(silent=True) or {}
+    name = body.get("name")
+    if not isinstance(name, str) or name not in kd_session.QUERIES:
+        return jsonify({"error": f"{name!r} is not one of the named queries"}), 400
+    state = _kd_state()
+    available = state["queries"].get(name) or {}
+    if not available.get("available"):
+        return jsonify({"error": available.get("reason") or "this query cannot be asked on this box",
+                        "unavailable": True, "reason": available.get("reason")}), 409
+    return _kd_answer(lambda manager: manager.query(body.get("session"), name, body.get("argument")))
+
+
+@app.route("/api/kd/command", methods=["POST"])
+def api_kd_command():
+    """One command from the console, after the read-only allowlist."""
+    body = request.get_json(silent=True) or {}
+    return _kd_answer(lambda manager: {"output": manager.command(body.get("session"), body.get("command"))})
+
+
+def _kd_answer(ask):
+    """One call into the session, with each failure under its own code."""
+    manager = _kd_sessions
+    if manager is None:
+        return jsonify({"error": "no local kernel debugging session is open"}), 404
+    try:
+        return jsonify(ask(manager))
+    except kd_session.KdRefused as exc:
+        return jsonify({"error": str(exc), "refused": str(exc)}), 400
+    except kd_session.KdNotOpen as exc:
+        return jsonify({"error": str(exc)}), 404
+    except kd_session.KdBusy as exc:
+        return jsonify({"error": str(exc), "busy": True}), 409
+    except kd_session.KdTimeout as exc:
+        return jsonify({"error": str(exc)}), 504
+    except (kd_session.KdDied, kd_session.KdTooLarge) as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/kd/close", methods=["POST"])
+def api_kd_close():
+    """Close the open session."""
+    body = request.get_json(silent=True) or {}
+    manager = _kd_sessions
+    if manager is None:
+        return jsonify({"error": "no local kernel debugging session is open"}), 404
+    try:
+        return jsonify({"closed": manager.close(body.get("session"))})
+    except kd_session.KdNotOpen as exc:
+        return jsonify({"error": str(exc)}), 404
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------

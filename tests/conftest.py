@@ -82,6 +82,12 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "EDR_AGENTS_FILE", str(tmp_path / "edr_results" / "agents.json"))
     monkeypatch.setattr(m, "_edr_signature_cache", {})
     monkeypatch.setattr(m, "_edr_system_api", None)
+    # the kernel debugger: a test never reads the box's marker or symbol store, and never
+    # starts a debugger - the session manager is rebuilt per test
+    monkeypatch.setattr(m, "KD_PROBE_FILE", str(tmp_path / "kd" / "probe.json"))
+    monkeypatch.setattr(m, "SYMBOL_DIR", str(tmp_path / "kd" / "symbols"))
+    monkeypatch.setattr(m, "KD_EXE", None)
+    monkeypatch.setattr(m, "_kd_sessions", None)
     m._alerts_body_cache["entry"] = None
     # the syscall baselines, NTSleuth and the hook allowlist are files of the test's own; no symbol server is asked
     monkeypatch.setattr(m, "NTSLEUTH_DIR", str(tmp_path / "ntsleuth"))

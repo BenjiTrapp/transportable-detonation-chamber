@@ -337,6 +337,7 @@ SCRIPTS=(
     "install-re-tools.ps1"
     "install-rizin.ps1"
     "install-ntsleuth.ps1"
+    "install-debuggers.ps1"
     "install-loldrivers.ps1"
     "install-webui.ps1"
     "build-binary-graph.ps1"

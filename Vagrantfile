@@ -167,6 +167,14 @@ Vagrant.configure("2") do |config|
   # provisioner above carries up when the host built it (`make loldrivers`),
   # downloads them itself otherwise, and never fails provisioning: without them
   # every driver of the tab reads "unknown".
+  # The Debugging Tools for Windows: the kd.exe the KERNEL views ask. Optional - without it
+  # those views say so, and nothing else changes. It sets no boot option: local kernel
+  # debugging also needs Secure Boot off, which is set-workbench-mode.ps1's business.
+  config.vm.provision "debuggers",
+    type: "shell",
+    path: "scripts/install-debuggers.ps1",
+    privileged: true
+
   config.vm.provision "loldrivers",
     type: "shell",
     path: "scripts/install-loldrivers.ps1",
