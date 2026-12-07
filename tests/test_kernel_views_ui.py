@@ -225,7 +225,7 @@ def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_s
 
 def test_the_assets_moved_on_with_their_versions():
     html = _read(INDEX_HTML)
-    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 196)):
+    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 197)):
         assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
     assert "theme-layout.css?v=14" in html
 
@@ -433,3 +433,25 @@ def test_the_console_is_open_where_a_session_can_be_opened():
     assert out["command"] is False and out["run"] is False
     assert "Secure Boot" not in out["title"]
     assert out["title"], "the button still says what it does"
+
+
+@needs_node
+def test_inside_says_the_artifact_reason_once_even_though_two_places_carry_it():
+    """`closed_sections` folds the artifact's reason into its sentence, and the facts carry it too.
+
+    Measured in the browser against the real box: the same 240 characters stood twice in the
+    INSIDE panel, once in the closed list and once under the three files.
+    """
+    reason = INSIDE_ARM64["reason"]
+    html = _inside(INSIDE_ARM64, closed=("The inside view needs PPL, granted through a MakeMePPL artifact. " + reason,
+                                         "Secure Boot is on, which refuses test signing."))
+    assert html.count("x64-only upstream") == 1, "the reason stands once"
+    assert "Secure Boot is on" in html, "the other closed reason is untouched"
+    for name in ("MakeMePPL.sys", "PplCtl.exe", "ppl_test.cer"):
+        assert name in html, name
+
+
+@needs_node
+def test_inside_still_says_the_reason_where_the_closed_list_does_not_carry_it():
+    html = _inside(INSIDE_INCOMPLETE, closed=("The inside view needs PPL.",))
+    assert "PplCtl.exe is missing from prebuilt/makemeppl/x64" in html

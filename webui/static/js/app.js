@@ -34548,8 +34548,13 @@ function edrInsideHtml(closed, artifact) {
     ].map(([label, value]) =>
         `<div class="edr-fact"><span class="edr-fact-name">${escapeHtml(label)}</span> `
         + `<span class="edr-fact-value">${escapeHtml(String(value))}</span></div>`).join('');
-    const why = read.reason
-        ? `<p class="edr-muted">${escapeHtml(String(read.reason))}</p>` : '';
+    // The server folds this same reason into the closed sentence it writes, so printing it
+    // again below the files says one thing twice - which is what the panel looked like in a
+    // browser against the real box. Where the closed list does not carry it, it stands here.
+    const reason = typeof read.reason === 'string' && read.reason ? read.reason : '';
+    const said_already = reason && reasons.some(text => text.includes(reason));
+    const why = reason && !said_already
+        ? `<p class="edr-muted">${escapeHtml(reason)}</p>` : '';
     return `<div class="edr-closed" data-view="inside"><p class="edr-closed-said">Closed.</p>${said}`
         + `<div class="edr-part-facts">${facts}</div>`
         + (files ? `<ul class="edr-reasons">${files}</ul>` : '') + why + '</div>';
