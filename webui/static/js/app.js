@@ -34806,8 +34806,11 @@ function edrTabShown() {
 
 async function edrShowBehaviour(pid) {
     const key = String(pid ?? '');
+    // Another pid is another question and clears the panel; the same pid is a re-read, and
+    // blanking it to "Reading..." only to fill it with the same rows is a flicker that reads
+    // as the data changing.
+    if (edrState.behaviourPid !== key) edrState.behaviour = null;
     edrState.behaviourPid = key;
-    edrState.behaviour = null;
     edrState.behaviourError = '';
     edrRenderBehaviour();
     const r = await edrApi(`/api/sysmon?pid=${encodeURIComponent(key)}&max=${EDR_BEHAVIOUR_MAX}`);
@@ -34852,7 +34855,9 @@ function edrOpenLogs(pid) {
 // records itself, and shows the one chosen as soon as they are there.
 async function edrOpenDriver(sha256) {
     switchTab('drivers');
-    return driverOpenDetail(sha256);
+    // DRIVERS holds its records under the lower-case digest and compares as it holds them, so
+    // an upper-case hash from here jumped to a dossier that stayed empty.
+    return driverOpenDetail(String(sha256 || '').toLowerCase());
 }
 
 // --- DEFINITION: NEW AGENT, SAVE, DELETE ----------------------------------------

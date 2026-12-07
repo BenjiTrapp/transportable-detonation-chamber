@@ -15123,8 +15123,11 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     text-transform: uppercase;
     color: var(--text-muted);
 }
-/* The head of a tab is a grid with named areas (theme-layout.css): the eyebrow gets a row of its own */
-[data-theme] .content-header:has(> .workbench-eyebrow) {
+/* The head of a tab is a grid with named areas (theme-layout.css): the eyebrow gets a row of
+   its own. The class is the markup's, not `:has(> .workbench-eyebrow)`: where `:has()` is not
+   supported the header keeps its three areas, the eyebrow matches none of them and falls to
+   auto-placement - which drops it into the actions column, over the buttons. */
+[data-theme] .content-header.has-eyebrow {
     grid-template-areas: "kicker actions" "eyebrow actions" "title actions" "sub actions";
 }
 [data-theme] .content-header > .workbench-eyebrow {

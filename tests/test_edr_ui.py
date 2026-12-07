@@ -243,7 +243,7 @@ def test_the_tab_is_wired_into_switch_tab_after_drivers():
 def test_the_tab_carries_the_kernel_workbench_eyebrow():
     markup = _tab_markup("edr")
     assert 'class="workbench-eyebrow">Kernel Workbench<' in markup
-    header = markup[markup.index('<div class="content-header">'):]
+    header = markup[re.search(r'<div class="content-header[^"]*">', markup).start():]
     # the eyebrow stands over the title, and the two buttons are the ones the block reads
     assert header.index("workbench-eyebrow") < header.index("<h2")
     assert re.search(r'<h2 data-info="[^"]{20,300}">EDR hunting</h2>', markup)
@@ -404,7 +404,7 @@ def test_both_tabs_carry_the_same_eyebrow_and_the_same_banner():
     for tab in ("drivers", "edr"):
         markup = _tab_markup(tab)
         assert 'class="workbench-eyebrow">Kernel Workbench<' in markup, tab
-        header = markup[markup.index('<div class="content-header">'):]
+        header = markup[re.search(r'<div class="content-header[^"]*">', markup).start():]
         assert header.index("workbench-eyebrow") < header.index("<h2"), tab
     posture = _posture(**REAL_BOX)
     r = _run_node(EDR_FUNCTIONS + ["driversRenderPosture"], """(async () => {
@@ -1167,3 +1167,59 @@ def test_the_agent_row_says_no_more_than_it_knows_where_two_signers_matched():
                                             "protection": {"word": "none"}, "loudest": "match",
                                             "matched": None}}, False)
     assert "signed by a listed signer" in html
+
+
+@needs_node
+def test_a_second_look_at_the_same_process_keeps_the_events_it_has():
+    """EDR-17: every call blanked BEHAVIOUR to "Reading…", including a refresh of the same pid.
+
+    A panel that empties itself and fills with the same rows is a flicker that reads as data
+    changing. Another pid is a different question and does clear it.
+    """
+    out = _run_async("""
+        answer('/api/sysmon?pid=4242&max=' + EDR_BEHAVIOUR_MAX, 200, [{"id": 1, "event": "ProcessCreate"}]);
+        await edrShowBehaviour(4242);
+        const first = edrState.behaviour.length;
+        const seen = [];
+        globalThis.edrRenderBehaviour = () => seen.push(edrState.behaviour === null ? null : edrState.behaviour.length);
+        await edrShowBehaviour(4242);
+        const other = [];
+        globalThis.edrRenderBehaviour = () => other.push(edrState.behaviour === null ? null : edrState.behaviour.length);
+        answer('/api/sysmon?pid=7&max=' + EDR_BEHAVIOUR_MAX, 200, []);
+        await edrShowBehaviour(7);
+        out({first, same: seen, other});
+    """, PRELUDE)
+    assert out["first"] == 1
+    assert None not in out["same"], "the same pid blanked the panel while it re-read"
+    assert out["other"][0] is None, "another pid is a different question: it does clear"
+
+
+@needs_node
+def test_a_hash_handed_to_drivers_is_in_the_case_drivers_compares():
+    """EDR-18: the link took an uppercase sha256 and DRIVERS compares lower case, so the
+    record was not found and the tab jumped to a dossier that stayed empty."""
+    out = _run_async("""
+        await edrOpenDriver('ABCDEF0123456789' + '0'.repeat(48));
+        out(jumps);
+    """, PRELUDE)
+    handed = [j for j in out if j[0] == "driverOpenDetail"]
+    assert handed and handed[0][1] == ("abcdef0123456789" + "0" * 48), handed
+
+
+def test_the_eyebrow_gets_its_grid_row_without_needing_has_support():
+    """EDR-19: the row came from `.content-header:has(> .workbench-eyebrow)`.
+
+    Without `:has()` the header keeps its three named areas, the eyebrow matches none of them
+    and falls to auto-placement - which puts it in the actions column, over the buttons. A
+    class the markup carries says the same thing and needs nothing of the engine.
+    """
+    rules = _rules(STYLE_CSS)
+    areas = [selector for selector, body in rules.items()
+             if "grid-template-areas" in body and "eyebrow" in body]
+    assert areas, "something gives the header its eyebrow row"
+    for selector in areas:
+        assert ":has(" not in selector, selector
+    for tab in ("drivers", "edr"):
+        markup = _tab_markup(tab)
+        header = re.search(r'<div class="content-header[^"]*"', markup).group(0)
+        assert "has-eyebrow" in header, (tab, header)
