@@ -499,6 +499,9 @@ function switchTab(tabName) {
     if (tabName === 'syscalls') syscallsTabShown();
     if (tabName === 'drivers') driversTabShown();
     if (tabName === 'edr') edrTabShown();
+    // Both tabs of the Kernel Workbench show what the kernel debugger can be asked, and the
+    // state is the same one: read once per tab change, by the block that owns it.
+    if (tabName === 'drivers' || tabName === 'edr') kdRefresh();
 }
 
 // Fetch scanner/EMBER tool availability and update badges + dashboard state.
@@ -34514,6 +34517,17 @@ function edrHooksHtml(hooks, agent) {
 
 // --- INSIDE and KERNEL: closed, with their reasons and no control ---------------
 
+// The kernel questions of an agent, where the kernel debugger can be asked at all: which
+// callbacks of the box belong to this agent's modules, and the protection of its process as
+// the kernel holds it. Where it cannot be asked, the KD panel of DRIVERS says why, and this
+// adds nothing - a control that answers nothing is worse than none.
+function edrKernelQuestionsHtml() {
+    if (typeof kdState !== 'object' || !kdState || !kdState.status) return '';
+    const probe = kdState.status.probe;
+    if (!probe || typeof probe !== 'object' || probe.verdict !== 'works') return '';
+    return kdQueriesHtml(kdState.status, ['process_callbacks', 'thread_callbacks', 'image_callbacks']);
+}
+
 function edrClosedHtml(closed, view) {
     const reasons = closed && typeof closed === 'object' ? closed : {};
     return (view ? [view] : ['inside', 'kernel']).map(name => {
@@ -34647,7 +34661,16 @@ function edrRenderDossier() {
     if (hooks) hooks.innerHTML = dossier ? edrHooksHtml(dossier.hooks, dossier.agent) : edrDossierWaitingHtml();
     for (const view of ['inside', 'kernel']) {
         const host = document.getElementById(`edr-${view}`);
-        if (host) host.innerHTML = dossier ? edrClosedHtml(dossier.closed, view) : edrDossierWaitingHtml();
+        if (!host) continue;
+        if (!dossier) {
+            host.innerHTML = edrDossierWaitingHtml();
+            continue;
+        }
+        // KERNEL is the one of the two that can open today: where the probe cleared this box,
+        // the callback questions of this agent stand under the reasons. INSIDE needs PPL and
+        // stays closed, so it never grows a control.
+        host.innerHTML = edrClosedHtml(dossier.closed, view)
+            + (view === 'kernel' ? edrKernelQuestionsHtml() : '');
     }
     edrRenderDefinition();
 }
@@ -34870,4 +34893,283 @@ async function edrDelete(id) {
     edrForgetDefinition();
     await edrRefresh();
     return true;
+}
+
+// =============================================
+// KERNEL VIEWS
+// =============================================
+//
+// What a local kernel debugger says - in the KERNEL panel of the DRIVERS dossier, in the
+// KERNEL section of EDR HUNTING, and in the KD panel that holds the session.
+//
+// The one rule of this block: nothing here decides whether this box can be asked. That was
+// measured on the box by scripts\probe-local-kd.ps1, and /api/kd/status reports the
+// measurement. Without one the verdict is `unprobed`, which is a sentence of its own and not
+// "does not work"; a query the status calls unavailable is shown as its reason, never as a
+// button that would answer nothing.
+
+let kdState = { status: null, statusError: '', output: '', outputError: '', busy: false, notice: '' };
+
+// One sentence per verdict. `unprobed` names the script, because the next step belongs to the
+// reader; the other three carry the reason the box itself gave.
+const KD_VERDICT_SAID = {
+    unprobed: 'Nothing has measured local kernel debugging on this box yet, and this panel does not guess:',
+    refused: 'This box refuses local kernel debugging:',
+    unavailable: 'No kernel debugger is installed for this architecture:',
+    error: 'The measurement could not finish:',
+};
+
+// What a local session cannot do at all. Said out loud, because a console that offered it
+// and then answered nothing would cost the trust of everything else here.
+const KD_SAID_LOCAL = 'A local session reads memory. It cannot break in, step, show registers or stacks, '
+    + 'or write a dump: those commands do not work locally and are not offered.';
+
+function kdQuery(status, name) {
+    const queries = status && typeof status === 'object' && status.queries && typeof status.queries === 'object'
+        ? status.queries : {};
+    const entry = queries[name];
+    return entry && typeof entry === 'object' ? entry : { available: false, reason: '' };
+}
+
+// The state of the box, as the status reports it: the verdict with its reason, the debugger
+// that would run, the two posture switches a session depends on, and the symbol store.
+function kdStateHtml(status) {
+    if (!status || typeof status !== 'object') {
+        return '<p class="kd-muted">The state of local kernel debugging has not been read yet.</p>';
+    }
+    const probe = status.probe && typeof status.probe === 'object' ? status.probe : {};
+    const verdict = typeof probe.verdict === 'string' ? probe.verdict : 'unprobed';
+    const said = KD_VERDICT_SAID[verdict] || '';
+    const symbols = status.symbols && typeof status.symbols === 'object' ? status.symbols : {};
+    const posture = status.posture && typeof status.posture === 'object' ? status.posture : {};
+    const rows = [
+        ['Debugger', status.exe || 'not read'],
+        ['Architecture', status.arch || 'not read'],
+        ['Secure Boot', kdSwitchWord(posture.secure_boot)],
+        ['Kernel debugging', kdSwitchWord(posture.kernel_debug)],
+        ['Symbols', `${symbols.state || 'not read'} \u2014 ${symbols.reason || 'nothing was read'}`],
+    ];
+    const facts = rows.map(([label, value]) =>
+        `<div class="kd-fact"><span class="kd-fact-name">${escapeHtml(label)}</span>`
+        + `<span class="kd-fact-value">${escapeHtml(String(value))}</span></div>`).join('');
+    const head = verdict === 'works'
+        ? '<span class="kd-verdict" data-verdict="works">A local session can be opened on this box.</span>'
+        : `<span class="kd-verdict" data-verdict="${cssToken(verdict)}">${escapeHtml(said)} `
+          + `${escapeHtml(probe.reason || 'no reason was given')}</span>`;
+    const session = status.session
+        ? `<span class="kd-session">Session ${escapeHtml(String(status.session))} is open.</span>` : '';
+    return `<div class="kd-state-box" data-verdict="${cssToken(verdict)}">${head}${session}`
+        + `<div class="kd-facts">${facts}</div></div>`;
+}
+
+function kdSwitchWord(value) {
+    if (value === null || value === undefined) return 'not read';
+    return value ? 'on' : 'off';
+}
+
+// The closed state, as both KERNEL panels show it while there is nothing to ask: the sentence
+// of the verdict and its reason, and no control at all.
+function kdClosedHtml(status) {
+    const probe = status && typeof status === 'object' && status.probe && typeof status.probe === 'object'
+        ? status.probe : { verdict: 'unprobed' };
+    const verdict = typeof probe.verdict === 'string' ? probe.verdict : 'unprobed';
+    const said = KD_VERDICT_SAID[verdict] || KD_VERDICT_SAID.unprobed;
+    return `<div class="kd-closed" data-verdict="${cssToken(verdict)}"><p class="kd-muted">${escapeHtml(said)} `
+        + `${escapeHtml(probe.reason || 'no reason was given')}</p></div>`;
+}
+
+// One control per named query, and for a query that cannot be asked its reason in its place.
+function kdQueriesHtml(status, only, argument) {
+    const names = Array.isArray(only) && only.length ? only
+        : ['driver_object', 'device_object', 'minifilters', 'process_callbacks', 'thread_callbacks',
+           'image_callbacks', 'process_protection'];
+    const items = names.map(name => {
+        const entry = kdQuery(status, name);
+        const label = escapeHtml(kdQueryLabel(name));
+        if (!entry.available) {
+            return `<li class="kd-query" data-query="${cssToken(name)}" data-available="false">`
+                + `<span class="kd-query-name">${label}</span>`
+                + `<span class="kd-muted">${escapeHtml(entry.reason || 'this query cannot be asked here')}</span></li>`;
+        }
+        const arg = argument === undefined || argument === null ? '' : String(argument);
+        return `<li class="kd-query" data-query="${cssToken(name)}" data-available="true">`
+            + `<button type="button" class="btn btn-sm" onclick="kdRunQuery(${jsArg(name)}, ${jsArg(arg)})" `
+            + `title="Ask the open session">${label}</button></li>`;
+    }).join('');
+    return `<ul class="kd-queries-list">${items}</ul>`;
+}
+
+function kdQueryLabel(name) {
+    return String(name || '').replace(/_/g, ' ');
+}
+
+// The answer, and above it what a local session cannot do.
+function kdOutputHtml(state) {
+    const read = state && typeof state === 'object' ? state : {};
+    const error = read.outputError
+        ? `<p class="kd-error">${escapeHtml(String(read.outputError))}</p>` : '';
+    const output = read.output
+        ? `<code class="kd-answer">${escapeHtml(String(read.output))}</code>`
+        : '<p class="kd-muted">No answer yet.</p>';
+    return `<p class="kd-muted kd-limits">${escapeHtml(KD_SAID_LOCAL)}</p>${error}${output}`;
+}
+
+// --- the page ------------------------------------------------------------------------------
+
+function kdRender() {
+    const state = document.getElementById('kd-state');
+    if (state) state.innerHTML = kdState.statusError
+        ? `<p class="kd-error">The state of local kernel debugging could not be read: ${escapeHtml(kdState.statusError)}</p>`
+        : kdStateHtml(kdState.status);
+    const queries = document.getElementById('kd-queries');
+    if (queries) queries.innerHTML = kdState.status ? kdQueriesHtml(kdState.status) : '';
+    const output = document.getElementById('kd-output');
+    if (output) output.innerHTML = kdOutputHtml(kdState);
+    const notice = document.getElementById('kd-notice');
+    if (notice) {
+        notice.textContent = kdState.notice || '';
+        notice.hidden = !kdState.notice;
+    }
+    kdRenderDriverPanel();
+}
+
+// The KERNEL panel of the DRIVERS dossier: the three driver questions for the chosen driver,
+// or the named state while there is nothing to ask.
+function kdRenderDriverPanel() {
+    const host = document.getElementById('drivers-kernel-body');
+    if (!host) return;
+    const name = kdDriverName();
+    if (!kdWorks()) {
+        host.innerHTML = kdClosedHtml(kdState.status);
+        return;
+    }
+    if (!name) {
+        host.innerHTML = '<p class="kd-muted">Choose a driver in the list to ask the kernel about it.</p>';
+        return;
+    }
+    host.innerHTML = kdQueriesHtml(kdState.status, ['driver_object', 'minifilters'], name)
+        + kdOutputHtml(kdState);
+}
+
+// The name of the chosen driver, as the kernel knows it: a driver object is named by its
+// service, not by its file, so a record without one cannot be asked for.
+function kdDriverName() {
+    const record = typeof driversState === 'object' && driversState ? driversState.record : null;
+    const loaded = record && typeof record === 'object' ? record.loaded : null;
+    const service = loaded && typeof loaded === 'object' ? loaded.service : null;
+    return typeof service === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(service) ? service : '';
+}
+
+function kdWorks() {
+    const probe = kdState.status && kdState.status.probe;
+    return !!(probe && typeof probe === 'object' && probe.verdict === 'works');
+}
+
+async function kdRefresh() {
+    try {
+        const answer = await fetch('/api/kd/status');
+        const body = await answer.json();
+        if (!answer.ok) throw new Error(body && body.error ? body.error : `HTTP ${answer.status}`);
+        kdState.status = body;
+        kdState.statusError = '';
+    } catch (e) {
+        kdState.status = null;
+        kdState.statusError = e && e.message ? e.message : String(e);
+    }
+    kdRender();
+    return !kdState.statusError;
+}
+
+async function kdOpen() {
+    return kdPost('/api/kd/open', {}, body => {
+        kdState.notice = `Session ${body.session} is open.`;
+        return kdRefresh();
+    });
+}
+
+async function kdClose() {
+    const session = kdState.status && kdState.status.session;
+    if (!session) {
+        kdState.notice = 'No session is open.';
+        kdRender();
+        return false;
+    }
+    return kdPost('/api/kd/close', { session }, () => {
+        kdState.notice = 'The session is closed.';
+        kdState.output = '';
+        return kdRefresh();
+    });
+}
+
+async function kdRunQuery(name, argument) {
+    const session = await kdSession();
+    if (!session) return false;
+    const body = { session, name };
+    if (argument) body.argument = argument;
+    return kdPost('/api/kd/query', body, answer => {
+        kdState.output = `${answer.command}\n\n${answer.output}`;
+        kdState.outputError = '';
+        kdRender();
+        return true;
+    });
+}
+
+async function kdRunCommand() {
+    const field = document.getElementById('kd-command');
+    const command = field && field.value ? field.value.trim() : '';
+    if (!command) {
+        kdState.notice = 'Type a read-only command first.';
+        kdRender();
+        return false;
+    }
+    const session = await kdSession();
+    if (!session) return false;
+    return kdPost('/api/kd/command', { session, command }, answer => {
+        kdState.output = `${command}\n\n${answer.output}`;
+        kdState.outputError = '';
+        kdRender();
+        return true;
+    });
+}
+
+function kdOnCommandKey(event) {
+    if (event && event.key === 'Enter') kdRunCommand();
+}
+
+// The open session, opened on the first ask. A box the probe did not clear is not asked at all.
+async function kdSession() {
+    if (!kdState.status) await kdRefresh();
+    if (!kdWorks()) {
+        kdState.notice = (kdState.status && kdState.status.probe && kdState.status.probe.reason)
+            || 'local kernel debugging has not been measured on this box';
+        kdRender();
+        return '';
+    }
+    if (kdState.status.session) return kdState.status.session;
+    await kdOpen();
+    return (kdState.status && kdState.status.session) || '';
+}
+
+async function kdPost(url, body, onOk) {
+    if (kdState.busy) return false;
+    kdState.busy = true;
+    try {
+        const answer = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify(body) });
+        const read = await answer.json();
+        if (!answer.ok) {
+            kdState.outputError = read && read.error ? read.error : `HTTP ${answer.status}`;
+            kdState.notice = kdState.outputError;
+            kdRender();
+            return false;
+        }
+        kdState.notice = '';
+        return await onOk(read);
+    } catch (e) {
+        kdState.outputError = e && e.message ? e.message : String(e);
+        kdRender();
+        return false;
+    } finally {
+        kdState.busy = false;
+    }
 }

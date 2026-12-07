@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=113">
+    <link rel="stylesheet" href="/static/css/style.css?v=114">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=44">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=45">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -1575,13 +1575,11 @@
                                 <p class="drivers-muted">The effect diff of a load &mdash; what changed on the box while the driver was in the kernel &mdash; is filled by plan C, which brings the posture change and the loading itself. Nothing in this tab loads or unloads a driver.</p>
                             </div>
                         </section>
-                        <section class="drivers-panel drivers-panel-later" id="drivers-kernel" data-plan="D" aria-label="Kernel view">
+                        <section class="drivers-panel" id="drivers-kernel" aria-label="Kernel view">
                             <div class="drivers-panel-head">
-                                <h3 class="drivers-panel-title">KERNEL</h3>
+                                <h3 class="drivers-panel-title" data-info="What a local kernel debugger says about the chosen driver: its driver object with the IRP majors it really serves, its device object, and the minifilter stack. Whether this box can be asked at all is measured by scripts\probe-local-kd.ps1; without that measurement this says so instead of guessing.">KERNEL</h3>
                             </div>
-                            <div class="drivers-panel-body">
-                                <p class="drivers-muted">What a local kernel debugger says about this driver is filled by plan D, the kd session. This tab asks the kernel nothing beyond the module list the posture is read from.</p>
-                            </div>
+                            <div class="drivers-panel-body" id="drivers-kernel-body"></div>
                         </section>
                     </div>
                     <div class="drivers-lower" id="drivers-lower">
@@ -1595,6 +1593,21 @@
                                     <h3 class="drivers-panel-title" data-info="Every finding about the chosen driver, the loudest first: what the BYOVD answer rests on, what of this file could not be compared, which kinds of rule this policy carries that nothing here can answer, and the two blind spots the comparison has by construction.">FINDINGS</h3>
                                 </div>
                                 <div class="drivers-panel-body" id="drivers-findings"></div>
+                            </section>
+                            <section class="drivers-panel" id="kd-panel" aria-label="Kernel debugger">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="The one local kernel debugging session this box allows, with the questions it can answer. A local session may read memory; it cannot break in, step, show registers or stacks, or write a dump - those commands are not offered because they do not work locally.">KD</h3>
+                                </div>
+                                <div class="drivers-panel-body">
+                                    <div class="kd-state" id="kd-state" role="status"></div>
+                                    <div class="kd-notice" id="kd-notice" role="status" hidden></div>
+                                    <div class="kd-queries" id="kd-queries"></div>
+                                    <div class="kd-console">
+                                        <input type="text" id="kd-command" class="filter-input" placeholder="A read-only command, such as !drvobj WdFilter 7" aria-label="A command for the kernel debugger; only read-only commands are accepted" autocomplete="off" spellcheck="false" onkeydown="kdOnCommandKey(event)">
+                                        <button type="button" class="btn btn-sm" id="kd-run" onclick="kdRunCommand()" title="Send this command to the open session">RUN</button>
+                                    </div>
+                                    <pre class="kd-output" id="kd-output" tabindex="0"></pre>
+                                </div>
                             </section>
                             <section class="drivers-panel" aria-label="Catalog and policy">
                                 <div class="drivers-panel-head">
@@ -2258,6 +2271,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=192"></script>
+    <script src="/static/js/app.js?v=193"></script>
 </body>
 </html>

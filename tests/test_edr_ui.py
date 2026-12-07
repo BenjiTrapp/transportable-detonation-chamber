@@ -41,9 +41,14 @@ EDR_FUNCTIONS = list(dict.fromkeys(EDR_FUNCTION_NAME.findall(SOURCE)))
 BLOCK_CONSTS = ["EDR_STATE_WORDS", "EDR_VERDICT_WORDS", "EDR_HOOK_WORDS", "EDR_DEFINITION_FIELDS",
                 "EDR_BEHAVIOUR_MAX"]
 DRIVERS_CONSTS = ["DRIVER_POSTURE", "DRIVER_POSTURE_SAID"]
+# The state of the kernel debugger, which the KERNEL section reads
+KERNEL_CONSTS = ["kdState"]
 # What every function of the block may call besides itself: the helpers of the page
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "logsQuote", "driversPostureHtml",
-           "driverPostureChips", "driverPostureStance"]
+           "driverPostureChips", "driverPostureStance",
+           # the KERNEL section of this tab shows the kernel debugger's own questions, and the
+           # state they rest on belongs to the KERNEL VIEWS block (kdState, kdQueriesHtml)
+           "kdQueriesHtml", "kdQuery", "kdQueryLabel"]
 # The functions of the page the block calls and the tests replace with a recorder
 PAGE_CALLS = ["switchTab", "driverOpenDetail", "openProcessDetail", "openLogsTab", "showToast"]
 BUILTIN_CALLS = ["String", "Number", "Boolean", "parseInt", "fetch", "encodeURIComponent", "confirm", "Promise",
@@ -66,7 +71,7 @@ def _block():
 
 
 def _run_node(functions, script, prelude=""):
-    consts = "\n".join(_const_source(c) for c in BLOCK_CONSTS + DRIVERS_CONSTS + ["edrState"])
+    consts = "\n".join(_const_source(c) for c in BLOCK_CONSTS + DRIVERS_CONSTS + KERNEL_CONSTS + ["edrState"])
     return _run(list(dict.fromkeys(HELPERS + list(functions))), script, OUT + consts + "\n" + prelude)
 
 
@@ -303,12 +308,21 @@ def test_the_lists_of_the_tests_cover_the_whole_block():
         assert re.search(rf"^(async )?function {name}\(", SOURCE, re.M), name
 
 
-def test_the_block_follows_drivers_and_is_the_last_of_the_file():
-    """DRIVERS ends where this block begins, and this block takes nothing of DRIVERS but its helpers."""
+def test_the_block_follows_drivers_and_the_kernel_views_follow_it():
+    """DRIVERS ends where this block begins, and this block takes nothing of DRIVERS but its helpers.
+
+    KERNEL VIEWS is the block after this one (it fills the KERNEL panels of both tabs), so this
+    one is no longer the last of the file - but nothing of it may stand after that banner.
+    """
     banner = "// =============================================\n"
     head = banner + "// EDR HUNTING\n" + banner
+    kernel = banner + "// KERNEL VIEWS\n" + banner
     assert SOURCE.index(head) > SOURCE.index("function driversTabShown(")
-    assert SOURCE.count(head) == 1 and banner not in SOURCE[SOURCE.index(head) + len(head):]
+    assert SOURCE.count(head) == 1
+    rest = SOURCE[SOURCE.index(head) + len(head):]
+    assert rest.count(banner) == 2, "exactly one block follows: KERNEL VIEWS"
+    assert SOURCE.index(kernel) > SOURCE.index(head)
+    assert banner not in SOURCE[SOURCE.index(kernel) + len(kernel):], "KERNEL VIEWS is the last block"
     assert "edr-posture" not in DRIVERS_ELEMENT_IDS
 
 

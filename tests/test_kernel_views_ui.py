@@ -1,0 +1,214 @@
+"""KERNEL in both tabs, and the KD panel: what a local kernel debugger says, or why it cannot be asked.
+
+The defects these tests exist against, all the same defect in different places:
+
+  * a button that does nothing. A query that `/api/kd/status` says cannot be asked is shown
+    as its reason, not as a control that answers nothing.
+  * "does not work" where nobody measured. `unprobed` has its own sentence and names the
+    script that measures.
+  * a console that promises what a local session cannot do. The panel says out loud that
+    there are no breakpoints, no registers, no stacks and no dump.
+  * output from the kernel reaching the page as markup.
+"""
+
+import json
+import os
+import re
+
+import pytest
+
+from test_edr_ui import PRELUDE as EDR_PRELUDE
+from test_frontend import SOURCE, _run_node as _run, needs_node
+from test_theme import INDEX_HTML, STYLE_CSS, THEME_CSS, _const_source, _read, _rules, _tab_markup
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = "const out = value => console.log(JSON.stringify(value));\n"
+
+KD_FUNCTION_NAME = re.compile(r"^(?:async )?function (kd\w*)\(", re.M)
+KD_FUNCTIONS = list(dict.fromkeys(KD_FUNCTION_NAME.findall(SOURCE)))
+BLOCK_CONSTS = ["KD_VERDICT_SAID", "KD_SAID_LOCAL"]
+HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime"]
+ELEMENT_IDS = ["kd-state", "kd-queries", "kd-output", "kd-command", "kd-notice", "drivers-kernel-body"]
+
+QUERIES = ("driver_object", "device_object", "minifilters", "process_callbacks", "thread_callbacks",
+           "image_callbacks", "process_protection")
+
+
+def _block():
+    """The source of the KERNEL VIEWS block of app.js, up to the banner of the next one."""
+    banner = "// =============================================\n"
+    head = banner + "// KERNEL VIEWS\n" + banner
+    start = SOURCE.index(head)
+    end = SOURCE.find(banner, start + len(head))
+    return SOURCE[start:end if end != -1 else len(SOURCE)]
+
+
+def _run_node(script, prelude=""):
+    consts = "\n".join(_const_source(c) for c in BLOCK_CONSTS + ["kdState"])
+    return _run(list(dict.fromkeys(HELPERS + KD_FUNCTIONS)), script, OUT + consts + "\n" + prelude)
+
+
+def status(verdict="works", reason="kd answered with a driver object", symbols="ok", queries=None, session=None,
+           **extra):
+    """A `/api/kd/status` answer, shaped as the route shapes it."""
+    available = {name: {"available": verdict == "works" and (symbols == "ok" or name in QUERIES[:3]),
+                        "reason": None if verdict == "works" and (symbols == "ok" or name in QUERIES[:3])
+                        else ("the symbol store is missing: run `make symbols` on the host"
+                              if verdict == "works" else reason)}
+                 for name in QUERIES}
+    available.update(queries or {})
+    out = {"arch": "arm64", "exe": r"C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\kd.exe",
+           "posture": {"secure_boot": True, "kernel_debug": False},
+           "probe": {"verdict": verdict, "reason": reason, "stale_build": False, "arch": "arm64",
+                     "output": None, "command": None, "at": None, "build": None, "kd": None,
+                     "secure_boot": True, "debug": False, "elevated": True},
+           "symbols": {"state": symbols, "expected": {"guid": "A" * 32, "age": 1}, "found": None,
+                       "reason": "the symbol store matches this kernel" if symbols == "ok"
+                       else "no symbol store holds the kernel's PDB: run `make symbols` on the host"},
+           "queries": available, "session": session}
+    out.update(extra)
+    return out
+
+
+# --- the markup ----------------------------------------------------------------------------
+
+def test_the_drivers_kernel_panel_is_no_longer_a_plan_placeholder():
+    markup = _tab_markup("drivers")
+    section = re.search(r'<section[^>]*id="drivers-kernel".*?</section>', markup, re.S).group(0)
+    assert "data-plan" not in section, "this plan fills it"
+    assert "drivers-panel-later" not in section
+    assert 'id="drivers-kernel-body"' in section
+    assert not re.search(r"[Pp]lan D\b", re.sub(r"<[^>]+>", " ", section)), "the placeholder sentence is gone"
+
+
+def test_the_kd_panel_sits_under_the_work_area_of_drivers():
+    markup = _tab_markup("drivers")
+    for part in ELEMENT_IDS:
+        if part.startswith("kd-"):
+            assert 'id="%s"' % part in markup, part
+    assert markup.index('id="drivers-work"') < markup.index('id="kd-state"')
+
+
+def test_the_console_input_says_what_it_takes():
+    markup = _tab_markup("drivers")
+    field = re.search(r'<input[^>]*id="kd-command"[^>]*>', markup).group(0)
+    assert "aria-label" in field or "placeholder" in field
+
+
+# --- the four verdicts ---------------------------------------------------------------------
+
+@needs_node
+def test_an_unprobed_box_says_so_and_names_the_script_and_offers_no_button():
+    html = _run_node("out(kdClosedHtml(%s));" % json.dumps(
+        status(verdict="unprobed", reason="nothing has measured local kernel debugging on this box yet: run "
+                                          "scripts\\probe-local-kd.ps1 as administrator")))
+    assert "probe-local-kd.ps1" in html
+    assert "<button" not in html
+    assert "does not work" not in html.lower() and "not supported" not in html.lower()
+
+
+@needs_node
+@pytest.mark.parametrize("verdict,word", [("refused", "refuses"), ("unavailable", "no kernel debugger"),
+                                          ("error", "could not finish")])
+def test_each_verdict_has_its_own_sentence(verdict, word):
+    html = _run_node("out(kdClosedHtml(%s));" % json.dumps(status(verdict=verdict, reason="because of this")))
+    assert word in html.lower(), (verdict, html)
+    assert "because of this" in html, verdict
+    assert "<button" not in html
+
+
+@needs_node
+def test_a_working_box_offers_the_queries_it_can_ask():
+    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status(symbols="ok")))
+    for name in QUERIES:
+        assert "kdRunQuery(" in html
+        assert name in html, name
+    assert html.count("<button") >= len(QUERIES)
+
+
+@needs_node
+def test_a_query_that_needs_symbols_shows_its_reason_instead_of_a_button():
+    html = _run_node("out(kdQueriesHtml(%s));" % json.dumps(status(symbols="missing")))
+    assert "make symbols" in html
+    # jsArg escapes for an HTML attribute, so the argument appears as &quot;name&quot;
+    assert "kdRunQuery(&quot;process_callbacks&quot;" not in html
+    assert 'data-query="process_callbacks" data-available="false"' in html
+    # the ones that need none are still offered
+    assert "kdRunQuery(&quot;minifilters&quot;" in html
+    assert 'data-query="minifilters" data-available="true"' in html
+
+
+@needs_node
+def test_the_panel_says_what_a_local_session_cannot_do():
+    html = _run_node("out(kdOutputHtml(%s));" % json.dumps({"output": "", "session": None}))
+    for missing in ("break", "register", "stack", "dump"):
+        assert missing in html.lower(), missing
+
+
+@needs_node
+def test_output_from_the_kernel_reaches_the_page_escaped():
+    html = _run_node("out(kdOutputHtml(%s));" % json.dumps(
+        {"output": "<img src=x onerror=alert(1)>", "session": "s1"}))
+    assert "<img" not in html and "&lt;img" in html
+
+
+@needs_node
+def test_a_symbol_state_that_is_not_ok_is_named_with_both_signatures():
+    html = _run_node("out(kdStateHtml(%s));" % json.dumps(status(symbols="stale")))
+    assert "stale" in html.lower() and "make symbols" in html
+
+
+@needs_node
+def test_the_state_names_the_debugger_and_the_two_posture_switches():
+    html = _run_node("out(kdStateHtml(%s));" % json.dumps(status()))
+    assert "kd.exe" in html
+    assert "secure boot" in html.lower() and "kernel debug" in html.lower()
+
+
+# --- the block is covered by these tests ---------------------------------------------------
+
+def test_the_lists_of_the_tests_cover_the_whole_block():
+    block = _block()
+    assert set(KD_FUNCTION_NAME.findall(block)) == set(KD_FUNCTIONS)
+    consts = set(re.findall(r"^(?:const|let) ([A-Za-z_][A-Za-z0-9_]*)", block, re.M))
+    assert consts == set(BLOCK_CONSTS) | {"kdState"}, consts
+    for element in re.findall(r"getElementById\('([^']+)'\)", block):
+        assert element in ELEMENT_IDS or element.startswith("edr-"), element
+
+
+def test_every_element_the_block_writes_into_is_on_the_page():
+    html = _read(INDEX_HTML)
+    for element in ELEMENT_IDS:
+        assert 'id="%s"' % element in html, element
+
+
+# --- colours --------------------------------------------------------------------------------
+
+def test_the_kd_states_have_a_colour_in_both_sheets_and_none_of_them_is_red_or_success():
+    for sheet in (STYLE_CSS, THEME_CSS):
+        assert "--kd-state-unprobed" in _read(sheet), sheet
+    for sheet in (STYLE_CSS, THEME_CSS):
+        for selector, body in _rules(sheet).items():
+            if "kd-" not in selector:
+                continue
+            assert "--severity-critical" not in body, selector
+            assert "--accent-green" not in body, selector
+
+
+def test_the_assets_moved_on_with_their_versions():
+    html = _read(INDEX_HTML)
+    for asset, version in (("style.css", 114), ("theme-cyberpunk.css", 45), ("app.js", 193)):
+        assert int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1)) >= version, asset
+    assert "theme-layout.css?v=14" in html
+
+
+# --- the EDR side -----------------------------------------------------------------------------
+
+@needs_node
+def test_the_edr_kernel_section_shows_the_same_named_state():
+    """EDR HUNTING's KERNEL says what DRIVERS' does: one reader, one sentence."""
+    from test_edr_ui import _run_node as edr_run
+    html = edr_run(["edrClosedHtml"], "out(edrClosedHtml(%s, 'kernel'));" % json.dumps(
+        {"kernel": ["The kernel view needs a local kernel debugger, which needs Secure Boot off."],
+         "inside": ["needs PPL"]}))
+    assert "kernel debugger" in html and "<button" not in html
