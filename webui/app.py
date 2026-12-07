@@ -24,6 +24,7 @@ import glob
 # would: the DRIVERS tab reads paths off a Windows box and the tests run on a Mac.
 import ntpath
 import platform
+import ppl_grant
 import re
 import shutil
 import stat
@@ -19500,7 +19501,7 @@ def _edr_dossier(definition):
     [(definition, parts)], reason = _edr_resolve([definition], snapshot, records, records_error)
     return {"agent": definition, "parts": parts, "summary": edr_agents.summary(parts),
             "hooks": edr_agents.hooks(definition, _edr_measurements()),
-            "closed": edr_agents.closed_sections(_posture()),
+            "closed": edr_agents.closed_sections(_posture(), _ppl_artifact()[0]),
             "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error),
             "signature_error": reason}
 
@@ -19829,6 +19830,45 @@ def api_kd_close():
         return jsonify({"closed": manager.close(body.get("session"))})
     except kd_session.KdNotOpen as exc:
         return jsonify({"error": str(exc)}), 404
+
+
+# --- PPL: the inside view of a protected process (INSIDE of EDR HUNTING) ---
+#
+# Nothing of this works on an arm64 box, and the state says why rather than
+# saying "not supported": MakeMePPL is x64-only upstream, ships no release, and
+# a kernel driver has no compatibility mode on arm64. ppl_grant carries that
+# sentence; this adds the paths and the posture.
+
+MAKEMEPPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prebuilt", "makemeppl")
+
+
+def _ppl_artifact():
+    """What of the artifact is on this host, for the architecture this box runs."""
+    arch = binary_graph.host_arch()
+    directory = os.path.join(MAKEMEPPL_DIR, arch) if isinstance(arch, str) and arch else None
+    present = {}
+    for name in ppl_grant.ARTIFACT_FILES:
+        present[name] = bool(directory) and os.path.isfile(os.path.join(directory, name))
+    posture = _posture()
+    state = ppl_grant.artifact_state(arch, present, posture.get("makemeppl"), _kd_build())
+    return state, posture
+
+
+@app.route("/api/ppl/status")
+def api_ppl_status():
+    """What the inside view of a protected process waits for, and what else is in the way.
+
+    `artifact` names the architecture, the directory and the three files with their state;
+    `closed` is the same reason INSIDE shows, out of the one place that writes it; `posture`
+    is what a reader needs beside it (Secure Boot and test signing decide whether a
+    test-signed driver could start at all).
+    """
+    artifact, posture = _ppl_artifact()
+    closed = edr_agents.closed_sections(posture, artifact)
+    return jsonify({"artifact": artifact,
+                    "posture": {field: posture.get(field)
+                                for field in ("secure_boot", "testsigning", "hvci", "makemeppl")},
+                    "closed": closed["inside"]})
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------

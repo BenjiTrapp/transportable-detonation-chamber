@@ -177,6 +177,14 @@ An EDR as the box has it: an agent is a definition (`processes`, `drivers`, `ser
 | POST | `/api/edr/agents` | Create an own agent, or replace one where the body names its `id` (else the id is derived from `name`, and an agent that already has that id is **not** replaced: `409` naming it and saying to send its `id`). Answers `{agent}`, the definition as stored. `400 {error}` with the reason for a definition that is not valid (a list of more than 32 entries, a name with a path separator, a path that is not a drive path such as `C:\dir\file.exe`, nothing to look for) or when the store already holds 32 agents, `409` also for the id `defender`, `500` where the store cannot be read - it is then left as it is, never overwritten - or written |
 | DELETE | `/api/edr/agents/<id>` | Delete an own agent: `{deleted: id}`. `409` for the built-in agent, `404` for an unknown id, `400` for a malformed one, `500` where the store cannot be read (left as it is) or written |
 
+### Protected processes
+
+What the inside view of a protected process waits for. **Nothing of it works on an arm64 box, and the state says why:** MakeMePPL is x64-only upstream (its README requires a Windows x64 test VM), it ships no release, and a kernel driver has no compatibility mode on arm64 - Microsoft requires every driver there to be built as native Arm64. So an arm64 box is `unsupported_arch` with that sentence, not "not supported", and the third way the design names (an emulated x64 workbench VM, where the upstream artifact works as shipped) stays open to the reader. The web UI is never itself PPL: a raised, short-lived helper answers behind the existing `ProcessReader` seam.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/ppl/status` | `artifact` (the architecture, the directory `prebuilt/makemeppl/<arch>/`, the three expected files `MakeMePPL.sys`, `PplCtl.exe` and `ppl_test.cer` each with `present`, a `state` of `ready`, `incomplete`, `absent` or `unsupported_arch`, whether the driver is `loaded` - `null` where nobody could read it, which is not `false` - the `build` and whether the artifact knows it, and the `reason` for all of it), `posture` (`secure_boot`, `testsigning`, `hvci`, `makemeppl`: a test-signed driver cannot start with Secure Boot on) and `closed`, the same sentences the INSIDE panel shows |
+
 ### Kernel debugger
 
 What a local kernel debugger says about a driver, a minifilter and the callbacks of the box - the questions user mode cannot answer. Whether local kernel debugging works here is **measured** by `scripts\probe-local-kd.ps1`, which writes `C:\tools\kd\probe.json`; these routes read that marker and never guess. No marker is `unprobed`, which is not "does not work", and a marker measured on another Windows build is `unprobed` again. Microsoft's documentation of local kernel debugging says nothing about the architecture, which is why it is measured rather than assumed.

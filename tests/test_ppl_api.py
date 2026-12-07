@@ -1,0 +1,80 @@
+"""`/api/ppl/status`: what the inside view waits for, and why it waits on this box.
+
+The route exists so that INSIDE can say what is missing instead of being a closed panel with
+no reason. On an arm64 box it says the one thing that is true there: there is no artifact to
+install, and why.
+"""
+
+import os
+
+import pytest
+
+import ppl_grant
+
+
+@pytest.fixture
+def pplbox(tdc, tmp_path, monkeypatch):
+    monkeypatch.setattr(tdc, "MAKEMEPPL_DIR", str(tmp_path / "prebuilt" / "makemeppl"))
+
+    class Box:
+        def artifact(self, arch, names=()):
+            directory = tmp_path / "prebuilt" / "makemeppl" / arch
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (directory / name).write_bytes(b"\0")
+
+        def arch(self, value):
+            monkeypatch.setattr(tdc.binary_graph, "host_arch", lambda: value)
+
+    box = Box()
+    box.arch("arm64")
+    return box
+
+
+def test_an_arm64_box_names_the_architecture_the_path_and_the_three_files(pplbox, client):
+    out = client.get("/api/ppl/status").get_json()
+    artifact = out["artifact"]
+    assert artifact["state"] == "unsupported_arch"
+    assert artifact["arch"] == "arm64" and artifact["dir"].endswith("arm64")
+    assert [entry["name"] for entry in artifact["files"]] == list(ppl_grant.ARTIFACT_FILES)
+    assert "x64" in artifact["reason"] and "compatibility mode" in artifact["reason"]
+
+
+def test_the_closed_reasons_are_there_and_name_what_the_inside_view_needs(pplbox, client):
+    out = client.get("/api/ppl/status").get_json()
+    assert out["closed"], "INSIDE is closed, and the reason is the answer"
+    assert any("PPL" in reason for reason in out["closed"])
+
+
+def test_the_posture_travels_so_a_reader_sees_what_else_is_in_the_way(pplbox, client):
+    out = client.get("/api/ppl/status").get_json()
+    assert set(out["posture"]) == {"secure_boot", "testsigning", "hvci", "makemeppl"}
+
+
+def test_an_x64_box_without_the_files_is_absent_and_names_the_directory(pplbox, client):
+    pplbox.arch("x64")
+    out = client.get("/api/ppl/status").get_json()["artifact"]
+    assert out["state"] == "absent" and out["dir"] in out["reason"]
+
+
+def test_an_x64_box_with_two_of_three_files_says_which_one_is_missing(pplbox, client):
+    pplbox.arch("x64")
+    pplbox.artifact("x64", ("MakeMePPL.sys", "ppl_test.cer"))
+    out = client.get("/api/ppl/status").get_json()["artifact"]
+    assert out["state"] == "incomplete" and "PplCtl.exe" in out["reason"]
+    assert [entry["present"] for entry in out["files"]] == [True, False, True]
+
+
+def test_an_x64_box_with_all_three_is_ready(pplbox, client):
+    pplbox.arch("x64")
+    pplbox.artifact("x64", ppl_grant.ARTIFACT_FILES)
+    out = client.get("/api/ppl/status").get_json()["artifact"]
+    assert out["state"] == "ready" and out["complete"] is True
+
+
+def test_the_route_reads_no_other_architecture_s_directory(pplbox, client):
+    pplbox.arch("arm64")
+    pplbox.artifact("x64", ppl_grant.ARTIFACT_FILES)
+    out = client.get("/api/ppl/status").get_json()["artifact"]
+    assert out["state"] == "unsupported_arch", "an x64 artifact is not this box's"
+    assert all(entry["present"] is False for entry in out["files"])

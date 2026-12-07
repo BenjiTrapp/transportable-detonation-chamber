@@ -492,15 +492,24 @@ def summary(parts):
             "loudest": loudest}
 
 
-def closed_sections(posture):
-    """Why INSIDE and KERNEL are closed, in sentences. The two reasons that always hold -
-    the inside view needs PPL (plan E, MakeMePPL), the kernel view a local kernel debugger
-    (plan D) - and what the posture adds: Secure Boot on refuses test signing and
-    `bcdedit /debug on`, and an unread Secure Boot says that it is unread."""
-    inside = ["The inside view (memory, modules, a dump) needs PPL, which plan E grants through MakeMePPL. "
-              "No MakeMePPL artifact is installed on this box: plan E installs it from "
-              "prebuilt/makemeppl/<arch>/ on the host."]
-    kernel = ["The kernel view (callbacks, the driver's dispatch table) needs the local kernel debugger of plan D."]
+def closed_sections(posture, artifact=None):
+    """Why INSIDE and KERNEL are closed, in sentences.
+
+    Two things are always true - the inside view needs PPL granted through a MakeMePPL
+    artifact, the kernel view a local kernel debugger - and the rest is what this box reports.
+    `artifact` is `ppl_grant.artifact_state`'s answer where the caller has it: its reason
+    then replaces the generic sentence, so the page never claims that no artifact is
+    installed on a box that has one. Without it the sentence says where to look instead of
+    guessing. The posture adds what stands in the way: Secure Boot on refuses test signing
+    and `bcdedit /debug on`, and a Secure Boot nobody read says that it was not read.
+    """
+    reason = artifact.get("reason") if isinstance(artifact, dict) else None
+    inside = ["The inside view (memory, modules, a dump) needs PPL, granted through a MakeMePPL artifact. "
+              + (str(reason) if isinstance(reason, str) and reason.strip()
+                 else "What of that artifact this box has is at /api/ppl/status.")]
+    kernel = ["The kernel view (callbacks, the driver's dispatch table) needs a local kernel debugger. "
+              "Whether this box can be asked at all is measured, and the KD panel of DRIVERS says what it "
+              "measured."]
     secure_boot = (posture or {}).get("secure_boot")
     if secure_boot is True:
         extra = "Secure Boot is on, which refuses test signing and bcdedit /debug on."

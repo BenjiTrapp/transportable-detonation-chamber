@@ -167,7 +167,7 @@ def test_agent_id_is_a_slug():
 
 def test_closed_sections_name_their_reasons():
     c = closed_sections({"secure_boot": True})
-    assert "plan E" in c["inside"][0] and "plan D" in c["kernel"][0]
+    assert "MakeMePPL artifact" in c["inside"][0] and "local kernel debugger" in c["kernel"][0]
     assert any("Secure Boot is on" in r for r in c["inside"]) and any("Secure Boot is on" in r for r in c["kernel"])
     assert any("could not be read" in r for r in closed_sections(None)["inside"])
 
