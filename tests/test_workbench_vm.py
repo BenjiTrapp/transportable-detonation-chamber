@@ -85,14 +85,28 @@ def test_the_script_says_the_cost_and_that_it_is_no_chamber():
 
 
 def test_the_script_has_a_dry_run_that_creates_nothing(tmp_path):
+    """The property under test is that nothing is written, and it holds on any machine.
+
+    The first version asserted `returncode == 0`, which needs qemu on the machine running the
+    test - so it passed on the author's Mac (brew) and failed on `ubuntu-latest`, which has
+    none. A missing qemu is part of what a dry run has to say, and refusing with exit 2 is
+    right; what must never differ is whether the directory gets created.
+    """
     iso = tmp_path / "windows.iso"
     iso.write_bytes(b"\0" * 16)
     out = tmp_path / "vm"
     done = subprocess.run(["bash", SCRIPT, "--iso", str(iso), "--dir", str(out), "--dry-run"],
                           capture_output=True, text=True, timeout=120)
-    assert done.returncode == 0, done.stderr
-    assert "not a detonation chamber" in (done.stdout + done.stderr).lower()
+    said = (done.stdout + done.stderr).lower()
     assert not out.exists(), "a dry run writes nothing"
+    assert "not a detonation chamber" in said, said
+    if shutil.which("qemu-system-x86_64") and shutil.which("qemu-img"):
+        assert done.returncode == 0, done.stderr
+        assert "dry run: nothing was created" in said, said
+    else:
+        # It says which tool is missing rather than describing a VM it could not create
+        assert done.returncode == 2, done.stderr
+        assert "qemu" in said and "brew install qemu" in said, said
 
 
 def test_an_iso_that_is_not_there_is_refused_with_its_path(tmp_path):
