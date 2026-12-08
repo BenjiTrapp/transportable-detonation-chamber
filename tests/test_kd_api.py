@@ -236,8 +236,40 @@ def test_the_status_names_the_debugger_of_this_architecture_before_any_session(k
     assert out["exe"] and ("\\Debuggers\\%s\\" % where) in out["exe"], out["exe"]
 
 
-def test_an_architecture_nobody_read_names_no_debugger_path(kdbox, client):
-    kdbox.arch(None)
+@pytest.mark.parametrize("arch", ["arm64", "x64"])
+def test_the_status_and_the_manager_name_the_same_debugger(kdbox, client, tdc, arch):
+    """Critical 1: the status read `host_arch()` and the manager guessed `platform.machine()`.
+
+    On the arm64 box, where this project's Python may be an emulated x64 build, the two
+    answered different paths - and `/api/kd/status` changed its answer the moment a session
+    existed, because then it reports the manager's. One decision, in `_kd_exe`.
+    """
+    kdbox.arch(arch)
+    kdbox.exe(None)
+    said = client.get("/api/kd/status").get_json()["exe"]
+    assert said and arch in said, said
+    assert " ".join(tdc._kd_manager().describe()["exe"].split()) == said
+
+
+def test_an_architecture_this_build_has_no_name_for_names_no_debugger_path(kdbox, client):
+    """The reachable form: `host_arch` answers a word `KD_EXE_ARCHES` does not know.
+
+    An invented path is a claim about where a debugger is, so the status names none - and the
+    open that follows says why instead of raising out of its own error handler.
+    """
+    kdbox.arch("riscv64")
     kdbox.exe(None)
     out = client.get("/api/kd/status").get_json()
     assert out["exe"] in (None, ""), out["exe"]
+    # The open checks the measurement first and refuses there, which is the right order: a box
+    # nobody measured is not asked for a debugger at all.
+    first = client.post("/api/kd/open")
+    assert first.status_code == 409
+    assert "measured" in (first.get_json().get("error") or "").lower()
+    # With a measurement that says yes, the architecture is what is left in the way, and it
+    # says so instead of raising out of its own error handler (Minor 15).
+    # WORKS carries no posture, so marker_posture_matches leaves it alone
+    kdbox.marker(WORKS)
+    second = client.post("/api/kd/open")
+    assert second.status_code == 500, second.get_json()
+    assert "architecture" in (second.get_json().get("error") or "").lower()

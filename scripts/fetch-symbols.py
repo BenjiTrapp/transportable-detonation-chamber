@@ -30,7 +30,9 @@ fetch it, and the VM is the only place that knows which kernel is running).
 # state of a box is `ok` or `stale` by whether the two agree. Two parsers made that a coin toss.
 import sys as _sys
 import os as _os
-_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "webui"))
+# appended, not inserted: `webui` holds 60-odd modules, and putting them ahead of the
+# standard library for every later import here would be a trap for a future name clash
+_sys.path.append(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "webui"))
 import kd_probe
 from kd_probe import codeview_record  # noqa: F401 - the tests hold the two in step
 
@@ -38,7 +40,6 @@ import argparse
 import json
 import os
 import re
-import struct
 import sys
 import urllib.error
 import urllib.request
@@ -49,11 +50,6 @@ DEFAULT_OUT = os.path.join(ROOT, "prebuilt", "symbols")
 SYMBOL_SERVER = "https://msdl.microsoft.com/download/symbols"
 TIMEOUT = 180
 
-# IMAGE_DIRECTORY_ENTRY_DEBUG, and the one debug type that carries a PDB reference
-_DEBUG_DIRECTORY = 6
-_CODEVIEW = 2
-# "RSDS" + GUID (16) + age (4) + a NUL-terminated name
-_RSDS_HEAD = 4 + 16 + 4
 
 # A PDB name comes out of a file, so it may name a file and nothing else.
 _PDB_RE = re.compile(r"^[A-Za-z0-9._+-]{1,128}$")
@@ -64,10 +60,10 @@ def pdb_signature(data):
     """`{pdb, guid, age}` out of a PE's CodeView record, or None.
 
     None for anything that is not a PE, has no debug directory, or whose record is cut or of
-    another kind. Never raises: the caller decides what a kernel without a signature is worth.
+    another kind. It **does** raise `kd_probe.PefileMissing`, which is a state of this host and
+    not an answer about the file: the caller has to say which of the two it is.
     """
-    found = kd_probe.codeview_of_pe(data)
-    return found
+    return kd_probe.codeview_of_pe(data)
 
 
 def symbol_key(signature):
@@ -142,7 +138,17 @@ def main(argv=None):
         return 2
     with open(args.kernel, "rb") as handle:
         data = handle.read()
-    signature = pdb_signature(data)
+    try:
+        signature = pdb_signature(data)
+    except kd_probe.PefileMissing as exc:
+        # A missing dependency is not a finding about the kernel. Saying "no CodeView record"
+        # here would be a statement about the user's file that nothing read.
+        print(f"[!] {exc}")
+        print(f"[!] Nothing was read about {args.kernel}.")
+        print("    Install it for this interpreter, or run the target that uses the project's venv:")
+        print("      make symbols KERNEL=path/to/ntoskrnl.exe")
+        print("    (which runs .venv/bin/python, where webui/requirements.txt put pefile).")
+        return 1
     if signature is None:
         print(f"[!] {args.kernel} carries no PDB signature (no CodeView record), so there is nothing to ask for.")
         return 1

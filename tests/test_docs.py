@@ -2082,8 +2082,10 @@ def test_the_definition_limits_name_the_per_entry_cap():
     api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
     sys.path.insert(0, os.path.join(ROOT, "webui"))
     import edr_agents
-    assert str(edr_agents.MAX_ENTRY) in page, "the tab's page names the cap"
-    assert str(edr_agents.MAX_ENTRY) in api, "the route that refuses by it names it"
+    # Review Minor 17: `str(MAX_ENTRY) in page` passes on any occurrence of "512", for any
+    # reason. The phrase is what a reader takes the limit from.
+    assert f"**{edr_agents.MAX_ENTRY} characters per entry**" in page, "the tab's page names the cap"
+    assert f"an entry of more than {edr_agents.MAX_ENTRY} characters" in api, "the route names what it refuses"
 
 
 def test_the_unread_row_does_not_guess_why_a_check_reached_no_answer():

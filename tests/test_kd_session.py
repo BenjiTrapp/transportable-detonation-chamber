@@ -392,3 +392,122 @@ def test_the_default_debugger_is_the_one_of_this_architecture(arch, where):
 def test_an_architecture_nobody_read_gets_no_invented_path(arch):
     """A path for an architecture nobody read would be a claim about where a debugger is."""
     assert kd_session.default_exe(arch) is None
+
+
+def test_a_manager_without_an_exe_names_no_path_and_says_so_when_asked_to_open(log, monkeypatch):
+    """Critical 1 / Minor 15: `_command` guessed from `platform.machine()`.
+
+    This project has one reader of the system architecture - `binary_graph.host_arch`, out of
+    the registry - and it says in so many words why: the web UI's Python can be an x64 build
+    under emulation on ARM64, and there `platform.machine()` answers "AMD64". A second reader
+    here named `Debuggers\\x64\\kd.exe` on the arm64 box, where install-debuggers.ps1 installs
+    the arm64 one. So this module stops guessing: without an exe it names no path, and the
+    refusal is a sentence rather than an IndexError out of the error handler.
+    """
+    monkeypatch.delenv(kd_session.KD_EXE_ENV, raising=False)
+    manager = kd_session.KdSessions()
+    try:
+        assert manager.exe == []
+        assert manager.describe()["exe"] == ""
+        with pytest.raises(KdDied) as exc:
+            manager.open()
+        said = str(exc.value)
+        assert "architecture" in said and "no debugger path" in said, said
+    finally:
+        manager.close_all()
+
+
+@pytest.mark.parametrize("arch,where", [("arm64", "arm64"), ("x64", "x64"), ("x86", "x86")])
+def test_every_directory_the_installer_can_make_has_a_name_here(arch, where):
+    """Minor 15: install-debuggers.ps1 also installs `Debuggers\\x86`, which had no name."""
+    out = kd_session.default_exe(arch)
+    assert out and ("\\Debuggers\\%s\\" % where) in out, (arch, out)
+
+
+def test_this_module_does_not_read_the_architecture_at_all():
+    """The guess is unavailable, not merely unused: `platform` is not imported here."""
+    source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webui",
+                               "kd_session.py"), encoding="utf-8").read()
+    code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("#"))
+    assert "import platform" not in code
+    assert "platform.machine" not in code
+
+
+def test_the_cap_says_what_it_counts(log, monkeypatch):
+    """Review Minor 18: `size += len(line)` counts characters on a text stream, and the message
+    and the constant both said bytes. A number in a sentence has to be the number measured."""
+    monkeypatch.setenv("FAKE_KD_LINES", "lm:400:1000")
+    manager = sessions(answer_max=5000, command_timeout=10.0)
+    try:
+        sid = manager.open()["session"]
+        with pytest.raises(KdTooLarge) as exc:
+            manager.command(sid, "lm")
+        said = str(exc.value)
+        assert "characters" in said, said
+        assert "bytes" not in said, said
+    finally:
+        manager.close_all()
+
+
+def test_closing_a_session_while_it_answers_says_it_was_closed(log, monkeypatch):
+    """Review Minor 19: `close()` did not take the session's lock.
+
+    A CLOSE while a query ran made the reader's readline hit EOF, which came back as "the
+    kernel debugger ended while it was answering" - a 500 about a debugger that died, for a
+    session the user closed from here. It waits for the answer now, as every other caller does.
+    """
+    import threading
+    monkeypatch.setenv("FAKE_KD_SLOW", "lm:0.6")
+    manager = sessions(command_timeout=10.0, gate_wait=5.0)
+    try:
+        sid = manager.open()["session"]
+        out = {}
+
+        def ask():
+            try:
+                out["answer"] = manager.command(sid, "lm")
+            except Exception as exc:                    # noqa: BLE001
+                out["error"] = exc
+
+        def shut():
+            time.sleep(0.1)
+            try:
+                out["closed"] = manager.close(sid)
+            except Exception as exc:                    # noqa: BLE001
+                out["close_error"] = exc
+
+        threads = [threading.Thread(target=ask), threading.Thread(target=shut)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+    finally:
+        manager.close_all()
+    assert "error" not in out, out.get("error")
+    assert out.get("answer"), "the command that was already running still answered"
+    assert out.get("closed"), "and the close went through"
+    assert manager.describe()["session"] is None
+
+
+def test_a_close_during_a_long_command_does_not_wait_for_it(log, monkeypatch):
+    """Review Minor 19: the close is bounded. The user pressed it; a query may run for minutes."""
+    import threading
+    monkeypatch.setenv("FAKE_KD_SLOW", "lm:8")
+    manager = sessions(command_timeout=30.0, gate_wait=0.3)
+    try:
+        sid = manager.open()["session"]
+        threading.Thread(target=lambda: _swallow(manager.command, sid, "lm"), daemon=True).start()
+        time.sleep(0.5)
+        started = time.time()
+        assert manager.close(sid) == sid
+        assert time.time() - started < 3.0, "the close waited for the command"
+        assert manager.describe()["session"] is None
+    finally:
+        manager.close_all()
+
+
+def _swallow(call, *args):
+    try:
+        call(*args)
+    except Exception:                                   # noqa: BLE001 - the thread is a prop
+        pass

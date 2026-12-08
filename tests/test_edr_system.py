@@ -5,6 +5,7 @@ The Win32 calls cannot run off Windows, so what is tested here is what can: the 
 read says why and never answers "nothing".
 """
 
+import os
 import struct
 
 import pytest
@@ -202,13 +203,52 @@ def test_a_service_state_that_is_mapped_keeps_its_word(value, word):
 # every value Windows documents is mapped (1-7); these are the ones a later Windows, or a
 # driver answering out of turn, could give
 @pytest.mark.parametrize("value", [0, 8, 99, 4294967295])
-def test_a_service_state_this_build_does_not_know_says_that_and_not_nothing(value):
-    """EDR-9: an unmapped dwCurrentState became None, which the part reads as "not read".
+def test_a_service_state_this_build_does_not_know_is_told_apart_from_one_nobody_asked(value):
+    """EDR-9, as the review corrected it.
 
-    It **was** read. The box answered a number this build has no word for, and that is a
-    different statement from "nobody could ask".
+    The first version of this test asserted that `_service_word` answers a **sentence** for an
+    unmapped state. That was wrong, and the test held it in place: `find_parts` keys its
+    "whether it runs is not known" caveat off `state is None`, so a sentence there turned the
+    caveat off and the part stayed `present` - whose row word is "present, not running". The
+    distinction belongs beside the word, not inside it.
     """
-    word = edr_system._service_word(value)
-    assert word is not None, value
-    assert str(value) in word
-    assert word != "running"
+    assert edr_system._service_word(value) is None, value
+    assert edr_system._service_said(value) == value
+
+
+@pytest.mark.parametrize("value", [0, 8, 99, 4294967295])
+def test_an_unmapped_service_state_is_no_word_and_keeps_the_number(value):
+    """Review Important 3: the word carried the "unknown" and the caller could not see it.
+
+    `None` means "no state this build has a word for" - which `find_parts` already keys its
+    caveat off - and the number the box answered travels beside it as evidence.
+    """
+    assert edr_system._service_word(value) is None
+    assert edr_system._service_said(value) == value
+
+
+@pytest.mark.parametrize("value,word", [(4, "running"), (1, "stopped"), (7, "paused")])
+def test_a_mapped_service_state_keeps_its_word_and_says_nothing_extra(value, word):
+    assert edr_system._service_word(value) == word
+    assert edr_system._service_said(value) is None
+
+
+def test_a_service_state_nobody_queried_has_neither():
+    assert edr_system._service_word(None) is None and edr_system._service_said(None) is None
+
+
+def test_the_protection_read_requires_that_a_byte_was_written():
+    """Review Minor 8: `_nt_success` widened the test and nothing checked the output.
+
+    `NtQueryInformationProcess` was called with `ReturnLength = None`, so an informational
+    status that wrote nothing left `level.value == 0` - which `decode_protection` reads as
+    "none", "a process that was read and is not protected". The call now asks how much it
+    wrote and requires the one byte.
+    """
+    source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webui",
+                               "edr_system.py"), encoding="utf-8").read()
+    body = source[source.index("def _protection(handle)"):]
+    body = body[:body.index("\n    @staticmethod")]
+    assert "ctypes.byref(written)" in body or "byref(written)" in body, body
+    assert "written.value" in body and "!= 1" in body, body
+    assert "None, 1," not in body.replace(" ", ""), "ReturnLength is no longer None"

@@ -607,12 +607,7 @@ venv-floor: $(VENV_DIR)/bin/activate
 			echo "[venv] mcp/.venv runs $$(mcp/.venv/bin/python -V 2>&1), below the 3.10+ this project needs."; \
 			echo "[venv] unit-test runs tests/test_mcp.py on it. Rebuild it: rm -rf mcp/.venv && make mcp-setup"; \
 			exit 1; }; fi
-# The kernel's own PDB for the KERNEL views. The signature is read out of the box's
-# ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
-# running. The store lands in prebuilt/symbols and goes into the VM like prebuilt/ does, and
-# web UI hands that directory to kd as _NT_SYMBOL_PATH, with no server fallback. A Windows update moves the
-# kernel and the store stops matching: /api/kd/status then says `symbols: stale` and this is
-# run again.
+
 # The x86_64 workbench VM: the one way to the upstream MakeMePPL artifact on an Apple Silicon
 # host, and therefore to the inside view of a protected process. It runs under emulation (an
 # order of magnitude slower) and is a workbench, NOT a detonation chamber. Installing Windows
@@ -622,10 +617,21 @@ workbench-vm:  ## Create an emulated x86_64 Windows workbench VM (macOS; ISO=pat
 	@test -n "$(ISO)" || (echo "[workbench-vm] ISO=path/to/windows-x64.iso is needed" && exit 2)
 	bash scripts/create-workbench-vm-macos.sh --iso "$(ISO)"
 
+# The kernel's own PDB for the KERNEL views. The signature is read out of the box's
+# ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
+# running. The store lands in prebuilt/symbols and goes into the VM with prebuilt/ (the Vagrant
+# paths put it at C:\vagrant\prebuilt), where the web UI hands that directory to kd as
+# _NT_SYMBOL_PATH, with no server fallback. A Windows update moves the kernel and the store
+# stops matching: /api/kd/status then says `symbols: stale` and this is run again.
+#
+# It runs $(PYTHON), not a bare `python3`: pefile is declared in webui/requirements.txt and
+# lives in the venv. On a fresh clone the bare interpreter has no pefile, and a missing
+# dependency would otherwise have been reported as "this kernel carries no CodeView record" -
+# a statement about the user's file that nothing read.
 .PHONY: symbols
-symbols:  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
+symbols: venv-floor  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
 	@test -n "$(KERNEL)" || (echo "[symbols] KERNEL=path/to/ntoskrnl.exe is needed: copy it off the box first" && exit 2)
-	python3 scripts/fetch-symbols.py --kernel "$(KERNEL)" --out prebuilt/symbols
+	$(PYTHON) scripts/fetch-symbols.py --kernel "$(KERNEL)" --out prebuilt/symbols
 
 .PHONY: unit-test
 unit-test: venv-floor

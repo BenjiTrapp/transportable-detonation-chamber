@@ -72,14 +72,26 @@ def _grow(needed: int, current: int) -> int:
 
 
 def _service_word(value: Optional[int]) -> Optional[str]:
-    """The word for a service's `dwCurrentState`. **None only where nothing was read.**
+    """The word for a service's `dwCurrentState`, or None where this build has none.
 
-    A number this build has no word for is not "not read": the box answered. It is named with
-    its value, so a reader can see what was said and look it up.
+    None covers both "nobody asked" and "the box answered a number nobody mapped", and the
+    caller tells them apart by `_service_said`. The word itself may not carry the difference:
+    `find_parts` keys its caveat off `state is None`, and a sentence in this slot turned that
+    caveat off - so a part stayed `present`, whose row word is "present, not running", while
+    the fact row beside it said the state was unknown.
     """
-    if value is None:
+    return SERVICE_STATES.get(value) if value is not None else None
+
+
+def _service_said(value: Optional[int]) -> Optional[int]:
+    """What the box answered where this build has no word for it, else None.
+
+    The evidence behind a `state` of None: with it the reason can name the number a reader can
+    look up, instead of "the state was not read" for something that was read.
+    """
+    if value is None or value in SERVICE_STATES:
         return None
-    return SERVICE_STATES.get(value) or f"a state this build does not know ({value})"
+    return value
 
 
 def _text(raw: bytes, offset: int, length: int) -> Optional[str]:
@@ -253,10 +265,19 @@ class Win32EdrApi:
 
     @staticmethod
     def _protection(handle) -> Optional[int]:
+        """The PS_PROTECTION byte of a process, or None where it was not read.
+
+        `ReturnLength` is asked for and the one byte is required: `_nt_success` accepts an
+        informational status, and one that wrote nothing would leave this at 0 - which
+        `decode_protection` reads as "none", a process that was read and is not protected.
+        """
         level = ctypes.c_ubyte(0)
+        written = ctypes.c_uint32(0)
         status = _ntdll.NtQueryInformationProcess(handle, PROCESS_PROTECTION_INFORMATION,
-                                                  ctypes.byref(level), 1, None)
-        return level.value if _nt_success(status) else None
+                                                  ctypes.byref(level), 1, ctypes.byref(written))
+        if not _nt_success(status) or written.value != 1:
+            return None
+        return level.value
 
     @staticmethod
     def _image(handle) -> Optional[str]:
@@ -330,9 +351,10 @@ class Win32EdrApi:
                 if kind is not None:
                     found.append((name, kind, image_path))
         self._skip("services", len(skipped), skipped[0] if skipped else None)
-        states, unread = self._service_states([name for name, _, _ in found])
+        states, said, unread = self._service_states([name for name, _, _ in found])
         self._skip("service_states", unread, "the state of a service could not be queried" if unread else None)
-        return [{"name": name, "type": kind, "image_path": image_path, "state": states.get(name)}
+        return [{"name": name, "type": kind, "image_path": image_path, "state": states.get(name),
+                  "state_said": said.get(name)}
                 for name, kind, image_path in found]
 
     @staticmethod
@@ -342,7 +364,7 @@ class Win32EdrApi:
         scm = _advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
         if not scm:
             return {}, len(names)
-        states, unread = {}, 0
+        states, said, unread = {}, {}, 0
         try:
             for name in names:
                 handle = _advapi32.OpenServiceW(scm, name, SERVICE_QUERY_STATUS)
@@ -355,13 +377,14 @@ class Win32EdrApi:
                     if _advapi32.QueryServiceStatusEx(handle, SC_STATUS_PROCESS_INFO, ctypes.byref(status),
                                                       ctypes.sizeof(status), ctypes.byref(needed)):
                         states[name] = _service_word(status.dwCurrentState)
+                        said[name] = _service_said(status.dwCurrentState)
                     else:
                         unread += 1
                 finally:
                     _advapi32.CloseServiceHandle(handle)
         finally:
             _advapi32.CloseServiceHandle(scm)
-        return states, unread
+        return states, said, unread
 
     def minifilters(self) -> List[Dict[str, Any]]:
         if os.name != "nt":

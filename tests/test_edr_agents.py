@@ -7,10 +7,13 @@ out. Nothing here needs Windows or Flask. The tests hold the doctrine of the des
 are never mixed, and a signature nobody checked is never a match.
 """
 
+import os
+
 import pytest
 
 from edr_agents import (DEFENDER, MAX_ENTRY, DefinitionError, agent_id, validate, decode_protection,
-                        signature_verdict, find_parts, with_signatures, hooks, summary, closed_sections)
+                        signature_verdict, find_parts, with_signatures, hooks, summary, closed_sections,
+                        path_reason)
 
 
 def snap(processes=(), services=(), minifilters=(), errors=None):
@@ -543,3 +546,90 @@ def test_an_attestation_signature_is_not_attested_for_an_agent_that_names_micros
     other = signature_verdict(answer, ["Acme Corp"], None)
     assert other["verdict"] == "attested"
     assert "not who made it" in other["detail"]
+
+
+def test_a_service_state_this_build_has_no_word_for_is_not_called_not_running():
+    """Review Important 3: the EDR-9 fix knocked out EDR-24's caveat.
+
+    `_service_word` began answering a sentence instead of None for an unmapped
+    `dwCurrentState`, and `find_parts` keys its caveat off `state is None` - so the caveat
+    stopped firing, the part stayed `present`, and the row word for `present` is
+    "present, not running". The box answered a number nobody mapped; the headline then claimed
+    the service does not run, with the fact row beside it saying the opposite.
+    """
+    row = {"name": "AcmeSvc", "type": 16, "state": None, "state_said": 8, "path": None}
+    d = validate({"name": "Acme", "services": ["AcmeSvc"]})
+    part = find_parts(d, snap(services=[row]), [])[0]
+    assert part["state"] == "present", "it was found; that much is measured"
+    assert part["state_reason"], "and whether it runs is not known, which has to be said"
+    assert "8" in part["state_reason"], part["state_reason"]
+    assert "not known whether it runs" in part["state_reason"]
+    assert part["service_state"] is None, "a word this build does not have is not a state"
+
+
+def test_a_service_whose_state_was_never_queried_still_says_that():
+    """The other half: nothing answered at all, which is a different sentence."""
+    row = {"name": "AcmeSvc", "type": 16, "state": None, "path": None}
+    d = validate({"name": "Acme", "services": ["AcmeSvc"]})
+    part = find_parts(d, snap(services=[row]), [])[0]
+    assert part["state"] == "present" and part["service_state"] is None
+    assert "was not read" in part["state_reason"], part["state_reason"]
+    assert "no word for" not in part["state_reason"]
+
+
+def test_the_summary_takes_the_protection_of_any_running_process_part():
+    """Review Important 5: the loop filtered `kind == "process"`.
+
+    A path the user named that matches a running process becomes `kind="path"` and keeps its
+    pid and its protection byte. The row then said "no process running" beside `found: 1`, and
+    threw away a measured PPL level - on the one line that is "the summary and nothing else".
+    """
+    d = validate({"name": "Acme", "paths": [r"C:\acme\agent.exe"]})
+    rows = [{"pid": 9, "image": r"C:\acme\agent.exe", "started": 1.0, "protection": 0x31}]
+    parts = find_parts(d, snap(processes=rows), [])
+    assert parts[0]["kind"] == "path" and parts[0]["state"] == "running"
+    out = summary(parts)
+    assert out["found"] == 1
+    assert out["protection"]["word"] == "PPL Antimalware", out["protection"]
+    assert out["protection"]["raw"] == "0x31"
+
+
+def test_the_summary_says_not_read_for_a_path_part_whose_process_list_failed():
+    """The same widening on the other branch: an unread part of either kind is the reason."""
+    d = validate({"name": "Acme", "paths": [r"C:\acme\agent.exe"]})
+    parts = find_parts(d, snap(errors={"processes": "access denied"}), [])
+    assert parts[0]["kind"] == "path" and parts[0]["state"] == "unread"
+    out = summary(parts)
+    assert out["found"] == 0
+    assert "not read" in out["protection"]["word"] and "access denied" in out["protection"]["word"]
+
+
+@pytest.mark.parametrize("value,says", [
+    ("MsMpEng.exe", "a name and not a path"),
+    (r"%ProgramData%\a.sys", "holds a variable nothing here expands"),
+    (r"\Device\HarddiskVolume3\a.sys", "needs the drive letter map"),
+    (r"\??\C:\temp\vuln.sys", "an NT object path"),
+    (r"System32\drivers\a.sys", "relative to the system root"),
+    (r"\SystemRoot\System32\a.sys", "relative to the system root"),
+    ("C:/Program Files/a.exe", "forward slashes"),
+])
+def test_every_shape_a_source_can_name_gets_its_own_sentence(value, says):
+    """Review Minor 10: the catch-all said "not an absolute path this box can open".
+
+    False for four of these: Windows opens the forward-slash one, and `_driver_resolve_path`
+    resolves the NT object path and both system-root shapes. A sentence that names the wrong
+    reason teaches a reader to look in the wrong place.
+    """
+    out = path_reason(value)
+    assert out and says in out, (value, out)
+    assert "not an absolute path this box can open" not in out or says in out
+
+
+def test_one_rule_says_what_an_unexpanded_variable_is():
+    """Review Minor 12: two copies of the pattern, one file apart from the fix that named the
+    problem (KV-3: two readers of one rule deciding a verdict)."""
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webui"))
+    import app as tdc_app
+    import edr_agents as ea
+    assert tdc_app._unexpanded_variable is ea.unexpanded_variable

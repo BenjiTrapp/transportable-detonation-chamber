@@ -212,9 +212,9 @@ and answers `{"agent": {…}}`, the definition as stored. The errors:
 | Status | When |
 |---|---|
 | `400` | a definition that is not valid (the body says why), a store that already holds 32 agents, or an id that is not 1 to 40 characters of `a-z`, `0-9` and `-` |
-| `404` | an id nobody has; on a **GET** where the store cannot be read, a `404` that says *that*, with `agents_error`, because it is not known that there is no such agent (a DELETE on a broken store is a `500`) |
-| `409` | the id `defender`, to replace or to delete: the built-in agent is not the store's; or a save without an `id` whose name makes the id of a stored agent (the reason names that agent and says to send its `id`) |
-| `500` | saving or deleting where the store cannot be read (the file is left as it is, never overwritten) or written |
+| `404` | an id nobody has; on a **GET** where the store cannot be read, a `404` that says *that*, with `agents_error`, because it is not known that there is no such agent (a DELETE or POST on a broken store is a `409`) |
+| `409` | the id `defender`, to replace or to delete: the built-in agent is not the store's; or a save without an `id` whose name makes the id of a stored agent (the reason names that agent and says to send its `id`); or **a store that cannot be read** — its state conflicts with the request, the operator fixes it in one command, and the file is left as it is, never overwritten |
+| `500` | the store read fine and the machine refused the write |
 
 ## Limitations
 

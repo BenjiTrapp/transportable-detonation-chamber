@@ -211,3 +211,55 @@ def test_a_record_the_one_reader_cannot_read_is_none_for_both(record):
     sys.path.insert(0, os.path.join(ROOT, "webui"))
     import kd_probe
     assert kd_probe.codeview_record(record) is None
+
+
+# --- Critical 2: a missing dependency must not be reported as a measurement ------------------
+
+def test_a_missing_pefile_says_that_and_not_that_the_kernel_has_no_record(tmp_path):
+    """`make symbols` ran bare `python3`, where `pefile` need not be installed at all.
+
+    `codeview_of_pe` answered None on ImportError, and the script printed "carries no PDB
+    signature (no CodeView record), so there is nothing to ask for" - a statement about the
+    user's kernel, made without reading it. This is the only route to symbols, and symbols gate
+    four of the seven named kd queries.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import kd_probe
+    with pytest.raises(kd_probe.PefileMissing):
+        kd_probe.codeview_of_pe(b"MZ" + b"\0" * 64, pefile_module=None)
+
+
+def test_the_script_says_which_interpreter_to_install_it_for(tmp_path, monkeypatch, capsys):
+    """In this process, because the seam is a function and not an environment variable.
+
+    A knob the script reads only for a test would be production code that exists for the test;
+    `_import_pefile` is the real import, and a test brings a version of it that finds nothing.
+    """
+    kernel = tmp_path / "ntoskrnl.exe"
+    kernel.write_bytes(b"MZ" + b"\0" * 64)
+    module = _module()
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import kd_probe
+    monkeypatch.setattr(kd_probe, "_import_pefile", lambda: None)
+    code = module.main(["--kernel", str(kernel), "--out", str(tmp_path / "store")])
+    said = capsys.readouterr().out
+    assert code != 0
+    assert "pefile" in said, said
+    assert "no CodeView record" not in said, said
+    assert "make symbols" in said, "it names the target that has the dependency"
+    assert not (tmp_path / "store").exists(), "nothing was written"
+
+
+def test_make_symbols_runs_the_interpreter_that_has_the_dependency():
+    """`python3` on a fresh clone is not the venv, and pefile lives in the venv."""
+    makefile = open(os.path.join(ROOT, "Makefile"), encoding="utf-8").read()
+    target = makefile[makefile.index("\nsymbols:"):]
+    target = target[:target.index("\n.PHONY")] if "\n.PHONY" in target else target
+    # the Makefile's own name for the venv interpreter, either spelling
+    assert "$(PYTHON)" in target or "$(VENV_DIR)/bin/python" in target, target
+    assert "\tpython3 scripts/fetch-symbols.py" not in target
+    assert "venv-floor" in target or "$(VENV_DIR)/bin/activate" in target, "the venv has to be there first"
+    ps = open(os.path.join(ROOT, "make.ps1"), encoding="utf-8").read()
+    block = ps[ps.index("    'symbols' {"):]
+    block = block[:block.index("\n    'loldrivers'")]
+    assert ".venv" in block, block

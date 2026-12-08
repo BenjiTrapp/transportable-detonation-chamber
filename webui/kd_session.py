@@ -23,7 +23,6 @@ such a query is not asked at all rather than answered with something unreadable.
 
 import ntpath
 import os
-import platform
 import re
 import subprocess
 import threading
@@ -40,8 +39,11 @@ KD_EXE_ENV = "TDC_KD"
 KD_EXE_DIR = r"C:\Program Files (x86)\Windows Kits\10\Debuggers"
 # What an architecture is called there. install-debuggers.ps1 installs the one of the OS
 # architecture, read out of the registry, and this has to name the same directory.
+# Every value install-debuggers.ps1 can produce has a name here: it reads the OS architecture
+# out of the registry and installs `Debuggers\<arm64|x64|x86>`.
 KD_EXE_ARCHES = {"arm64": "arm64", "aarch64": "arm64",
-                 "x64": "x64", "amd64": "x64", "x86_64": "x64"}
+                 "x64": "x64", "amd64": "x64", "x86_64": "x64",
+                 "x86": "x86", "i386": "x86", "i686": "x86"}
 
 
 def default_exe(arch):
@@ -60,9 +62,12 @@ def default_exe(arch):
 START_TIMEOUT = 120.0        # the banner of a fresh session
 COMMAND_TIMEOUT = 60.0       # one command from the console
 QUERY_TIMEOUT = 120.0        # one named query, which may walk a callback array
-ANSWER_MAX = 8 << 20         # what one answer may be, before it is refused by name
+ANSWER_MAX = 8 << 20         # characters one answer may be, before it is refused by name.
+                             # Characters, not bytes: the stream is text=True and the cap is
+                             # counted with len(line), so bytes would be a number nobody measured
 IDLE_SECONDS = 900.0         # a session nobody used is reaped
 GATE_WAIT = 2.0              # how long a second caller waits for the one gate
+FLUSH_GRACE = 5.0            # s to read the rest of an over-cap answer away
 
 
 class KdRefused(ValueError):
@@ -384,10 +389,14 @@ class KdSessions:
         named = os.environ.get(KD_EXE_ENV)
         if named:
             return [named]
-        # The one of this box, where it is known. A manager without an exe is a manager that
-        # cannot start anything, and `describe()` then says so rather than naming a path.
-        guess = default_exe(platform.machine())
-        return [guess] if guess else []
+        # **Nothing is guessed here.** This project has one reader of the system architecture -
+        # `binary_graph.host_arch`, out of the registry - and it says why in so many words: the
+        # web UI's Python can be an x64 build under emulation on ARM64, where
+        # `platform.machine()` answers "AMD64". A second reader in this module named
+        # `Debuggers\x64\kd.exe` on the arm64 box, while install-debuggers.ps1 had installed
+        # the arm64 one. So the caller brings the path (`default_exe(host_arch())`), and a
+        # manager without one names no path and says that when it is asked to open.
+        return []
 
     # --- what is there ---------------------------------------------------------------
 
@@ -431,6 +440,9 @@ class KdSessions:
         there is no store, the variable is cleared rather than inherited: an inherited one
         from whoever started the web UI is not this box's answer.
         """
+        if not self.exe:
+            raise KdDied("the architecture of this box was not read, so no debugger path is known: "
+                         "set TDC_KD_EXE, or let the web UI name it")
         env = dict(os.environ)
         if self.symbol_path:
             env["_NT_SYMBOL_PATH"] = self.symbol_path
@@ -471,13 +483,29 @@ class KdSessions:
         raise KdTimeout(f"the kernel debugger did not announce itself within {self.start_timeout:g} s")
 
     def close(self, sid):
-        """End `sid`. `KdNotOpen` when it is not the open one."""
+        """End `sid`. `KdNotOpen` when it is not the open one.
+
+        A command may be running. `_end` writes `q` into the same stdin the answering thread
+        writes its commands to, so this waits `gate_wait` for that thread - and where the
+        command is slower than that, the process is killed outright instead: nobody is going to
+        read that answer, and two threads writing one pipe is how a line gets cut in half.
+        The wait is bounded, because the user pressed CLOSE and a query may run for minutes.
+        """
         with self._guard:
             session = self._session
             if session is None or sid != session.sid:
                 raise KdNotOpen(f"{sid!r} is not an open kernel debugging session")
             self._session = None
-        self._end(session)
+        held = session.lock.acquire(timeout=self.gate_wait)
+        try:
+            if held:
+                self._end(session)
+            else:
+                self._kill(session.process)
+                self._close_streams(session.process)
+        finally:
+            if held:
+                session.lock.release()
         return sid
 
     def close_all(self):
@@ -551,9 +579,9 @@ class KdSessions:
             if size > self.answer_max:
                 drained = self._flush(session, marker)
                 if drained:
-                    raise KdTooLarge(f"the answer passed {self.answer_max} bytes and was not read; "
+                    raise KdTooLarge(f"the answer passed {self.answer_max} characters and was not read; "
                                      "the session is open")
-                raise KdTooLarge(f"the answer passed {self.answer_max} bytes, and the rest of it could not be "
+                raise KdTooLarge(f"the answer passed {self.answer_max} characters, and the rest of it could not be "
                                  "read away; the session was ended so that the next answer is not this one's tail")
             out.append(line)
 
@@ -590,7 +618,10 @@ class KdSessions:
         answer in the pipe for the next command to read as its own. True when the pipe is
         clean again and the session may live; False when it was ended.
         """
-        deadline = time.time() + self.command_timeout
+        # Bounded by a grace, not by another full command timeout: a query's own timeout can be
+        # minutes, and `session.lock` is held throughout - every other caller would get KdBusy
+        # for that long while this reads an answer nobody asked for.
+        deadline = time.time() + min(self.command_timeout, FLUSH_GRACE)
         while time.time() < deadline:
             line = self._line(session, deadline)
             if line is None:

@@ -64,7 +64,14 @@ _NAME_FIELDS = ("processes", "drivers", "services", "minifilters", "modules")
 VERDICT_ORDER = ("mismatch", "invalid", "unsigned", "unread", "attested", "match", "n/a")
 
 _ID_RE = re.compile(r"[a-z0-9-]{1,40}")
-_UNEXPANDED_RE = re.compile(r"%[^%\\\\/]+%")
+# A `%NAME%` nothing expanded. **The one rule**: app.py asks this, rather than keeping a second
+# copy of the pattern one file away from the fix that named exactly that defect (KV-3).
+_UNEXPANDED_RE = re.compile(r"%[^%\\/]+%")
+
+
+def unexpanded_variable(value):
+    """Whether `value` carries a `%NAME%` nothing here expanded."""
+    return bool(_UNEXPANDED_RE.search(value)) if isinstance(value, str) else False
 _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 # a signature status that says nothing was checked: Get-AuthenticodeSignature never got to an answer
 _UNCHECKED_STATUSES = frozenset({"unknownerror", "unknown"})
@@ -233,14 +240,25 @@ def path_reason(value):
         return None
     if _file_path(value):
         return None
-    if _UNEXPANDED_RE.search(value):
-        return (f"the path this names is `{value}`, which still holds a variable nothing here expands: "
-                "the file was never looked for")
-    if value.lower().startswith("\\device\\"):
-        return (f"the path this names is `{value}`, a device path that needs the drive letter map to "
-                "become a file name: nothing here guesses it")
+    said = f"the path this names is `{value}`"
+    if unexpanded_variable(value):
+        return f"{said}, which still holds a variable nothing here expands: the file was never looked for"
+    low = value.lower()
+    if low.startswith("\\device\\"):
+        return (f"{said}, a device path that needs the drive letter map to become a file name: nothing "
+                "here guesses it")
+    if low.startswith("\\??\\"):
+        return (f"{said}, an NT object path: the driver records resolve it into a file name, and this "
+                "part was not resolved through them")
+    if low.startswith("\\systemroot\\") or low.startswith("%systemroot%\\"):
+        return (f"{said}, a path relative to the system root: it names a file this box has, and nothing "
+                "here resolved it")
+    if "/" in value and "\\" not in value:
+        return (f"{said}, which Windows opens but this names with forward slashes: nothing here rewrote "
+                "them, so no file was looked for")
     if "\\" in value or "/" in value:
-        return f"the path this names is `{value}`, which is not an absolute path this box can open"
+        return (f"{said}, a path relative to the system root or to something else nothing here knows: it "
+                "was not resolved, so no file was looked for")
     return f"this names `{value}`, which is a name and not a path: no file was looked for"
 
 
@@ -403,9 +421,18 @@ def find_parts(definition, snapshot, records):
                 hits = [r for r in service_rows if (r.get("name") or "").lower() == name.lower()]
                 if hits:
                     for row in hits:
-                        state_reason = (None if row.get("state") is not None
-                                        else "the state of this service was not read, so it is not known "
-                                             "whether it runs")
+                        # `state` is None both where nobody could ask and where the box
+                        # answered a number this build has no word for; `state_said` carries
+                        # the number, so the two get different sentences instead of one.
+                        said = row.get("state_said")
+                        if row.get("state") is not None:
+                            state_reason = None
+                        elif said is not None:
+                            state_reason = (f"the box answered a state this build has no word for ({said}), "
+                                            "so it is not known whether it runs")
+                        else:
+                            state_reason = ("the state of this service was not read, so it is not known "
+                                            "whether it runs")
                         parts.append(_part("service", row.get("name") or name,
                                            "running" if row.get("state") == "running" else "present", basis,
                                            path=_file_path(row.get("path")), path_reason=path_reason(row.get("path")),
@@ -518,7 +545,8 @@ def hooks(definition, measurements):
 
 def summary(parts):
     """The row of the agent list: how many parts were found, expected and unread, the
-    protection of the first running process part, the loudest signature verdict and - where that
+    protection of the first running process (of any kind of part: a path the user named that matches
+    one is a `path` part and carries it too), the loudest signature verdict and - where that
     is `match` and every matching part matched one and the same signer - its name in `matched`. With
     no process running the protection says "no process running" only when the process list
     was read; an unreadable list says "not read" and why.
@@ -526,13 +554,16 @@ def summary(parts):
     found = sum(1 for p in parts if p["state"] in ("running", "loaded", "present"))
     protection = decode_protection(None)
     protection["word"] = "no process running"
+    # Any part that **is** a running process, whatever its kind: a path the user named that
+    # matches one becomes `kind="path"` and keeps its pid and its protection byte. Filtering on
+    # the kind put "no process running" beside `found: 1` and threw a measured PPL level away.
     for part in parts:
-        if part["kind"] == "process" and part["state"] == "running":
+        if part["state"] == "running" and part.get("protection"):
             # A copy: a caller that edits the row it was handed would be editing the part.
-            protection = dict(part["protection"] or {}) or protection
+            protection = dict(part["protection"])
             break
     else:
-        unread = next((p for p in parts if p["kind"] == "process" and p["state"] == "unread"), None)
+        unread = next((p for p in parts if p["kind"] in ("process", "path") and p["state"] == "unread"), None)
         if unread:
             protection["word"] = f"not read: {unread.get('unread_reason')}"
     verdicts = {(p.get("signature") or {}).get("verdict", "unread") for p in parts}

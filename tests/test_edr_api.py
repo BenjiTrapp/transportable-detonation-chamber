@@ -113,10 +113,14 @@ def test_more_agents_than_the_file_holds_are_400_and_a_replace_still_goes(box, c
     assert len(tdc._edr_agents_load()) == tdc.edr_agents.MAX_AGENTS
 
 
-def test_a_broken_agents_file_is_500_and_is_not_overwritten(box, client, tdc):
+def test_a_broken_agents_file_refuses_a_write_with_409_and_is_not_overwritten(box, client, tdc):
     os.makedirs(os.path.dirname(tdc.EDR_AGENTS_FILE), exist_ok=True)
     open(tdc.EDR_AGENTS_FILE, "w").write("{not json")
-    assert client.post("/api/edr/agents", json={"name": "A", "processes": ["a.exe"]}).status_code == 500
+    answer = client.post("/api/edr/agents", json={"name": "A", "processes": ["a.exe"]})
+    # 409, not 500: the store is in a state that conflicts with the request, and the operator
+    # fixes it in one command. A 500 made routine store corruption read as a crashed server to
+    # the browser, to a log scraper and to any uptime check.
+    assert answer.status_code == 409, answer.get_json()
     assert open(tdc.EDR_AGENTS_FILE).read() == "{not json"
 
 
@@ -124,7 +128,7 @@ def test_a_broken_agents_file_refuses_a_delete_and_is_not_overwritten(box, clien
     os.makedirs(os.path.dirname(tdc.EDR_AGENTS_FILE), exist_ok=True)
     open(tdc.EDR_AGENTS_FILE, "w").write('[{"id": "x"}]')
     r = client.delete("/api/edr/agents/x")
-    assert r.status_code == 500 and r.get_json()["error"]
+    assert r.status_code == 409 and r.get_json()["error"]
     assert open(tdc.EDR_AGENTS_FILE).read() == '[{"id": "x"}]'
 
 
@@ -518,18 +522,25 @@ def test_the_store_and_its_temporary_files_are_ignored_by_git():                
 def test_the_sources_carry_what_a_source_left_out_and_not_only_what_failed(box, client, monkeypatch):
     """EDR-13: `sources.*` held only each source's `error`.
 
-    A source that answered but left entries out is the other way a part can be unread, and
-    the dossier's own `sources` block said nothing about it - so a reader comparing the parts
-    against the sources found a reason with no origin.
+    The first version of this test could not fail (it asserted the four keys exist and each is
+    None or a string, which the unfixed code satisfies) and carried a dead class with an
+    undefined name in it. This one drives the slot nothing else asserts: `drivers`, which
+    carries the records failure, and a second source that answered but left rows out.
     """
-    class Skipping(Box):
-        def minifilters(self):
-            raise tdc_skip()
+    monkeypatch.setattr(box, "_edr_records", lambda: ([], "the driver records could not be read: access denied"))
+    real = box._edr_snapshot
 
+    def skipping():
+        snap = real()
+        snap["minifilters"]["skipped"] = {"count": 2, "detail": "a filter entry could not be decoded"}
+        return snap
+
+    monkeypatch.setattr(box, "_edr_snapshot", skipping)
     out = client.get("/api/edr/agents/defender").get_json()["dossier"]["sources"]
     assert set(out) == {"processes", "services", "minifilters", "drivers"}
-    for name, value in out.items():
-        assert value is None or isinstance(value, str), (name, value)
+    assert out["drivers"] == "the driver records could not be read: access denied"
+    assert out["minifilters"] and "left out" in out["minifilters"] and "2" in out["minifilters"]
+    assert out["processes"] is None, "a source that answered whole says nothing"
 
 
 def test_a_source_that_skipped_entries_says_so_in_the_dossiers_sources(box, client, monkeypatch):
@@ -613,8 +624,10 @@ def test_two_cold_reads_at_once_ask_one_signature_batch(box, client, monkeypatch
 def test_a_store_that_cannot_be_written_says_why_and_leaves_the_old_one(box, client, tdc, monkeypatch):
     """EDR-11: `os.replace` can refuse on Windows while the file is open elsewhere.
 
-    It is an OSError, so it is caught - and the answer has to carry the reason the box gave,
-    not a bare 500.
+    It is an OSError, so it is caught - and the answer has to carry the reason the box gave.
+    This one **is** a 500: the store could be read, the server tried to write it and the
+    machine refused. That is the server's own failure, unlike a store that will not parse,
+    which is a 409.
     """
     def refuse(src, dst):
         raise PermissionError(13, "the file is in use by another process")
@@ -635,20 +648,28 @@ def test_the_store_is_flushed_to_the_disk_before_it_replaces_the_old_one(box, cl
     assert synced, "the store was replaced without being flushed"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="os.chmod only clears FILE_ATTRIBUTE_READONLY on Windows; "
+                                           "the file keeps the directory's inherited ACL there")
 def test_the_store_is_written_for_the_user_that_runs_the_web_ui_only(box, client, tdc):
-    """EDR-11: the mode came from mkstemp by accident; it is 0600 on purpose now."""
+    """EDR-11: the mode came from mkstemp by accident; it is 0600 on purpose now.
+
+    POSIX only, and said so (review Minor 9): on Windows this mode is not a protection, and a
+    test that ran there would fail while claiming to check something it cannot.
+    """
     assert client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]}).status_code == 200
     mode = stat.S_IMODE(os.stat(tdc.EDR_AGENTS_FILE).st_mode)
     assert mode == 0o600, oct(mode)
 
 
-def test_a_broken_store_answers_404_to_a_read_and_500_to_a_write_on_purpose(box, client, tdc):
-    """EDR-23: the two differ, and the reason is the difference between the questions.
+def test_a_broken_store_answers_404_to_a_read_and_409_to_a_write(box, client, tdc):
+    """EDR-23, as the review corrected it.
 
     A GET asks "what is agent x?" - and a store nobody can read does not say that there is no
     such agent, so 404 with the reason rather than a claim. A DELETE and a POST ask the server
-    to change that store, and it cannot: that is its failure, which is a 500, and the store is
-    left exactly as it is. Nothing here is an accident of which route was written first.
+    to change that store, and the store's state is what stands in the way: **409**, with the
+    reason, and the store left exactly as it is. The first version of this test blessed a 500
+    while its own docstring argued against one - and a 500 says "this server is broken" about a
+    file the operator fixes in one command.
     """
     os.makedirs(os.path.dirname(tdc.EDR_AGENTS_FILE), exist_ok=True)
     with open(tdc.EDR_AGENTS_FILE, "w", encoding="utf-8") as fh:
@@ -661,7 +682,7 @@ def test_a_broken_store_answers_404_to_a_read_and_500_to_a_write_on_purpose(box,
 
     for answer in (client.delete("/api/edr/agents/acme"),
                    client.post("/api/edr/agents", json={"name": "Acme", "processes": ["acme.exe"]})):
-        assert answer.status_code == 500, answer.get_json()
+        assert answer.status_code == 409, answer.get_json()
         assert "could not be read" in answer.get_json()["error"] or "is not JSON" in answer.get_json()["error"]
     assert open(tdc.EDR_AGENTS_FILE, encoding="utf-8").read() == before, "the broken store was overwritten"
 
@@ -719,3 +740,43 @@ def test_a_part_missing_from_a_source_that_left_entries_out_is_unread_through_th
     assert part["unread_reason"] == dossier["sources"]["services"]
     # the part is not counted as found, and not as absent either
     assert dossier["summary"]["unread"] >= 1 and dossier["summary"]["expected"] == 0
+
+
+def test_a_path_with_a_variable_inside_it_is_not_called_not_found(box, client, monkeypatch):
+    """Review Important 4: `validate` only refuses a **leading** `%VAR%`.
+
+    `C:\\%ProgramData%\\Acme\\agent.exe` matches the drive-path shape, so it is stored, and
+    `_file_path` takes it. The row then read *expected, not found* - "this box was looked at
+    and has no file there" - when nothing expanded the variable and nothing looked for a file.
+    `EDR_PATH_UNEXPANDED` existed for exactly this and could not fire, because the part was
+    already `expected`.
+    """
+    monkeypatch.setattr(box, "_edr_files_readable", lambda: True)
+    monkeypatch.setattr(box, "_edr_file_state", lambda p: None)
+    client.post("/api/edr/agents", json={"name": "Acme", "paths": [r"C:\%ProgramData%\Acme\agent.exe"],
+                                         "signers": ["Acme"]})
+    part = client.get("/api/edr/agents/acme").get_json()["dossier"]["parts"][0]
+    assert part["state"] != "expected", part
+    said = (part.get("state_reason") or "") + (part.get("unread_reason") or "") \
+        + ((part.get("signature") or {}).get("detail") or "")
+    assert "%" in said and "expand" in said.lower(), said
+    assert "not found" not in said.lower()
+
+
+def test_a_reader_that_cannot_get_the_batch_says_so_instead_of_waiting(box, client, monkeypatch, tdc):
+    """Review Minor 11: `_edr_batch_lock.acquire()` had no timeout.
+
+    The batch itself is bounded at three minutes, so an unbounded wait here could hold a
+    second request that long with nothing to show. It gets what the cache has and the reason
+    for the rest.
+    """
+    monkeypatch.setattr(tdc, "EDR_BATCH_WAIT", 0.05)
+    monkeypatch.setattr(box, "_edr_file_state", lambda p: (1, 1))
+    held = tdc._edr_batch_lock.acquire()
+    try:
+        answers, reason = box._edr_signatures([r"C:\acme\acme.exe"])
+    finally:
+        if held:
+            tdc._edr_batch_lock.release()
+    assert answers == {}
+    assert "another signature batch is running" in reason, reason

@@ -182,7 +182,15 @@ switch ($Target) {
             Write-Host "[symbols] -File path\to\ntoskrnl.exe is needed: copy it off the box first" -ForegroundColor Red
             exit 2
         }
-        python3 scripts\fetch-symbols.py --kernel $File --out prebuilt\symbols
+        # The project's own interpreter, not a bare python3: pefile is in the venv
+        # (webui\requirements.txt), and without it the script would have reported a
+        # missing dependency as "this kernel carries no CodeView record".
+        $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+        if (-not (Test-Path $py)) {
+            Write-Host "[symbols] $py is not there: run '.\make.ps1 install' first" -ForegroundColor Red
+            exit 2
+        }
+        & $py scripts\fetch-symbols.py --kernel $File --out prebuilt\symbols
     }
 
     'loldrivers' {

@@ -17380,7 +17380,9 @@ _LOCAL_PATH_RE = re.compile(r"[A-Za-z]:\\[^\x00-\x1f]*")
 # share/device sentence below would name a cause that did not happen.
 EDR_PATH_UNEXPANDED = ("this path holds a variable (`%NAME%`) that nothing here expands, so the file was "
                        "never looked for: write the path out, as the box has it")
-_UNEXPANDED_RE = re.compile(r"%[^%\\/]+%")
+# The rule itself lives in edr_agents, which already needs it for `path_reason`. A second copy
+# here would be the two-readers-of-one-rule defect one file away from its own fix (KV-3).
+_unexpanded_variable = edr_agents.unexpanded_variable
 
 DRIVER_PATH_REFUSED = ("not a path on a drive of this box, so it was not opened: "
                        "a share would be reached out to and authenticated against from "
@@ -17811,11 +17813,6 @@ def _driver_local(path):
     with a state and a reason, never a row that was quietly acted on.
     """
     return bool(_LOCAL_PATH_RE.fullmatch(path or ""))
-
-
-def _unexpanded_variable(path):
-    """Whether `path` carries a `%NAME%` nothing here expanded."""
-    return bool(_UNEXPANDED_RE.search(path or ""))
 
 
 def _driver_openable(path):
@@ -19225,6 +19222,7 @@ _edr_signature_cache = {}       # (path lower case, size, mtime_ns) -> the batch
 _edr_signature_lock = threading.Lock()
 # Held around one signature batch, so two cold readers do not each start a PowerShell run
 _edr_batch_lock = threading.Lock()
+EDR_BATCH_WAIT = 20.0            # s a second reader waits for the one batch
 _edr_agents_lock = threading.Lock()
 
 
@@ -19277,8 +19275,11 @@ def _edr_agents_save(agents):
             # content is not there yet - which `_edr_agents_load` then reads as a broken store.
             fh.flush()
             os.fsync(fh.fileno())
-        # 0600 on purpose, and not by accident of mkstemp: the store is written and read by
-        # the one user the web UI runs as, and nothing else on this box has business in it.
+        # On POSIX this is mkstemp's own 0600, set again on purpose rather than inherited by
+        # accident: the store is written and read by the one user the web UI runs as. On
+        # Windows it only clears FILE_ATTRIBUTE_READONLY - the file keeps the directory's
+        # inherited ACL, and this is not a protection there. Said plainly because the box the
+        # web UI runs on **is** Windows.
         os.chmod(temp, 0o600)
         os.replace(temp, EDR_AGENTS_FILE)
     except BaseException:
@@ -19400,7 +19401,13 @@ def _edr_signatures(paths):
     # together would each start a PowerShell run for the same files; the second's answers
     # were then thrown away by the first's cache write. The cache is read again after the
     # wait, so the second reader usually finds everything and asks nothing.
-    with _edr_batch_lock:
+    if not _edr_batch_lock.acquire(timeout=EDR_BATCH_WAIT):
+        # The batch itself is bounded at DRIVER_VERIFY_TIMEOUT, so an unbounded wait here could
+        # hold a request for minutes with nothing to show for it. A reader that cannot wait
+        # gets the cached answers it has and the reason for the rest.
+        return answers, ("another signature batch is running and did not finish within "
+                         f"{EDR_BATCH_WAIT:g} s: the signature was not checked")
+    try:
         with _edr_signature_lock:
             for low in list(wanted):
                 cached = _edr_signature_cache.get(wanted[low][1])
@@ -19421,6 +19428,8 @@ def _edr_signatures(paths):
                     answers[low] = answer
                 else:
                     unanswered = True
+    finally:
+        _edr_batch_lock.release()
     return answers, (reason or "the signature was not checked") if unanswered else None
 
 
@@ -19486,10 +19495,18 @@ def _edr_sources(snapshot, records_error):
 
 
 def _edr_absent(part):
-    """A path the user named is `present` in `find_parts`, which opens nothing: here it
-    becomes `expected` where the box was looked at and has no file there."""
+    r"""A path the user named is `present` in `find_parts`, which opens nothing: here it
+    becomes `expected` where the box was looked at and has no file there.
+
+    Not where the path still carries a `%VAR%` nothing expanded. `validate` refuses a path
+    that *begins* with one, because that is not a drive path - but `C:\%ProgramData%\x.exe`
+    is, and is stored. `expected` would then read as "this box was looked at and has no file
+    there", when nothing expanded the variable and nothing looked.
+    """
     if part["kind"] != "path" or part["state"] != "present" or not _edr_files_readable():
         return part
+    if _unexpanded_variable(part.get("path")):
+        return dict(part, state="unread", unread_reason=EDR_PATH_UNEXPANDED)
     if _driver_local(part.get("path")) and _edr_file_state(part["path"]) is None:
         return dict(part, state="expected", state_reason=None)
     return part
@@ -19597,10 +19614,11 @@ def api_edr_agent_save():
         one that is taken is a **409** naming the agent and saying to send its `id`, because
         two names that make one id are two agents asking for one place.
 
-    The store is read first and written only when it could be read: a broken one is a 500 and
-    stays exactly as it is. A GET of the same broken store answers 404 instead - it cannot say
-    that there is no such agent - and the difference is the difference between the questions,
-    not an accident."""
+    The store is read first and written only when it could be read: a broken one is a **409**
+    and stays exactly as it is - its state conflicts with the request, and the operator fixes
+    it in one command, which is not what a 500 says. A GET of the same broken store answers
+    404: it cannot say that there is no such agent. A 500 is kept for the server's own
+    failure - the store read fine and the machine refused the write."""
     body = request.get_json(silent=True)
     try:
         definition = edr_agents.validate(body)
@@ -19613,7 +19631,11 @@ def api_edr_agent_save():
         try:
             agents = _edr_agents_load()
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 500
+            # 409, not 500: the store is in a state that conflicts with this request, and the
+            # operator fixes it in one command. A 500 says "this server is broken" and makes
+            # routine store corruption read as a crash to a browser, a log scraper or an
+            # uptime check. The store is left exactly as it is.
+            return jsonify({"error": str(exc)}), 409
         index = next((i for i, a in enumerate(agents) if a["id"] == definition["id"]), None)
         if index is not None and not named_id:
             # two names that make one id are two agents asking for one place: nothing is overwritten
@@ -19645,7 +19667,9 @@ def api_edr_agent_delete(agent_id):
         try:
             agents = _edr_agents_load()
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 500
+            # 409 for the same reason as the save above: the store's state is what stands in
+            # the way, not a failure of this server.
+            return jsonify({"error": str(exc)}), 409
         kept = [a for a in agents if a["id"] != agent_id]
         if len(kept) == len(agents):
             return jsonify({"error": f"no agent `{agent_id}`"}), 404
@@ -19704,7 +19728,7 @@ def _kd_manager():
     with _kd_guard:
         if _kd_sessions is None:
             store = _kd_symbol_store()
-            _kd_sessions = kd_session.KdSessions(exe=KD_EXE, idle_seconds=KD_IDLE_SECONDS,
+            _kd_sessions = kd_session.KdSessions(exe=_kd_exe(), idle_seconds=KD_IDLE_SECONDS,
                                                  command_timeout=KD_COMMAND_TIMEOUT,
                                                  query_timeout=KD_QUERY_TIMEOUT,
                                                  symbol_path=store)
@@ -19740,7 +19764,19 @@ def _kd_exe_text():
         return exe
     # The debugger of **this** box. None where the architecture could not be read: the status
     # then names no path, because an invented one is a claim about where a debugger is.
-    return os.environ.get(kd_session.KD_EXE_ENV) or kd_session.default_exe(binary_graph.host_arch())
+    return _kd_exe()
+
+
+def _kd_exe():
+    """The debugger of **this** box, or None. The one place that decides.
+
+    `kd_session` does not read the architecture itself: this project has one reader of it
+    (`binary_graph.host_arch`, out of the registry), because the web UI's Python can be an x64
+    build under emulation on ARM64, where `platform.machine()` answers "AMD64". The manager and
+    the status have to name the same path, or `/api/kd/status` changes its answer the moment a
+    session exists.
+    """
+    return KD_EXE or os.environ.get(kd_session.KD_EXE_ENV) or kd_session.default_exe(binary_graph.host_arch())
 
 
 def _kd_marker():
@@ -19803,7 +19839,13 @@ def _kd_signature():
             data = handle.read()
     except OSError:
         return None
-    return kd_probe.codeview_of_pe(data)
+    try:
+        return kd_probe.codeview_of_pe(data)
+    except kd_probe.PefileMissing:
+        # The web UI runs in the venv, where pefile is, so this is a net and not a path. None
+        # makes the symbol state `unread` - "one of the two signatures could not be read" -
+        # which is true, and is not a claim that this kernel carries no record.
+        return None
 
 
 def _kd_store_signature():

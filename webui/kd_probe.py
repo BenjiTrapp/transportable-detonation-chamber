@@ -91,6 +91,8 @@ def marker_build_matches(marker, build):
     return False
 
 
+_MISSING = object()          # "the caller named no module", which None does not say
+
 # "RSDS" + GUID (16 bytes) + age (4) + a NUL-terminated PDB name
 _RSDS_HEAD = 4 + 16 + 4
 
@@ -130,17 +132,39 @@ def codeview_record(record):
             "age": age}
 
 
-def codeview_of_pe(data):
-    """`codeview_record` of the CodeView entry of a PE image, or None.
+class PefileMissing(RuntimeError):
+    """`pefile` is not installed for the interpreter that is asking.
 
-    Both callers walked the debug directory themselves with the same twenty lines. `pefile` is
-    imported here rather than at module import, so this module stays importable on a host that
-    has no pefile - the verdicts and the symbol state do not need it.
+    A **state of the host**, not an answer about the file: without this, a missing dependency
+    came back as None and the caller said "this kernel carries no CodeView record" - a
+    statement about the user's kernel, made without reading it. `make symbols` is the only
+    route to symbols, and symbols gate four of the seven named kd queries.
     """
+
+
+def _import_pefile():
     try:
         import pefile
     except ImportError:
         return None
+    return pefile
+
+
+def codeview_of_pe(data, pefile_module=_MISSING):
+    """`codeview_record` of the CodeView entry of a PE image, or None where the PE has none.
+
+    Both callers walked the debug directory themselves with the same twenty lines. `pefile` is
+    imported on the way in rather than at module import, so this module stays importable on a
+    host that has no pefile - the verdicts and the symbol state do not need it. Where it is
+    missing, this **raises** `PefileMissing`: a dependency the host does not have is not an
+    answer about the file.
+
+    `pefile_module` is the seam: a test brings None for the missing case.
+    """
+    pefile = _import_pefile() if pefile_module is _MISSING else pefile_module
+    if pefile is None:
+        raise PefileMissing("pefile is not installed for this interpreter, so the debug directory of the "
+                            "file was not read at all")
     try:
         parsed = pefile.PE(data=data, fast_load=True)
     except Exception:
