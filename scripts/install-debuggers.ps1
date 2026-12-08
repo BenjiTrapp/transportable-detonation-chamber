@@ -35,7 +35,7 @@
 # C:\tools\kd\tdc-release.txt.
 #
 # It changes no posture: local kernel debugging also needs Secure Boot off and
-# `bcdedit /debug on`, and that is set-workbench-mode.ps1's business, never this script's.
+# 'bcdedit /debug on', and both are the operator's, never this script's.
 # scripts\probe-local-kd.ps1 measures afterwards whether a session actually opens.
 
 param(
@@ -133,6 +133,6 @@ Set-Content -LiteralPath $marker -Value "debuggers $version ($nativeDir) $(Get-D
 
 Write-Host "[+] kd.exe $version is at $kdExe" -ForegroundColor Green
 Write-Host "    Local kernel debugging also needs Secure Boot off and bcdedit /debug on:" -ForegroundColor Gray
-Write-Host "    that is set-workbench-mode.ps1's business, not this script's." -ForegroundColor Gray
+Write-Host "    both are the operator's to change, not this script's." -ForegroundColor Gray
 Write-Host "    Then run scripts\probe-local-kd.ps1 to measure whether a session opens." -ForegroundColor Gray
 exit 0

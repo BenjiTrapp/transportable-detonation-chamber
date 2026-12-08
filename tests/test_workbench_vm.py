@@ -123,7 +123,7 @@ def test_without_an_iso_it_says_what_it_needs():
 
 def test_the_script_names_the_next_steps_by_name(tmp_path):
     text = _script()
-    for step in ("make deploy", "install-debuggers.ps1", "install-makemeppl.ps1", "set-workbench-mode.ps1"):
+    for step in ("make deploy", "install-debuggers.ps1", "install-makemeppl.ps1", "Secure Boot"):
         assert step in text, step
 
 

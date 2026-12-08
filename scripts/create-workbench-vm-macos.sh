@@ -174,7 +174,7 @@ say "    3. In the guest, turn WinRM on the way the chamber does (scripts/prepar
 say "    4. On the host: python3 scripts/deploy-utm.py --vm-ip 127.0.0.1  (WinRM is forwarded to 5986, so"
 say "       pass that port; the web UI is on 9001). \`make deploy\` assumes WinRM on 5985 and will not reach it."
 say "    5. In the guest: install-debuggers.ps1, then install-makemeppl.ps1 with the artifact in"
-say "       prebuilt/makemeppl/x64/, then set-workbench-mode.ps1 -On, then reboot"
+say "       prebuilt/makemeppl/x64/, then Secure Boot off and test signing on, then reboot"
 say "    6. In the guest: scripts/probe-local-kd.ps1, which measures whether a local kd session opens"
 say ""
 say "    Remember what this box is: a workbench. It is not a detonation chamber."

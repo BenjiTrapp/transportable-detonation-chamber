@@ -24,11 +24,11 @@ The probe decides in this order and stops at the first negative:
 |---|---|---|
 | 1 | an elevated token | `error` |
 | 2 | the `kd.exe` of the **OS** architecture (`Debuggers\arm64` or `x64`) | `unavailable`, with the path it looked for |
-| 3 | Secure Boot off | `refused`, naming `set-workbench-mode.ps1` and `make workbench-prep` |
+| 3 | Secure Boot off | `refused`, naming the two steps that would change it: Secure Boot off in the VM's firmware settings, then `bcdedit /debug on` in the guest. TDC takes neither |
 | 4 | a kernel debugger enabled for this boot, read from the kernel | `refused` |
 | 5 | `kd.exe -kl` answering one read command | `works`, or `refused` with what it printed |
 
-It also runs as a provisioner on every boot, so a fresh box has a marker without anyone asking. It writes `C:\tools\kd\probe.json`, exits 0 on every path (a provisioner that runs always may not fail a boot), and **changes nothing**: no boot option, no registry value, no service. Turning Secure Boot off and `bcdedit /debug on` on belongs to `set-workbench-mode.ps1`; the probe only names it.
+It also runs as a provisioner on every boot, so a fresh box has a marker without anyone asking. It writes `C:\tools\kd\probe.json`, exits 0 on every path (a provisioner that runs always may not fail a boot), and **changes nothing**: no boot option, no registry value, no service. Turning Secure Boot off and `bcdedit /debug on` on is the operator's; the probe names both steps and takes neither.
 
 The raw output of `bcdedit /enum` goes into the marker as evidence and is never parsed. This box answers in German, and a word like "on" or "Yes" says nothing there — the judgement comes from the kernel and the registry.
 
@@ -123,7 +123,7 @@ The only route to the upstream MakeMePPL on an Apple Silicon host is to run x86_
 make workbench-vm ISO=path/to/windows-x64.iso
 ```
 
-The script creates the disk, a firmware copy without Secure Boot, no TPM, and a start script, and prints the steps that follow: install Windows, turn on WinRM, `make deploy`, `install-debuggers.ps1`, `install-makemeppl.ps1`, `set-workbench-mode.ps1 -On`, reboot, `probe-local-kd.ps1`.
+The script creates the disk, a firmware copy without Secure Boot, no TPM, and a start script, and prints the steps that follow: install Windows, turn on WinRM, `make deploy`, `install-debuggers.ps1`, `install-makemeppl.ps1`, Secure Boot off and test signing on, reboot, `probe-local-kd.ps1`.
 
 What it costs, and what that makes it: the VM runs about an order of magnitude slower than the native box. It is a **workbench, not a detonation chamber**. A sample can measure the timing of a box this slow, and a verdict taken there would be a verdict about the emulator. Defender runs in it like in any Windows VM, which is what makes it useful — and MakeMePPL can be built in it, without touching the chamber.
 
@@ -132,7 +132,7 @@ What it costs, and what that makes it: the VM runs about an order of magnitude s
 ## What none of this does
 
 - Nothing writes to kernel memory — not through `kd` (the allowlist) and not through a driver of ours.
-- Nothing changes the posture of a box. `bcdedit`, test signing and firmware belong to `set-workbench-mode.ps1` and to the host.
+- Nothing changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's: the probe and the installers name the step and take it never.
 - No MCP tool reaches any of it: an agent does not drive a kernel debugger.
 - Minifilters and callbacks are read, never touched.
 

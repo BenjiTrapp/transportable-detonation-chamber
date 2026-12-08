@@ -38,7 +38,7 @@
 #   1  only under -Force: the artifact is missing, or the service would not start
 #
 # It changes no posture: a test-signed driver also needs test signing on and Secure Boot off,
-# and that is set-workbench-mode.ps1's business. This script reboots nothing.
+# and both are the operator's to change. This script reboots nothing.
 #
 # After a successful install the artifact's state is written to
 # C:\tools\makemeppl\tdc-release.txt.
@@ -203,7 +203,7 @@ $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if (-not $service -or $service.Status -ne "Running") {
     Write-Host "[!] The $ServiceName service would not start." -ForegroundColor Red
     Write-Host "    A test-signed driver needs test signing on and Secure Boot off; that is" -ForegroundColor Yellow
-    Write-Host "    set-workbench-mode.ps1's business, not this script's." -ForegroundColor Yellow
+    Write-Host "    the operator's to change, not this script's." -ForegroundColor Yellow
     & sc.exe delete $ServiceName | Out-Null
     Remove-TrustAndFiles $trusted $cert.Thumbprint
     Write-Host "    The service, the trusted certificate and the copied files were removed again." -ForegroundColor Gray

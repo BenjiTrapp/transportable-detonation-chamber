@@ -168,7 +168,7 @@ switch ($Target) {
         Write-Host "[workbench-vm] On Windows an x64 workbench is a normal Hyper-V VM:" -ForegroundColor Cyan
         Write-Host "    make a Gen2 VM, 'Set-VMFirmware -EnableSecureBoot Off' while it is off," -ForegroundColor Gray
         Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1," -ForegroundColor Gray
-        Write-Host "    install-makemeppl.ps1 and set-workbench-mode.ps1 -On in it." -ForegroundColor Gray
+        Write-Host "    install-makemeppl.ps1 in it, then turn Secure Boot off and test signing on." -ForegroundColor Gray
         Write-Host "    That box is a workbench, not a detonation chamber." -ForegroundColor Yellow
     }
 

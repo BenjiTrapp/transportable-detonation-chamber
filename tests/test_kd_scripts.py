@@ -33,26 +33,54 @@ def _code(text=None):
 
 
 def test_the_probe_changes_nothing():
-    text = _script()
-    for forbidden in ("bcdedit /set", "bcdedit /debug", "Set-ItemProperty", "New-ItemProperty", "Remove-ItemProperty",
+    """None of these is **run**. The refusal names `bcdedit /debug on` as the operator's step,
+    so that one is checked where it belongs - in test_the_probe_only_enumerates_bcdedit, which
+    reads what is invoked instead of what the text contains."""
+    code = _code()
+    for forbidden in ("bcdedit /set", "Set-ItemProperty", "New-ItemProperty", "Remove-ItemProperty",
                       "sc.exe create", "New-Service", "Set-Service", "Start-Service", "reg add", "reg.exe add",
                       "Set-NetFirewall", "Set-MpPreference", "Restart-Computer", "shutdown"):
-        assert forbidden not in text, forbidden
+        assert forbidden not in code, forbidden
+    for line in code.splitlines():
+        if "bcdedit /debug" not in line:
+            continue
+        before = line[:line.index("bcdedit /debug")]
+        assert before.count("'") % 2 == 1 or before.count('"') % 2 == 1, f"not inside a sentence: {line}"
 
 
 def test_the_probe_only_enumerates_bcdedit():
+    """Every `bcdedit` the script **runs** is an enumeration.
+
+    The refusal now names `bcdedit /debug on` as the step the operator takes, so the check
+    reads what is invoked rather than what the text contains - the same correction the
+    firmware/TPM test needed: prose that names a command is not a call to it.
+    """
     code = _code()
-    found = [m.start() for m in re.finditer(r"bcdedit", code, re.I)]
-    assert found, "the raw bcdedit output belongs in the marker"
-    for start in found:
-        assert code[start:start + 16].lower().startswith("bcdedit /enum"), code[start:start + 40]
+    invoked = re.findall(r"(?:^|[&|;(\s])(?:&\s*)?(bcdedit[^\"\'\n]*)", code)
+    runs = [one for one in invoked if not _inside_a_string(code, one)]
+    assert runs, "the raw bcdedit output belongs in the marker"
+    for one in runs:
+        assert one.lower().startswith("bcdedit /enum"), one
+
+
+def _inside_a_string(code, fragment):
+    """Whether every occurrence of `fragment` in `code` sits inside a quoted string."""
+    for line in code.splitlines():
+        if fragment not in line:
+            continue
+        before = line[:line.index(fragment)]
+        if before.count('"') % 2 == 0 and before.count("'") % 2 == 0:
+            return False
+    return True
 
 
 def test_the_probe_does_not_call_or_duplicate_the_posture_script():
     text = _script()
-    assert "set-workbench-mode.ps1" in text and "make workbench-prep" in text
+    # The two steps, named - not a script that is in no branch of this repository (see
+    # tests/test_named_things_exist.py, which is what caught that).
+    assert "firmware settings" in text and "bcdedit /debug on" in text
     for line in text.splitlines():
-        if "set-workbench-mode" in line and not line.strip().startswith("#"):
+        if "bcdedit /debug on" in line and not line.strip().startswith("#"):
             # named inside the sentence of the verdict, never a command
             assert not re.match(r"\s*(&|\.\s|Invoke-|Start-Process|powershell)", line), line
             assert "reason" in line.lower() or '"' in line or "'" in line, line
@@ -161,7 +189,7 @@ def test_the_probe_names_the_expected_kd_for_the_os_architecture():
 
 def test_the_probe_refuses_with_secure_boot_on_and_says_which_script_and_target():
     script = _script()
-    assert "set-workbench-mode.ps1" in script and "make workbench-prep" in script
+    assert "firmware settings" in script and "bcdedit /debug on" in script
     # a value that is absent is not a measurement of "off"
     assert re.search(r"secure_boot\s*=\s*\$secureBoot", script)
     assert "$null" in script
