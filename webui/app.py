@@ -24,6 +24,7 @@ import glob
 # would: the DRIVERS tab reads paths off a Windows box and the tests run on a Mac.
 import ntpath
 import platform
+import ppl_grant
 import re
 import shutil
 import stat
@@ -104,6 +105,8 @@ import firewall_fetch
 import firewall_rules
 import firewall_store
 import geoip
+import kd_probe
+import kd_session
 # DRIVERS tab: the deny rules of a CI policy, the LOLDrivers catalog, the drivers of this
 # machine and the record that joins the three. None of them knows Windows or Flask; what
 # this file adds around them is in the "Drivers (DRIVERS tab)" section.
@@ -113,6 +116,10 @@ import driver_inventory
 import driver_policy
 import driver_record
 import driver_static
+# EDR HUNTING tab: an agent as a set of parts, and what the box has to find them in. Neither
+# knows Flask; the store, the signature cache and the routes are in "EDR HUNTING".
+import edr_agents
+import edr_system
 
 app = Flask(__name__)
 
@@ -17368,6 +17375,15 @@ _UNC_PREFIX = "unc\\"            # ... and \??\UNC\host\share for a share
 # character in it. Every path of this tab comes out of a registry a detonated sample can
 # write, and three shapes of it are not a driver file at all - see `_driver_openable`.
 _LOCAL_PATH_RE = re.compile(r"[A-Za-z]:\\[^\x00-\x1f]*")
+# A path the user wrote with a variable in it. Nothing expands it - the web UI's own
+# environment is not the one the user meant - so nothing reached out to anything, and the
+# share/device sentence below would name a cause that did not happen.
+EDR_PATH_UNEXPANDED = ("this path holds a variable (`%NAME%`) that nothing here expands, so the file was "
+                       "never looked for: write the path out, as the box has it")
+# The rule itself lives in edr_agents, which already needs it for `path_reason`. A second copy
+# here would be the two-readers-of-one-rule defect one file away from its own fix (KV-3).
+_unexpanded_variable = edr_agents.unexpanded_variable
+
 DRIVER_PATH_REFUSED = ("not a path on a drive of this box, so it was not opened: "
                        "a share would be reached out to and authenticated against from "
                        "inside the chamber, and a device is not a driver file")
@@ -19176,6 +19192,815 @@ def api_driver_rizin_copy(sha256):
         return jsonify({"error": DRIVER_CHANGED}), 409
     except OSError as exc:
         return jsonify({"error": str(exc)}), 501 if str(exc) == DRIVER_WINDOWS_ONLY else 500
+
+
+# --- EDR HUNTING ---
+# The tab says what an EDR is on this box: its processes with their protection, its drivers,
+# services and minifilter, each found by a name the definition lists and then held against
+# the signers the definition names. edr_agents decides every part and every verdict and
+# edr_system reads the box; what is here is the store of the user's own agents, the path of
+# a service's ImagePath, the signature cache and the routes.
+#
+# Every ImagePath comes out of a registry a detonated sample can write. A path is stat'ed or
+# handed to the Authenticode batch only where `_driver_local` lets it: a share would be an
+# SMB reach-out from inside the chamber. Such a part keeps its path - it is a finding - and
+# its signature says why it was not checked.
+
+EDR_RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "edr_results")
+EDR_AGENTS_FILE = os.path.join(EDR_RESULTS_DIR, "agents.json")
+EDR_SIGNATURE_CACHE_MAX = 4096      # answers kept before the cache starts over
+EDR_BUILTIN_REFUSED = "the built-in agent cannot be replaced"
+EDR_BAD_ID = "an agent id is 1 to 40 characters of a-z, 0-9 and -"
+EDR_FILE_GONE = "there is no file at this path, so its signature was not checked"
+_EDR_ID_RE = re.compile(r"[a-z0-9-]{1,40}")
+_EDR_QUOTED_RE = re.compile(r'^"([^"]*)"')
+_EDR_IMAGE_RE = re.compile(r"^(.*?\.(?:exe|sys))(?=\s|$)", re.I)
+_EDR_VAR_RE = re.compile(r"%([^%\\/]+)%")
+
+_edr_system_api = None          # a test's own reader; None is edr_system's Win32 one
+_edr_signature_cache = {}       # (path lower case, size, mtime_ns) -> the batch's answer
+_edr_signature_lock = threading.Lock()
+# Held around one signature batch, so two cold readers do not each start a PowerShell run
+_edr_batch_lock = threading.Lock()
+EDR_BATCH_WAIT = 20.0            # s a second reader waits for the one batch
+_edr_agents_lock = threading.Lock()
+
+
+def _edr_agents_load():
+    """The user's own agents, as stored. A missing file is none; a file that cannot be read,
+    is not JSON, is not a list or holds a definition `edr_agents.validate` refuses is a
+    `ValueError` with the reason - never `[]`, which would let the next save erase it."""
+    path = EDR_AGENTS_FILE
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} could not be read: {exc}") from exc
+    try:
+        stored = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{path} is not JSON: {exc}") from exc
+    if not isinstance(stored, list):
+        raise ValueError(f"{path} does not hold a list of agents")
+    if len(stored) > edr_agents.MAX_AGENTS:
+        raise ValueError(f"{path} holds {len(stored)} agents; the most is {edr_agents.MAX_AGENTS}")
+    agents, seen = [], set()
+    for index, entry in enumerate(stored, 1):
+        try:
+            agent = edr_agents.validate(entry)
+        except edr_agents.DefinitionError as exc:
+            raise ValueError(f"{path}: agent {index}: {exc}") from exc
+        if agent["id"] in edr_agents.RESERVED:
+            raise ValueError(f"{path}: agent {index} has the id of the built-in agent")
+        if agent["id"] in seen:
+            raise ValueError(f"{path}: agent {index} has the id `{agent['id']}` of an earlier one")
+        seen.add(agent["id"])
+        agents.append(agent)
+    return agents
+
+
+def _edr_agents_save(agents):
+    """The agents written whole or not at all: a temporary file beside the store, then
+    `os.replace`, so a crash leaves the old file and never half of the new one."""
+    directory = os.path.dirname(EDR_AGENTS_FILE)
+    os.makedirs(directory, exist_ok=True)
+    handle, temp = tempfile.mkstemp(prefix=".agents-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            json.dump(agents, fh, indent=2)
+            # Flushed to the disk before the replace, not after: `os.replace` is atomic for
+            # the name, not for the bytes, and a crash in between would publish a file whose
+            # content is not there yet - which `_edr_agents_load` then reads as a broken store.
+            fh.flush()
+            os.fsync(fh.fileno())
+        # On POSIX this is mkstemp's own 0600, set again on purpose rather than inherited by
+        # accident: the store is written and read by the one user the web UI runs as. On
+        # Windows it only clears FILE_ATTRIBUTE_READONLY - the file keeps the directory's
+        # inherited ACL, and this is not a protection there. Said plainly because the box the
+        # web UI runs on **is** Windows.
+        os.chmod(temp, 0o600)
+        os.replace(temp, EDR_AGENTS_FILE)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _edr_agents_all():
+    """`(Defender and then the own agents, why the own ones are missing or None)`. A broken
+    store costs the own agents and not the built-in one."""
+    try:
+        own, error = _edr_agents_load(), None
+    except ValueError as exc:
+        own, error = [], str(exc)
+    return [copy.deepcopy(edr_agents.DEFENDER)] + own, error
+
+
+def _edr_image_path(value, system_root, env=None):
+    """The file a service's ImagePath starts, as the file system can open it, or None.
+
+    The executable is cut out first - the quoted part, else everything up to and including
+    the first `.exe` or `.sys` that a blank or the end follows (a user service carries its
+    arguments: `svchost.exe -k netsvcs -p`). Then `%VAR%` is expanded as Windows would, case
+    blind: `%SystemRoot%` and `%windir%` to `system_root`, the others from `env` (the
+    process's environment by default). A variable nobody knows stays as it is, and the path
+    is then answered as it came rather than joined to a root it may not belong to (a part
+    built from it has no `path`: `edr_agents` keeps only an absolute one). What is
+    left goes through `_driver_resolve_path`, which knows the bare-relative, `\\SystemRoot\\`
+    and `\\??\\` shapes."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    quoted = _EDR_QUOTED_RE.match(text)
+    if quoted:
+        image = quoted.group(1).strip()
+    else:
+        cut = _EDR_IMAGE_RE.match(text)
+        image = cut.group(1).strip() if cut else text
+    if not image:
+        return None
+    environ = {str(k).upper(): v for k, v in (os.environ if env is None else env).items()}
+    unknown = []
+
+    def expand(match):
+        name = match.group(1).upper()
+        if name in ("SYSTEMROOT", "WINDIR"):
+            return system_root
+        if environ.get(name):
+            return environ[name]
+        unknown.append(match.group(0))
+        return match.group(0)
+
+    image = _EDR_VAR_RE.sub(expand, image)
+    if unknown:
+        return image
+    return _driver_resolve_path(image, system_root) or None
+
+
+def _edr_snapshot():
+    """`edr_system.snapshot()` with a `path` on every service row: its ImagePath resolved,
+    or None where it names none. A source's `error` and `skipped` stay as they were."""
+    snapshot = edr_system.snapshot(api=_edr_system_api)
+    root = _driver_system_root()
+    services = snapshot.get("services")
+    if isinstance(services, dict):
+        services["rows"] = [dict(row, path=_edr_image_path(row.get("image_path"), root))
+                            for row in services.get("rows") or []]
+    return snapshot
+
+
+def _edr_file_state(path):
+    """`(size, mtime_ns)` of the file at `path`, None where there is none. A path that is no
+    file on a drive of this box is None without being touched (`_driver_local`)."""
+    if not isinstance(path, str) or not _driver_local(path):
+        return None
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def _edr_files_readable():
+    """Whether a missing file here says the file is missing: off Windows a `C:\\` path is
+    looked for in the wrong place, and its absence says nothing about the box."""
+    return os.name == "nt"
+
+
+def _edr_signatures(paths):
+    """`({path lower case: the Authenticode answer}, why a path has none or None)`.
+
+    An answer is kept per path, size and mtime, so a file that changed is asked again;
+    what is not kept goes in one `_driver_verify_batch`. A path with no file state (gone,
+    or not one that may be opened) is not asked and has no answer. Only answers are
+    kept: a path the batch did not answer is asked again next time."""
+    answers, wanted = {}, {}
+    for path in paths:
+        low = (path or "").lower()
+        if not low or low in answers or low in wanted:
+            continue
+        state = _edr_file_state(path)
+        if state is None:
+            continue
+        key = (low,) + tuple(state)
+        with _edr_signature_lock:
+            cached = _edr_signature_cache.get(key)
+        if cached is not None:
+            answers[low] = cached
+        else:
+            wanted[low] = (path, key)
+    if not wanted:
+        return answers, None
+    # One batch at a time. A cold page is the expensive case, and two readers arriving
+    # together would each start a PowerShell run for the same files; the second's answers
+    # were then thrown away by the first's cache write. The cache is read again after the
+    # wait, so the second reader usually finds everything and asks nothing.
+    if not _edr_batch_lock.acquire(timeout=EDR_BATCH_WAIT):
+        # The batch itself is bounded at DRIVER_VERIFY_TIMEOUT, so an unbounded wait here could
+        # hold a request for minutes with nothing to show for it. A reader that cannot wait
+        # gets the cached answers it has and the reason for the rest.
+        return answers, ("another signature batch is running and did not finish within "
+                         f"{EDR_BATCH_WAIT:g} s: the signature was not checked")
+    try:
+        with _edr_signature_lock:
+            for low in list(wanted):
+                cached = _edr_signature_cache.get(wanted[low][1])
+                if cached is not None:
+                    answers[low] = cached
+                    del wanted[low]
+        if not wanted:
+            return answers, None
+        found, reason = _driver_verify_batch([path for path, _ in wanted.values()])
+        unanswered = False
+        with _edr_signature_lock:
+            if len(_edr_signature_cache) + len(wanted) > EDR_SIGNATURE_CACHE_MAX:
+                _edr_signature_cache.clear()
+            for low, (_, key) in wanted.items():
+                answer = (found or {}).get(low)
+                if answer:
+                    _edr_signature_cache[key] = answer
+                    answers[low] = answer
+                else:
+                    unanswered = True
+    finally:
+        _edr_batch_lock.release()
+    return answers, (reason or "the signature was not checked") if unanswered else None
+
+
+def _edr_measurements():
+    """The syscall measurements of the scan history, as `edr_agents.hooks` reads them:
+    `{id, at, process, pid, deviations}`. None where the history could not be read."""
+    try:
+        out = []
+        for entry in _load_scan_history():
+            if not isinstance(entry, dict) or (entry.get("tool") or "") != "Syscalls":
+                continue
+            result = entry.get("result")
+            if not isinstance(result, dict):
+                continue
+            process = str(result.get("process") or "")
+            deviations = result.get("deviations")
+            out.append({
+                "id": entry.get("id") or "",
+                "at": entry.get("timestamp") or "",
+                "process": ntpath.basename(process.replace("/", "\\")) or (entry.get("filename") or ""),
+                "pid": result.get("pid"),
+                "deviations": [d for d in deviations if isinstance(d, dict)] if isinstance(deviations, list) else [],
+            })
+        return out
+    except Exception:
+        _log_logger.debug("the scan history could not be read for EDR HUNTING", exc_info=True)
+        return None
+
+
+def _edr_records():
+    """`(the DRIVERS records as `edr_agents.find_parts` reads them, why there are none or None)`.
+
+    A stored record (`driver_record`) is one file by its bytes and holds `paths`, a list, and
+    no `path`: it is adapted to one entry per path, `{sha256, name, path, loaded}`. `loaded`
+    is the record's own dict only where it has a `base`, which only the kernel's module list
+    gives; a service alone is a driver that is registered, not one that is in the kernel."""
+    try:
+        stored = _driver_stored()
+    except Exception as exc:
+        return [], f"the driver records could not be read: {type(exc).__name__}: {exc}"
+    entries = []
+    for record in stored:
+        loaded = record.get("loaded")
+        loaded = loaded if isinstance(loaded, dict) and loaded.get("base") is not None else None
+        paths = record.get("paths")
+        for path in paths if isinstance(paths, list) else []:
+            if isinstance(path, str) and path:
+                entries.append({"sha256": record.get("sha256"), "name": ntpath.basename(path),
+                                "path": path, "loaded": loaded})
+    return entries, None
+
+
+def _edr_sources(snapshot, records_error):
+    """Why each source could not answer for a name it does not hold: it failed, or it left
+    entries out. Both, because a part reads `unread` for either and a reader comparing the
+    parts against this block would otherwise find a reason with no origin here."""
+    sources = {}
+    for name in ("processes", "services", "minifilters"):
+        error = ((snapshot or {}).get(name) or {}).get("error")
+        sources[name] = error or edr_agents.left_out(snapshot, name)
+    sources["drivers"] = records_error
+    return sources
+
+
+def _edr_absent(part):
+    r"""A path the user named is `present` in `find_parts`, which opens nothing: here it
+    becomes `expected` where the box was looked at and has no file there.
+
+    Not where the path still carries a `%VAR%` nothing expanded. `validate` refuses a path
+    that *begins* with one, because that is not a drive path - but `C:\%ProgramData%\x.exe`
+    is, and is stored. `expected` would then read as "this box was looked at and has no file
+    there", when nothing expanded the variable and nothing looked.
+    """
+    if part["kind"] != "path" or part["state"] != "present" or not _edr_files_readable():
+        return part
+    if _unexpanded_variable(part.get("path")):
+        return dict(part, state="unread", unread_reason=EDR_PATH_UNEXPANDED)
+    if _driver_local(part.get("path")) and _edr_file_state(part["path"]) is None:
+        return dict(part, state="expected", state_reason=None)
+    return part
+
+
+def _edr_unchecked(part, answers, signers):
+    """A signature the batch was never asked about says why, instead of the batch's reason:
+    the path may not be opened, or there is no file at it."""
+    sig = part.get("signature") or {}
+    path = part.get("path")
+    if (not signers or sig.get("verdict") != "unread" or not path
+            or part["state"] in ("expected", "unread") or path.lower() in answers):
+        return part
+    if _unexpanded_variable(path):
+        detail = EDR_PATH_UNEXPANDED
+    elif not _driver_local(path):
+        detail = DRIVER_PATH_REFUSED
+    elif _edr_files_readable() and _edr_file_state(path) is None:
+        detail = EDR_FILE_GONE
+    else:
+        return part
+    return dict(part, signature=dict(sig, detail=detail))
+
+
+def _edr_resolve(definitions, snapshot, records, records_error):
+    """`([(definition, parts with signatures)], the batch's reason)` for all definitions
+    at once: one snapshot, one signature batch. Where the driver records could not be read,
+    a driver no service names is unread, not expected."""
+    found = []
+    for definition in definitions:
+        parts = [_edr_absent(p) for p in edr_agents.find_parts(definition, snapshot, records)]
+        if records_error:
+            parts = [dict(p, state="unread", unread_reason=records_error)
+                     if p["kind"] == "driver" and p["state"] == "expected" else p for p in parts]
+        found.append(parts)
+    paths = [p["path"] for parts in found for p in parts
+             if p.get("path") and p["state"] not in ("expected", "unread")]
+    answers, reason = _edr_signatures(paths)
+    out = []
+    for definition, parts in zip(definitions, found):
+        signers = definition.get("signers") or []
+        signed = edr_agents.with_signatures(parts, answers, reason, signers)
+        out.append((definition, [_edr_unchecked(p, answers, signers) for p in signed]))
+    return out, reason
+
+
+def _edr_dossier(definition):
+    """Everything the tab says about one agent, with what each sentence rests on."""
+    snapshot = _edr_snapshot()
+    records, records_error = _edr_records()
+    [(definition, parts)], reason = _edr_resolve([definition], snapshot, records, records_error)
+    return {"agent": definition, "parts": parts, "summary": edr_agents.summary(parts),
+            "hooks": edr_agents.hooks(definition, _edr_measurements()),
+            "closed": edr_agents.closed_sections(_posture(), _ppl_artifact()[0]),
+            "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error),
+            "signature_error": reason}
+
+
+@app.route("/api/edr/agents", methods=["GET"])
+def api_edr_agents():
+    """Every agent with its summary, Defender first, all of them out of one snapshot. A
+    store that cannot be read still lists Defender and names why the own agents are not
+    there in `agents_error`."""
+    agents, error = _edr_agents_all()
+    snapshot = _edr_snapshot()
+    records, records_error = _edr_records()
+    resolved, _ = _edr_resolve(agents, snapshot, records, records_error)
+    body = {"agents": [{"id": d["id"], "name": d["name"], "builtin": bool(d.get("builtin")),
+                        "summary": edr_agents.summary(parts)} for d, parts in resolved],
+            "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error)}
+    if error:
+        body["agents_error"] = error
+    return jsonify(body)
+
+
+@app.route("/api/edr/agents/<agent_id>", methods=["GET"])
+def api_edr_agent(agent_id):
+    """The dossier of one agent. A store that cannot be read costs the own agents, never
+    Defender, and no GET answers 500 for it: Defender's dossier carries `agents_error`, and
+    an id that is not Defender's is a 404 that says it could not be read, not that it is not there."""
+    if not _EDR_ID_RE.fullmatch(agent_id or ""):
+        return jsonify({"error": EDR_BAD_ID}), 400
+    agents, error = _edr_agents_all()
+    definition = next((a for a in agents if a["id"] == agent_id), None)
+    if definition is None:
+        if error:
+            # the store could not be read, so it is not known that there is no such agent
+            return jsonify({"error": f"agent `{agent_id}` could not be read: the store of own agents is broken",
+                            "agents_error": error}), 404
+        return jsonify({"error": f"no agent `{agent_id}`"}), 404
+    body = {"dossier": _edr_dossier(definition)}
+    if error:
+        body["agents_error"] = error
+    return jsonify(body)
+
+
+@app.route("/api/edr/agents", methods=["POST"])
+def api_edr_agent_save():
+    """An own agent created or replaced. Which of the two, and under which id:
+
+      * the body names an `id`: that id decides. An agent stored under it is **replaced**
+        whole, and a free one is **created** under it - the name is then only a label, and
+        the id the name would have made is left alone.
+      * the body names none: the id is made from the name. A free one is created under it;
+        one that is taken is a **409** naming the agent and saying to send its `id`, because
+        two names that make one id are two agents asking for one place.
+
+    The store is read first and written only when it could be read: a broken one is a **409**
+    and stays exactly as it is - its state conflicts with the request, and the operator fixes
+    it in one command, which is not what a 500 says. A GET of the same broken store answers
+    404: it cannot say that there is no such agent. A 500 is kept for the server's own
+    failure - the store read fine and the machine refused the write."""
+    body = request.get_json(silent=True)
+    try:
+        definition = edr_agents.validate(body)
+    except edr_agents.DefinitionError as exc:
+        return jsonify({"error": str(exc)}), 400
+    named_id = body.get("id") not in (None, "")
+    if definition["id"] in edr_agents.RESERVED:
+        return jsonify({"error": EDR_BUILTIN_REFUSED}), 409
+    with _edr_agents_lock:
+        try:
+            agents = _edr_agents_load()
+        except ValueError as exc:
+            # 409, not 500: the store is in a state that conflicts with this request, and the
+            # operator fixes it in one command. A 500 says "this server is broken" and makes
+            # routine store corruption read as a crash to a browser, a log scraper or an
+            # uptime check. The store is left exactly as it is.
+            return jsonify({"error": str(exc)}), 409
+        index = next((i for i, a in enumerate(agents) if a["id"] == definition["id"]), None)
+        if index is not None and not named_id:
+            # two names that make one id are two agents asking for one place: nothing is overwritten
+            # unless the body says which agent it means
+            return jsonify({"error": f"the agent `{agents[index]['id']}` ({agents[index]['name']}) already "
+                                     f"exists: send its `id` to replace it, or choose another name"}), 409
+        if index is not None:
+            agents[index] = definition
+        elif len(agents) >= edr_agents.MAX_AGENTS:
+            return jsonify({"error": f"the store holds {edr_agents.MAX_AGENTS} agents, the most there may "
+                                     f"be: delete one first"}), 400
+        else:
+            agents.append(definition)
+        try:
+            _edr_agents_save(agents)
+        except OSError as exc:
+            return jsonify({"error": f"the agents could not be saved: {exc}"}), 500
+    return jsonify({"agent": definition})
+
+
+@app.route("/api/edr/agents/<agent_id>", methods=["DELETE"])
+def api_edr_agent_delete(agent_id):
+    """An own agent deleted; the built-in one is not the store's to delete."""
+    if not _EDR_ID_RE.fullmatch(agent_id or ""):
+        return jsonify({"error": EDR_BAD_ID}), 400
+    if agent_id in edr_agents.RESERVED:
+        return jsonify({"error": "the built-in agent cannot be deleted"}), 409
+    with _edr_agents_lock:
+        try:
+            agents = _edr_agents_load()
+        except ValueError as exc:
+            # 409 for the same reason as the save above: the store's state is what stands in
+            # the way, not a failure of this server.
+            return jsonify({"error": str(exc)}), 409
+        kept = [a for a in agents if a["id"] != agent_id]
+        if len(kept) == len(agents):
+            return jsonify({"error": f"no agent `{agent_id}`"}), 404
+        try:
+            _edr_agents_save(kept)
+        except OSError as exc:
+            return jsonify({"error": f"the agents could not be saved: {exc}"}), 500
+    return jsonify({"deleted": agent_id})
+
+
+# --- The kernel debugger (KERNEL of DRIVERS and EDR HUNTING) ------------
+#
+# Whether local kernel debugging works on this box is **measured**, by
+# scripts\probe-local-kd.ps1, and read from its marker here. Nothing in this
+# section guesses it: no marker is `unprobed`, which is not "does not work".
+#
+# The session itself is kd_session's; this adds the paths, the two PDB
+# signatures and the HTTP codes. A query that kd_probe says is unavailable is
+# refused here, **before** kd is asked, so that a question nobody could answer
+# never looks like an empty answer.
+
+KD_DIR = r"C:\tools\kd"
+KD_PROBE_FILE = KD_DIR + r"\probe.json"
+# Where `make symbols` lands: the deploy paths carry the repo's prebuilt\ into the VM, and the
+# store goes with it. `C:\tools\kd\symbols` is read as well, so a box that copied it there by
+# hand works too - the first of the two that has a store.json wins.
+SYMBOL_DIRS = (r"C:\vagrant\prebuilt\symbols", r"C:\tdc\prebuilt\symbols", KD_DIR + r"\symbols")
+SYMBOL_DIR = SYMBOL_DIRS[0]
+# The native debugger of the OS architecture. kd -kl does not run under WOW64, so on arm64
+# this is the arm64 build - the one exception to TDC's "x64 under emulation" rule.
+KD_EXE = None
+KD_COMMAND_TIMEOUT = kd_session.COMMAND_TIMEOUT
+KD_QUERY_TIMEOUT = kd_session.QUERY_TIMEOUT
+KD_IDLE_SECONDS = kd_session.IDLE_SECONDS
+KD_REAP_INTERVAL = 60            # s; a session nobody used is ended by the reaper
+_kd_sessions = None
+_kd_guard = threading.Lock()
+
+
+def _kd_symbol_store():
+    """The symbol store this box has, or None. The first of SYMBOL_DIRS with a store.json."""
+    for directory in (SYMBOL_DIR,) + tuple(SYMBOL_DIRS):
+        if directory and os.path.isfile(os.path.join(directory, "store.json")):
+            return directory
+    return None
+
+
+def _kd_manager():
+    """The one session manager, built on first use (never by a status read).
+
+    kd is told where the symbols are through `_NT_SYMBOL_PATH`, pointed at the local store
+    with **no** server fallback: the box has no real internet, and a debugger that silently
+    reached for msdl.microsoft.com would hang instead of saying it has no symbols.
+    """
+    global _kd_sessions
+    with _kd_guard:
+        if _kd_sessions is None:
+            store = _kd_symbol_store()
+            _kd_sessions = kd_session.KdSessions(exe=_kd_exe(), idle_seconds=KD_IDLE_SECONDS,
+                                                 command_timeout=KD_COMMAND_TIMEOUT,
+                                                 query_timeout=KD_QUERY_TIMEOUT,
+                                                 symbol_path=store)
+            atexit.register(_kd_sessions.close_all)
+            threading.Thread(target=_kd_reaper, args=(_kd_sessions,), daemon=True,
+                             name="kd-reaper").start()
+        return _kd_sessions
+
+
+def _kd_reaper(manager):
+    """Ends a session nobody used for KD_IDLE_SECONDS.
+
+    Without this the one local debugger slot the kernel allows is held until the web UI goes,
+    and `idle_seconds` would be a number with no caller.
+    """
+    while True:
+        time.sleep(KD_REAP_INTERVAL)
+        try:
+            manager.reap()
+        except Exception as e:
+            print(f"[kd] reaping an idle session failed: {e}")
+
+
+def _kd_exe_text():
+    """What would be started, as text, whether or not it is installed."""
+    manager = _kd_sessions
+    if manager is not None:
+        return manager.describe()["exe"]
+    exe = KD_EXE
+    if isinstance(exe, (list, tuple)) and exe:
+        return " ".join(str(part) for part in exe)
+    if isinstance(exe, str) and exe.strip():
+        return exe
+    # The debugger of **this** box. None where the architecture could not be read: the status
+    # then names no path, because an invented one is a claim about where a debugger is.
+    return _kd_exe()
+
+
+def _kd_exe():
+    """The debugger of **this** box, or None. The one place that decides.
+
+    `kd_session` does not read the architecture itself: this project has one reader of it
+    (`binary_graph.host_arch`, out of the registry), because the web UI's Python can be an x64
+    build under emulation on ARM64, where `platform.machine()` answers "AMD64". The manager and
+    the status have to name the same path, or `/api/kd/status` changes its answer the moment a
+    session exists.
+    """
+    return KD_EXE or os.environ.get(kd_session.KD_EXE_ENV) or kd_session.default_exe(binary_graph.host_arch())
+
+
+def _kd_marker():
+    r"""The marker of the probe, as text, or None when there is none to read.
+
+    Off Windows there is nothing to read: `C:\tools\kd\probe.json` would open a file of that
+    literal name in the working directory, and a box that is not this one has not measured
+    anything about this one. A test points KD_PROBE_FILE at its own path and sets that aside.
+    """
+    if os.name != "nt" and KD_PROBE_FILE == KD_DIR + r"\probe.json":
+        return None
+    try:
+        with open(KD_PROBE_FILE, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _kd_build():
+    """The build this box runs, as the probe writes it. None off Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as handle:
+            build, _ = winreg.QueryValueEx(handle, "CurrentBuildNumber")
+            revision, _ = winreg.QueryValueEx(handle, "UBR")
+        return f"{build}.{revision}"
+    except Exception:
+        return None
+
+
+_kd_signature_cache = (0.0, None, None)   # (monotonic, the kernel's signature, the store's)
+
+
+def _kd_signatures():
+    """`(the kernel's PDB signature, the store's)`, both cached for POSTURE_TTL seconds.
+
+    Reading the signature means reading a ~14 MB `ntoskrnl.exe` and parsing it, and three
+    routes ask for it while the tab polls. Uncached that is seconds of work per poll, on a box
+    that may be detonating something.
+    """
+    global _kd_signature_cache
+    now = time.monotonic()
+    when, kernel, store = _kd_signature_cache
+    if when == 0.0 or (now - when) >= POSTURE_TTL:
+        kernel, store = _kd_signature(), _kd_store_signature()
+        _kd_signature_cache = (now or 1e-9, kernel, store)
+    return kernel, store
+
+
+def _kd_signature():
+    """The PDB signature of this box's own kernel, or None when it cannot be read."""
+    kernel = os.path.join(_driver_system_root(), "System32", "ntoskrnl.exe") if os.name == "nt" else None
+    if not kernel or not os.path.isfile(kernel):
+        return None
+    try:
+        with open(kernel, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    try:
+        return kd_probe.codeview_of_pe(data)
+    except kd_probe.PefileMissing:
+        # The web UI runs in the venv, where pefile is, so this is a net and not a path. None
+        # makes the symbol state `unread` - "one of the two signatures could not be read" -
+        # which is true, and is not a claim that this kernel carries no record.
+        return None
+
+
+def _kd_store_signature():
+    """What the local symbol store says it holds, out of the record make symbols wrote."""
+    store = _kd_symbol_store()
+    if not store:
+        return None
+    try:
+        with open(os.path.join(store, "store.json"), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    guid, age, pdb = record.get("guid"), record.get("age"), record.get("pdb")
+    if not isinstance(guid, str) or not isinstance(age, int):
+        return None
+    return {"guid": guid, "age": age, "pdb": pdb if isinstance(pdb, str) else None}
+
+
+def _kd_state():
+    """What `/api/kd/status` answers, and what the two asking routes check themselves."""
+    marker = kd_probe.read_marker(_kd_marker())
+    kd_probe.marker_build_matches(marker, _kd_build())
+    posture = _posture()
+    kd_probe.marker_posture_matches(marker, posture)
+    kernel_signature, store_signature = _kd_signatures()
+    symbols = kd_probe.symbol_state(kernel_signature, store_signature)
+    return {"arch": binary_graph.host_arch(),
+            "exe": _kd_exe_text(),
+            "posture": {"secure_boot": posture.get("secure_boot"), "kernel_debug": posture.get("kernel_debug")},
+            "probe": marker,
+            "symbols": symbols,
+            "queries": kd_probe.queries_available(marker, symbols),
+            "session": (_kd_sessions.describe()["session"] if _kd_sessions is not None else None)}
+
+
+@app.route("/api/kd/status")
+def api_kd_status():
+    """The state of local kernel debugging on this box. It opens nothing and asks kd nothing.
+
+    `probe` is what scripts\\probe-local-kd.ps1 measured, `unprobed` where nothing has;
+    `symbols` tells a store that matches from one that is stale, missing or unreadable; and
+    `queries` says, per named query, whether it can be asked and why not.
+    """
+    return jsonify(_kd_state())
+
+
+@app.route("/api/kd/open", methods=["POST"])
+def api_kd_open():
+    """Open the one local session, but only where the probe measured that it works."""
+    state = _kd_state()
+    if state["probe"]["verdict"] != "works":
+        return jsonify({"error": state["probe"]["reason"], "probe": state["probe"]}), 409
+    try:
+        return jsonify(_kd_manager().open())
+    except kd_session.KdBusy as exc:
+        return jsonify({"error": str(exc), "busy": True}), 409
+    except kd_session.KdTimeout as exc:
+        return jsonify({"error": str(exc)}), 504
+    except kd_session.KdDied as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/kd/query", methods=["POST"])
+def api_kd_query():
+    """One named query. Refused with 409 where the state says it cannot be asked."""
+    body = request.get_json(silent=True) or {}
+    name = body.get("name")
+    if not isinstance(name, str) or name not in kd_session.QUERIES:
+        return jsonify({"error": f"{name!r} is not one of the named queries"}), 400
+    state = _kd_state()
+    available = state["queries"].get(name) or {}
+    if not available.get("available"):
+        return jsonify({"error": available.get("reason") or "this query cannot be asked on this box",
+                        "unavailable": True, "reason": available.get("reason")}), 409
+    return _kd_answer(lambda manager: manager.query(body.get("session"), name, body.get("argument")))
+
+
+@app.route("/api/kd/command", methods=["POST"])
+def api_kd_command():
+    """One command from the console, after the read-only allowlist."""
+    body = request.get_json(silent=True) or {}
+    return _kd_answer(lambda manager: {"output": manager.command(body.get("session"), body.get("command"))})
+
+
+def _kd_answer(ask):
+    """One call into the session, with each failure under its own code."""
+    manager = _kd_sessions
+    if manager is None:
+        return jsonify({"error": "no local kernel debugging session is open"}), 404
+    try:
+        return jsonify(ask(manager))
+    except kd_session.KdRefused as exc:
+        return jsonify({"error": str(exc), "refused": str(exc)}), 400
+    except kd_session.KdNotOpen as exc:
+        return jsonify({"error": str(exc)}), 404
+    except kd_session.KdBusy as exc:
+        return jsonify({"error": str(exc), "busy": True}), 409
+    except kd_session.KdTimeout as exc:
+        return jsonify({"error": str(exc)}), 504
+    except (kd_session.KdDied, kd_session.KdTooLarge) as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/kd/close", methods=["POST"])
+def api_kd_close():
+    """Close the open session."""
+    body = request.get_json(silent=True) or {}
+    manager = _kd_sessions
+    if manager is None:
+        return jsonify({"error": "no local kernel debugging session is open"}), 404
+    try:
+        return jsonify({"closed": manager.close(body.get("session"))})
+    except kd_session.KdNotOpen as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+# --- PPL: the inside view of a protected process (INSIDE of EDR HUNTING) ---
+#
+# Nothing of this works on an arm64 box, and the state says why rather than
+# saying "not supported": MakeMePPL is x64-only upstream, ships no release, and
+# a kernel driver has no compatibility mode on arm64. ppl_grant carries that
+# sentence; this adds the paths and the posture.
+
+MAKEMEPPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prebuilt", "makemeppl")
+
+
+def _ppl_artifact():
+    """What of the artifact is on this host, for the architecture this box runs."""
+    arch = binary_graph.host_arch()
+    directory = os.path.join(MAKEMEPPL_DIR, arch) if isinstance(arch, str) and arch else None
+    present = {}
+    for name in ppl_grant.ARTIFACT_FILES:
+        present[name] = bool(directory) and os.path.isfile(os.path.join(directory, name))
+    posture = _posture()
+    state = ppl_grant.artifact_state(arch, present, posture.get("makemeppl"), _kd_build())
+    return state, posture
+
+
+@app.route("/api/ppl/status")
+def api_ppl_status():
+    """What the inside view of a protected process waits for, and what else is in the way.
+
+    `artifact` names the architecture, the directory and the three files with their state;
+    `closed` is the same reason INSIDE shows, out of the one place that writes it; `posture`
+    is what a reader needs beside it (Secure Boot and test signing decide whether a
+    test-signed driver could start at all).
+    """
+    artifact, posture = _ppl_artifact()
+    closed = edr_agents.closed_sections(posture, artifact)
+    return jsonify({"artifact": artifact,
+                    "posture": {field: posture.get(field)
+                                for field in ("secure_boot", "testsigning", "hvci", "makemeppl")},
+                    "closed": closed["inside"]})
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------

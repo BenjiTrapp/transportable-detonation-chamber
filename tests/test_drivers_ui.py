@@ -203,12 +203,14 @@ def test_the_dossier_has_the_four_sections_with_the_later_ones_disabled():
     assert all(f'id="drivers-{name}"' in markup for name in names)
     sections = {name: re.search(r'<section[^>]*id="drivers-%s".*?</section>' % name, markup, re.S).group(0)
                 for name in names}
-    for name in ("identity", "static"):
-        assert "data-plan" not in sections[name], f"{name} is filled by this plan"
+    for name in ("identity", "static", "kernel"):
+        assert "data-plan" not in sections[name], f"{name} is filled"
         assert "drivers-panel-later" not in sections[name], name
         assert 'id="drivers-%s-body"' % name in sections[name], name
-    assert not re.search(r"[Pp]lan B\b", re.sub(r"<[^>]+>", " ", sections["static"])), "the placeholder sentence is gone"
-    for name, plan in (("dynamic", "C"), ("kernel", "D")):
+    for name, plan in (("static", "B"), ("kernel", "D")):
+        text = re.sub(r"<[^>]+>", " ", sections[name])
+        assert not re.search(r"[Pp]lan %s\b" % plan, text), f"the placeholder sentence of {name} is gone"
+    for name, plan in (("dynamic", "C"),):
         assert 'data-plan="%s"' % plan in sections[name], (name, plan)
         text = re.sub(r"<[^>]+>", " ", sections[name])
         assert re.search(r"[Pp]lan %s\b" % plan, text), f"the {name} section does not name plan {plan}"
@@ -268,7 +270,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 111), ("theme-cyberpunk.css", 43), ("app.js", 189)):
+    for asset, minimum in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 192)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in

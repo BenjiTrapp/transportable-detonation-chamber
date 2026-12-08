@@ -1,0 +1,139 @@
+# Kernel views
+
+What a local kernel debugger says about a driver, a minifilter and the callbacks of this box, and what the inside view of a protected process waits for.
+
+The Kernel Workbench — the `DRIVERS` and `EDR HUNTING` tabs — answers most of its questions from user mode. Two sections of its dossier cannot: **KERNEL**, what a kernel debugger sees, and **INSIDE**, the memory and modules of a protected process. This page is about those two, and about the third way to the second one.
+
+Both sections are honest about their state rather than empty. A question this box cannot be asked is shown with the reason, never as a control that answers nothing.
+
+## The measurement comes first
+
+Whether local kernel debugging works on a box is **measured on that box**, by `scripts\probe-local-kd.ps1`. Nothing in the web UI guesses it. In the VM it lands at `C:\tdc\scripts\`, and the box's execution policy refuses a `.ps1` called by name, so the command is:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\tdc\scripts\probe-local-kd.ps1 -Force
+```
+
+as Administrator. The panels name that command too, rather than only the file.
+
+The reason is that nobody knows. Microsoft's documentation of local kernel debugging says what a local session can and cannot do, but says nothing about the architecture, and the Windows SDK ships `Debuggers\arm64\kd.exe` without promising that `kd -kl` works there. So TDC measures instead of assuming, and reports what it measured.
+
+The probe decides in this order and stops at the first negative:
+
+| Step | What it checks | Verdict when it fails |
+|---|---|---|
+| 1 | an elevated token | `error` |
+| 2 | the `kd.exe` of the **OS** architecture (`Debuggers\arm64` or `x64`) | `unavailable`, with the path it looked for |
+| 3 | Secure Boot off | `refused`, naming the two steps that would change it: Secure Boot off in the VM's firmware settings, then `bcdedit /debug on` in the guest. TDC takes neither |
+| 4 | a kernel debugger enabled for this boot, read from the kernel | `refused` |
+| 5 | `kd.exe -kl` answering one read command | `works`, or `refused` with what it printed |
+
+It also runs as a provisioner on every boot, so a fresh box has a marker without anyone asking. It writes `C:\tools\kd\probe.json`, exits 0 on every path (a provisioner that runs always may not fail a boot), and **changes nothing**: no boot option, no registry value, no service. Turning Secure Boot off and `bcdedit /debug on` on is the operator's; the probe names both steps and takes neither.
+
+The raw output of `bcdedit /enum` goes into the marker as evidence and is never parsed. This box answers in German, and a word like "on" or "Yes" says nothing there — the judgement comes from the kernel and the registry.
+
+### The five states, and why `unprobed` is one of them
+
+| State | What it means |
+|---|---|
+| `works` | a session opened and answered |
+| `refused` | the box said no, with its reason (Secure Boot, kernel debugging off, what kd printed) |
+| `unavailable` | no `kd.exe` for this architecture; `install-debuggers.ps1` installs it |
+| `error` | the probe could not finish (no elevation, for instance) |
+| `unprobed` | **nobody has measured.** Not "does not work" |
+
+A measurement also belongs to the box it was made on. A marker from another Windows build reads `unprobed` again, and so does one whose posture has moved since: turn Secure Boot back on and `works` is no longer a statement about this box.
+
+`unprobed` is also what you get from a marker that cannot be read, and from one measured against another Windows build: a Windows update moves the kernel, and an answer about a kernel that is no longer running is not an answer about this one.
+
+## The session
+
+One session for the whole box, because the kernel allows one local debugger. A second `open` is refused.
+
+Commands go through a **positive** allowlist of read-only commands. The reason is in Microsoft's own page: a local session may write to kernel memory, and a write to the wrong place corrupts kernel structures and usually stops the machine. A deny list would be a list of every way to crash this box, and the first one forgotten is a bugcheck. So a command reaches `kd` only when its first token is named, verbatim — everything that writes, breaks in, executes, dumps or escapes to a shell is refused with a sentence, and `kd` never sees it.
+
+What a local session cannot do at all, which the panel says out loud rather than offering: no execution (`g`, `p`, `t`), no breakpoints, no registers, no stacks (`k`), no dump, no `.crash`. Those are the debugger's limits, not the allowlist's. `q` is refused too, for a different reason: the session ends the debugger itself, and a `q` typed into the console would end it under an answer somebody is waiting for — CLOSE is the way.
+
+While the box cannot be asked, the panel offers nothing: no query buttons, and the command field and RUN are disabled with the box's own reason on them. The reason itself stands once, in the state box at the top — not once per query, which is what it did before it was looked at in a browser.
+
+One gap the console has by construction: a command typed there is checked against the allowlist, not against the symbol state. `dps nt!PspCreateProcessNotifyRoutine L40` typed by hand on a box with no symbol store runs, and kd answers with its own "could not resolve" — where the button for the same query refuses with the symbol reason instead. The console is the raw way in; the buttons are the guided one.
+
+### The named queries
+
+| Query | Command | Needs symbols |
+|---|---|---|
+| Driver object and dispatch table | `!drvobj <service> 7` | no |
+| Device object and its security descriptor | `!devobj <address>` | no |
+| Minifilter stack | `!fltkd.filters` | no |
+| Process-creation callbacks | `dps nt!PspCreateProcessNotifyRoutine L40` | **yes** |
+| Thread-creation callbacks | `dps nt!PspCreateThreadNotifyRoutine L40` | **yes** |
+| Image-load callbacks | `dps nt!PspLoadImageNotifyRoutine L40` | **yes** |
+| Protection of a process, from the kernel | `dt nt!_EPROCESS <address> Protection` | **yes** |
+
+The callbacks are the EDR question user mode cannot answer: which routines hang in the kernel and whose they are. In `EDR HUNTING` the three callback queries stand under the agent's KERNEL section — but what comes back is the **box-wide array as kd dumps it**, with the module each entry resolves to beside the address. Nothing filters it by the agent: reading which of those entries belong to the agent you chose is yours, by the module names in the answer. The protection of the agent's own process needs its `_EPROCESS` address, which nothing in that tab has; the panel says so and points at `!process 0 0` in the KD panel.
+
+A driver object is named by its **service**, not by its file, so the KERNEL panel of `DRIVERS` asks about the chosen record's service name. A record without one says to choose another driver rather than guessing a name.
+
+## Symbols
+
+The four queries above need `ntoskrnl.pdb`. Without a matching store they are **not asked**: `dps nt!Psp…` without symbols prints addresses nobody can attribute, and an unreadable answer is worse than a named absence.
+
+The box has no real internet, so the store is built on the host:
+
+```
+make symbols KERNEL=path/to/ntoskrnl.exe
+```
+
+The PDB signature is **read out of that kernel**, never guessed from a build number: two boxes on the same build can carry different kernels, and a store built from a guess reports symbols that belong to someone else's kernel.
+
+The store lands in `prebuilt/symbols` on the host and travels into the VM with `prebuilt/`, which the Vagrant paths put at `C:\vagrant\prebuilt`. The web UI looks there, then in `C:\tdc\prebuilt\symbols`, then in `C:\tools\kd\symbols` for a box where somebody copied it by hand, and the first one with a `store.json` wins. When a session opens, that directory is handed to `kd` as `_NT_SYMBOL_PATH` — **the local store only**, with no `srv*` and no `msdl.microsoft.com` behind it: the box has no real internet, and a debugger reaching for a symbol server would hang on every command instead of saying it has no symbols. Where there is no store, the variable is cleared rather than inherited.
+
+| Symbol state | What it means |
+|---|---|
+| `ok` | the store matches this kernel |
+| `stale` | a store for another kernel, with both signatures named — run `make symbols` again |
+| `missing` | no store at all |
+| `unread` | one of the two signatures could not be read, which is not the same as absent |
+
+## The inside view, and why it is closed here
+
+**INSIDE** — the memory, the modules and a dump of a protected process such as `MsMpEng.exe` — needs PPL, which MakeMePPL grants. On an arm64 box it will stay closed, and the panel says why rather than saying "not supported":
+
+- MakeMePPL's own README requires a **Windows x64 test VM**, names Windows 11 24H2/25H2 as its tested target, and ships **no release**: the artifact has to be built, with VS2022 and the WDK.
+- A kernel driver has **no compatibility mode** on arm64. Microsoft's words are that kernel drivers must be built as native Arm64; the x64 emulation of Windows on ARM covers user mode only. An x64 `MakeMePPL.sys` never loads here, however it is signed.
+- The `PS_PROTECTION` offset MakeMePPL writes comes from a table per NT build that is x64. An arm64 one would have to be derived per build — a fork of that project, which this design rules out, and a wrong offset writes into a field nobody chose.
+
+So `/api/ppl/status` reports an arm64 box as `unsupported_arch` with that reason, and INSIDE shows the architecture, the directory and the three files it would need:
+
+```
+prebuilt/makemeppl/<arch>/MakeMePPL.sys
+prebuilt/makemeppl/<arch>/PplCtl.exe
+prebuilt/makemeppl/<arch>/ppl_test.cer
+```
+
+The certificate is not optional: without it in `LocalMachine\Root` **and** `LocalMachine\TrustedPublisher`, `sc start` fails with a signature error no matter what test signing says. `install-makemeppl.ps1` imports it into both before it makes the service, and where the artifact is missing it says which files and exits cleanly — a missing optional tool does not fail a provision.
+
+Two more things this page will not pretend about: the web UI never becomes PPL itself (a raised, short-lived helper answers for it, behind the `ProcessReader` seam the syscall map already uses), and a grant always clears again, whatever happened in between.
+
+## The third way: an emulated x64 workbench
+
+The only route to the upstream MakeMePPL on an Apple Silicon host is to run x86_64 Windows, and x86_64 cannot be virtualised there. QEMU's TCG interpreter runs it instead:
+
+```
+make workbench-vm ISO=path/to/windows-x64.iso
+```
+
+The script creates the disk, a firmware copy without Secure Boot, no TPM, and a start script, and prints the steps that follow: install Windows, turn on WinRM, `make deploy`, `install-debuggers.ps1`, `install-makemeppl.ps1`, Secure Boot off and test signing on, reboot, `probe-local-kd.ps1`.
+
+What it costs, and what that makes it: the VM runs about an order of magnitude slower than the native box. It is a **workbench, not a detonation chamber**. A sample can measure the timing of a box this slow, and a verdict taken there would be a verdict about the emulator. Defender runs in it like in any Windows VM, which is what makes it useful — and MakeMePPL can be built in it, without touching the chamber.
+
+**This path has not been tested end to end.** The script's arguments, its refusals and its dry run are covered by tests; installing Windows x86_64 under emulation on Apple Silicon was not done in this work. Treat the steps it prints as a route, not as a transcript.
+
+## What none of this does
+
+- Nothing writes to kernel memory — not through `kd` (the allowlist) and not through a driver of ours.
+- Nothing changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's: the probe and the installers name the step and take it never.
+- No MCP tool reaches any of it: an agent does not drive a kernel debugger.
+- Minifilters and callbacks are read, never touched.
+
+**Next:** [Tool updates](updates.md)

@@ -398,6 +398,11 @@ deploy:
 		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
+		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
+		vagrant upload webui/kd_probe.py C:\\DetonationChamberUI\\kd_probe.py; \
+		vagrant upload webui/ppl_grant.py C:\\DetonationChamberUI\\ppl_grant.py; \
+		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
@@ -481,6 +486,11 @@ deploy-app:
 		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
+		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
+		vagrant upload webui/kd_probe.py C:\\DetonationChamberUI\\kd_probe.py; \
+		vagrant upload webui/ppl_grant.py C:\\DetonationChamberUI\\ppl_grant.py; \
+		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
@@ -597,6 +607,31 @@ venv-floor: $(VENV_DIR)/bin/activate
 			echo "[venv] mcp/.venv runs $$(mcp/.venv/bin/python -V 2>&1), below the 3.10+ this project needs."; \
 			echo "[venv] unit-test runs tests/test_mcp.py on it. Rebuild it: rm -rf mcp/.venv && make mcp-setup"; \
 			exit 1; }; fi
+
+# The x86_64 workbench VM: the one way to the upstream MakeMePPL artifact on an Apple Silicon
+# host, and therefore to the inside view of a protected process. It runs under emulation (an
+# order of magnitude slower) and is a workbench, NOT a detonation chamber. Installing Windows
+# in it is the caller's, and has not been tried end to end - see docs/kernel-views.md.
+.PHONY: workbench-vm
+workbench-vm:  ## Create an emulated x86_64 Windows workbench VM (macOS; ISO=path/to/windows-x64.iso)
+	@test -n "$(ISO)" || (echo "[workbench-vm] ISO=path/to/windows-x64.iso is needed" && exit 2)
+	bash scripts/create-workbench-vm-macos.sh --iso "$(ISO)"
+
+# The kernel's own PDB for the KERNEL views. The signature is read out of the box's
+# ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
+# running. The store lands in prebuilt/symbols and goes into the VM with prebuilt/ (the Vagrant
+# paths put it at C:\vagrant\prebuilt), where the web UI hands that directory to kd as
+# _NT_SYMBOL_PATH, with no server fallback. A Windows update moves the kernel and the store
+# stops matching: /api/kd/status then says `symbols: stale` and this is run again.
+#
+# It runs $(PYTHON), not a bare `python3`: pefile is declared in webui/requirements.txt and
+# lives in the venv. On a fresh clone the bare interpreter has no pefile, and a missing
+# dependency would otherwise have been reported as "this kernel carries no CodeView record" -
+# a statement about the user's file that nothing read.
+.PHONY: symbols
+symbols: venv-floor  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
+	@test -n "$(KERNEL)" || (echo "[symbols] KERNEL=path/to/ntoskrnl.exe is needed: copy it off the box first" && exit 2)
+	$(PYTHON) scripts/fetch-symbols.py --kernel "$(KERNEL)" --out prebuilt/symbols
 
 .PHONY: unit-test
 unit-test: venv-floor

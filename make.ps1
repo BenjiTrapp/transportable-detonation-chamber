@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers',
+        'site','site-serve','submit','loldrivers','symbols','workbench-vm',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -160,6 +160,37 @@ switch ($Target) {
         } else {
             Write-Host "[unit-test] MCP tests skipped (mcp\.venv not found)" -ForegroundColor Yellow
         }
+    }
+
+    'workbench-vm' {
+        # The emulated x86_64 workbench VM is a macOS path: on Windows an x64 VM is a normal
+        # Hyper-V VM, with no emulation and no script of ours.
+        Write-Host "[workbench-vm] On Windows an x64 workbench is a normal Hyper-V VM:" -ForegroundColor Cyan
+        Write-Host "    make a Gen2 VM, 'Set-VMFirmware -EnableSecureBoot Off' while it is off," -ForegroundColor Gray
+        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1," -ForegroundColor Gray
+        Write-Host "    install-makemeppl.ps1 in it, then turn Secure Boot off and test signing on." -ForegroundColor Gray
+        Write-Host "    That box is a workbench, not a detonation chamber." -ForegroundColor Yellow
+    }
+
+    'symbols' {
+        # The kernel's own PDB for the KERNEL views, fetched on the host into
+        # prebuilt\symbols. The signature is read out of the box's own
+        # ntoskrnl.exe, so -File has to name that file: only the VM knows which
+        # kernel is running. The store goes into the VM like prebuilt\ does, and
+        # web UI hands that directory to kd as _NT_SYMBOL_PATH, without a server fallback.
+        if (-not $File) {
+            Write-Host "[symbols] -File path\to\ntoskrnl.exe is needed: copy it off the box first" -ForegroundColor Red
+            exit 2
+        }
+        # The project's own interpreter, not a bare python3: pefile is in the venv
+        # (webui\requirements.txt), and without it the script would have reported a
+        # missing dependency as "this kernel carries no CodeView record".
+        $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+        if (-not (Test-Path $py)) {
+            Write-Host "[symbols] $py is not there: run '.\make.ps1 install' first" -ForegroundColor Red
+            exit 2
+        }
+        & $py scripts\fetch-symbols.py --kernel $File --out prebuilt\symbols
     }
 
     'loldrivers' {
@@ -463,6 +494,11 @@ switch ($Target) {
             Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
             Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
             Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
+            Copy-Item 'webui\edr_agents.py' -Destination 'C:\DetonationChamberUI\edr_agents.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_session.py' -Destination 'C:\DetonationChamberUI\kd_session.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_probe.py' -Destination 'C:\DetonationChamberUI\kd_probe.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_grant.py' -Destination 'C:\DetonationChamberUI\ppl_grant.py' -ToSession $s -Force
+            Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force
             Copy-Item 'webui\templates\index.html' -Destination 'C:\DetonationChamberUI\templates\index.html' -ToSession $s -Force
@@ -561,6 +597,11 @@ switch ($Target) {
             Copy-Item 'webui\driver_catalog.py' -Destination 'C:\DetonationChamberUI\driver_catalog.py' -ToSession $s -Force
             Copy-Item 'webui\driver_inventory.py' -Destination 'C:\DetonationChamberUI\driver_inventory.py' -ToSession $s -Force
             Copy-Item 'webui\driver_record.py' -Destination 'C:\DetonationChamberUI\driver_record.py' -ToSession $s -Force
+            Copy-Item 'webui\edr_agents.py' -Destination 'C:\DetonationChamberUI\edr_agents.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_session.py' -Destination 'C:\DetonationChamberUI\kd_session.py' -ToSession $s -Force
+            Copy-Item 'webui\kd_probe.py' -Destination 'C:\DetonationChamberUI\kd_probe.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_grant.py' -Destination 'C:\DetonationChamberUI\ppl_grant.py' -ToSession $s -Force
+            Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force
             # What the modules need at run time: the FIREWALL data and the way out of ISOLATED

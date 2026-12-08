@@ -167,6 +167,22 @@ Vagrant.configure("2") do |config|
   # provisioner above carries up when the host built it (`make loldrivers`),
   # downloads them itself otherwise, and never fails provisioning: without them
   # every driver of the tab reads "unknown".
+  # The Debugging Tools for Windows: the kd.exe the KERNEL views ask. Optional - without it
+  # those views say so, and nothing else changes. It sets no boot option: local kernel
+  # debugging also needs Secure Boot off, which is set-workbench-mode.ps1's business.
+  config.vm.provision "debuggers",
+    type: "shell",
+    path: "scripts/install-debuggers.ps1",
+    privileged: true
+
+  # The MakeMePPL artifact for the INSIDE view, if the host built one. Optional, and there is
+  # none for arm64 at all - the script says why. It starts no driver at boot and changes no
+  # boot option.
+  config.vm.provision "makemeppl",
+    type: "shell",
+    path: "scripts/install-makemeppl.ps1",
+    privileged: true
+
   config.vm.provision "loldrivers",
     type: "shell",
     path: "scripts/install-loldrivers.ps1",
@@ -191,6 +207,15 @@ Vagrant.configure("2") do |config|
   config.vm.provision "configure",
     type: "shell",
     path: "scripts/configure-services.ps1",
+    privileged: true,
+    run: "always"
+
+  # Measures whether local kernel debugging works on this box and writes C:\tools\kd\probe.json, which the web
+  # UI reads and never guesses. It changes nothing; -Force makes every provision measure again.
+  config.vm.provision "probe-kd",
+    type: "shell",
+    path: "scripts/probe-local-kd.ps1",
+    args: ["-Force"],
     privileged: true,
     run: "always"
 end

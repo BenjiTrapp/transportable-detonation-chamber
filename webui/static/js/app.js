@@ -498,6 +498,10 @@ function switchTab(tabName) {
     }
     if (tabName === 'syscalls') syscallsTabShown();
     if (tabName === 'drivers') driversTabShown();
+    if (tabName === 'edr') edrTabShown();
+    // Both tabs of the Kernel Workbench show what the kernel debugger can be asked, and the
+    // state is the same one: read once per tab change, by the block that owns it.
+    if (tabName === 'drivers' || tabName === 'edr') kdRefresh();
 }
 
 // Fetch scanner/EMBER tool availability and update badges + dashboard state.
@@ -34188,4 +34192,1120 @@ async function driversRunInventory() {
 function driversTabShown() {
     renderDrivers();
     driversRefresh();
+}
+
+// =============================================
+// EDR HUNTING
+// =============================================
+// An EDR is a product, not a file: a protected process, its driver, its
+// minifilter and its services. An agent is the definition of one (the names its
+// parts carry and the signers its files should have), /api/edr/agents resolves
+// it against the box, and this tab says what was found and what each sentence
+// rests on. The banner is the one of DRIVERS - driversPostureHtml over the same
+// /api/posture - because no finding here is readable without it, and this tab
+// works out no posture of its own.
+//
+// Four ways of saying a thing wrongly, which most of this block is written against:
+//   * `expected` and `unread` are two different sentences. `expected` says the
+//     source was read and does not have the part - a finding. `unread` says nobody
+//     could look, and carries the reason. Neither is worded as the other.
+//   * a signature nobody checked is "signature not checked", never "signed by".
+//     A mismatch - a file under the right name signed by someone else - stands first.
+//   * `match` and `attested` are not painted in a success colour: a signature that
+//     matches says the file is what its name says, not that it is harmless.
+//   * INSIDE and KERNEL show their reasons and no button: a control that does
+//     nothing without PPL costs the trust in everything else on the page.
+//
+// Every name, path, signer, reason and event of this tab comes off the box (a
+// service writes its own ImagePath, a process its own image), so all of it goes
+// through escapeHtml.
+const EDR_STATE_WORDS = {
+    running: 'running', loaded: 'loaded', present: 'present, not running',
+    expected: 'expected, not found', unread: 'not read',
+};
+const EDR_VERDICT_WORDS = {
+    match: 'signed by {matched}', attested: 'Microsoft attestation only', mismatch: 'signed by someone else',
+    unsigned: 'unsigned', invalid: 'signature invalid', unread: 'signature not checked', 'n/a': '–',
+};
+const EDR_HOOK_WORDS = {
+    'no-measurement': 'No syscall measurement is stored. A SCAN in SYSCALLS of a process this agent watches is what '
+        + 'would show its hooks.',
+    'none-names-this-agent': '{count} stored measurements, none with a hook into a module of this agent.',
+    unread: 'The scan history could not be read: {detail}',
+};
+// The lists of a definition, in the order the form and the read-only view show them
+const EDR_DEFINITION_FIELDS = [
+    { key: 'processes', label: 'Process names', hint: 'MsMpEng.exe' },
+    { key: 'drivers', label: 'Driver names', hint: 'WdFilter.sys' },
+    { key: 'services', label: 'Service names', hint: 'WinDefend' },
+    { key: 'minifilters', label: 'Minifilter names', hint: 'WdFilter' },
+    { key: 'paths', label: 'Paths named by you', hint: 'C:\\Program Files\\Acme\\agent.exe' },
+    { key: 'signers', label: 'Signers (O= or CN= of the subject)', hint: 'Microsoft Corporation' },
+    { key: 'modules', label: 'Hook modules (* allowed)', hint: 'mpclient.dll' },
+];
+const EDR_BEHAVIOUR_MAX = 50;       // events asked of /api/sysmon, which cuts at its own limit as well
+
+let edrState = {
+    agents: [], selected: '', dossier: null, dossierError: '', posture: null, postureError: '',
+    behaviour: null, behaviourPid: '', behaviourError: '', editing: '', error: '', notice: '',
+    agentsError: '', loaded: false,
+    // What of the MakeMePPL artifact this box has, read once per refresh: INSIDE says what it
+    // waits for, and the reason comes from the server rather than from a sentence here.
+    ppl: null,
+};
+
+async function edrApi(url, options) {
+    try {
+        const resp = await fetch(url, options);
+        let data = null;
+        try { data = await resp.json(); } catch { data = null; }
+        return { ok: resp.ok, status: resp.status, data: data !== null && typeof data === 'object' ? data : {} };
+    } catch (e) {
+        return { ok: false, status: 0, data: { error: e && e.message ? e.message : 'Connection lost' } };
+    }
+}
+
+function edrErrorText(result) {
+    const text = result.data && typeof result.data.error === 'string' ? result.data.error : '';
+    return text || `The server answered with status ${result.status}.`;
+}
+
+// --- The words ----------------------------------------------------------------
+
+// `present` with a `state_reason` is a part that was found whose state could not be read: it
+// does not say "not running", which nobody checked.
+function edrStateWord(state, stateReason) {
+    const key = String(state ?? '');
+    if (key === 'present' && stateReason) return 'present, state not read';
+    return Object.prototype.hasOwnProperty.call(EDR_STATE_WORDS, key) ? EDR_STATE_WORDS[key] : key;
+}
+
+// The verdict of a signature as a key. A part without one was not checked: that is
+// `unread`, and the one thing it must never become is a match.
+function edrVerdictKey(signature) {
+    const verdict = signature && typeof signature === 'object' ? signature.verdict : '';
+    return verdict ? String(verdict) : 'unread';
+}
+
+function edrVerdictWord(signature) {
+    const sig = signature && typeof signature === 'object' ? signature : {};
+    const key = edrVerdictKey(sig);
+    if (!Object.prototype.hasOwnProperty.call(EDR_VERDICT_WORDS, key)) return key;
+    const matched = sig.matched ? String(sig.matched) : 'a listed signer';
+    return EDR_VERDICT_WORDS[key].replace('{matched}', () => matched);
+}
+
+// The mismatch stands first and the rest keep the order the dossier came in.
+function edrSortedParts(parts) {
+    const list = Array.isArray(parts) ? parts.filter(part => part && typeof part === 'object') : [];
+    const loud = part => edrVerdictKey(part.signature) === 'mismatch';
+    return [...list.filter(loud), ...list.filter(part => !loud(part))];
+}
+
+function edrEmptyHtml(text) {
+    return `<p class="edr-empty">${escapeHtml(text)}</p>`;
+}
+
+function edrFactHtml(name, value) {
+    return `<span class="edr-fact"><span class="edr-fact-name">${escapeHtml(name)}</span> `
+        + `<span class="edr-fact-value">${escapeHtml(value)}</span></span>`;
+}
+
+function edrHasPid(part) {
+    return (part.kind === 'process' || part.kind === 'path') && part.state === 'running'
+        && Number.isInteger(part.pid) && part.pid >= 0;
+}
+
+// What each kind of part carries beyond its name: the facts the box read of it.
+function edrFactsHtml(part) {
+    const facts = [];
+    if (edrHasPid(part)) {
+        facts.push(edrFactHtml('PID', String(part.pid)));
+        facts.push(edrFactHtml('started', typeof part.started === 'number'
+            ? formatAlertTime(part.started * 1000) : 'not read'));
+    }
+    if (part.protection && typeof part.protection === 'object') {
+        const raw = part.protection.raw ? ` (${part.protection.raw})` : '';
+        facts.push(edrFactHtml('protection', `${part.protection.word || 'not read'}${raw}`));
+    }
+    if (part.kind === 'service' || part.kind === 'driver') {
+        if (part.service_state) facts.push(edrFactHtml('service', String(part.service_state)));
+    }
+    if (part.kind === 'minifilter') {
+        if (part.altitude !== null && part.altitude !== undefined) facts.push(edrFactHtml('altitude', String(part.altitude)));
+        if (part.frame !== null && part.frame !== undefined) facts.push(edrFactHtml('frame', String(part.frame)));
+        if (part.instances !== null && part.instances !== undefined) facts.push(edrFactHtml('instances', String(part.instances)));
+    }
+    if (part.path) facts.push(`<span class="edr-fact edr-fact-path"><span class="edr-fact-name">path</span> `
+        + `<code class="edr-fact-value">${escapeHtml(part.path)}</code></span>`);
+    return facts.join('');
+}
+
+// The line a driver part ends in: its record in DRIVERS where the inventory has one,
+// else the sentence that says it has not. A part that was not found has no file, so
+// it has neither.
+function edrDriverLinkHtml(part) {
+    if (part.kind !== 'driver' || part.state === 'expected' || part.state === 'unread') return '';
+    const sha = String(part.sha256 || '');
+    if (/^[0-9a-f]{64}$/i.test(sha)) {
+        return `<button type="button" class="edr-link" onclick="edrOpenDriver(${jsArg(sha)})" `
+            + 'title="Open the record of this file in DRIVERS">in DRIVERS ▸</button>';
+    }
+    return '<span class="edr-muted">not in the driver inventory yet</span>';
+}
+
+function edrSignatureHtml(part) {
+    const sig = part.signature && typeof part.signature === 'object' ? part.signature : {};
+    const key = edrVerdictKey(sig);
+    const detail = typeof sig.detail === 'string' && sig.detail && sig.detail !== part.unread_reason ? sig.detail : '';
+    const subject = sig.subject && key !== 'unread' && key !== 'n/a' && !detail.includes(String(sig.subject))
+        ? ` <code class="edr-subject">${escapeHtml(sig.subject)}</code>` : '';
+    return `<div class="edr-part-sig edr-verdict-${cssToken(key)}">`
+        + `<span class="edr-verdict-word">${escapeHtml(edrVerdictWord(sig))}</span>`
+        + (detail ? ` <span class="edr-muted">${escapeHtml(detail)}</span>` : '') + subject + '</div>';
+}
+
+function edrPartHtml(part) {
+    const state = String(part.state ?? '');
+    const reason = state === 'unread'
+        ? `<div class="edr-part-reason">${escapeHtml(part.unread_reason || 'no reason was given')}</div>`
+        : (part.state_reason ? `<div class="edr-part-reason">${escapeHtml(part.state_reason)}</div>` : '');
+    const behaviour = edrHasPid(part)
+        ? `<button type="button" class="edr-link" onclick="edrShowBehaviour(${jsArg(String(part.pid))})" `
+          + `aria-pressed="${edrState.behaviourPid === String(part.pid) ? 'true' : 'false'}" `
+          + 'title="What Sysmon recorded of this process">BEHAVIOUR ▸</button>' : '';
+    const link = edrDriverLinkHtml(part);
+    return `<li class="edr-part edr-part-${cssToken(state)}" data-verdict="${cssToken(edrVerdictKey(part.signature))}">`
+        + '<div class="edr-part-head">'
+        + `<span class="edr-kind">${escapeHtml(part.kind)}</span>`
+        + `<span class="edr-part-name">${escapeHtml(part.name)}</span>`
+        + `<span class="edr-state edr-state-${cssToken(state)}">${escapeHtml(edrStateWord(state, part.state_reason))}</span>`
+        + (behaviour || link ? `<span class="edr-part-links">${behaviour}${link}</span>` : '') + '</div>'
+        + reason
+        + `<div class="edr-part-basis">${escapeHtml(part.basis)}</div>`
+        + edrSignatureHtml(part)
+        + (edrFactsHtml(part) ? `<div class="edr-part-facts">${edrFactsHtml(part)}</div>` : '') + '</li>';
+}
+
+function edrCountsWord(summary, parts) {
+    const found = summary && typeof summary === 'object' ? summary
+        : { found: parts.filter(p => ['running', 'loaded', 'present'].includes(p.state)).length,
+            expected: parts.filter(p => p.state === 'expected').length,
+            unread: parts.filter(p => p.state === 'unread').length };
+    return `${found.found} found · ${found.expected} expected, not found · ${found.unread} not read`;
+}
+
+function edrPartsHtml(dossier) {
+    if (!dossier || typeof dossier !== 'object') return edrEmptyHtml('Choose an agent.');
+    const parts = edrSortedParts(dossier.parts);
+    const sources = dossier.sources && typeof dossier.sources === 'object' ? dossier.sources : {};
+    const unreadSources = Object.keys(sources).filter(name => sources[name])
+        .map(name => `${name}: ${sources[name]}`);
+    const notes = [];
+    if (dossier.read_at) notes.push(`read ${formatAlertTime(dossier.read_at)}`);
+    if (unreadSources.length) notes.push(`not read: ${unreadSources.join('; ')}`);
+    if (dossier.signature_error) notes.push(`signatures: ${dossier.signature_error}`);
+    return `<div class="edr-counts">${escapeHtml(edrCountsWord(dossier.summary, parts))}</div>`
+        + (parts.length ? `<ul class="edr-parts">${parts.map(edrPartHtml).join('')}</ul>`
+            : edrEmptyHtml('The definition of this agent names nothing to look for.'))
+        + (notes.length ? `<div class="edr-sources edr-muted">${escapeHtml(notes.join(' · '))}</div>` : '');
+}
+
+// --- BEHAVIOUR ----------------------------------------------------------------
+
+// The one line of an event that says what it did, whatever its type.
+function edrEventDetail(ev) {
+    const address = ev.dst_ip ? `${ev.dst_ip}${ev.dst_port ? `:${ev.dst_port}` : ''}` : '';
+    return [ev.target, ev.commandline, ev.query, ev.loaded_image, address, ev.details, ev.result]
+        .find(value => value !== null && value !== undefined && value !== '') || '';
+}
+
+function edrEventCounts(events) {
+    const counts = new Map();
+    for (const ev of events) {
+        const id = ev.event_id;
+        const entry = counts.get(id) || { id, count: 0, type: String(ev.type ?? '') };
+        entry.count += 1;
+        counts.set(id, entry);
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || Number(a.id) - Number(b.id));
+}
+
+function edrBehaviourEventsHtml(pid) {
+    if (edrState.behaviourError) return edrEmptyHtml(edrState.behaviourError);
+    const events = edrState.behaviour;
+    if (events === null) return edrEmptyHtml(`Reading what Sysmon recorded of PID ${pid}…`);
+    if (!events.length) {
+        return edrEmptyHtml(`No Sysmon event of PID ${pid} was returned: Sysmon may not be running here, or its log `
+            + 'holds none of this process.');
+    }
+    const counts = edrEventCounts(events).map(entry =>
+        `<span class="edr-eid"><strong>EID ${escapeHtml(entry.id)}</strong> <span>${entry.count}</span> `
+        + `<span class="edr-muted">${escapeHtml(entry.type)}</span></span>`).join('');
+    const rows = events.slice(0, EDR_BEHAVIOUR_MAX).map(ev => '<li class="edr-event">'
+        + `<span class="edr-event-time">${escapeHtml(formatAlertTime(ev.timestamp))}</span>`
+        + `<span class="edr-event-type">EID ${escapeHtml(ev.event_id)} ${escapeHtml(ev.type)}</span>`
+        + `<span class="edr-event-detail">${escapeHtml(edrEventDetail(ev))}</span></li>`).join('');
+    return `<div class="edr-eids">${counts}</div><ul class="edr-events">${rows}</ul>`;
+}
+
+function edrBehaviourHtml(dossier) {
+    if (!dossier || typeof dossier !== 'object') return edrEmptyHtml('Choose an agent.');
+    const parts = Array.isArray(dossier.parts) ? dossier.parts : [];
+    const pid = edrState.behaviourPid;
+    if (pid) {
+        const part = parts.find(item => item && String(item.pid) === pid);
+        return '<div class="edr-behaviour-head">'
+            + `<span class="edr-behaviour-who">PID ${escapeHtml(pid)}${part ? ` · ${escapeHtml(part.name)}` : ''}</span>`
+            + `<button type="button" class="edr-link" onclick="edrOpenProcess(${jsArg(pid)})" `
+            + 'title="The instance dossier of this process">Open process</button>'
+            + `<button type="button" class="edr-link" onclick="edrOpenLogs(${jsArg(pid)})" `
+            + 'title="Search this process in LOGS">in LOGS ▸</button></div>' + edrBehaviourEventsHtml(pid);
+    }
+    if (parts.some(edrHasPid)) return edrEmptyHtml('Choose a running process in PARTS to see what Sysmon recorded of it.');
+    const unread = parts.filter(part => part && part.kind === 'process' && part.state === 'unread');
+    if (unread.length) {
+        return edrEmptyHtml('The processes of this box could not be read, so it is not known whether a process of '
+            + `this agent is running: ${[...new Set(unread.map(part => part.unread_reason || 'no reason was given'))].join('; ')}`);
+    }
+    return edrEmptyHtml('No process of this agent is running, so there is nothing of it for Sysmon to have recorded.');
+}
+
+// --- HOOKS --------------------------------------------------------------------
+
+function edrHookHitHtml(hit) {
+    return '<li class="edr-hit">'
+        + `<span class="edr-hit-at">${escapeHtml(hit.at ? formatAlertTime(hit.at) : '')}</span>`
+        + `<span class="edr-hit-process">${escapeHtml(hit.process)}${hit.pid !== null && hit.pid !== undefined ? ` (PID ${escapeHtml(hit.pid)})` : ''}</span>`
+        + `<span class="edr-hit-syscall">${escapeHtml(hit.syscall)}</span>`
+        + `<span class="edr-hit-owner">${escapeHtml(hit.target_owner)}</span>`
+        + `<span class="edr-hit-pattern">${escapeHtml(hit.pattern)}</span>`
+        + `<span class="edr-hit-state">${escapeHtml(hit.state)}</span>`
+        + `<span class="edr-hit-measurement edr-muted">${escapeHtml(hit.measurement)}</span></li>`;
+}
+
+// What the answer rests on is named: no measurement stored, measurements stored and
+// none naming this agent, the hits themselves, or a history that could not be read.
+// "none names this agent" is a result, not a gap, and is not worded as one.
+function edrHooksHtml(hooks, agent) {
+    if (!hooks || typeof hooks !== 'object') return edrEmptyHtml('Choose an agent.');
+    const detail = String(hooks.detail ?? '');
+    if (hooks.state === 'no-measurement') return edrEmptyHtml(EDR_HOOK_WORDS['no-measurement']);
+    if (hooks.state === 'unread') {
+        // the server's own sentence says the same thing as the lead: it is not said twice
+        const lead = 'The scan history could not be read';
+        const bare = detail.trim().replace(/[.\s]+$/, '').toLowerCase();
+        if (!bare || bare === lead.toLowerCase()) return edrEmptyHtml(`${lead}.`);
+        if (bare.startsWith(lead.toLowerCase())) return edrEmptyHtml(detail);
+        return edrEmptyHtml(EDR_HOOK_WORDS.unread.replace('{detail}', () => detail));
+    }
+    if (hooks.state === 'none-names-this-agent') {
+        // `count` is the number of hits, which is none here; `measurements` is how many were looked at
+        const n = hooks.measurements;
+        if (!Number.isInteger(n) || n < 1) return edrEmptyHtml(detail);
+        const text = EDR_HOOK_WORDS['none-names-this-agent'].replace('{count} stored measurements',
+            () => `${n} stored measurement${n === 1 ? '' : 's'}`);
+        const modules = agent && typeof agent === 'object' && Array.isArray(agent.modules) ? agent.modules : null;
+        const note = modules && !modules.length ? ' <span class="edr-muted">(the definition names no hook module)</span>' : '';
+        return `<p class="edr-empty">${escapeHtml(text)}${note}</p>`;
+    }
+    if (hooks.state === 'found') {
+        const hits = Array.isArray(hooks.hits) ? hooks.hits.filter(hit => hit && typeof hit === 'object') : [];
+        const cut = Number.isInteger(hooks.count) && hooks.count > hits.length
+            ? `<p class="edr-muted">Showing the first ${hits.length} of ${hooks.count}.</p>` : '';
+        return `<p class="edr-hooks-said">${escapeHtml(detail)}</p><ul class="edr-hits">${hits.map(edrHookHitHtml).join('')}</ul>${cut}`;
+    }
+    return edrEmptyHtml(`The state of this answer is not known: ${String(hooks.state ?? '')}`);
+}
+
+// --- INSIDE and KERNEL: closed, with their reasons and no control ---------------
+
+// INSIDE: why the inside view of a protected process is closed, and what it waits for.
+// The reasons come from the server (one place writes them), and under them the artifact this
+// box would need: its architecture, its directory, and which of the three files are there.
+// No control: on an arm64 box there is nothing an artifact could be installed from, and a
+// button that answered nothing would cost the trust of everything else in this tab.
+function edrInsideHtml(closed, artifact) {
+    const reasons = (Array.isArray(closed) ? closed : []).filter(text => typeof text === 'string' && text);
+    const said = reasons.length
+        ? `<ul class="edr-reasons">${reasons.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`
+        : '<p class="edr-muted">The server gave no reason.</p>';
+    const read = artifact && typeof artifact === 'object' ? artifact : null;
+    if (!read) {
+        return `<div class="edr-closed" data-view="inside"><p class="edr-closed-said">Closed.</p>${said}</div>`;
+    }
+    const files = (Array.isArray(read.files) ? read.files : []).map(entry => {
+        const name = escapeHtml(String(entry && entry.name ? entry.name : ''));
+        const word = entry && entry.present ? 'is there' : 'is missing';
+        return `<li><code>${name}</code> <span class="edr-muted">${word}</span></li>`;
+    }).join('');
+    const facts = [
+        ['Architecture', read.arch || 'not read'],
+        ['Directory', read.dir || 'not read'],
+        ['State', read.state || 'not read'],
+        ['Driver', read.loaded === null || read.loaded === undefined ? 'not read'
+            : (read.loaded ? 'loaded' : 'not loaded')],
+    ].map(([label, value]) =>
+        `<div class="edr-fact"><span class="edr-fact-name">${escapeHtml(label)}</span> `
+        + `<span class="edr-fact-value">${escapeHtml(String(value))}</span></div>`).join('');
+    // The server folds this same reason into the closed sentence it writes, so printing it
+    // again below the files says one thing twice - which is what the panel looked like in a
+    // browser against the real box. Where the closed list does not carry it, it stands here.
+    const reason = typeof read.reason === 'string' && read.reason ? read.reason : '';
+    const said_already = reason && reasons.some(text => text.includes(reason));
+    const why = reason && !said_already
+        ? `<p class="edr-muted">${escapeHtml(reason)}</p>` : '';
+    return `<div class="edr-closed" data-view="inside"><p class="edr-closed-said">Closed.</p>${said}`
+        + `<div class="edr-part-facts">${facts}</div>`
+        + (files ? `<ul class="edr-reasons">${files}</ul>` : '') + why + '</div>';
+}
+
+function edrClosedHtml(closed, view) {
+    const reasons = closed && typeof closed === 'object' ? closed : {};
+    return (view ? [view] : ['inside', 'kernel']).map(name => {
+        const list = (Array.isArray(reasons[name]) ? reasons[name] : []).filter(text => typeof text === 'string' && text);
+        return `<div class="edr-closed" data-view="${cssToken(name)}"><p class="edr-closed-said">Closed.</p>`
+            + (list.length ? `<ul class="edr-reasons">${list.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`
+                : '<p class="edr-muted">The server gave no reason.</p>') + '</div>';
+    }).join('');
+}
+
+// --- DEFINITION ---------------------------------------------------------------
+
+function edrDefinitionHtml(agent) {
+    const given = agent && typeof agent === 'object' ? agent : null;
+    const list = field => (given && Array.isArray(given[field.key]) ? given[field.key] : []);
+    if (given && given.builtin === true) {
+        const rows = EDR_DEFINITION_FIELDS.map(field => {
+            const values = list(field);
+            return `<dt class="edr-def-name">${escapeHtml(field.label)}</dt><dd class="edr-def-value">`
+                + (values.length ? values.map(value => `<code>${escapeHtml(value)}</code>`).join(' ')
+                    : '<span class="edr-muted">none</span>') + '</dd>';
+        }).join('');
+        return '<p class="edr-muted">This is the built-in agent: its definition is read only. Define an agent of your '
+            + 'own with NEW AGENT.</p>'
+            + `<p class="edr-def-title">${escapeHtml(given.name)} <span class="edr-built">built-in</span></p>`
+            + `<dl class="edr-def">${rows}</dl>`;
+    }
+    const fields = EDR_DEFINITION_FIELDS.map(field => `<label class="edr-field"><span class="edr-field-name">${escapeHtml(field.label)}</span>`
+        + `<textarea id="edr-def-${field.key}" rows="3" spellcheck="false" autocomplete="off" `
+        + `placeholder="${escapeHtml(field.hint)}">${escapeHtml(list(field).join('\n'))}</textarea></label>`).join('');
+    const remove = given && given.id
+        ? `<button type="button" class="btn btn-sm" onclick="edrDelete(${jsArg(given.id)})" `
+          + 'title="Remove this definition from the store; nothing on the box is touched">DELETE</button>' : '';
+    return '<p class="edr-muted">One entry to a line. Names are base names without a path; the signers are the O= or CN= '
+        + 'of the certificate subject a part should carry. The signature checks the parts the names found, and never '
+        + 'finds one.</p>'
+        + '<div class="edr-form"><label class="edr-field"><span class="edr-field-name">Name</span>'
+        + `<input type="text" id="edr-def-name" maxlength="80" autocomplete="off" spellcheck="false" value="${escapeHtml(given ? given.name : '')}"></label>`
+        + `${fields}<div class="edr-form-actions"><button type="button" class="btn btn-sm btn-primary" onclick="edrSave()" `
+        + `title="Store this definition">SAVE</button>${remove}</div></div>`;
+}
+
+// --- The list -----------------------------------------------------------------
+
+function edrRowHtml(agent, selected) {
+    const summary = agent.summary && typeof agent.summary === 'object' ? agent.summary : null;
+    const protection = summary && summary.protection && typeof summary.protection === 'object'
+        ? String(summary.protection.word || 'not read') : '';
+    // The summary carries the signer where every matching part matched the same one; without
+    // it the row said "signed by a listed signer" while the dossier below named the signer.
+    const verdict = summary ? edrVerdictWord({ verdict: summary.loudest, matched: summary.matched }) : '';
+    const counts = summary ? edrCountsWord(summary, []) : 'not counted';
+    const builtin = agent.builtin === true ? ' <span class="edr-built">built-in</span>' : '';
+    const label = `${agent.name}${agent.builtin === true ? ', built-in' : ''}: ${counts}`;
+    return `<button type="button" class="edr-row${selected ? ' selected' : ''}" data-id="${escapeHtml(agent.id)}" `
+        + `aria-pressed="${selected ? 'true' : 'false'}" aria-label="${escapeHtml(label)}" onclick="edrOpen(${jsArg(agent.id)})">`
+        + `<span class="edr-row-name">${escapeHtml(agent.name)}${builtin}</span>`
+        + `<span class="edr-row-counts">${escapeHtml(counts)}</span>`
+        + (summary ? `<span class="edr-row-protection" title="${escapeHtml(protection)}">${escapeHtml(protection)}</span>`
+            + `<span class="edr-row-verdict edr-verdict-${cssToken(edrVerdictKey({ verdict: summary.loudest }))}">${escapeHtml(verdict)}</span>` : '')
+        + '</button>';
+}
+
+// --- Rendering ----------------------------------------------------------------
+
+function edrRenderPosture() {
+    const host = document.getElementById('edr-posture');
+    if (host) host.innerHTML = driversPostureHtml(edrState.posture, edrState.postureError);
+}
+
+// What the tab has to say beside its panels, as text: the store of own agents that
+// could not be read (Defender stays) and the last thing a SAVE or DELETE answered.
+function edrRenderNotice() {
+    const host = document.getElementById('edr-notice');
+    if (!host) return;
+    const lines = [];
+    if (edrState.agentsError) {
+        lines.push('The own agents could not be read, so only the built-in one is listed: ' + edrState.agentsError);
+    }
+    if (edrState.notice) lines.push(edrState.notice);
+    host.textContent = lines.join('\n');
+    host.hidden = !lines.length;
+}
+
+function edrRenderRows() {
+    const host = document.getElementById('edr-rows');
+    const head = document.getElementById('edr-list-head');
+    if (head) head.textContent = edrState.agents.length ? `AGENTS · ${edrState.agents.length}` : 'AGENTS';
+    if (!host) return;
+    if (edrState.error) host.innerHTML = edrEmptyHtml(edrState.error);
+    else if (!edrState.loaded) host.innerHTML = edrEmptyHtml('Reading the agents of this box…');
+    else if (!edrState.agents.length) host.innerHTML = edrEmptyHtml('No agent is defined.');
+    else host.innerHTML = edrState.agents.map(agent => edrRowHtml(agent, agent.id === edrState.selected)).join('');
+}
+
+function edrRenderBehaviour() {
+    const host = document.getElementById('edr-behaviour');
+    if (host) host.innerHTML = edrState.dossier ? edrBehaviourHtml(edrState.dossier) : edrDossierWaitingHtml();
+}
+
+// What a panel of the dossier says while there is none
+function edrDossierWaitingHtml() {
+    if (edrState.dossierError) return edrEmptyHtml('No dossier.');
+    if (edrState.editing === 'new') return edrEmptyHtml('Save the new agent to see its parts.');
+    return edrEmptyHtml(edrState.selected ? 'Reading the dossier of this agent…' : 'Choose an agent.');
+}
+
+// The form is drawn again only when another agent is shown: a refresh must not take
+// what was typed into it.
+function edrRenderDefinition() {
+    const host = document.getElementById('edr-definition');
+    if (!host) return;
+    // waiting and failed are keys of their own: a form is redrawn when what stands in its place changes
+    const key = edrState.editing === 'new' ? ':new' : edrState.dossier && edrState.dossier.agent
+        ? String(edrState.dossier.agent.id)
+        : edrState.dossierError ? `:error:${edrState.dossierError}` : `:waiting:${edrState.selected}`;
+    if (host.dataset.agent === key && host.innerHTML) return;
+    host.dataset.agent = key;
+    if (edrState.editing === 'new') host.innerHTML = edrDefinitionHtml(null);
+    else host.innerHTML = edrState.dossier ? edrDefinitionHtml(edrState.dossier.agent) : edrDossierWaitingHtml();
+}
+
+function edrRenderDossier() {
+    const dossier = edrState.dossier;
+    const parts = document.getElementById('edr-parts');
+    if (parts) {
+        parts.innerHTML = dossier ? edrPartsHtml(dossier)
+            : edrState.dossierError ? edrEmptyHtml(`The dossier of this agent could not be read: ${edrState.dossierError}`)
+                : edrDossierWaitingHtml();
+    }
+    edrRenderBehaviour();
+    const hooks = document.getElementById('edr-hooks');
+    if (hooks) hooks.innerHTML = dossier ? edrHooksHtml(dossier.hooks, dossier.agent) : edrDossierWaitingHtml();
+    for (const view of ['inside', 'kernel']) {
+        const host = document.getElementById(`edr-${view}`);
+        if (!host) continue;
+        if (!dossier) {
+            host.innerHTML = edrDossierWaitingHtml();
+            continue;
+        }
+        // KERNEL is the one of the two that can open today: where the probe cleared this box,
+        // the callback questions of this agent stand under the reasons. INSIDE needs PPL and
+        // stays closed, so it never grows a control.
+        if (view === 'inside') {
+            host.innerHTML = edrInsideHtml((dossier.closed || {}).inside, edrState.ppl);
+            continue;
+        }
+        // KERNEL belongs to the KERNEL VIEWS block: it owns the state, the questions and the
+        // answer, and an element with two writers loses whichever wrote first.
+        kdState.closed = dossier.closed;
+        kdRenderEdrPanel(dossier.closed);
+    }
+    edrRenderDefinition();
+}
+
+function edrRender() {
+    edrRenderPosture();
+    edrRenderNotice();
+    edrRenderRows();
+    edrRenderDossier();
+}
+
+// --- Loading ------------------------------------------------------------------
+
+async function edrLoadAgents() {
+    const r = await edrApi('/api/edr/agents');
+    if (r.ok) {
+        edrState.agents = Array.isArray(r.data.agents) ? r.data.agents.filter(a => a && typeof a === 'object') : [];
+        edrState.agentsError = typeof r.data.agents_error === 'string' ? r.data.agents_error : '';
+        edrState.error = '';
+        edrState.loaded = true;
+    } else {
+        edrState.error = edrErrorText(r);
+    }
+    return r.ok;
+}
+
+async function edrLoadPosture() {
+    const r = await edrApi('/api/posture');
+    edrState.postureError = r.ok ? '' : edrErrorText(r);
+    if (r.ok) edrState.posture = r.data;
+    return r.ok;
+}
+
+// An agent was chosen: its dossier. Another agent opened meanwhile makes the answer
+// stale, and it is dropped. The process chosen in BEHAVIOUR is kept while the same
+// agent is read again, and asked of Sysmon again.
+async function edrOpen(id) {
+    const key = String(id ?? '');
+    const same = edrState.selected === key;
+    edrState.selected = key;
+    edrState.editing = '';
+    edrState.dossierError = '';
+    if (!same) {
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+        edrState.behaviourError = '';
+    }
+    edrRender();
+    const r = await edrApi(`/api/edr/agents/${encodeURIComponent(key)}`);
+    if (edrState.selected !== key) return false;
+    if (typeof r.data.agents_error === 'string') edrState.agentsError = r.data.agents_error;
+    if (r.ok && r.data.dossier && typeof r.data.dossier === 'object') {
+        edrState.dossier = r.data.dossier;
+    } else {
+        edrState.dossier = null;
+        edrState.dossierError = r.ok ? 'The server answered without a dossier.' : edrErrorText(r);
+    }
+    edrRender();
+    if (edrState.dossier && same && edrState.behaviourPid) edrShowBehaviour(edrState.behaviourPid);
+    return !!edrState.dossier;
+}
+
+// Read everything again: the agents, the posture and the dossier that is open.
+async function edrRefresh() {
+    const answers = await Promise.all([edrLoadAgents(), edrLoadPosture(), edrLoadPpl()]);
+    const known = edrState.agents.some(agent => agent.id === edrState.selected);
+    if (edrState.loaded && edrState.agents.length && edrState.editing !== 'new' && !known) {
+        edrState.selected = edrState.agents[0].id;
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+    }
+    edrRender();
+    if (edrState.selected) await edrOpen(edrState.selected);
+    return answers.every(Boolean);
+}
+
+// What the inside view waits for. A failure here is not an error of the tab: INSIDE then says
+// the closed reasons alone, which is what it said before this was read.
+async function edrLoadPpl() {
+    const answer = await edrApi('/api/ppl/status');
+    edrState.ppl = answer.ok && answer.data && typeof answer.data === 'object' ? answer.data.artifact : null;
+    return true;
+}
+
+function edrTabShown() {
+    edrRender();
+    edrRefresh();
+}
+
+// --- BEHAVIOUR: what Sysmon recorded of one process -----------------------------
+
+async function edrShowBehaviour(pid) {
+    const key = String(pid ?? '');
+    // Another pid is another question and clears the panel; the same pid is a re-read, and
+    // blanking it to "Reading..." only to fill it with the same rows is a flicker that reads
+    // as the data changing.
+    if (edrState.behaviourPid !== key) edrState.behaviour = null;
+    edrState.behaviourPid = key;
+    edrState.behaviourError = '';
+    edrRenderBehaviour();
+    const r = await edrApi(`/api/sysmon?pid=${encodeURIComponent(key)}&max=${EDR_BEHAVIOUR_MAX}`);
+    if (edrState.behaviourPid !== key) return false;
+    const events = Array.isArray(r.data) ? r.data : [];
+    if (r.ok && events.length === 1 && events[0] && typeof events[0].error === 'string') {
+        edrState.behaviour = [];
+        edrState.behaviourError = events[0].error;
+    } else if (r.ok && Array.isArray(r.data)) {
+        edrState.behaviour = events.filter(ev => ev && typeof ev === 'object');
+    } else {
+        edrState.behaviour = [];
+        edrState.behaviourError = edrErrorText(r);
+    }
+    edrRenderBehaviour();
+    return !edrState.behaviourError;
+}
+
+// The instance dossier of the process. A PID TDC has no instance of is not opened: the
+// dossier would be empty, and the toast says why.
+function edrOpenProcess(pid) {
+    const key = String(pid ?? '');
+    const known = typeof state === 'object' && state && state.processes && state.processes[key];
+    if (!known) {
+        showToast('info', 'No instance dossier', `TDC's process list has no instance with PID ${key}, so there is `
+            + 'no instance dossier to open. What Sysmon recorded of it is in BEHAVIOUR.');
+        return false;
+    }
+    openProcessDetail(key);
+    return true;
+}
+
+// The search of LOGS for this process: by its image where the dossier knows it, else by its PID alone.
+function edrOpenLogs(pid) {
+    const key = String(pid ?? '');
+    const parts = edrState.dossier && Array.isArray(edrState.dossier.parts) ? edrState.dossier.parts : [];
+    const part = parts.find(item => item && String(item.pid) === key && item.path);
+    return openLogsTab((part ? `image=${logsQuote(part.path)} ` : '') + `pid=${logsQuote(key)}`);
+}
+
+// A driver part's record in DRIVERS: the tab opens, and the record with it. DRIVERS reads the
+// records itself, and shows the one chosen as soon as they are there.
+async function edrOpenDriver(sha256) {
+    switchTab('drivers');
+    // DRIVERS holds its records under the lower-case digest and compares as it holds them, so
+    // an upper-case hash from here jumped to a dossier that stayed empty.
+    return driverOpenDetail(String(sha256 || '').toLowerCase());
+}
+
+// --- DEFINITION: NEW AGENT, SAVE, DELETE ----------------------------------------
+
+function edrFieldValue(name) {
+    const field = document.getElementById(`edr-def-${name}`);
+    return field ? String(field.value ?? '') : '';
+}
+
+function edrLines(text) {
+    return String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+}
+
+function edrForgetDefinition() {
+    const host = document.getElementById('edr-definition');
+    if (host) host.dataset.agent = '';
+}
+
+function edrNew() {
+    edrState.editing = 'new';
+    edrState.selected = '';
+    edrState.dossier = null;
+    edrState.dossierError = '';
+    edrState.behaviour = null;
+    edrState.behaviourPid = '';
+    edrState.behaviourError = '';
+    edrState.notice = '';
+    edrForgetDefinition();
+    const fold = document.getElementById('edr-fold');
+    if (fold) fold.open = true;
+    edrRender();
+    const name = document.getElementById('edr-def-name');
+    if (name && typeof name.focus === 'function') name.focus();
+    return true;
+}
+
+// The definition as typed, to the store. A refusal is said in the notice and the form is
+// left as it was: what was typed is not drawn over.
+async function edrSave() {
+    const body = { name: edrFieldValue('name').trim() };
+    for (const field of EDR_DEFINITION_FIELDS) body[field.key] = edrLines(edrFieldValue(field.key));
+    const own = edrState.editing === 'new' ? null : edrState.dossier && edrState.dossier.agent;
+    if (own && own.id && own.builtin !== true) body.id = own.id;
+    const r = await edrApi('/api/edr/agents', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+        edrState.notice = edrErrorText(r);
+        edrRenderNotice();
+        showToast('error', 'The agent was not saved', edrState.notice);
+        return false;
+    }
+    const saved = r.data.agent && typeof r.data.agent === 'object' ? r.data.agent : null;
+    edrState.notice = '';
+    edrState.editing = '';
+    edrState.selected = saved ? String(saved.id) : edrState.selected;
+    edrState.dossier = null;
+    edrForgetDefinition();
+    await edrRefresh();
+    return true;
+}
+
+async function edrDelete(id) {
+    const key = String(id ?? '');
+    const known = edrState.dossier && edrState.dossier.agent && edrState.dossier.agent.id === key
+        ? edrState.dossier.agent : edrState.agents.find(agent => agent.id === key);
+    const name = known && known.name ? known.name : key;
+    if (typeof confirm !== 'function'
+        || !confirm(`Delete the agent '${name}'? Its definition is removed from the store. Nothing on the box is touched.`)) {
+        return false;
+    }
+    const r = await edrApi(`/api/edr/agents/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    if (!r.ok) {
+        edrState.notice = edrErrorText(r);
+        edrRenderNotice();
+        showToast('error', 'The agent was not deleted', edrState.notice);
+        return false;
+    }
+    edrState.notice = '';
+    if (edrState.selected === key) {
+        edrState.selected = '';
+        edrState.dossier = null;
+        edrState.behaviour = null;
+        edrState.behaviourPid = '';
+    }
+    edrForgetDefinition();
+    await edrRefresh();
+    return true;
+}
+
+// =============================================
+// KERNEL VIEWS
+// =============================================
+//
+// What a local kernel debugger says - in the KERNEL panel of the DRIVERS dossier, in the
+// KERNEL section of EDR HUNTING, and in the KD panel that holds the session.
+//
+// The one rule of this block: nothing here decides whether this box can be asked. That was
+// measured on the box by scripts\probe-local-kd.ps1, and /api/kd/status reports the
+// measurement. Without one the verdict is `unprobed`, which is a sentence of its own and not
+// "does not work"; a query the status calls unavailable is shown as its reason, never as a
+// button that would answer nothing.
+
+let kdState = { status: null, statusError: '', output: '', outputError: '', busy: false, notice: '',
+    // the kernel reasons of the chosen agent, handed over by the EDR block so that this
+    // block is the only writer of #edr-kernel
+    closed: null };
+
+// One sentence per verdict. `unprobed` names the script, because the next step belongs to the
+// reader; the other three carry the reason the box itself gave.
+const KD_VERDICT_SAID = {
+    unprobed: 'Nothing has measured local kernel debugging on this box yet, and this panel does not guess:',
+    refused: 'This box refuses local kernel debugging:',
+    unavailable: 'No kernel debugger is installed for this architecture:',
+    error: 'The measurement could not finish:',
+};
+
+// What a local session cannot do at all. Said out loud, because a console that offered it
+// and then answered nothing would cost the trust of everything else here.
+const KD_SAID_LOCAL = 'A local session reads memory. It cannot break in, step, show registers or stacks, '
+    + 'or write a dump: those commands do not work locally and are not offered.';
+
+// Which named query needs what filled in, mirrored from kd_session.QUERIES. A test holds the
+// two tables equal: without this the panel sent the driver's service name to every query it
+// rendered, and `minifilters` - which takes no argument - answered 400 every time.
+const KD_QUERY_ARGUMENT = {
+    driver_object: 'name', device_object: 'address', minifilters: null,
+    process_callbacks: null, thread_callbacks: null, image_callbacks: null,
+    process_protection: 'address',
+};
+
+function kdQuery(status, name) {
+    const queries = status && typeof status === 'object' && status.queries && typeof status.queries === 'object'
+        ? status.queries : {};
+    const entry = queries[name];
+    return entry && typeof entry === 'object' ? entry : { available: false, reason: '' };
+}
+
+// The state of the box, as the status reports it: the verdict with its reason, the debugger
+// that would run, the two posture switches a session depends on, and the symbol store.
+function kdStateHtml(status) {
+    if (!status || typeof status !== 'object') {
+        return '<p class="kd-muted">The state of local kernel debugging has not been read yet.</p>';
+    }
+    const probe = status.probe && typeof status.probe === 'object' ? status.probe : {};
+    const verdict = typeof probe.verdict === 'string' ? probe.verdict : 'unprobed';
+    const said = KD_VERDICT_SAID[verdict] || '';
+    const symbols = status.symbols && typeof status.symbols === 'object' ? status.symbols : {};
+    const posture = status.posture && typeof status.posture === 'object' ? status.posture : {};
+    const rows = [
+        ['Debugger', status.exe || 'not read'],
+        ['Architecture', status.arch || 'not read'],
+        ['Secure Boot', kdSwitchWord(posture.secure_boot)],
+        ['Kernel debugging', kdSwitchWord(posture.kernel_debug)],
+        ['Symbols', `${symbols.state || 'not read'} \u2014 ${symbols.reason || 'nothing was read'}`],
+    ];
+    const facts = rows.map(([label, value]) =>
+        `<div class="kd-fact"><span class="kd-fact-name">${escapeHtml(label)}</span>`
+        + `<span class="kd-fact-value">${escapeHtml(String(value))}</span></div>`).join('');
+    const head = verdict === 'works'
+        ? '<span class="kd-verdict" data-verdict="works">A local session can be opened on this box.</span>'
+        : `<span class="kd-verdict" data-verdict="${cssToken(verdict)}">${escapeHtml(said)} `
+          + `${escapeHtml(probe.reason || 'no reason was given')}</span>`;
+    const session = status.session
+        ? `<span class="kd-session">Session ${escapeHtml(String(status.session))} is open.</span>` : '';
+    return `<div class="kd-state-box" data-verdict="${cssToken(verdict)}">${head}${session}`
+        + `<div class="kd-facts">${facts}</div></div>`;
+}
+
+function kdSwitchWord(value) {
+    if (value === null || value === undefined) return 'not read';
+    return value ? 'on' : 'off';
+}
+
+// The closed state, as both KERNEL panels show it while there is nothing to ask: the sentence
+// of the verdict and its reason, and no control at all.
+function kdClosedHtml(status) {
+    const probe = status && typeof status === 'object' && status.probe && typeof status.probe === 'object'
+        ? status.probe : { verdict: 'unprobed' };
+    const verdict = typeof probe.verdict === 'string' ? probe.verdict : 'unprobed';
+    const said = KD_VERDICT_SAID[verdict] || KD_VERDICT_SAID.unprobed;
+    return `<div class="kd-closed" data-verdict="${cssToken(verdict)}"><p class="kd-muted">${escapeHtml(said)} `
+        + `${escapeHtml(probe.reason || 'no reason was given')}</p></div>`;
+}
+
+// One control per named query, and for a query that cannot be asked its reason in its place.
+function kdQueriesHtml(status, only, argument) {
+    const names = Array.isArray(only) && only.length ? only
+        : ['driver_object', 'device_object', 'minifilters', 'process_callbacks', 'thread_callbacks',
+           'image_callbacks', 'process_protection'];
+    // Where no query can be asked because the box was never measured or refuses, every one of
+    // them carries the same sentence - and the state box above has already said it once. Seven
+    // copies of one reason is noise a reader scrolls past, so the list stays out of the way.
+    // Measured in the browser against the real box, where it printed the same 300 characters
+    // seven times.
+    if (!kdWorks()) return '';
+    const items = names.map(name => {
+        const entry = kdQuery(status, name);
+        const label = escapeHtml(kdQueryLabel(name, status));
+        if (!entry.available) {
+            return `<li class="kd-query" data-query="${cssToken(name)}" data-available="false">`
+                + `<span class="kd-query-name">${label}</span>`
+                + `<span class="kd-muted">${escapeHtml(entry.reason || 'this query cannot be asked here')}</span></li>`;
+        }
+        // Only a query that takes an argument gets one, and a query that needs one and has
+        // none is not offered: a button that answers 400 is a button that does nothing.
+        const wants = KD_QUERY_ARGUMENT[name] || null;
+        const arg = wants && argument !== undefined && argument !== null ? String(argument) : '';
+        if (wants && !arg) {
+            return `<li class="kd-query" data-query="${cssToken(name)}" data-available="false">`
+                + `<span class="kd-query-name">${label}</span>`
+                + `<span class="kd-muted">this query needs ${escapeHtml(wants === 'name' ? 'a driver name'
+                    : 'an address')}, and this panel has none for it</span></li>`;
+        }
+        return `<li class="kd-query" data-query="${cssToken(name)}" data-available="true">`
+            + `<button type="button" class="btn btn-sm" onclick="kdRunQuery(${jsArg(name)}, ${jsArg(arg)})" `
+            + `title="Ask the open session">${label}</button></li>`;
+    }).join('');
+    return `<ul class="kd-queries-list">${items}</ul>`;
+}
+
+// The label the server carries for a query (kd_session.QUERIES[name]["label"]), and its
+// machine name only where the status has not been read yet.
+function kdQueryLabel(name, status) {
+    const entry = kdQuery(status, name);
+    return typeof entry.label === 'string' && entry.label ? entry.label : String(name || '').replace(/_/g, ' ');
+}
+
+// The answer, and above it what a local session cannot do.
+function kdOutputHtml(state) {
+    const read = state && typeof state === 'object' ? state : {};
+    const error = read.outputError
+        ? `<p class="kd-error">${escapeHtml(String(read.outputError))}</p>` : '';
+    const output = read.output
+        ? `<code class="kd-answer">${escapeHtml(String(read.output))}</code>`
+        : '<p class="kd-muted">No answer yet.</p>';
+    return `<p class="kd-muted kd-limits">${escapeHtml(KD_SAID_LOCAL)}</p>${error}${output}`;
+}
+
+// --- the page ------------------------------------------------------------------------------
+
+// The KERNEL section of EDR HUNTING: the reasons while the kernel cannot be asked, and the
+// agent's own questions with their answer where it can. One writer for this element - the EDR
+// block calls this instead of writing it itself, so that an answer has somewhere to land.
+// Before this, its buttons wrote into the DRIVERS tab and a click looked like nothing at all.
+function kdRenderEdrPanel(closed) {
+    const host = document.getElementById('edr-kernel');
+    if (!host) return;
+    const reasons = (closed && typeof closed === 'object' ? closed.kernel : null) || [];
+    if (!kdWorks()) {
+        host.innerHTML = kdEdrReasonsHtml(reasons) + kdClosedHtml(kdState.status);
+        return;
+    }
+    // It can be asked: the reasons would read as "closed" over working controls.
+    host.innerHTML = kdQueriesHtml(kdState.status,
+        ['process_callbacks', 'thread_callbacks', 'image_callbacks'])
+        + '<p class="kd-muted">The protection of this agent\'s process from the kernel needs its '
+        + '_EPROCESS address, which nothing in this tab has: ask `!process 0 0` in the KD panel of '
+        + 'DRIVERS and pass the address there.</p>'
+        + kdOutputHtml(kdState);
+}
+
+function kdEdrReasonsHtml(reasons) {
+    const list = (Array.isArray(reasons) ? reasons : []).filter(text => typeof text === 'string' && text);
+    return list.length
+        ? `<ul class="edr-reasons">${list.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul>` : '';
+}
+
+function kdRender() {
+    const state = document.getElementById('kd-state');
+    if (state) state.innerHTML = kdState.statusError
+        ? `<p class="kd-error">The state of local kernel debugging could not be read: ${escapeHtml(kdState.statusError)}</p>`
+        : kdStateHtml(kdState.status);
+    const queries = document.getElementById('kd-queries');
+    if (queries) queries.innerHTML = kdState.status ? kdQueriesHtml(kdState.status) : '';
+    const output = document.getElementById('kd-output');
+    if (output) output.innerHTML = kdOutputHtml(kdState);
+    const notice = document.getElementById('kd-notice');
+    if (notice) {
+        notice.textContent = kdState.notice || '';
+        notice.hidden = !kdState.notice;
+    }
+    kdRenderConsole();
+    kdRenderDriverPanel();
+    kdRenderEdrPanel(kdState.closed);
+}
+
+// The console is closed while this box cannot be asked, and says why on the control itself.
+// The query buttons go away for the same reason: a field and a RUN that stand there as if they
+// worked are the defect the whole panel exists against. Measured in the browser against the
+// real box, where `refused` left both of them enabled under the sentence that said no.
+function kdRenderConsole() {
+    const open = kdWorks();
+    const why = open ? 'Send this command to the open session'
+        : (kdReason() || 'local kernel debugging cannot be asked on this box');
+    for (const id of ['kd-command', 'kd-run']) {
+        const control = document.getElementById(id);
+        if (!control) continue;
+        control.disabled = !open;
+        control.title = why;
+    }
+}
+
+// The reason the box itself gave, out of the measurement. Empty while nothing has been read:
+// a sentence of ours here would be a guess about a box nobody asked.
+function kdReason() {
+    const probe = kdState.status && kdState.status.probe;
+    const reason = probe && typeof probe === 'object' ? probe.reason : null;
+    return typeof reason === 'string' && reason ? reason : '';
+}
+
+// The KERNEL panel of the DRIVERS dossier: the three driver questions for the chosen driver,
+// or the named state while there is nothing to ask.
+function kdRenderDriverPanel() {
+    const host = document.getElementById('drivers-kernel-body');
+    if (!host) return;
+    const name = kdDriverName();
+    if (!kdWorks()) {
+        host.innerHTML = kdClosedHtml(kdState.status);
+        return;
+    }
+    if (!name) {
+        host.innerHTML = '<p class="kd-muted">Choose a driver in the list to ask the kernel about it.</p>';
+        return;
+    }
+    host.innerHTML = kdQueriesHtml(kdState.status, ['driver_object', 'minifilters'], name)
+        + kdOutputHtml(kdState);
+}
+
+// The name of the chosen driver, as the kernel knows it: a driver object is named by its
+// service, not by its file, so a record without one cannot be asked for.
+function kdDriverName() {
+    const record = typeof driversState === 'object' && driversState ? driversState.record : null;
+    const loaded = record && typeof record === 'object' ? record.loaded : null;
+    const service = loaded && typeof loaded === 'object' ? loaded.service : null;
+    return typeof service === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(service) ? service : '';
+}
+
+function kdWorks() {
+    const probe = kdState.status && kdState.status.probe;
+    return !!(probe && typeof probe === 'object' && probe.verdict === 'works');
+}
+
+async function kdRefresh() {
+    try {
+        const answer = await fetch('/api/kd/status');
+        const body = await answer.json();
+        if (!answer.ok) throw new Error(body && body.error ? body.error : `HTTP ${answer.status}`);
+        kdState.status = body;
+        kdState.statusError = '';
+    } catch (e) {
+        kdState.status = null;
+        kdState.statusError = e && e.message ? e.message : String(e);
+    }
+    kdRender();
+    return !kdState.statusError;
+}
+
+async function kdOpen() {
+    return kdPost('/api/kd/open', {}, body => {
+        kdState.notice = `Session ${body.session} is open.`;
+        return kdRefresh();
+    });
+}
+
+async function kdClose() {
+    const session = kdState.status && kdState.status.session;
+    if (!session) {
+        kdState.notice = 'No session is open.';
+        kdRender();
+        return false;
+    }
+    return kdPost('/api/kd/close', { session }, () => {
+        kdState.notice = 'The session is closed.';
+        kdState.output = '';
+        return kdRefresh();
+    });
+}
+
+async function kdRunQuery(name, argument) {
+    const session = await kdSession();
+    if (!session) return false;
+    const body = { session, name };
+    if (argument) body.argument = argument;
+    return kdPost('/api/kd/query', body, answer => {
+        kdState.output = `${answer.command}\n\n${answer.output}`;
+        kdState.outputError = '';
+        kdRender();
+        return true;
+    });
+}
+
+async function kdRunCommand() {
+    const field = document.getElementById('kd-command');
+    const command = field && field.value ? field.value.trim() : '';
+    if (!command) {
+        kdState.notice = 'Type a read-only command first.';
+        kdRender();
+        return false;
+    }
+    const session = await kdSession();
+    if (!session) return false;
+    return kdPost('/api/kd/command', { session, command }, answer => {
+        kdState.output = `${command}\n\n${answer.output}`;
+        kdState.outputError = '';
+        kdRender();
+        return true;
+    });
+}
+
+function kdOnCommandKey(event) {
+    if (event && event.key === 'Enter') kdRunCommand();
+}
+
+// The open session, opened on the first ask. A box the probe did not clear is not asked at all.
+async function kdSession() {
+    if (!kdState.status) await kdRefresh();
+    if (!kdWorks()) {
+        kdState.notice = (kdState.status && kdState.status.probe && kdState.status.probe.reason)
+            || 'local kernel debugging has not been measured on this box';
+        kdRender();
+        return '';
+    }
+    if (kdState.status.session) return kdState.status.session;
+    await kdOpen();
+    return (kdState.status && kdState.status.session) || '';
+}
+
+async function kdPost(url, body, onOk) {
+    if (kdState.busy) return false;
+    kdState.busy = true;
+    try {
+        const answer = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify(body) });
+        const read = await answer.json();
+        if (!answer.ok) {
+            kdState.outputError = read && read.error ? read.error : `HTTP ${answer.status}`;
+            kdState.notice = kdState.outputError;
+            kdRender();
+            return false;
+        }
+        kdState.notice = '';
+        return await onOk(read);
+    } catch (e) {
+        kdState.outputError = e && e.message ? e.message : String(e);
+        kdRender();
+        return false;
+    } finally {
+        kdState.busy = false;
+    }
 }
