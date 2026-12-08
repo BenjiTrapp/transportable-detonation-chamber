@@ -2135,3 +2135,30 @@ def test_the_five_sentences_an_earlier_review_asked_for_are_there():
 def test_the_summary_row_names_the_matched_signer_in_the_api_page():
     api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
     assert "`matched`, the signer where that verdict is `match`" in api
+
+
+def test_nothing_reads_the_clock_the_deprecated_way():
+    """KV-6: `datetime.utcnow()` is deprecated from 3.12 on, and the suite ran with its warning.
+
+    `scripts/build-wiki.py` says so at both of its own clock reads; the tests compare against
+    what it writes, so they read the clock the same way.
+
+    The check walks the syntax tree and looks for the **call**. Two earlier versions searched
+    the text - first for the word, then for the call as text - and each failed on its own
+    source, once on a string literal and once on this docstring. Prose that names a function
+    is not a call to it, and only the parser knows the difference.
+    """
+    import ast
+
+    called = []
+    for folder in ("tests", "scripts", "webui"):
+        for name in sorted(os.listdir(os.path.join(ROOT, folder))):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(ROOT, folder, name)
+            tree = ast.parse(open(path, encoding="utf-8").read(), filename=path)
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "utcnow"):
+                    called.append(f"{folder}/{name}:{node.lineno}")
+    assert not called, "utcnow() is deprecated from Python 3.12 on: " + ", ".join(called)

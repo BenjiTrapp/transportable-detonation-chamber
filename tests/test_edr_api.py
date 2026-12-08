@@ -692,3 +692,30 @@ def test_a_body_that_names_an_id_replaces_that_agent_and_not_the_one_its_name_ma
     assert "second" in agents, "the agent its name made is untouched"
     whole = client.get("/api/edr/agents/shared").get_json()["dossier"]["agent"]
     assert whole["processes"] == ["c.exe"], "the replacement holds only the new definition"
+
+
+def test_a_part_missing_from_a_source_that_left_entries_out_is_unread_through_the_route(box, client, monkeypatch):
+    """EDR-15: the module was tested, the route was not.
+
+    A source that answered but had to leave rows out cannot say that a name is absent. The
+    part is `unread` with that reason - not `expected`, which would read as "this box does not
+    have it" - and this is the whole way from the snapshot to the JSON a reader sees.
+    """
+    real = box._edr_snapshot
+
+    def skipping():
+        snap = real()
+        snap["services"]["skipped"] = {"count": 3, "detail": "a service key was refused"}
+        return snap
+
+    monkeypatch.setattr(box, "_edr_snapshot", skipping)
+    client.post("/api/edr/agents", json={"name": "Acme", "services": ["NoSuchSvc"]})
+    dossier = client.get("/api/edr/agents/acme").get_json()["dossier"]
+    part = next(p for p in dossier["parts"] if p["name"] == "NoSuchSvc")
+    assert part["state"] == "unread", part
+    assert "left out" in part["unread_reason"] and "3" in part["unread_reason"]
+    assert "a service key was refused" in part["unread_reason"]
+    # and the dossier's own sources block names the same thing (EDR-13)
+    assert part["unread_reason"] == dossier["sources"]["services"]
+    # the part is not counted as found, and not as absent either
+    assert dossier["summary"]["unread"] >= 1 and dossier["summary"]["expected"] == 0

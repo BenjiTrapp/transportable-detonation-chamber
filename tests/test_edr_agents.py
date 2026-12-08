@@ -480,3 +480,66 @@ def test_the_summary_names_no_signer_where_the_loudest_is_not_a_match():
     parts = with_signatures(find_parts(d, snap(processes=rows), []), answers, None, d["signers"])
     out = summary(parts)
     assert out["loudest"] == "mismatch" and out["matched"] is None
+
+
+# --- the four tests the review named as missing (EDR-6) --------------------------------------
+
+def test_the_hits_are_cut_at_the_cap_and_the_count_is_the_whole_number():
+    """EDR-6: nothing drove the cap, so a reader could have been told 200 was all there was.
+
+    `count` is every deviation that matched; `hits` is what the page can show. The two have to
+    differ, visibly, or a cut list reads as a complete one.
+    """
+    from edr_agents import _HOOK_CAP
+    d = validate({"name": "Acme", "processes": ["a.exe"], "modules": ["umppc*.dll"]})
+    many = [{"id": "m1", "at": "t", "process": "p", "pid": 1,
+             "deviations": [{"target_owner": "umppc16000.dll", "name": f"Nt{i}"} for i in range(_HOOK_CAP + 50)]}]
+    out = hooks(d, many)
+    assert out["state"] == "found"
+    assert out["count"] == _HOOK_CAP + 50, "the count is every hit, not the shown ones"
+    assert len(out["hits"]) == _HOOK_CAP
+    assert str(_HOOK_CAP + 50) in out["detail"], out["detail"]
+    assert out["measurements"] == 1
+
+
+def test_found_counts_the_three_states_that_were_actually_found():
+    """EDR-6: `summary.found` is the number the agent list row shows, and nothing drove it."""
+    d = validate({"name": "Acme", "processes": ["a.exe", "gone.exe"], "services": ["s1"],
+                  "minifilters": ["f1"], "drivers": ["d1.sys"]})
+    out = summary(find_parts(d, snap(processes=[{"pid": 1, "image": r"C:\a\a.exe", "started": 1.0,
+                                                 "protection": None}],
+                                     services=[{"name": "s1", "type": 16, "state": "stopped", "path": None}],
+                                     minifilters=[{"name": "f1", "altitude": "1", "frame": 0, "instances": 1}]),
+                             []))
+    # running (the process) + present (the stopped service) + loaded (the minifilter) = 3
+    assert out["found"] == 3
+    # gone.exe and d1.sys were looked for in sources that answered: both expected
+    assert out["expected"] == 2
+    assert out["unread"] == 0
+
+
+@pytest.mark.parametrize("given,kept", [
+    (["  MsMpEng.exe  ", "MsMpEng.exe"], ["MsMpEng.exe"]),
+    (["a.exe", "A.EXE", "b.exe"], ["a.exe", "b.exe"]),
+    (["a.exe", "", "   ", "b.exe"], ["a.exe", "b.exe"]),
+])
+def test_validate_trims_and_drops_repeats_without_regard_to_case(given, kept):
+    """EDR-6: the page promises it ("Empty entries and repeats ... are dropped") and nothing
+    held the promise. The first spelling is the one kept."""
+    assert validate({"name": "Acme", "processes": given})["processes"] == kept
+
+
+def test_an_attestation_signature_is_not_attested_for_an_agent_that_names_microsoft():
+    """EDR-6: `attested` says "Microsoft signed it, not who made it", which is a finding about
+    a third-party driver. For an agent whose signers name Microsoft, that is the answer the
+    definition asked for - so the verdict is the match, not the warning.
+    """
+    answer = {"status": "Valid", "signer": "Microsoft Windows Hardware Compatibility Publisher",
+              "publisher": "CN=Microsoft Windows Hardware Compatibility Publisher, O=Microsoft Corporation"}
+    # the agent that names Microsoft gets the match
+    out = signature_verdict(answer, ["Microsoft Corporation"], None)
+    assert out["verdict"] == "match" and out["matched"] == "Microsoft Corporation"
+    # an agent that names its own vendor gets the attestation finding
+    other = signature_verdict(answer, ["Acme Corp"], None)
+    assert other["verdict"] == "attested"
+    assert "not who made it" in other["detail"]
