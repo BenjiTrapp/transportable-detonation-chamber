@@ -49,10 +49,15 @@ mehr. **Vagrant ist nicht mehr in den Arch-Repos**, nur noch im AUR (2.4.9-1).
 ## Nicht-Ziele
 
 - **Keine Tarnung gegen VM-Erkennung.** Kein DMI-/CPUID-Maskieren, kein
-  Entfernen der Guest Additions. Die zwei Befunde werden dokumentiert, nicht
-  behandelt: Guest Additions machen die Box erkennbar, und TDCs eigener
-  DRIVERS-Tab meldet den VirtualBox-Treiber als von Microsofts Blockliste
-  gedeckt (`webui/driver_policy.py` nennt ihn beim Namen).
+  Entfernen von Treibern. Was die VM erkennbar macht, wird dokumentiert, nicht
+  behandelt. *Korrigiert bei der Umsetzung:* die zwei Befunde, die hier zuerst
+  standen, stimmen beide nicht. Die Box wird **ohne** Guest Additions gebaut
+  (`guest_additions_mode = "disable"` im Packer-Template der Box), und der
+  DRIVERS-Tab meldet den Gast **nicht**: die einzige VirtualBox-Regel der
+  Blockliste ist der Publisher `innotek GmbH` (Builds von 2007/08), keine
+  Dateinamen-Regel nennt einen VirtualBox-Treiber, und der Katalog vergleicht nur
+  Digests. Erkennbar bleibt die VM über die MAC-Präfix `08:00:27` und die
+  Firmware-Strings `innotek GmbH` / `VirtualBox`.
 - Kein libvirt/KVM-Pfad, obwohl Arch ihn bequem hergibt.
 - Kein zweites NIC (Host-only, Bridged). NAT bleibt, die Port-Forwards sind der
   Weg hinein.
@@ -127,7 +132,7 @@ mehr. **Vagrant ist nicht mehr in den Arch-Repos**, nur noch im AUR (2.4.9-1).
 - **Ansatz 1.**
 - Zielhost: ein Arch-Rechner, x86_64. Sonst identischer Aufbau.
 - VirtualBox kommt **neben** Hyper-V und UTM, ersetzt also keinen der beiden.
-- Keine Tarnungsarbeit; die zwei Befunde werden nur dokumentiert.
+- Keine Tarnungsarbeit; was die VM erkennbar macht, wird nur dokumentiert.
 - „passe die scripte an dafür“: Makefile, make.ps1 und
   `scripts/check-prerequisites.sh` gehören zum Umbau.
 
@@ -206,7 +211,7 @@ am Ende nennt nicht mehr `build-box-macos.sh`, wenn der Host Linux ist.
 - `docs/setup.md`: dritte Zeile in der Plattform-Tabelle (Linux x86_64 /
   VirtualBox / x86_64 / `Vagrantfile` / nativ), ein Abschnitt „Linux Host
   (VirtualBox)“ mit den Arch-Paketen, `vboxusers`, Modul und Secure Boot, dem
-  AUR-Hinweis für Vagrant, und den zwei dokumentierten Befunden. Im
+  AUR-Hinweis für Vagrant, und dem, was die VM erkennbar macht. Im
   Windows-Abschnitt ein Satz, dass VirtualBox dort über `-Provider virtualbox`
   geht, mit der benannten Grenze. Die vorhandenen Überschriften bleiben, weil
   ein Test jede alte README-Überschrift sucht.
@@ -254,3 +259,7 @@ der Beweis, dass Ansatz 1 gehalten hat.
 | Der Linux-Zweig des Makefiles setzt heute `hyperv` | `Makefile`, Zeilen 48–53 |
 | Die sechs Parity-Stellen über beide Vagrantfiles | `tests/test_tool_update_scripts.py`, `tests/test_driver_scripts.py` |
 | README < 500 Zeilen, neun Abschnitte, Doku-Kette und Index getestet | `tests/test_docs.py` |
+| Box ohne Guest Additions | `gusztavvargadr/packer`, `src/windows/source.virtualbox.pkr.hcl` (bei der Umsetzung) |
+| Blocklisten-Regel nur für Publisher `innotek GmbH`, keine vbox-Dateinamen-Regel | `prebuilt/loldrivers/policy.xml` (bei der Umsetzung) |
+| Vagrant treibt VirtualBox 7.1 ab 2.4.2, 7.2 ab 2.4.9 | `plugins/providers/virtualbox/driver/meta.rb`, Tags v2.4.1–v2.4.9 (bei der Umsetzung) |
+| KVM hält VT-x ab Kernel 6.12; VirtualBox 7.2.2 teilt es ab Kernel 6.16 | VirtualBox-Changelog 7.2.2, GitHub-Issues #139/#188 (bei der Umsetzung) |
