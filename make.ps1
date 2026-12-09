@@ -14,6 +14,7 @@
     .\make.ps1 deploy
     .\make.ps1 deploy-restart
     .\make.ps1 submit -File .\sample.exe -Target both
+    .\make.ps1 submit -File .\sample.exe -Ack
     .\make.ps1 workbench-prep -VMName DetonationChamber
 #>
 
@@ -44,6 +45,11 @@ param(
     # detonation chamber's name in the Vagrantfile unless another is named.
     [Parameter()]
     [string]$VMName = 'DetonationChamber',
+
+    # submit and test: send acknowledge_posture=1, which detonates although the
+    # box stands in the workbench posture (the Makefile's ACK=1)
+    [Parameter()]
+    [switch]$Ack,
 
     # The documentation website: the build folder and the port the local
     # preview listens on - the same two knobs the Makefile has (SITE_DIR,
@@ -762,7 +768,11 @@ switch ($Target) {
         $fileBytes = [IO.File]::ReadAllBytes((Resolve-Path $testFile))
         $enc = [Text.Encoding]::GetEncoding('iso-8859-1')
         $nl = "`r`n"
-        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary--${nl}"
+        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}"
+        if ($Ack) {
+            $body += "--$boundary${nl}Content-Disposition: form-data; name=`"acknowledge_posture`"${nl}${nl}1${nl}"
+        }
+        $body += "--$boundary--${nl}"
         try {
             $r = Invoke-WebRequest -Uri "$WebuiUrl/api/submit" -Method POST `
                 -ContentType "multipart/form-data; boundary=$boundary" `
@@ -771,12 +781,21 @@ switch ($Target) {
             $r.Content | ConvertFrom-Json | Format-List
         } catch {
             Write-Host "[test] FAILED: $($_.Exception.Message)" -ForegroundColor Red
+            # The body of an error answer: the 409 of a box in the workbench posture names what a sample would see
+            $detail = $_.ErrorDetails.Message
+            if ($detail) {
+                $said = $detail
+                try { $parsed = $detail | ConvertFrom-Json; if ($parsed.error) { $said = $parsed.error } } catch { }
+                Write-Host "    $said" -ForegroundColor Yellow
+                Write-Host "    (-Ack sends acknowledge_posture=1, which detonates although the box stands in the workbench posture)" -ForegroundColor Gray
+            }
+            exit 1
         }
     }
 
     'submit' {
         if (-not $File) {
-            Write-Host "Usage: .\make.ps1 submit -File path\to\sample.exe [-Target2 agent|litterbox|both]" -ForegroundColor Yellow
+            Write-Host "Usage: .\make.ps1 submit -File path\to\sample.exe [-Target2 agent|litterbox|both] [-Ack]" -ForegroundColor Yellow
             return
         }
         if (-not (Test-Path $File)) {
@@ -788,7 +807,11 @@ switch ($Target) {
         $fileBytes = [IO.File]::ReadAllBytes((Resolve-Path $File))
         $enc = [Text.Encoding]::GetEncoding('iso-8859-1')
         $nl = "`r`n"
-        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary${nl}Content-Disposition: form-data; name=`"target`"${nl}${nl}$Target2${nl}--$boundary--${nl}"
+        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary${nl}Content-Disposition: form-data; name=`"target`"${nl}${nl}$Target2${nl}"
+        if ($Ack) {
+            $body += "--$boundary${nl}Content-Disposition: form-data; name=`"acknowledge_posture`"${nl}${nl}1${nl}"
+        }
+        $body += "--$boundary--${nl}"
         try {
             $r = Invoke-WebRequest -Uri "$WebuiUrl/api/submit" -Method POST `
                 -ContentType "multipart/form-data; boundary=$boundary" `
@@ -797,6 +820,15 @@ switch ($Target) {
             $r.Content | ConvertFrom-Json | Format-List
         } catch {
             Write-Host "Submit failed: $($_.Exception.Message)" -ForegroundColor Red
+            # The body of an error answer: the 409 of a box in the workbench posture names what a sample would see
+            $detail = $_.ErrorDetails.Message
+            if ($detail) {
+                $said = $detail
+                try { $parsed = $detail | ConvertFrom-Json; if ($parsed.error) { $said = $parsed.error } } catch { }
+                Write-Host "    $said" -ForegroundColor Yellow
+                Write-Host "    (-Ack sends acknowledge_posture=1, which detonates although the box stands in the workbench posture)" -ForegroundColor Gray
+            }
+            exit 1
         }
     }
 

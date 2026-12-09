@@ -898,11 +898,18 @@ def analysis_checks(result):
 
 
 class Checks:
-    """Every check printed as PASS/FAIL with its value, and kept for run.json."""
+    """Every check printed as PASS/FAIL with its value, and kept for run.json. A skip is no check: it says what was
+    not measured and why, and neither passes nor fails."""
 
     def __init__(self, echo=True):
         self.items = []
+        self.skipped = []
         self.echo = echo
+
+    def skip(self, name, reason):
+        self.skipped.append({"name": name, "reason": reason})
+        if self.echo:
+            print("SKIP  %s: %s" % (name, _short(reason)))
 
     def add(self, name, ok, value, mandatory=True):
         item = {"name": name, "ok": bool(ok), "value": value, "mandatory": bool(mandatory)}
@@ -1778,6 +1785,15 @@ class SmokeRun:
         # Ruling 187: an isolated submission answers 202 at once; its session's start, the agent and the rest run on
         # the web UI, and GET /api/network/session's submission says when they are done
         code, body = self.web.submit(PROBE_NAME, content, submit_fields("isolated"), timeout=60)
+        if code == 409 and isinstance(body, dict) and body.get("posture_refused") is True:
+            # The box stands in the workbench posture and refused the probe: its rule, not a broken pipeline. The
+            # smoke test never acknowledges the posture for the operator; it says what it did not measure and why.
+            self.session_live = False
+            self.checks.skip("the isolated run (POST /api/submit)", body.get("error") or "the posture was refused")
+            self.data["skipped"] = self.checks.skipped
+            self.data["submit"] = {"status": code, "accepted": body}
+            self.save("submit.json", self.data["submit"])
+            return
         accepted = (body or {}).get("submission") if isinstance(body, dict) else None
         self.check("POST /api/submit (netmode isolated, target agent) answered 202 at once with a submission id",
                    code == 202 and isinstance(accepted, dict) and bool(accepted.get("id")),
@@ -2158,9 +2174,14 @@ class SmokeRun:
             self.data["passed"] = self.checks.all_mandatory_passed() and ok
             self.data["finished"] = time.time()
             path = self.save("run.json", self.data)
-            print("\n%s - %d check(s), %d failed; the run is in %s"
-                  % ("PASS" if self.data["passed"] else "FAIL", len(self.checks.items),
-                     sum(1 for i in self.checks.items if not i["ok"] and i["mandatory"]), path))
+            self.data["skipped"] = self.checks.skipped
+            verdict = "FAIL" if not self.data["passed"] else ("SKIP" if self.checks.skipped else "PASS")
+            print("\n%s - %d check(s), %d failed, %d skipped; the run is in %s"
+                  % (verdict, len(self.checks.items),
+                     sum(1 for i in self.checks.items if not i["ok"] and i["mandatory"]), len(self.checks.skipped),
+                     path))
+            for item in self.checks.skipped:
+                print("  skipped: %s: %s" % (item["name"], _short(item["reason"], 300)))
         return self.data["passed"]
 
 

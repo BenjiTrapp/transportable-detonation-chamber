@@ -135,8 +135,8 @@ help:
 	@echo "    make status          Show VM status + service health"
 	@echo "    make services        List all service states"
 	@echo "    make alerts          Show recent detection alerts"
-	@echo "    make test            Submit test sample to verify pipeline"
-	@echo "    make submit FILE=x   Submit a file for detonation"
+	@echo "    make test            Submit test sample to verify pipeline (ACK=1: acknowledge the workbench posture)"
+	@echo "    make submit FILE=x   Submit a file for detonation (ACK=1: acknowledge the workbench posture)"
 	@echo ""
 	@echo "  Cleanup:"
 	@echo "    make clean           Destroy VM + remove .vagrant"
@@ -702,19 +702,29 @@ site-serve: site
 	echo "[site-serve] http://localhost:$(SITE_PORT)/ - Ctrl-C stops it"; \
 	cd $(SITE_DIR) && $$PY -m http.server $(SITE_PORT)
 
+# A submission's answer is printed whatever its status: the 409 of a box in the workbench posture names what a
+# sample would see, and `curl -f` used to drop it. A status that is not 2xx fails the target. ACK=1 sends
+# acknowledge_posture=1, which detonates although the box stands in the workbench posture.
+SUBMIT_ACK  = $(if $(filter 1,$(ACK)),-F "acknowledge_posture=1",)
+# $(call submit_post,<file>,<target>,<tag>): POST it, print the answer, exit 1 on anything but 2xx
+submit_post = out=$$(mktemp); \
+	code=$$(curl -s -o "$$out" -w '%{http_code}' -X POST $(WEBUI_URL)/api/submit -F "file=@$(1)" -F "target=$(2)" $(SUBMIT_ACK)); \
+	python3 -m json.tool "$$out" 2>/dev/null || cat "$$out"; rm -f "$$out"; \
+	case "$$code" in 2??) ;; *) echo "[$(3)] FAILED: HTTP $$code (ACK=1 acknowledges the workbench posture)"; exit 1;; esac
+
 .PHONY: test
 test:
 	@echo "[test] Submitting test sample..."
 	@echo "MZ_test_payload_data" > /tmp/_tdc_test_sample.exe
-	@curl -sf -X POST $(WEBUI_URL)/api/submit -F "file=@/tmp/_tdc_test_sample.exe" -F "target=agent" | python3 -m json.tool && echo "[test] SUCCESS" || echo "[test] FAILED"
-	@rm -f /tmp/_tdc_test_sample.exe
+	@( $(call submit_post,/tmp/_tdc_test_sample.exe,agent,test) ); rc=$$?; rm -f /tmp/_tdc_test_sample.exe; \
+	[ $$rc -eq 0 ] && echo "[test] SUCCESS"; exit $$rc
 
 .PHONY: submit
 submit:
 ifndef FILE
-	@echo "Usage: make submit FILE=path/to/sample.exe [TARGET=agent|litterbox|both]"
+	@echo "Usage: make submit FILE=path/to/sample.exe [TARGET=agent|litterbox|both] [ACK=1]"
 else
-	@curl -sf -X POST $(WEBUI_URL)/api/submit -F "file=@$(FILE)" -F "target=$(or $(TARGET),both)" | python3 -m json.tool
+	@$(call submit_post,$(FILE),$(or $(TARGET),both),submit)
 endif
 
 # --- Cleanup ---

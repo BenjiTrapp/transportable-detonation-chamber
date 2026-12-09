@@ -65,8 +65,8 @@ The project includes a cross-platform build system:
 | `status` | Show VM + service health |
 | `services` | List all service states |
 | `alerts` | Show recent detection alerts |
-| `test` | Submit test sample to verify pipeline |
-| `submit FILE=x` | Submit a file for detonation |
+| `test` | Submit test sample to verify pipeline. `ACK=1` sends `acknowledge_posture=1` (detonate although the box stands in the workbench posture); without it such a box answers 409, which is printed with its `error` and fails the target (`.\make.ps1 test -Ack`) |
+| `submit FILE=x` | Submit a file for detonation. The answer is printed whatever its status, and a status that is not 2xx fails the target; `ACK=1` sends `acknowledge_posture=1`, which detonates although the box stands in the workbench posture (`.\make.ps1 submit -File x -Ack`) |
 | `logs` | Tail Web UI logs from VM |
 | `docs` | Build the offline wiki from `docs/` into `webui/static/wiki.html` |
 | `loldrivers` | Fetch the DRIVERS tab's two data files on the host into `prebuilt/loldrivers`: the LOLDrivers catalog and Microsoft's recommended driver block rules (needs internet). The Vagrant paths and `scripts/deploy-utm.py --install install-loldrivers.ps1` carry that folder into the VM; the guided UTM setup does not, and the installer downloads both inside the VM instead (see [Drivers](drivers.md#the-two-files-and-where-they-come-from)) |
