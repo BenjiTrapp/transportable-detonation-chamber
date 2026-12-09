@@ -9567,7 +9567,9 @@ function submitPostureRefused(resp, data) {
 function submitPostureAsk(data) {
     const said = typeof data.error === 'string' && data.error ? data.error
         : 'This box stands in the workbench posture. Detonate anyway?';
-    return typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(said) === true;
+    // The server's sentence as it came, then the page's own line: what the two buttons of the confirm do
+    return typeof window !== 'undefined' && typeof window.confirm === 'function'
+        && window.confirm(`${said}\n\nOK detonates anyway; Cancel sends nothing.`) === true;
 }
 
 // What a result says of the posture it was detonated in: a line for the workbench posture only
@@ -33256,11 +33258,16 @@ function driverPostureStance(posture) {
 // the switches of that stance, joined by "; ", and the names of the ones nothing read.
 // A detonation or capable box with a switch nothing read cannot say that all six were
 // looked at: it says so of the ones that were, and names the others (`alsoUnread`).
+// Only a submission's own result carries the posture; a passthrough's run is the
+// service's. A capable box has loosened what may load, which is not yet the
+// workbench posture: while Secure Boot was read on, it cannot be switched on
+// (`secureBootOn`).
 const DRIVER_POSTURE_SAID = {
     workbench: 'This box stands in the workbench posture: {visible}. A sample detonated now sees this and behaves '
-        + 'differently, and its result carries the posture.',
-    capable: 'This box can do workbench work: {capable}. A sample sees none of this; nothing is switched that it '
-        + 'could read.',
+        + "differently, and a submission's result carries the posture.",
+    capable: 'A switch that only loosens what may load stands away from a detonation chamber: {capable}. '
+        + 'A sample sees none of this.',
+    secureBootOn: ' Secure Boot is on, so the workbench posture cannot be switched on yet.',
     detonation: 'This box stands in the detonation posture: none of the six switches is away from it.',
     alsoUnread: ' {unread} could not be read, and a switch nothing read is not "off".',
     detonationUnread: 'This box stands in the detonation posture: none of the switches that were read is away from it.',
@@ -33269,16 +33276,18 @@ const DRIVER_POSTURE_SAID = {
 };
 
 // How a record or a pass says which posture it was taken in. It names the switches
-// a sample can see in the workbench case and only says that the box could do
-// workbench work in the capable one; a posture with a switch nothing read is not
-// called a detonation posture.
+// a sample can see in the workbench case and, in the capable one, only the switches
+// that loosened what may load; a posture with a switch nothing read is not called a
+// detonation posture.
 function driversPostureTaken(posture) {
     const chips = driverPostureChips(posture);
     const named = stance => chips.filter(chip => chip.stance === stance).map(chip => `${chip.label} ${chip.word}`).join(', ');
     const stance = driverPostureStance(posture);
     if (stance === 'workbench') return `Taken in the workbench posture: ${named('workbench')}.`;
     if (stance === 'unread') return 'Taken in a posture that is not fully known.';
-    if (stance === 'capable') return `Taken on a box that could do workbench work: ${named('capable')}.`;
+    if (stance === 'capable') {
+        return `Taken on a box where a switch that only loosens what may load stood away from a detonation chamber: ${named('capable')}.`;
+    }
     return 'Taken in the detonation posture.';
 }
 
@@ -33296,7 +33305,9 @@ function driversPostureHtml(posture, error) {
     const read = driverPostureChips(posture);
     const listed = (of, say, joiner) => read.filter(chip => chip.stance === of).map(say).join(joiner);
     const unreadAlso = stance === 'detonation' || stance === 'capable' ? read.some(chip => chip.stance === 'unread') : false;
+    const secureBootOn = stance === 'capable' && posture.secure_boot === true;
     const said = (DRIVER_POSTURE_SAID[stance === 'detonation' && unreadAlso ? 'detonationUnread' : stance]
+        + (secureBootOn ? DRIVER_POSTURE_SAID.secureBootOn : '')
         + (unreadAlso ? DRIVER_POSTURE_SAID.alsoUnread : ''))
         .replace('{visible}', () => listed('workbench', chip => chip.means, '; '))
         .replace('{capable}', () => listed('capable', chip => chip.means, '; '))

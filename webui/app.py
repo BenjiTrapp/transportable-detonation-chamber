@@ -4054,7 +4054,7 @@ def proxy_detonator(path):
     except _ProxyPathClimbs:
         return _proxy_climbs_answer(path)
     if request.method in ("POST", "PUT"):
-        refused = _proxy_posture_refused()
+        refused = _proxy_posture_refused("Detonator", path)
         if refused:
             return refused
     url = _proxy_url(f"{DETONATOR_API}/api", path)
@@ -4087,15 +4087,16 @@ def _posture_says_yes(value):
     return isinstance(value, str) and value.strip().lower() in _POSTURE_ACKNOWLEDGED
 
 
-def _posture_refusal(raw, acknowledged):
+def _posture_refusal(raw, acknowledged, passthrough=False):
     """The one rule of a detonation on this box and the posture it reads `raw` in: the 409 while it stands in the
     workbench posture and the detonation did not acknowledge it, else None. A switch a sample can see is on, and a
     sample detonated now behaves differently (decisions 3 and 4 of plan C1). Only `workbench` refuses; `unread`
-    goes through."""
+    goes through. `passthrough` words the sentence for a run whose result is not TDC's (`driver_posture.refusal`)."""
     reading = driver_posture.stance(raw)
     if reading["stance"] != "workbench" or acknowledged:
         return None
-    return jsonify({"error": driver_posture.refusal(raw), "posture_refused": True, "stance": "workbench",
+    return jsonify({"error": driver_posture.refusal(raw, passthrough=passthrough), "posture_refused": True,
+                    "stance": "workbench",
                     "visible": reading["visible"], "posture": raw | reading}), 409
 
 
@@ -4174,9 +4175,30 @@ def _request_posture_acknowledged():
     return isinstance(data, dict) and _posture_says_yes(data.get("acknowledge_posture"))
 
 
-def _proxy_posture_refused():
-    """The 409 of a passthrough detonation in the workbench posture without an acknowledgement, else None."""
-    return _posture_refusal(_posture(), _request_posture_acknowledged())
+def _proxy_posture_refused(service, path):
+    """The 409 of a passthrough detonation in the workbench posture without an acknowledgement, else None. An
+    acknowledged one goes through and is kept in LOGS (`_proxy_posture_log`): the service's own result does not
+    carry the posture, so this event is the one record of it."""
+    raw = _posture()
+    acknowledged = _request_posture_acknowledged()
+    refused = _posture_refusal(raw, acknowledged, passthrough=True)
+    if refused is None and acknowledged and driver_posture.stance(raw)["stance"] == "workbench":
+        _proxy_posture_log(service, path, raw)
+    return refused
+
+
+def _proxy_posture_log(service, path, raw):
+    """One `drivers` event for a passthrough detonation that acknowledged the workbench posture: the resolved path,
+    the stance, the visible switches that were on and when the posture was read."""
+    reading = driver_posture.stance(raw)
+    visible = ", ".join(reading["visible"])
+    fields = {"finding": "posture_acknowledged", "path": path, "stance": reading["stance"], "visible": visible,
+              "read_at": raw.get("read_at")}
+    message = f"{service} {path}: detonated in the workbench posture, acknowledged ({visible})"
+    try:
+        _logs.add("drivers", _log_now(), message, fields)
+    except Exception:       # an event that cannot be stored must not stop the detonation it records
+        _log_logger.debug("a posture acknowledgement could not be logged", exc_info=True)
 
 
 @app.route("/api/agent/<path:path>", methods=["GET", "POST"])
@@ -4188,7 +4210,7 @@ def proxy_agent(path):
     except _ProxyPathClimbs:
         return _proxy_climbs_answer(path)
     if request.method == "POST" and _proxy_detonates(path, _AGENT_DETONATING):
-        refused = _proxy_posture_refused()
+        refused = _proxy_posture_refused("DetonatorAgent", path)
         if refused:
             return refused
     url = _proxy_url(f"{DETONATOR_AGENT_API}/api", path)
@@ -4212,7 +4234,7 @@ def proxy_litterbox(path):
     except _ProxyPathClimbs:
         return _proxy_climbs_answer(path)
     if request.method == "POST" and _proxy_detonates(path, _LITTERBOX_DETONATING, api_prefix=True):
-        refused = _proxy_posture_refused()
+        refused = _proxy_posture_refused("LitterBox", path)
         if refused:
             return refused
     # Try /api/ prefix first, fall back to root path if 404

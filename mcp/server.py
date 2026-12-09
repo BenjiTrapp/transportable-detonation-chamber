@@ -555,8 +555,8 @@ _POSTURE_STANCES = {
     "workbench": "a switch a sample can see is on - a sample detonated now sees it and behaves differently, "
                  "so a submission has to acknowledge it",
     "unread": "a switch a sample could see could not be read - whether a sample sees a difference is not known",
-    "capable": "a sample sees nothing different from a normal box; only the box can load more than a normal one "
-               "would",
+    "capable": "a switch that only loosens what may load stands away from a detonation chamber; a sample sees "
+               "nothing different from a normal box",
     "detonation": "a sample sees nothing different and nothing is loosened: the detonation posture",
 }
 
@@ -568,8 +568,9 @@ def tdc_posture() -> str:
     The stance says what a sample would see: 'workbench' (a switch a sample can see is on: test signing,
     kernel debugging, a loaded MakeMePPL - a sample behaves differently, and tdc_submit_file refuses
     until acknowledged), 'unread' (such a switch could not be read), 'capable' (Secure Boot, HVCI or the driver
-    blocklist is off: the box can load more, a sample sees nothing) or 'detonation'. A switch nothing could read
-    is 'not read' with the reason, never 'off'. This only reads; no tool changes the posture - that is a
+    blocklist is off: a switch that only loosens what may load stands away from a detonation chamber, a sample
+    sees nothing; with Secure Boot on the workbench posture cannot be switched on yet) or 'detonation'. A switch
+    nothing could read is 'not read' with the reason, never 'off'. This only reads; no tool changes the posture - that is a
     script run in the guest and a make target on the host.
     """
     r = _get("/api/posture")
@@ -578,7 +579,10 @@ def tdc_posture() -> str:
     if r.get("error"):
         return f"Error: {r['error']}"
     stance = r.get("stance")
-    lines = [f"Stance: {stance or '?'} - {_POSTURE_STANCES.get(stance, 'not a stance this server knows')}"]
+    said = _POSTURE_STANCES.get(stance, "not a stance this server knows")
+    if stance == "capable" and r.get("secure_boot") is True:
+        said += ". Secure Boot is on, so the workbench posture cannot be switched on yet."
+    lines = [f"Stance: {stance or '?'} - {said}"]
     detail = r.get("detail") if isinstance(r.get("detail"), dict) else {}
     for name, group, workbench in _POSTURE_ORDER:
         value = r.get(name)

@@ -257,7 +257,11 @@ switch a sample would see, the `stance`, the `visible` switches and the
 other refusal of that route. The same gate stands in front of what detonates on
 the box through the passthroughs: LitterBox's `analyze/dynamic`, the agent's
 `execute` and every POST or PUT to the Detonator, where the acknowledgement may
-also come as a query parameter or a JSON key. `unread` does not refuse — a box
+also come as a query parameter or a JSON key. A passthrough's run is the
+service's own, so its result does not carry the posture; its refusal says so,
+and an acknowledged one writes one `drivers` event to LOGS (`finding`
+`posture_acknowledged`, the resolved `path`, `stance`, `visible`, `read_at`)
+as the record of it. `unread` does not refuse — a box
 with one unreadable switch would then take no submission at all — but the
 switch is named in the submission.
 

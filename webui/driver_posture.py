@@ -88,13 +88,20 @@ def compact(posture):
     }
 
 
-def refusal(posture):
-    """The sentence of the 409: every `visible` switch that is on and what it does to a sample.
-    Only a workbench stance has a reason to refuse; any other raises ValueError."""
+# What an acknowledged detonation keeps of the posture: a submission's own record carries it; a passthrough's run
+# is the service's, so only TDC's LOGS event of the acknowledgement does.
+_KEPT = {False: "the result will carry the posture.",
+         True: "the run's own result does not carry the posture; this acknowledgement is kept in LOGS."}
+
+
+def refusal(posture, passthrough=False):
+    """The sentence of the 409: every `visible` switch that is on and what it does to a sample, and what an
+    acknowledgement keeps of the posture (`passthrough`: a LitterBox, agent or Detonator run, whose own result
+    TDC does not write). Only a workbench stance has a reason to refuse; any other raises ValueError."""
     visible = stance(posture)["visible"]
     if not visible:
         raise ValueError("a refusal is only for the workbench stance: no visible switch is on")
     means = "; ".join(SWITCHES[name]["means"] for name in visible)
     return (f"This box stands in the workbench posture: {means}. "
             "A sample detonated now sees this and behaves differently. "
-            "Send acknowledge_posture to detonate anyway; the result will carry the posture.")
+            "Send acknowledge_posture to detonate anyway; " + _KEPT[bool(passthrough)])

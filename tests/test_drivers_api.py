@@ -2367,7 +2367,7 @@ def test_a_passthrough_detonation_in_the_workbench_posture_is_409(tdc, client, m
     d = r.get_json()
     assert set(d) == {"error", "posture_refused", "stance", "visible", "posture"}
     assert d["posture_refused"] is True and d["visible"] == ["kernel_debug"]
-    assert d["posture"] == raw | tdc.driver_posture.stance(raw) and d["error"] == tdc.driver_posture.refusal(raw)
+    assert d["posture"] == raw | tdc.driver_posture.stance(raw) and d["error"] == tdc.driver_posture.refusal(raw, passthrough=True)
     assert passthrough.sent == []
 
 
@@ -2503,7 +2503,7 @@ def test_a_detonator_write_in_the_workbench_posture_is_409(tdc, client, monkeypa
     monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
     r = client.open(f"/api/detonator/{path}", method=method, json={"file": "x"})
     assert r.status_code == 409 and relayed.sent == []
-    assert r.get_json() == {"error": tdc.driver_posture.refusal(raw), "posture_refused": True,
+    assert r.get_json() == {"error": tdc.driver_posture.refusal(raw, passthrough=True), "posture_refused": True,
                             "stance": "workbench", "visible": ["makemeppl"],
                             "posture": raw | tdc.driver_posture.stance(raw)}
 
@@ -2528,3 +2528,82 @@ def test_a_detonator_read_or_delete_is_untouched(tdc, client, monkeypatch, relay
     monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a Detonator read or delete read the posture"))
     assert client.open("/api/detonator/./submissions/1", method=method).status_code == 200
     assert relayed.sent == [(method, tdc.DETONATOR_API + "/api/submissions/1")]
+
+
+# --- an acknowledged passthrough is kept in LOGS (final review, Important 1) --------------------
+
+def _acknowledgements(tdc):
+    return [e for e in tdc._logs.snapshot() if e["fields"].get("finding") == "posture_acknowledged"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_refusal_does_not_promise_the_result_carries_the_posture(tdc, client, monkeypatch,
+                                                                               passthrough, route):
+    raw = dict(NORMAL, kernel_debug=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    error = client.post(route).get_json()["error"]
+    assert "the result will carry the posture" not in error
+    assert error == tdc.driver_posture.refusal(raw, passthrough=True) and "kept in LOGS" in error
+    assert _acknowledgements(tdc) == []
+
+
+def test_a_detonator_refusal_does_not_promise_the_result_carries_the_posture(tdc, client, monkeypatch, relayed):
+    raw = dict(NORMAL, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    error = client.post("/api/detonator/submissions", json={}).get_json()["error"]
+    assert error == tdc.driver_posture.refusal(raw, passthrough=True)
+
+
+def test_the_submit_refusal_keeps_its_sentence(tdc, client, monkeypatch, submit_box):
+    raw = dict(NORMAL, testsigning=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    assert submit(client, b"MZ...").get_json()["error"] == tdc.driver_posture.refusal(raw)
+
+
+@pytest.mark.parametrize("route,path", [
+    ("/api/litterbox/analyze/dynamic/abc123", "analyze/dynamic/abc123"),
+    ("/api/litterbox/foo/../api/analyze/dynamic/abc123", "api/analyze/dynamic/abc123"),
+    ("/api/agent/./execute/exec", "execute/exec")])
+def test_an_acknowledged_passthrough_detonation_writes_one_logs_event(tdc, client, monkeypatch, passthrough,
+                                                                      route, path):
+    raw = dict(NORMAL, testsigning=True, makemeppl=True, read_at="2026-12-09T10:00:00+00:00")
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    assert client.post(route + "?acknowledge_posture=1").status_code == 200
+    events = _acknowledgements(tdc)
+    assert len(events) == 1
+    event = events[0]
+    assert event["source"] == "drivers"
+    assert event["fields"] == {"finding": "posture_acknowledged", "path": path, "stance": "workbench",
+                               "visible": "testsigning, makemeppl", "read_at": "2026-12-09T10:00:00+00:00"}
+    assert path in event["message"]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_an_acknowledged_detonator_write_writes_one_logs_event(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=True, read_at="t"))
+    r = client.open("/api/detonator/Foo/../submissions", method=method, json={"acknowledge_posture": "yes"})
+    assert r.status_code == 200
+    [event] = _acknowledgements(tdc)
+    assert event["fields"]["path"] == "submissions" and event["fields"]["visible"] == "kernel_debug"
+
+
+def test_an_acknowledgement_on_the_normal_box_writes_nothing(tdc, client, monkeypatch, passthrough):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.post("/api/agent/execute?acknowledge_posture=1").status_code == 200
+    assert _acknowledgements(tdc) == []
+
+
+def test_an_acknowledged_submit_writes_no_passthrough_event(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    submit(client, b"MZ...", acknowledge_posture="1")
+    assert _acknowledgements(tdc) == []
+
+
+def test_an_event_that_cannot_be_stored_does_not_stop_the_detonation(tdc, client, monkeypatch, passthrough):
+    class Broken:
+        def add(self, *a, **kw):
+            raise RuntimeError("full")
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    monkeypatch.setattr(tdc, "_logs", Broken())
+    assert client.post("/api/agent/execute?acknowledge_posture=1").status_code == 200
+    assert len(passthrough.sent) == 1

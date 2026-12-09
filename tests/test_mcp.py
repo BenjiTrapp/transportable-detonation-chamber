@@ -858,3 +858,17 @@ def test_there_is_still_no_mcp_tool_that_changes_the_posture():
         assert token not in source, token
     tool = inspect.getsource(server.tdc_posture)
     assert "_get(" in tool and "_post(" not in tool and "_call(" not in tool
+
+
+def test_tdc_posture_claims_no_capability_the_capable_box_does_not_have(api):
+    """Final review, Important 4: `capable` says a switch only loosens what may load, never that the box can do
+    workbench work; with Secure Boot read on it says the workbench posture cannot be switched on yet."""
+    blocked = "Secure Boot is on, so the workbench posture cannot be switched on yet."
+    api({"/api/posture": _posture_answer("capable", hvci=False)})
+    first = server.tdc_posture().splitlines()[0]
+    assert "only loosens what may load" in first and "workbench work" not in first
+    assert first.endswith(blocked)
+    api({"/api/posture": _posture_answer("capable", secure_boot=False)})
+    assert blocked not in server.tdc_posture()
+    api({"/api/posture": _posture_answer("capable", hvci=False, secure_boot=None)})
+    assert blocked not in server.tdc_posture(), "an unread Secure Boot is not on"

@@ -274,7 +274,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 117), ("theme-cyberpunk.css", 46), ("app.js", 199)):
+    for asset, minimum in (("style.css", 117), ("theme-cyberpunk.css", 46), ("app.js", 200)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -609,7 +609,9 @@ def test_only_a_switch_a_sample_sees_turns_the_banner_red(name, value):
     assert 'data-stance="workbench"' in html and "behaves differently" in html, html
     assert driver_posture.SWITCHES[name]["means"] in html
     # the banner names the switch a sample sees and none of the ones that only allow
-    assert "can do workbench work" not in html
+    assert "stands away from a detonation chamber" not in html
+    # and says what carries the posture without promising it for a passthrough's run (final review, Important 1)
+    assert "a submission&#39;s result carries the posture" in html and "its result carries" not in html
 
 
 @needs_node
@@ -618,8 +620,24 @@ def test_a_switch_that_only_allows_is_capable_and_not_red(name, value):
     html = _banner(_posture(**{name: value}))
     assert 'data-stance="capable"' in html and "behaves differently" not in html, html
     assert 'data-stance="workbench"' not in html
-    assert "This box can do workbench work: " + driver_posture.SWITCHES[name]["means"] + ". " in html
-    assert "A sample sees none of this; nothing is switched that it could read." in html
+    assert ("A switch that only loosens what may load stands away from a detonation chamber: "
+            + driver_posture.SWITCHES[name]["means"] + ". A sample sees none of this.") in html
+    # no capability is claimed the box does not have (final review, Important 4)
+    assert "can do workbench work" not in html and "could do workbench work" not in html
+    blocked = " Secure Boot is on, so the workbench posture cannot be switched on yet."
+    assert (blocked in html) is (name != "secure_boot"), html
+
+
+@needs_node
+def test_a_capable_banner_says_secure_boot_blocks_the_workbench_only_when_it_was_read_on():
+    blocked = "Secure Boot is on, so the workbench posture cannot be switched on yet."
+    r = _banners({"on": _posture(hvci=False), "off": _posture(hvci=False, secure_boot=False),
+                  "unread": _posture(hvci=False, secure_boot=None)})
+    assert all(r[k]["stance"] == "capable" for k in r), r
+    assert blocked in r["on"]["html"]
+    assert blocked not in r["off"]["html"]
+    # an unread Secure Boot is not "on" either
+    assert blocked not in r["unread"]["html"] and "Secure Boot " + UNREAD_TAIL in r["unread"]["html"]
 
 
 @needs_node
@@ -647,7 +665,7 @@ def test_an_unread_banner_says_what_could_not_be_read_and_is_neither_red_nor_cap
     assert 'class="drivers-posture-box" data-stance="unread"' in html, html
     assert "Whether a sample would see a difference is not known: " in html
     assert "Kernel debugging" in html and "could not be read, and a switch nothing read is not &quot;off&quot;." in html
-    assert "behaves differently" not in html and "can do workbench work" not in html
+    assert "behaves differently" not in html and "stands away from a detonation chamber" not in html
 
 
 @needs_node
@@ -679,7 +697,8 @@ def test_a_capable_banner_with_a_switch_nothing_read_names_it():
     said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
     assert 'class="drivers-posture-box" data-stance="capable"' in html, html
     assert driver_posture.SWITCHES["hvci"]["means"] in said
-    assert "A sample sees none of this; nothing is switched that it could read. " in said
+    assert ("A sample sees none of this. Secure Boot is on, so the workbench posture cannot be switched on yet. "
+            in said), said
     assert "MS driver blocklist " + UNREAD_TAIL in said, said
     assert "HVCI " + UNREAD_TAIL not in said, "an HVCI that was read is not an HVCI nothing read"
 
@@ -774,7 +793,9 @@ def test_the_dossier_names_only_the_switches_a_sample_sees_and_says_what_a_capab
     for where in ("record", "pass"):
         assert "Taken in the workbench posture: Test signing on." in r["workbench"][where], r["workbench"][where]
         assert "HVCI" not in r["workbench"][where], r["workbench"][where]
-        assert "Taken on a box that could do workbench work: HVCI off." in r["capable"][where], r["capable"][where]
+        assert ("Taken on a box where a switch that only loosens what may load stood away from a detonation "
+                "chamber: HVCI off." in r["capable"][where]), r["capable"][where]
+        assert "could do workbench work" not in r["capable"][where]
         assert "workbench posture" not in r["capable"][where]
         assert "Taken in the detonation posture." in r["detonation"][where]
         assert "detonation posture" not in r["unread"][where], r["unread"][where]

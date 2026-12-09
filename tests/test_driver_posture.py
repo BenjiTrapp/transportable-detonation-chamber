@@ -141,3 +141,18 @@ def test_compact_shows_a_value_that_is_no_bool_as_none():
 def test_the_refusal_without_a_visible_switch_on_is_an_error(posture):
     with pytest.raises(ValueError, match="workbench"):
         refusal(posture)
+
+
+# --- what the refusal promises (final review, Important 1) -------------------------------------
+
+def test_the_submit_refusal_says_the_result_carries_the_posture():
+    text = refusal(dict(NORMAL, testsigning=True))
+    assert text.endswith("Send acknowledge_posture to detonate anyway; the result will carry the posture.")
+
+
+def test_a_passthrough_refusal_promises_no_record_it_never_writes():
+    text = refusal(dict(NORMAL, testsigning=True), passthrough=True)
+    assert "the result will carry the posture" not in text
+    assert text.endswith("Send acknowledge_posture to detonate anyway; the run's own result does not carry the "
+                         "posture; this acknowledgement is kept in LOGS.")
+    assert text.startswith("This box stands in the workbench posture: test signing is on")

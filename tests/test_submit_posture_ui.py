@@ -38,6 +38,10 @@ DETONATION = {"secure_boot": True, "hvci": True, "blocklist": True, "testsigning
 CAPABLE = dict(DETONATION, hvci=False)
 UNREAD = dict(DETONATION, kernel_debug=None)
 
+# The page's own line after the server's sentence in the confirm (final review, M7): what the two buttons do
+CONFIRM_TAIL = "\n\nOK detonates anyway; Cancel sends nothing."
+ASKED = WORKBENCH_SENTENCE + CONFIRM_TAIL
+
 UNREAD_SENTENCE = "The posture of this box could not be read just now; Detonate will still ask if the box stands in the workbench posture."
 
 REFUSED = {"error": WORKBENCH_SENTENCE, "posture_refused": True, "stance": "workbench", "visible": ["testsigning"],
@@ -226,8 +230,8 @@ def test_a_refused_submission_asks_once_and_resends_with_the_acknowledgement():
     out = run_submit([[409, REFUSED], [200, OK_BODY]], confirm=True)
     assert [p["ack"] for p in out["posts"]] == [None, "1"]
     assert [p["url"] for p in out["posts"]] == ["/api/submit", "/api/submit"]
-    # the confirm carries the server's sentence as it came
-    assert out["asked"] == [WORKBENCH_SENTENCE]
+    # the confirm carries the server's sentence as it came, and then what OK and Cancel do
+    assert out["asked"] == [ASKED]
     assert out["rendered"] == [OK_BODY]
     assert out["className"] == "submit-result visible success"
     assert out["btnDisabled"] is False and out["btnText"] == "Detonate"
@@ -291,7 +295,7 @@ def test_hostile_text_in_the_refusal_is_escaped():
     assert again["text"] == "Error: " + hostile
     assert hostile not in declined["text"]
     # and the confirm takes the sentence as the plain text it is
-    assert again["asked"] == [hostile]
+    assert again["asked"] == [hostile + CONFIRM_TAIL]
 
     page = run(f"""
         out({{ line: submitPostureLine({json.dumps({"stance": "workbench", "visible": [hostile]})}) }});
@@ -366,7 +370,7 @@ def test_the_litterbox_dynamic_run_asks_once_and_resends_with_the_query_string()
     assert [p["url"] for p in out["posts"]] == ["/api/litterbox/analyze/dynamic/abc123",
                                                 "/api/litterbox/analyze/dynamic/abc123?acknowledge_posture=1"]
     assert [p["method"] for p in out["posts"]] == ["POST", "POST"]
-    assert out["asked"] == [WORKBENCH_SENTENCE]
+    assert out["asked"] == [ASKED]
     assert out["toasts"][-1] == "success"
 
 
@@ -428,7 +432,7 @@ def test_both_result_views_carry_the_line_of_the_posture():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 191)):
+    for asset, minimum in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 200)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
 
