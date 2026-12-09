@@ -7,7 +7,12 @@ What your host needs before the VM exists, and what is different on an ARM64 Mac
 | Host OS | Hypervisor | Guest Arch | Vagrantfile | Performance |
 |---------|-----------|------------|-------------|-------------|
 | Windows 10/11 (x86_64) | Hyper-V | x86_64 | `Vagrantfile` | Native |
+| Linux (x86_64) | VirtualBox | x86_64 | `Vagrantfile` | Native |
 | macOS Apple Silicon (M1-M4) | QEMU via vagrant-qemu | ARM64 | `Vagrantfile.utm` | Near-native via hvf |
+
+Hyper-V and VirtualBox start the same machine from the same file: the same box
+(`gusztavvargadr/windows-11`), the same provisioners, the same ports. Vagrant reads
+only the provider block of the hypervisor it starts with.
 
 ## Prerequisites
 
@@ -24,6 +29,66 @@ What has to be in place before the VM can be provisioned, per host.
 # Enable Hyper-V (reboot required)
 Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
 ```
+
+VirtualBox works on a Windows host too: `.\make.ps1 up -Provider virtualbox` (and the
+same `-Provider` on `halt`, `destroy` and the other lifecycle targets). The `deploy`,
+`restart`, `logs` and `services` targets of `make.ps1` talk PowerShell remoting to
+`-VMIp`, which Hyper-V's switch gives the guest and VirtualBox's NAT does not; under
+VirtualBox they need a host-only network you add yourself, or the `make` targets
+from Git Bash or WSL.
+
+### Linux Host (VirtualBox)
+
+- Linux on **x86_64** (the guest is Windows 11 x64; there is no ARM64 path on Linux)
+- **VirtualBox** >= 7 with its kernel module `vboxdrv`
+- **Vagrant** >= 2.4.9 — the first release with a driver for VirtualBox 7.2; older
+  ones refuse it at `vagrant up`. The VirtualBox provider is built in, no plugin
+- ~30 GB disk, ~8 GB RAM for the VM (16 GB on the host recommended)
+
+On Arch:
+
+```bash
+# VirtualBox, and the headers dkms builds vboxdrv against: the package of the
+# kernel that runs (linux-lts -> linux-lts-headers, linux-zen -> linux-zen-headers ...)
+sudo pacman -S --needed virtualbox virtualbox-host-dkms linux-headers
+sudo modprobe vboxdrv
+
+# Vagrant left the Arch repositories; it is in the AUR
+yay -S vagrant            # or any AUR helper, or HashiCorp's package
+
+make prerequisites        # says what is still missing, and the command for it
+make up                   # pulls the box on its first run, then provisions
+```
+
+`make` picks `Vagrantfile` and `virtualbox` on Linux by itself; on an Intel Mac
+the same is `make up PROVIDER=virtualbox VAGRANT_FILE=Vagrantfile`. The VM runs
+headless; `TDC_VBOX_GUI=1 make up` opens its window, to watch the first boot.
+`make rdp` connects to `127.0.0.1:53389`.
+
+Where it can go wrong before the first boot:
+
+- **Secure Boot** on: an unsigned `vboxdrv` does not load. Sign it (dkms with a MOK
+  key) or switch Secure Boot off.
+- **KVM** loaded: from kernel 6.12 it takes VT-x when its module loads, and VirtualBox
+  fails with `VERR_VMX_IN_VMX_ROOT_MODE`. VirtualBox 7.2.2 and newer borrow it through
+  the KVM API of kernel 6.16 and newer; on an older pair, boot with
+  `kvm.enable_virt_at_load=0`.
+
+`scripts/check-prerequisites.sh` checks both, and `--fix` prints the commands on Linux
+instead of running them: which headers package is right depends on the running
+kernel, and Vagrant comes from the AUR.
+
+**What VirtualBox costs, compared with Hyper-V.** The box is built without the
+Guest Additions (`guest_additions_mode = "disable"` in the box's Packer template),
+so none of their drivers or services are in the guest. The VM is recognizable all
+the same, as every VM is: the network card carries VirtualBox's MAC prefix
+`08:00:27`, and the firmware names `innotek GmbH` and `VirtualBox`. A sample that
+looks for a hypervisor finds one, under Hyper-V too. The DRIVERS tab does not flag
+the VirtualBox guest: the VirtualBox drivers on Microsoft's blocklist and in the
+LOLDrivers catalog are the innotek builds of 2007 and 2008 and a few old
+`VBoxDrv.sys` (see [Drivers](drivers.md)); they are matched by signer and digest, and
+no file-name rule of the blocklist names a VirtualBox driver. A sample that brings
+one of those old drivers is reported as it should be.
 
 ### macOS Host (Apple Silicon)
 

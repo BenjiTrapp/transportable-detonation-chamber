@@ -27,9 +27,14 @@ make run        # Starts on http://localhost:9000
 # macOS Apple Silicon (M1-M4) — UTM-based setup (recommended)
 ./scripts/setup-macos-utm.sh    # Guided: installs tools, creates VM, provisions
 
-# macOS / Linux — Vagrant-based (requires pre-built box)
+# macOS — Vagrant/QEMU-based (requires pre-built box)
 make up         # Provisions the full Windows 11 VM
 make open       # Opens http://<vm-ip>:9000 in browser
+
+# Linux x86_64 — VirtualBox; the box is pulled on the first run
+make prerequisites   # VirtualBox, vboxdrv, Vagrant >= 2.4.9
+make up              # vagrant up --provider=virtualbox
+make open            # http://127.0.0.1:9000 (the ports bind on the loopback only)
 ```
 
 ```powershell

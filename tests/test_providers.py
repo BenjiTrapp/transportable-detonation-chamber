@@ -304,3 +304,65 @@ def test_vagrant_knows_the_virtualbox_it_drives(vagrant, vbox, verdict):
     proc = subprocess.run(["bash", "-c", function + '\nvagrant_drives_virtualbox "%s" "%s" && echo OK || echo NO'
                            % (vagrant, vbox)], capture_output=True, text=True, timeout=30)
     assert proc.stdout.strip() == verdict, proc.stdout + proc.stderr
+
+
+# --- The documentation: three hosts, and what the third costs ----------------
+
+def test_the_platform_table_has_a_linux_row():
+    setup = _read("docs", "setup.md")
+    table = setup[setup.index("## Platform Support"):setup.index("## Prerequisites")]
+    row = [l for l in table.splitlines() if "Linux" in l]
+    assert len(row) == 1, table
+    assert "VirtualBox" in row[0] and "x86_64" in row[0] and "`Vagrantfile`" in row[0]
+
+
+def _linux_section():
+    setup = _read("docs", "setup.md")
+    return setup[setup.index("### Linux Host (VirtualBox)"):setup.index("### macOS Host")]
+
+
+def test_setup_says_what_a_linux_host_needs():
+    section = _linux_section()
+    for needle in ("virtualbox-host-dkms", "Secure Boot", "AUR", "30 GB", "2.4.9", "TDC_VBOX_GUI=1",
+                   "kvm.enable_virt_at_load=0"):
+        assert needle in section, needle
+
+
+def test_setup_names_what_virtualbox_costs():
+    """Not fixed, documented - and as measured, not as guessed: the box is built with
+    guest_additions_mode = "disable" (gusztavvargadr/packer, src/windows/source.virtualbox.pkr.hcl),
+    and the blocklist's VirtualBox rules are the innotek builds of 2007/08, not today's drivers."""
+    section = _linux_section()
+    assert "Guest Additions" in section
+    assert "08:00:27" in section, "the VM is recognizable without the additions too: say how"
+    assert "innotek" in section and "drivers.md" in section
+
+
+def test_setup_says_how_windows_picks_virtualbox_and_what_it_loses():
+    setup = _read("docs", "setup.md")
+    windows = setup[setup.index("### Windows Host"):setup.index("### Linux Host")]
+    assert "-Provider virtualbox" in windows
+    assert "deploy" in windows
+
+
+def test_installation_names_the_linux_path():
+    page = _read("docs", "installation.md")
+    option_b = page[page.index("## Option B"):page.index("## Using make")]
+    assert "Linux" in option_b and "VirtualBox" in option_b
+
+
+def test_troubleshooting_covers_the_ways_a_virtualbox_host_fails():
+    page = _read("docs", "troubleshooting.md")
+    assert "## Linux: VirtualBox won't start" in page
+    section = page[page.index("## Linux: VirtualBox won't start"):]
+    section = section[:section.index("\n## ")]
+    for needle in ("vboxdrv", "Secure Boot", "53389", "VERR_VMX_IN_VMX_ROOT_MODE", "already in use"):
+        assert needle in section, needle
+
+
+def test_the_readme_names_three_hosts_and_the_badge():
+    readme = _read("README.md")
+    assert 'alt="VirtualBox"' in readme
+    section = readme[readme.index("## Platform support"):readme.index("## Documentation")]
+    for needle in ("Hyper-V", "UTM", "VirtualBox", "Linux"):
+        assert needle in section, needle
