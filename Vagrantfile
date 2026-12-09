@@ -6,10 +6,13 @@
 #
 # Prerequisites:
 #   - Vagrant >= 2.4
-#   - Hyper-V enabled (run as Administrator)
+#   - One of:
+#       Hyper-V enabled (Windows host, run as Administrator)
+#       VirtualBox >= 7 (Linux host; or any x86_64 host - see docs/setup.md)
 #
 # Usage:
-#   vagrant up --provider=hyperv
+#   vagrant up --provider=hyperv       # Windows host  (.\make.ps1 up)
+#   vagrant up --provider=virtualbox   # Linux host    (make up)
 #   vagrant rdp              # Connect via RDP
 #   vagrant ssh              # SSH into the VM (if OpenSSH installed)
 #   vagrant halt             # Stop the VM
@@ -26,13 +29,19 @@ Vagrant.configure("2") do |config|
   config.winrm.timeout = 1800
   config.winrm.retry_limit = 30
 
-  # Network: expose Detonator Web UI and API, DetonatorAgent API, LitterBox
-  config.vm.network "forwarded_port", guest: 5000, host: 5000  # Detonator Web UI
-  config.vm.network "forwarded_port", guest: 8000, host: 8000  # Detonator REST API
-  config.vm.network "forwarded_port", guest: 8080, host: 8080  # DetonatorAgent API
-  config.vm.network "forwarded_port", guest: 1337, host: 1337  # LitterBox Web UI
-  config.vm.network "forwarded_port", guest: 9000, host: 9000  # Unified Web UI
-  config.vm.network "forwarded_port", guest: 8888, host: 8888  # theZoo-WebUI
+  # Network: expose Detonator Web UI and API, DetonatorAgent API, LitterBox.
+  # Hyper-V ignores these (it uses a virtual switch); under VirtualBox they bind,
+  # and on the loopback only: the Web UI has no login and /api/submit executes
+  # files. No auto_correct either - a silently moved port makes `make open` lie.
+  config.vm.network "forwarded_port", guest: 5000, host: 5000, host_ip: "127.0.0.1"  # Detonator Web UI
+  config.vm.network "forwarded_port", guest: 8000, host: 8000, host_ip: "127.0.0.1"  # Detonator REST API
+  config.vm.network "forwarded_port", guest: 8080, host: 8080, host_ip: "127.0.0.1"  # DetonatorAgent API
+  config.vm.network "forwarded_port", guest: 1337, host: 1337, host_ip: "127.0.0.1"  # LitterBox Web UI
+  config.vm.network "forwarded_port", guest: 9000, host: 9000, host_ip: "127.0.0.1"  # Unified Web UI
+  config.vm.network "forwarded_port", guest: 8888, host: 8888, host_ip: "127.0.0.1"  # theZoo-WebUI
+  # `vagrant rdp` on 127.0.0.1 looks for the forward of guest port 3389;
+  # 53389 is the host port Vagrantfile.utm uses too.
+  config.vm.network "forwarded_port", guest: 3389, host: 53389, id: "rdp", host_ip: "127.0.0.1"  # RDP
 
   # Hyper-V provider settings
   config.vm.provider "hyperv" do |hv|
@@ -46,10 +55,30 @@ Vagrant.configure("2") do |config|
     hv.auto_stop_action = "ShutDown"
   end
 
+  # VirtualBox provider settings - the same machine as the Hyper-V one above.
+  # Vagrant evaluates only the block of the provider it starts with.
+  config.vm.provider "virtualbox" do |vb|
+    vb.name = "DetonationChamber"
+    # VirtualBox has no dynamic memory: Hyper-V's ceiling, the UTM path's value
+    vb.memory = 8192
+    vb.cpus = 4
+    vb.linked_clone = true
+    # Headless; TDC_VBOX_GUI=1 opens the window, e.g. to watch the first boot
+    vb.gui = ENV["TDC_VBOX_GUI"] == "1"
+    # A detonation chamber shares no clipboard and no files with its host.
+    # These are VirtualBox's defaults; a box may bring others.
+    vb.customize ["modifyvm", :id, "--clipboard-mode", "disabled"]
+    vb.customize ["modifyvm", :id, "--clipboard-file-transfers", "disabled"]
+    vb.customize ["modifyvm", :id, "--drag-and-drop", "disabled"]
+    # The counterpart of hv.enable_virtualization_extensions = false
+    vb.customize ["modifyvm", :id, "--nested-hw-virt", "off"]
+  end
+
   # Increase boot timeout for Windows
   config.vm.boot_timeout = 900
 
-  # Disable default synced folder (Hyper-V doesn't support vboxsf)
+  # No synced folder: the repository is not mounted into a machine that runs
+  # malware. (Hyper-V could not do it anyway; VirtualBox could, over vboxsf.)
   config.vm.synced_folder ".", "/vagrant", disabled: true
 
   # Copy config and webui into the VM via file provisioners (no SMB needed)
