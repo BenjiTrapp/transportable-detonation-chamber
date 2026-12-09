@@ -496,6 +496,11 @@ transportable-detonation-chamber/
 │   ├── driver_catalog.py          # DRIVERS tab: the LOLDrivers catalog, and the blocked/allowed/unknown verdict against the deny rules
 │   ├── driver_inventory.py        # DRIVERS tab: the drivers on the box from four sources, and whether a file is a driver at all
 │   ├── driver_record.py           # DRIVERS tab: the driver record keyed by SHA-256 - digests, signer, catalog hit and blocklist verdict in one row
+│   ├── edr_agents.py              # EDR HUNTING tab: an agent as a product - its parts found by name, checked by signature
+│   ├── kd_session.py              # KERNEL views: the read-only allowlist of a local kd session, and the named kernel queries
+│   ├── kd_probe.py                # KERNEL views: what the box measured about local kernel debugging, and the symbol state
+│   ├── ppl_grant.py               # INSIDE: the MakeMePPL artifact contract, the grant sequence, and the raised helper reader
+│   ├── edr_system.py              # EDR HUNTING tab: processes with their protection level, services and minifilters, read without a driver
 │   ├── driver_static.py           # DRIVERS tab: a driver's imports and strings read into findings, and its signature chain
 │   ├── driver_code.py             # DRIVERS tab: DriverEntry, the IOCTL handler and its codes, read from a rizin session's answers
 │   ├── driver_posture.py          # DRIVERS tab: the six posture switches in their two groups, and which stance the box stands in

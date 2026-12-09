@@ -247,9 +247,28 @@ install: $(VENV_DIR)/bin/activate
 	@echo "  locally — the UI will show them as offline. Use 'make up' for full VM."
 	@echo ""
 
+# The interpreter the venv is built on has to meet the floor docs/setup.md states
+# (Python 3.10+), and a bare `python3` does not have to be it: on macOS it is the
+# system 3.9, and a venv built on that mixes real failures with phantom ones.
+# Measured on 03.12.2026 on a 3.9 venv: eight tests failed, and exactly one of them
+# was the venv's - tests/test_driver_record.py, because typing.get_type_hints cannot
+# evaluate `X | None` before 3.10. The other seven were defects of the code and of
+# two tests, and the phantom is what made all eight look like somebody else's. So an
+# interpreter that meets the floor is chosen, in the order below - a preference and
+# not "the newest": with 3.13 and 3.14 on the machine and no 3.12 it takes 3.13.
+#
+# 3.12 comes first and is not an accident: it is what the CI workflows pin and
+# what the guest runs, so a suite that passes here predicts the one that gates a
+# pull request. A newer interpreter is taken only when 3.12 is not on the machine;
+# it meets the floor, and nothing else here is run on it - except mcp-setup below,
+# which prefers 3.13 for its own venv.
 $(VENV_DIR)/bin/activate: webui/requirements.txt
 	@echo "[install] Creating Python virtual environment..."
-	python3 -m venv $(VENV_DIR)
+	@PY=$$(for p in python3.12 python3.13 python3.14 python3.11 python3.10 python3 python; do \
+		command -v $$p >/dev/null 2>&1 && $$p -c 'import sys; sys.exit(sys.version_info < (3, 10))' && { echo $$p; break; }; done); \
+	[ -n "$$PY" ] || { echo "[install] no Python >= 3.10 on PATH: this project needs 3.10+ (docs/setup.md), and the tests are run on it"; exit 1; }; \
+	echo "[install] using $$PY ($$($$PY -V 2>&1))"; \
+	$$PY -m venv $(VENV_DIR)
 	@echo "[install] Installing dependencies..."
 	$(PIP) install --upgrade pip -q
 	$(PIP) install -r webui/requirements.txt -q
@@ -381,6 +400,11 @@ deploy:
 		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
+		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
+		vagrant upload webui/kd_probe.py C:\\DetonationChamberUI\\kd_probe.py; \
+		vagrant upload webui/ppl_grant.py C:\\DetonationChamberUI\\ppl_grant.py; \
+		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
 		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
@@ -465,6 +489,11 @@ deploy-app:
 		vagrant upload webui/driver_catalog.py C:\\DetonationChamberUI\\driver_catalog.py; \
 		vagrant upload webui/driver_inventory.py C:\\DetonationChamberUI\\driver_inventory.py; \
 		vagrant upload webui/driver_record.py C:\\DetonationChamberUI\\driver_record.py; \
+		vagrant upload webui/edr_agents.py C:\\DetonationChamberUI\\edr_agents.py; \
+		vagrant upload webui/kd_session.py C:\\DetonationChamberUI\\kd_session.py; \
+		vagrant upload webui/kd_probe.py C:\\DetonationChamberUI\\kd_probe.py; \
+		vagrant upload webui/ppl_grant.py C:\\DetonationChamberUI\\ppl_grant.py; \
+		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
 		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
@@ -576,8 +605,53 @@ workbench-prep:  ## Prepare the host for the workbench posture (UTM: what to do 
 		echo "[workbench-prep] Hyper-V is '.\make.ps1 workbench-prep' (Windows host); nothing to do here"; \
 	fi
 
+# An existing venv is not re-made by the target above - its stamp is newer than
+# requirements.txt - so the floor is read off the venv that is actually there, right
+# before the tests run. That is the machine the check is for: this repository's own
+# author ran a 3.9 venv for weeks and read seven real failures and one phantom out of
+# it, and the phantom was the one that made the seven look like somebody else's.
+.PHONY: venv-floor
+venv-floor: $(VENV_DIR)/bin/activate
+	@[ -x $(VENV_DIR)/bin/python ] || { \
+		echo "[venv] $(VENV_DIR)/bin/python is not there or not runnable, so its version was never read. Make it: make uninstall && make install"; \
+		exit 1; }
+	@$(VENV_DIR)/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { \
+		echo "[venv] $(VENV_DIR) runs $$($(VENV_DIR)/bin/python -V 2>&1), below the 3.10+ this project needs (docs/setup.md)."; \
+		echo "[venv] Tests on it fail for reasons that are not the code's. Rebuild it: make uninstall && make install"; \
+		exit 1; }
+	@if [ -x mcp/.venv/bin/python ]; then \
+		mcp/.venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { \
+			echo "[venv] mcp/.venv runs $$(mcp/.venv/bin/python -V 2>&1), below the 3.10+ this project needs."; \
+			echo "[venv] unit-test runs tests/test_mcp.py on it. Rebuild it: rm -rf mcp/.venv && make mcp-setup"; \
+			exit 1; }; fi
+
+# The x86_64 workbench VM: the one way to the upstream MakeMePPL artifact on an Apple Silicon
+# host, and therefore to the inside view of a protected process. It runs under emulation (an
+# order of magnitude slower) and is a workbench, NOT a detonation chamber. Installing Windows
+# in it is the caller's, and has not been tried end to end - see docs/kernel-views.md.
+.PHONY: workbench-vm
+workbench-vm:  ## Create an emulated x86_64 Windows workbench VM (macOS; ISO=path/to/windows-x64.iso)
+	@test -n "$(ISO)" || (echo "[workbench-vm] ISO=path/to/windows-x64.iso is needed" && exit 2)
+	bash scripts/create-workbench-vm-macos.sh --iso "$(ISO)"
+
+# The kernel's own PDB for the KERNEL views. The signature is read out of the box's
+# ntoskrnl.exe, so that file has to be on the host first; only the VM knows which kernel is
+# running. The store lands in prebuilt/symbols and goes into the VM with prebuilt/ (the Vagrant
+# paths put it at C:\vagrant\prebuilt), where the web UI hands that directory to kd as
+# _NT_SYMBOL_PATH, with no server fallback. A Windows update moves the kernel and the store
+# stops matching: /api/kd/status then says `symbols: stale` and this is run again.
+#
+# It runs $(PYTHON), not a bare `python3`: pefile is declared in webui/requirements.txt and
+# lives in the venv. On a fresh clone the bare interpreter has no pefile, and a missing
+# dependency would otherwise have been reported as "this kernel carries no CodeView record" -
+# a statement about the user's file that nothing read.
+.PHONY: symbols
+symbols: venv-floor  ## Fetch the box kernel's PDB into prebuilt/symbols (needs internet; KERNEL=path/to/ntoskrnl.exe)
+	@test -n "$(KERNEL)" || (echo "[symbols] KERNEL=path/to/ntoskrnl.exe is needed: copy it off the box first" && exit 2)
+	$(PYTHON) scripts/fetch-symbols.py --kernel "$(KERNEL)" --out prebuilt/symbols
+
 .PHONY: unit-test
-unit-test: $(VENV_DIR)/bin/activate
+unit-test: venv-floor
 	@$(VENV_DIR)/bin/pip install -q -r requirements-dev.txt
 	@echo "[unit-test] web UI, frontend, docs"
 	@$(VENV_DIR)/bin/python -m pytest

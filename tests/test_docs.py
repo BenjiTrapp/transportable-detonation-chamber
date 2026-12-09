@@ -11,18 +11,31 @@ existing one.
 import ast
 import inspect
 import os
+import sys
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
-README = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-APP = open(os.path.join(ROOT, "webui", "app.py"), encoding="utf-8").read()
-HELP = open(os.path.join(ROOT, "webui", "templates", "index.html"), encoding="utf-8").read()
+def _text(*parts):
+    """A file of the repository as text, with the handle closed.
+
+    The three reads below happen at import time, so a handle left open there is held for the whole session.
+    This closes those and ``_doc``; the other open reads of this file and of ten more test modules are not
+    touched - 104 of them, counted on 04.12.2026 - and no run of this suite reports a ResourceWarning for any
+    of them, because nothing here raises the default filter. So this is hygiene, not a fix for something the
+    suite was showing."""
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
+        return handle.read()
+
+
+README = _text("README.md")
+APP = _text("webui", "app.py")
+HELP = _text("webui", "templates", "index.html")
 
 
 def _doc(name):
     """One page of the guide under docs/."""
-    return open(os.path.join(DOCS, name), encoding="utf-8").read()
+    return _text("docs", name)
 
 
 def _norm(path):
@@ -34,8 +47,10 @@ ROUTES = {_norm(p) for p in re.findall(r'@app\.route\("(/api/[^"]+)"', APP)}
 # The API reference is these pages together. The RIZIN tab's 37 routes were 59%
 # of docs/api.md and the site caps a page at 100,000 characters
 # (test_site.py::test_the_index_is_fetched_not_inlined), so they have a page of
-# their own. A new route belongs on the page of its tab, and on exactly one.
-API_PAGES = ("api.md", "api-rizin.md")
+# their own. The DRIVERS tab's rows followed when the drivers and the kernel
+# workbench together pushed docs/api.md past the cap again. A new route belongs on
+# the page of its tab, and on exactly one.
+API_PAGES = ("api.md", "api-rizin.md", "api-drivers.md")
 
 
 def test_api_page_documents_every_route_and_nothing_else():
@@ -805,7 +820,8 @@ def test_the_index_names_both_reading_paths():
         ["setup.md", "installation.md", "configuration.md"]
     work = _page_links(_docs_section(index, "Work with it"))
     assert work == ["workflow.md", "memory.md", "pipes.md", "rizin.md", "logs.md",
-                    "firewall.md", "drivers.md", "updates.md", "web-ui.md", "api.md"], work
+                    "firewall.md", "drivers.md", "edr-hunting.md", "kernel-views.md", "updates.md",
+                    "web-ui.md", "api.md"], work
 
 
 # Every "##"/"###"/"####" title the README carried before the guide was split
@@ -2070,3 +2086,93 @@ def test_the_docs_say_a_session_is_refused_under_isolated_or_cut_and_why():
         assert "DHCP" in joined and "198.18" in joined, name
         if name != spec:
             assert "refused" in joined, name
+
+
+def test_the_definition_limits_name_the_per_entry_cap():
+    """EDR-4: the pages said how many entries a list may hold and nothing about one entry."""
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    sys.path.insert(0, os.path.join(ROOT, "webui"))
+    import edr_agents
+    # Review Minor 17: `str(MAX_ENTRY) in page` passes on any occurrence of "512", for any
+    # reason. The phrase is what a reader takes the limit from.
+    assert f"**{edr_agents.MAX_ENTRY} characters per entry**" in page, "the tab's page names the cap"
+    assert f"an entry of more than {edr_agents.MAX_ENTRY} characters" in api, "the route names what it refuses"
+
+
+def test_the_unread_row_does_not_guess_why_a_check_reached_no_answer():
+    """Ruling 20's third: "(the file may have gone between the stat and the check)" is a guess.
+
+    `UnknownError` is what Get-AuthenticodeSignature answered; nothing here knows why, and a
+    page that names a cause teaches a reader to look for it.
+    """
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    assert "may have gone between" not in page
+    assert "UnknownError" in page, "the status is still named"
+
+
+def test_the_api_page_says_what_a_path_that_was_read_and_not_used_answers():
+    """Ruling 20's second, and what Task 3 changed: "no file path was read" is no longer said
+    for a path that **was** read, so the page may not say it is."""
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "its signature says no file path was read" not in api
+    assert "path_reason" in api, "the field that says which way the path is missing is named"
+
+
+def test_the_api_page_does_not_claim_a_device_path_keeps_its_path():
+    """A `\\\\.\\PhysicalDrive0` keeps it; a single-backslash `\\Device\\HarddiskVolume3\\...` does not."""
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "(a share, a device) keeps its path" not in api
+
+
+def test_the_five_sentences_an_earlier_review_asked_for_are_there():
+    """EDR-20, 21, 22, 25, 26: all five were already corrected and nothing held them.
+
+    They are the sentences a reader takes a decision on, so each is pinned here rather than
+    left to the next edit.
+    """
+    page = open(os.path.join(DOCS, "edr-hunting.md"), encoding="utf-8").read()
+    # EDR-20: Secure Boot does not refuse the two views, it adds a reason
+    assert "only *adds a reason*" in page
+    assert "refused outright" not in page
+    # EDR-21: the dossier's key is `agent`
+    assert "the definition (as `agent`)" in page
+    # EDR-22: the organisation was what was measured, so it is named
+    assert "O=Microsoft Corporation" in page
+    # EDR-25: what Defender hooks in user mode is not measured here
+    assert "typically hooks next to nothing" in page and "not measured here" in page
+    # EDR-26: the closed views name what they need, never a plan letter
+    for forbidden in ("plan D", "plan E"):
+        assert forbidden not in page, forbidden
+
+
+def test_the_summary_row_names_the_matched_signer_in_the_api_page():
+    api = open(os.path.join(DOCS, "api.md"), encoding="utf-8").read()
+    assert "`matched`, the signer where that verdict is `match`" in api
+
+
+def test_nothing_reads_the_clock_the_deprecated_way():
+    """KV-6: `datetime.utcnow()` is deprecated from 3.12 on, and the suite ran with its warning.
+
+    `scripts/build-wiki.py` says so at both of its own clock reads; the tests compare against
+    what it writes, so they read the clock the same way.
+
+    The check walks the syntax tree and looks for the **call**. Two earlier versions searched
+    the text - first for the word, then for the call as text - and each failed on its own
+    source, once on a string literal and once on this docstring. Prose that names a function
+    is not a call to it, and only the parser knows the difference.
+    """
+    import ast
+
+    called = []
+    for folder in ("tests", "scripts", "webui"):
+        for name in sorted(os.listdir(os.path.join(ROOT, folder))):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(ROOT, folder, name)
+            tree = ast.parse(open(path, encoding="utf-8").read(), filename=path)
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "utcnow"):
+                    called.append(f"{folder}/{name}:{node.lineno}")
+    assert not called, "utcnow() is deprecated from Python 3.12 on: " + ", ".join(called)

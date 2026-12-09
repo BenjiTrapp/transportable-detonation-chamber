@@ -221,11 +221,22 @@ Datenquellen:
   `ExportedFunctions`. Die Importliste des Katalogs ist bereits eine
   Vorab-Antwort auf „welche Primitive bietet der Treiber".
 
-  **Nachtrag, gemessen nach Plan A:** diese Annahme ist falsch. Im
-  ausgelieferten Katalog tragen **0 von 2430** bekannten Samples ein
-  `Imports`-Feld, und `driver_record._catalog` verwirft es ohnehin. Die
-  Importliste muss also aus der Datei selbst kommen — was Plan B billig macht,
-  weil `/api/file/pe` die Importnamen je Modul schon liefert.
+  **Nachtrag, gemessen nach Plan A — und einmal korrigiert:** die Annahme trägt
+  nicht, aber anders als zuerst notiert. Im ausgelieferten Katalog tragen
+  **0 von 2430** Samples ein `Imports`-Feld auf oberster Ebene — **2305 davon
+  aber unter `ResearchEvidence`**, wo `driver_catalog` nicht hineinliest. Es ist
+  also eine *Parser*-Lücke, keine Datenlücke; die erste Fassung dieses Nachtrags
+  behauptete fälschlich, der Katalog trage keine Importe. Für Plan B bleibt die
+  Folge dieselbe, nur mit dem richtigen Grund: die Importe kommen aus der Datei
+  selbst, weil das für *diese* Datei verbindlich ist, während die Katalogliste
+  ein bekanntes Sample beschreibt — und weil `/api/file/pe` sie je Modul schon
+  liefert.
+
+  **Dieselbe Messung beantwortet die Material-Frage von oben mit einer Zahl:**
+  unter `ResearchEvidence` steht für 2325 Samples ein `MachineType`, und davon
+  sind **2 ARM64**. Auf einer ARM64-Box gibt es aus dem Katalog also praktisch
+  nichts zu laden. Das ist genau die Grenze, die *Architektur ist ein Parameter*
+  abstrakt benennt — der Code ist architekturneutral, das Material ist es nicht.
 - **Blocklist.** Zwei Wege, beide unterstützt: die von Microsoft veröffentlichte
   XML (gepflegte Fassung, host-zentriert nutzbar) und die lokale
   `C:\Windows\System32\CodeIntegrity\driversipolicy.p7b`. Die `.p7b` ist eine

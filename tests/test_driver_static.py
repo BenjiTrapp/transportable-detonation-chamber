@@ -14,6 +14,7 @@ the way the code does would agree with it whatever it did.
 import datetime
 import functools
 import os
+import re
 import struct
 
 import pefile
@@ -24,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from conftest import make_pe
+import driver_static as driver_static_module
 from driver_static import (ACCESS_CHECKS, MEMORY_PRIMITIVES, MODEL_PRIMITIVES, PROCESS_PRIMITIVES,
                            RUNTIME_RESOLVERS, flag_severity, import_pass, make_flag, signature_facts, sorted_flags)
 
@@ -688,6 +690,87 @@ def test_a_certificate_names_its_subject_issuer_window_and_hash_algorithm():
     ca = next(c for c in f["certificates"] if c["role"] == "chain")
     assert ca["hash_algorithm"] == "sha256" and ca["issuer"] != ca["subject"]
     assert ca["not_after"].endswith("Z") and ca["not_before"].endswith("Z")
+
+
+class _FloorDatetime(datetime.datetime):
+    """``datetime.datetime`` with its ``fromisoformat`` narrowed to the three habits that decide ``_instant``.
+
+    It is **not** Python 3.10's parser - that one differs from 3.12's in more ways than these, and modelling it
+    whole would be a second implementation to keep right. It is 3.12's parser with the three habits of the floor
+    that ``_instant``'s normalisation exists for, so that deleting any part of that normalisation is visible on
+    any interpreter:
+
+      * a trailing ``Z`` was not read (3.11 added it),
+      * a fraction had to be exactly three or six digits (3.11 took any),
+      * and one stray character ahead of an offset was swallowed rather than refused - which is why ``_instant``
+        replaces *every* ``Z`` and not only a trailing one, since ``...00ZZ`` would otherwise become
+        ``...00Z+00:00`` and read as a time.
+
+    Measured 04.12.2026 on 3.9.6, the nearest interpreter to the floor on this machine: all three hold there,
+    and the swallow turns ``2026-12-02T00:00:00Z+00:00`` into a valid time.
+    """
+
+    _OFFSET = re.compile(r"(.)([+-]\d{2}:\d{2})$")
+
+    @classmethod
+    def fromisoformat(cls, text):
+        if text.endswith(("Z", "z")):
+            raise ValueError("Invalid isoformat string: %r" % text)
+        fraction = re.search(r"\.(\d+)", text)
+        if fraction and len(fraction.group(1)) not in (3, 6):
+            raise ValueError("Invalid isoformat string: %r" % text)
+        try:
+            return datetime.datetime.fromisoformat(text)
+        except ValueError:
+            # the swallow: the floor's parser dropped one character ahead of an offset
+            stray = cls._OFFSET.search(text)
+            if stray and not stray.group(1).isdigit():
+                return datetime.datetime.fromisoformat(text[:stray.start(1)] + stray.group(2))
+            raise
+
+
+_real_datetime = datetime        # the name `datetime` inside a class body would find the attribute, not the module
+
+
+class _FloorModule:
+    """The ``datetime`` module as the floor has it: the class above, everything else passed through."""
+    datetime = _FloorDatetime
+    timezone = _real_datetime.timezone
+    timedelta = _real_datetime.timedelta
+
+
+def test_a_time_is_read_on_the_python_this_project_supports(monkeypatch):
+    """``_instant`` on the floor's parser, so the test bites on any interpreter.
+
+    Why the stand-in and not plain calls: ``fromisoformat`` learned a trailing ``Z`` and an odd fraction in 3.11,
+    so on 3.11 and up - which CI pins, and which ``make install`` builds wherever a 3.11 or newer interpreter is
+    on the machine - deleting the normalisation again passes every other test in this file. Measured 04.12.2026
+    on 3.12.14, against the file as committed: this test is the only one of its 137 that notices, so a revert
+    reads as 136 passed and 1 failed, and dropping this test as well reads as 137 passed. Taking the
+    interpreter's help away is what makes the module's own normalisation the thing under test; each of the three
+    habits above was mutated on its own and each mutation fails here.
+    """
+    from driver_static import _instant
+
+    monkeypatch.setattr(driver_static_module, "datetime", _FloorModule)
+    utc = datetime.datetime(2026, 12, 2, 0, 0, tzinfo=datetime.timezone.utc)
+    # the spelling signature_facts documents for not_before/not_after
+    assert _instant("2026-12-02T00:00:00Z") == utc
+    # the one app._driver_stamp writes, and no zone at all
+    assert _instant("2026-12-02T00:00:00+00:00") == utc
+    assert _instant("2026-12-02T00:00:00") == utc
+    # Windows writes seven fractional digits; the floor took three or six
+    assert _instant("2026-12-02T00:00:00.1234567Z") == utc.replace(microsecond=123456)
+    assert _instant("2026-12-02T00:00:00.12Z") == utc.replace(microsecond=120000)
+    assert _instant("2026-12-02T00:00:00.123Z") == utc.replace(microsecond=123000)
+    # an offset that is not UTC stays itself
+    assert _instant("2026-12-02T02:00:00+02:00") == utc
+    # and what is not a time is not one. The doubled Z is the assertion that holds
+    # _instant to replacing *every* Z: with a trailing-only replacement this becomes
+    # "...00Z+00:00", which the floor's parser accepts by swallowing the stray Z, and
+    # a non-time would read as a time. Measured: that mutation fails here.
+    for junk in ("2026-12-02T00:00:00ZZ", "", "   ", "not a time", "2026-13-02T00:00:00Z", None, 17):
+        assert _instant(junk) is None, junk
 
 
 def test_an_expired_leaf_valid_at_signing_is_the_loldriver_profile():

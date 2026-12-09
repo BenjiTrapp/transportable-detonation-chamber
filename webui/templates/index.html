@@ -19,9 +19,9 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=113">
+    <link rel="stylesheet" href="/static/css/style.css?v=117">
     <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
-    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=44">
+    <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=46">
 </head>
 <body>
     <!-- Global loading overlay (shown on slow fetches) -->
@@ -96,6 +96,7 @@
                     <button class="tab" data-tab="rizin">Rizin</button>
                     <button class="tab" data-tab="syscalls">SYSCALLS</button>
                     <button class="tab" data-tab="drivers">DRIVERS</button>
+                    <button class="tab" data-tab="edr">EDR HUNTING</button>
                     <button class="tab" data-tab="litterbox">LitterBox</button>
                     <button class="tab" data-tab="submit">Submit</button>
                 </nav>
@@ -1520,7 +1521,8 @@
 
             <!-- DRIVERS Tab -->
             <div class="tab-content" id="tab-drivers">
-                <div class="content-header">
+                <div class="content-header has-eyebrow">
+                    <span class="workbench-eyebrow">Kernel Workbench</span>
                     <h2 data-info="Every driver of this box as one row, matched against the LOLDrivers catalog and the deny rules of the policy. The banner under this line says which posture the box stands in, and no finding here is readable without it.">Drivers</h2>
                     <span class="content-subtitle" id="drivers-subtitle">Driver inventory and BYOVD comparison</span>
                     <div class="header-actions">
@@ -1573,13 +1575,11 @@
                                 <p class="drivers-muted">The effect diff of a load &mdash; what changed on the box while the driver was in the kernel &mdash; is filled by plan C2, which brings the loading itself. The box can already be switched into the workbench posture (by a script, never from this tab), but nothing here loads or unloads a driver.</p>
                             </div>
                         </section>
-                        <section class="drivers-panel drivers-panel-later" id="drivers-kernel" data-plan="D" aria-label="Kernel view">
+                        <section class="drivers-panel" id="drivers-kernel" aria-label="Kernel view">
                             <div class="drivers-panel-head">
-                                <h3 class="drivers-panel-title">KERNEL</h3>
+                                <h3 class="drivers-panel-title" data-info="What a local kernel debugger says about the chosen driver: its driver object with the IRP majors it really serves, its device object, and the minifilter stack. Whether this box can be asked at all is measured by scripts\probe-local-kd.ps1; without that measurement this says so instead of guessing.">KERNEL</h3>
                             </div>
-                            <div class="drivers-panel-body">
-                                <p class="drivers-muted">What a local kernel debugger says about this driver is filled by plan D, the kd session. This tab asks the kernel nothing beyond the module list the posture is read from.</p>
-                            </div>
+                            <div class="drivers-panel-body" id="drivers-kernel-body"></div>
                         </section>
                     </div>
                     <div class="drivers-lower" id="drivers-lower">
@@ -1594,6 +1594,21 @@
                                 </div>
                                 <div class="drivers-panel-body" id="drivers-findings"></div>
                             </section>
+                            <section class="drivers-panel" id="kd-panel" aria-label="Kernel debugger">
+                                <div class="drivers-panel-head">
+                                    <h3 class="drivers-panel-title" data-info="The one local kernel debugging session this box allows, with the questions it can answer. A local session may read memory; it cannot break in, step, show registers or stacks, or write a dump - those commands are not offered because they do not work locally.">KD</h3>
+                                </div>
+                                <div class="drivers-panel-body">
+                                    <div class="kd-state" id="kd-state" role="status"></div>
+                                    <div class="kd-notice" id="kd-notice" role="status" hidden></div>
+                                    <div class="kd-queries" id="kd-queries"></div>
+                                    <div class="kd-console">
+                                        <input type="text" id="kd-command" class="filter-input" placeholder="A read-only command, such as !drvobj WdFilter 7" aria-label="A command for the kernel debugger; only read-only commands are accepted" autocomplete="off" spellcheck="false" disabled title="Nothing has been read about this box yet" onkeydown="kdOnCommandKey(event)">
+                                        <button type="button" class="btn btn-sm" id="kd-run" onclick="kdRunCommand()" disabled title="Nothing has been read about this box yet">RUN</button>
+                                    </div>
+                                    <pre class="kd-output" id="kd-output" tabindex="0"></pre>
+                                </div>
+                            </section>
                             <section class="drivers-panel" aria-label="Catalog and policy">
                                 <div class="drivers-panel-head">
                                     <h3 class="drivers-panel-title" data-info="What this box has to recognise a driver with: the LOLDrivers catalog and the deny rules of the policy, each with the state of its file. Without either file nothing is known about any driver below.">CATALOG</h3>
@@ -1603,6 +1618,67 @@
                         </div>
                     </div>
                 </div>
+            </div>
+
+            <!-- EDR Hunting Tab -->
+            <div class="tab-content" id="tab-edr">
+                <div class="content-header has-eyebrow">
+                    <span class="workbench-eyebrow">Kernel Workbench</span>
+                    <h2 data-info="An EDR as a product: its processes, drivers, services and minifilter, each found by a name the definition lists and held against the signers it names. The banner under this line says which posture the box stands in.">EDR hunting</h2>
+                    <div class="header-actions">
+                        <button type="button" class="btn btn-sm" id="edr-refresh" onclick="edrRefresh()" title="Read the agents, the posture and the open dossier again">Refresh</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="edr-new" onclick="edrNew()" title="Define an agent of your own: the names its processes, drivers and services carry and the signers its files should have">NEW AGENT</button>
+                    </div>
+                </div>
+                <div class="drivers-posture" id="edr-posture" role="status"></div>
+                <div class="edr-notice" id="edr-notice" role="status" hidden></div>
+                <div class="edr-work" id="edr-work">
+                    <div class="edr-list">
+                        <div class="edr-list-head" id="edr-list-head">AGENTS</div>
+                        <div class="edr-rows" id="edr-rows"></div>
+                    </div>
+                    <div class="edr-dossier" id="edr-dossier">
+                        <section class="drivers-panel" id="edr-parts-panel" aria-label="Parts">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="Every part the definition names, with the rule that found it, its state and the verdict of its signature. A mismatch stands first: a file under the right name signed by someone else.">PARTS</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-parts"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-behaviour-panel" aria-label="Behaviour">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="What Sysmon recorded of a running process of this agent, chosen in PARTS and counted by event ID. It reads the event log and changes nothing.">BEHAVIOUR</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-behaviour"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-hooks-panel" aria-label="Hooks">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="What this agent hooks in other processes, as far as the stored syscall measurements say. The section names which of the three answers it rests on.">HOOKS</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-hooks"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-inside-panel" aria-label="Inside view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The view into the memory and the modules of this agent. It is closed, and the reasons are the state of this box.">INSIDE</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-inside"></div>
+                        </section>
+                        <section class="drivers-panel" id="edr-kernel-panel" aria-label="Kernel view">
+                            <div class="drivers-panel-head">
+                                <h3 class="drivers-panel-title" data-info="The kernel callbacks of this agent and the dispatch table of its driver. It is closed, and the reasons are the state of this box.">KERNEL</h3>
+                            </div>
+                            <div class="drivers-panel-body" id="edr-kernel"></div>
+                        </section>
+                    </div>
+                </div>
+                <details class="edr-fold" id="edr-fold">
+                    <summary class="edr-fold-summary">Fold or open the definition of the chosen agent</summary>
+                    <section class="drivers-panel" id="edr-definition-panel" aria-label="Definition">
+                        <div class="drivers-panel-head">
+                            <h3 class="drivers-panel-title" data-info="The names this agent is looked for by and the signers its files are held against. The built-in agent is read only; an own one can be changed or deleted.">DEFINITION</h3>
+                        </div>
+                        <div class="drivers-panel-body" id="edr-definition"></div>
+                    </section>
+                </details>
             </div>
 
             <!-- ETW Browser Tab -->
@@ -1721,19 +1797,21 @@
         </main>
 
         <!-- Detail Panel (slides in from right) -->
-        <div id="detail-panel" class="detail-panel hidden">
-            <div class="detail-header" id="detail-header">
-                <div class="detail-header-left">
-                    <button class="btn btn-sm" onclick="goDetailBack()">&lt; Back</button>
-                    <span class="detail-badge" id="detail-badge"></span>
-                    <span class="detail-title" id="detail-title"></span>
+        <div class="detail-clip">
+            <div id="detail-panel" class="detail-panel hidden">
+                <div class="detail-header" id="detail-header">
+                    <div class="detail-header-left">
+                        <button class="btn btn-sm" onclick="goDetailBack()">&lt; Back</button>
+                        <span class="detail-badge" id="detail-badge"></span>
+                        <span class="detail-title" id="detail-title"></span>
+                    </div>
+                    <div class="detail-header-right">
+                        <span class="detail-meta" id="detail-meta"></span>
+                        <button class="btn btn-sm btn-close" onclick="closeDetail()">&#x2715; close</button>
+                    </div>
                 </div>
-                <div class="detail-header-right">
-                    <span class="detail-meta" id="detail-meta"></span>
-                    <button class="btn btn-sm btn-close" onclick="closeDetail()">&#x2715; close</button>
-                </div>
+                <div class="detail-body" id="detail-body"></div>
             </div>
-            <div class="detail-body" id="detail-body"></div>
         </div>
     </div>
 
@@ -1911,7 +1989,11 @@
                             <p>Every driver this box has, as one row per file: the loaded kernel modules, the driver services and the <code>.sys</code> files of <code>System32\drivers</code>, merged over the SHA-256 &mdash; the same file under two paths is one row with both. (<em>dropped by a sample</em> and <em>uploaded</em> are the two stronger claims a record can carry, and the filter offers them; <em>uploaded</em> is a file analysed by its path, and nothing fills <em>dropped by a sample</em> in this release, so that one finds nothing yet.) Columns: name, signer, the BYOVD state, how many static findings and whether it is loaded; the loudest finding stands first. The count is a dash where nothing of the file was read, and a 0 where its imports and strings were read and nothing was found. The STATIC section of the dossier shows both passes with what each could not see, then every static finding with its severity, the address it was found at and the evidence it rests on; <em>Open in Rizin</em> opens a copy of the driver in the RIZIN tab at that address, and <em>Analyse code</em> reads DriverEntry, the IOCTL handler and the codes it answers in a rizin session of its own (one at a time, it can take minutes; a request that gives up leaves it running and the result is stored when it ends). A finding is a lead and never a verdict: the severity says how much an import or a code reads like a primitive, not that the driver is hostile. IDENTITY lists the certificates with their roles and windows, and says <em>not known</em> where a fact could not be read and <em>not checked</em> for revocation. INVENTORY reads the three system sources again and matches every file against the LOLDrivers catalog and the deny rules of the policy; the line under the banner says what each source answered, so a run that came up short is not read as a complete one. The filter dims what does not match instead of removing it, so a row keeps its place while you walk down the list.</p>
                             <p>The three words of the BYOVD state mean exactly this much: <em>blocked</em> &mdash; a deny rule of the policy matched this file, and the rule is named. <em>no rule matched</em> (the API's <code>allowed</code>) &mdash; a comparison was made and nothing matched; it is <strong>not</strong> "proven not blocked", and about a driver the catalog knows it is the BYOVD finding itself. <em>nothing is known</em> (the API's <code>unknown</code>) &mdash; three different things, and the tab keeps them apart: <em>no deny rule</em> (there is no policy on this box, or the one there is denies nothing &mdash; the two cannot be told apart from the answer), <em>nothing comparable</em> (the policy was read and carries rules, but nothing of this file could be held against them) and <em>not in the catalog</em> (the rules were compared, none matched, and the catalog does not know the file). None of the three is a clean bill of health, and none is ever shown in the colour of one.</p>
                             <p>FINDINGS under the list says what the answer rests on, in words, and in two parts that must not be read as one: what of <strong>this file</strong> could not be compared (the API's <code>complete</code> &mdash; a digest that could not be computed, a signature nobody could ask about, a signature that was read and whose subject names no publisher this could take out of it), and which kinds of rule <strong>this policy</strong> carries that nothing here can answer at all (the API's <code>uncompared</code>, the same on every row). Three of those: a <strong>signer deny rule narrowed to file attributes</strong> (or to an OEM id, or to an EKU) &mdash; only the root of such a rule is a TBS hash a driver can be held against, and matching that alone would read <em>blocked</em> for every other vendor under the same CA; 178 of the 217 signer rules of Microsoft's list are narrowed that way, a rule narrowed to a publisher <em>and</em> to file attributes among them, because only one of its two conditions can be answered. The 20 rules that narrow a root to a publisher alone <em>are</em> compared &mdash; by root and publisher together, the publisher being the common name of the subject the signature reports &mdash; and they block only where both halves match. A <strong>file-name rule scoped to part of the version range</strong> &mdash; Code Integrity holds that against the file's own version resource, which a record does not carry (3 of the 11 file-name rules of the list), and which end of the range a bound names depends on which bounds the rule carries. And a <strong>rule the driver's own signing scenario does not carry</strong>, which Code Integrity never applies &mdash; a file rule no scenario references (50 of the 1713 deny rules of the list) or a signer only the user-mode scenario denies, and reading either as a block would be a false <em>blocked</em>. One blind spot is in neither field, because nothing in a policy marks it: a hash rule may be a <strong>page hash</strong>, which is never computed here, so such a rule matches nothing and no count can say how many there were. CATALOG beside it holds the state of the two files the recognition rests on: <em>missing</em> and <em>unreadable</em> are states, not an empty catalog, and a policy that denies nothing says so &mdash; without either file every driver is <em>nothing is known</em>.</p>
-                            <p>The banner at the top is the posture of the box, read as it <em>is</em>: Secure Boot, HVCI, the Microsoft vulnerable-driver blocklist, test signing, kernel debugging and whether MakeMePPL is <em>loaded</em> (a module in the kernel now, not a service that is registered). It turns red only when the box stands in the <strong>workbench</strong> posture &mdash; test signing or kernel debugging is on, or MakeMePPL is loaded, which a sample can see &mdash; because a sample detonated in it behaves differently, and every finding below was taken in it; each record keeps its own copy of the posture, and the dossier shows it. Secure Boot, HVCI or the blocklist being off only means the box <em>can</em> do workbench work: it is shown in its own colour, not red, because a sample sees none of it. A switch nothing could read is named as not read, never as off. The dossier on the right has four sections: <em>Identity</em> and <em>Static</em> are filled here; <em>Dynamic</em> and <em>Kernel</em> name the plan that fills them. Nothing in this tab loads, unloads or installs a driver, and nothing changes the blocklist.</p>
+                            <p>The banner at the top is the posture of the box, read as it <em>is</em>: Secure Boot, HVCI, the Microsoft vulnerable-driver blocklist, test signing, kernel debugging and whether MakeMePPL is <em>loaded</em> (a module in the kernel now, not a service that is registered). It turns red only when the box stands in the <strong>workbench</strong> posture &mdash; test signing or kernel debugging is on, or MakeMePPL is loaded, which a sample can see &mdash; because a sample detonated in it behaves differently, and every finding below was taken in it; each record keeps its own copy of the posture, and the dossier shows it. Secure Boot, HVCI or the blocklist being off only means the box <em>can</em> do workbench work: it is shown in its own colour, not red, because a sample sees none of it. A switch nothing could read is named as not read, never as off. The dossier on the right has four sections: <em>Identity</em>, <em>Static</em> and <em>Kernel</em> are filled here (Kernel asks a local kernel debugger, where this box was measured to allow one); <em>Dynamic</em> names the plan that fills it. Nothing in this tab loads, unloads or installs a driver, and nothing changes the blocklist.</p>
+                        </div>
+                        <div class="help-guide-item">
+                            <h4>EDR HUNTING</h4>
+                            <p>An EDR is a bundle, not a file: a protected process, its driver, its minifilter and its services. An <em>agent</em> is the definition of one product, the names its processes, drivers, services and minifilters carry and the signers its files should have; Microsoft Defender is built in and read only, and NEW AGENT defines one of your own (never found by a list of products: you name what you installed). The left list has one row per agent: how many parts were found, how many are <em>expected, not found</em> and how many were <em>not read</em>, the protection level of its main process and the loudest signature verdict. PARTS lists every part with the rule that found it, its state and the verdict of its signature, and a file under the right name that somebody else signed stands first. The two states are different sentences: <em>expected, not found</em> says the source was read and does not have the part (a finding), <em>not read</em> says nobody could look and gives the reason. A signature that nobody checked reads <em>signature not checked</em>, never <em>signed by</em>, and a Microsoft attestation signature says only that the driver passed Microsoft's signing. BEHAVIOUR lists what Sysmon recorded of a running process you choose in PARTS, counted by event ID. HOOKS lists the deviations of the stored syscall measurements that point into a module of the agent, and says whether there is no measurement, none names the agent, or the history could not be read; a quiet result is a result. INSIDE and KERNEL are closed, with their reasons and no button. The banner at the top is the one of DRIVERS. Nothing here loads, unloads or ends anything.</p>
                         </div>
                         <div class="help-guide-item">
                             <h4>LitterBox</h4>
@@ -2190,6 +2272,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=191"></script>
+    <script src="/static/js/app.js?v=199"></script>
 </body>
 </html>

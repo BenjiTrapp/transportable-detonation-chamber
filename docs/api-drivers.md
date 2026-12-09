@@ -4,12 +4,15 @@ What the routes of the DRIVERS tab answer, field by field: a driver record,
 the verdict of the deny rules, the static findings of its file, and the posture
 of the box.
 
-The one-row-per-route table of these routes is in
-[API Reference](api.md#drivers), with every other route of `webui/app.py` —
-every route has exactly one row, on exactly one page
+The one-row-per-route table of these routes is [below](#the-routes); every
+other route of `webui/app.py` is in [API Reference](api.md) — every route has
+exactly one row, on exactly one page
 (`tests/test_docs.py::test_api_page_documents_every_route_and_nothing_else`).
-This page is the other half: the shapes behind those rows, and what each state
-of the verdict does *not* say. The tab itself is [Drivers](drivers.md).
+The table left that page when the two pages together outgrew the site's cap on
+one page, as the RIZIN tab's rows did before it. The sections after it are the
+other half: the shapes behind those rows, and what each state of the verdict
+does *not* say. The tab itself is [Drivers](drivers.md); the routes of EDR
+HUNTING and the kernel views stay in [API Reference](api.md#edr-hunting).
 
 Responses are JSON. Errors are `{"error": ...}` with `400` (a filter value that
 is none, an id that is not 64 hexadecimal characters), `404` (no record under
@@ -17,6 +20,18 @@ that id), `409` (an inventory run is already going on), `501` (this is not
 Windows: the drivers and the posture of a machine can only be read there),
 `500` (the run failed, with the run's own report beside the message) or `504`
 (the run outlived the request — see below).
+
+## The routes
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/posture` | The posture of the box, as it is and not as it was meant to be: `secure_boot`, `hvci`, `blocklist`, `testsigning`, `kernel_debug`, `makemeppl`, each `true`, `false` or `null`, with `detail` naming per field what it was read from or why it could not be read, and `read_at`. Also the stance the box stands in: `stance` (`workbench`, `unread`, `capable` or `detonation`) and the lists `visible` (switches a sample can see, on their workbench value), `capable` (switches that only allow workbench work) and `unread` (switches nothing could read). Read from the kernel (`NtQuerySystemInformation`: the code integrity options carry test signing and HVCI, and the module list says whether MakeMePPL is loaded) and from the registry (Secure Boot, the vulnerable driver blocklist), never from `bcdedit`, which says what the next boot was asked for and says it in the system's language. A field is in the answer even when nothing could be read: a missing key would read as "off". Every record of this tab carries its own copy, because a BYOVD finding is only readable in the posture it was taken in. Kept for 15 s |
+| GET | `/api/drivers` | The driver records this box has, the loudest first (a known-vulnerable driver no rule denies, then one whose block state could not be determined, then the rest), from this inventory run and from the ones before it - each row with `sha256` (`null` where the bytes could not be read, and then `id` names it), `name`, `paths`, `source` and `sources`, `signer`, `signature_status`, `blocklist`, `catalog`, `kind`, `arch`, `state` and `detail`, `loaded`, `flag_count` (an integer, how many static findings the record carries), `flag_severity` (`high`, `medium`, `low`: all three counts), `static` (`none`, `imports` or `code`: what was measured - a `flag_count` of 0 is a measured zero only where `static` is not `none`), `severity` and `analyzed_at`. `run` is what the last run of this process said about itself - `state` (`running`, `done`, `failed`), `analyzed_at`, `took`, `detail`, `sources`, `signatures` (what the one Authenticode batch of the run answered, for the whole box at once), the counters and the state the catalog and the policy were read in, each a key in every state - or `null` where none has run: a run publishes it from its own thread, so after a `504` a client can still see which source came up short instead of reading a short inventory as a complete one. `analysis` is the same for the last code pass of `POST /api/drivers/analyze` - `sha256`, `state` (`running`, `done`, `failed`), `detail` (the named failure), `started_at`, `finished_at` - or `null` before the first, so a pass that ends after its `504` still says how it ended. In this process only; a restart keeps the records, which carry their own `analyzed_at`, and not the report of the run that built them. Params: `source` (`dropped`, `uploaded`, `loaded`, `disk`; held against every source of a record, not only the one it is shown under), `blocklist` (`blocked`, `allowed`, `unknown`); `400` for a value that is neither |
+| GET | `/api/drivers/<sha256>` | One record whole, as `driver`, the dossier of the tab: its digests (the file's three and the Authenticode ones of the image), paths and sources, what it is (`kind`, `arch`, `subsystem`), its signature, the catalog entry, the blocklist verdict with what it rests on, what the machine says about the loaded image, the static `flags` and `static` (the state and the limits of the two passes, `imports` and `code`), the signature facts read out of the certificate table, the posture it was built under and `analyzed_at`; beside it `analysis`, how the last code pass of this process ended where it was this record's, else `null`. `400` for an id that is not 64 hexadecimal characters (a record whose bytes could not be read has no digest and is reachable only in the list), `404` when no record is stored under it |
+| POST | `/api/drivers/inventory` | Build the inventory anew: the loaded kernel modules, the driver services of the registry and the `.sys` files of `System32\drivers`, merged per file, hashed, identified, verified and matched. Answers the `drivers` of this run with `count`, `found` (rows before they were merged over their digests), `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count`, the `catalog`, `policy` and `posture` it was read against, `analyzed_at`, `took` and the `scan_id` of its one entry in the scan history (one per run, never one per record; its verdict is `analyzed`, because a driver inspection is not a file verdict). `sources` names each of the three enumerations with `state`, `count`, `skipped` and `detail`: `failed` where it could not be read at all - it then costs only itself, and the run answers with the two it has rather than losing the loaded modules in silence - and `partial` where it answered but had to leave rows out, with how many in `skipped` and the first reason in `detail` (a refused service key is the one way a driver outside `System32\drivers` goes missing). `409` while a run is going on, `501` where this is not Windows, `504` after 240 s - the run then goes on and stores what it built, because the next one would take just as long; the `504` and the `500` carry the `run` as `GET /api/drivers` does, and the thread keeps it up to date afterwards |
+| POST | `/api/drivers/analyze` | The code pass of one driver: `DriverEntry`, the `IRP_MJ_DEVICE_CONTROL` handler it stores and the IOCTL codes that handler compares, read by rizin out of a copy in the rizin upload folder (`<sha256[:16]>_<stem>.sys`; the original is never opened by rizin and the readable folders are not widened for it), in a rizin session of this pass's own that is closed whatever happens - never one of the RIZIN tab's. Body `{"sha256": <hex>}` for a stored record, whose bytes are read again from the first of its paths that still has them, through the same path guard as the inventory (`404` for no record, `409` with `"…changed or is gone"` where no path has those bytes any more), or `{"path": <file>}` for a file inside the readable folders (`403` outside, `413 {error, limit}` for one larger than the 64 MiB a driver is read up to): bytes that already have a record keep it as it is (its sources and loaded image stay), and only bytes with none become a record of their own with `source: "uploaded"` - and only when they are a PE the pass can read (`422` with what pefile raised, and no record, otherwise). rizin's answer about the file it opened is held against the record's SHA-256 (`409` where the copy changed before rizin opened it). The pass is kept beside the record under `drvcode_<sha256>` with its own `analyzed_at`, `posture` and `level` (`aaa`, or `aa` over a big file) and is joined into every read of the record - `static.code` and the `flags` of `/api/drivers`, `/api/drivers/<sha256>` and the inventory - so an inventory of the same bytes keeps it and a changed file inherits nothing; its medium and high findings go to LOGS one by one (`finding=ioctl_code`), the low ones as one `finding=static_findings`, and a pass that found what the stored one found is not logged again. Answers `{ok, driver, row}`. One pass at a time: `409 {"busy": true, "sha256"}` while one runs. `503` with the `path` where rizin is not installed, `502` where rizin's analysis failed, did not end within its limit plus 30 s, or rizin gave up (`RizinTimeout`, `RizinDied`, `RizinTooLarge`, `RizinBusy`, `SessionEnded`, named) - a failure never replaces a pass that is done - `500` for an `OSError` on reading or writing a file or an unexpected exception (`the code pass failed: …`), and `504 {"running": true}` after 300 s, when the pass goes on and is still stored |
+| POST | `/api/drivers/<sha256>/rizin-copy` | A copy of the driver in the rizin upload folder for the RIZIN tab to open: `{"path"}`, the bytes read again as `/api/drivers/analyze` reads them and the copy held against the record's SHA-256. A copy that is there and matches is answered as it is, one that is gone (the upload folder is pruned) is made again. `400` and `404` as `/api/drivers/<sha256>`, `409` where no path of the record still has its bytes, `501` off Windows, `500` for another `OSError` on reading the bytes or writing the copy |
+| GET | `/api/drivers/catalog` | What the box has to recognise a driver with: `catalog` (`state`, `path`, `source`, `entries`, `skipped`, `fetched_at` - the file's own mtime, since the catalog cannot know when it was downloaded) and `policy` (`state`, `path`, `version`, `rules`, `counts` per rule kind, `note` for a policy that denies nothing), each `ok`, `missing` or `unreadable` with the reason in `detail` |
 
 ## The blocklist verdict
 
@@ -464,12 +479,13 @@ an empty catalog would leave every driver `unknown` and look like an answer.
 
 ## What is not here
 
-There is no route that loads a driver, unloads one, or talks to a kernel
-debugger, and none that switches the posture: switching it is
+There is no route that loads a driver or unloads one, and none that switches
+the posture: switching it is
 `scripts/set-workbench-mode.ps1` in the guest and `make workbench-prep` on the
 host ([Drivers](drivers.md#switching-to-the-workbench-posture)), and a route
 only ever *reads* it. Loading a driver and the effect diff of a load come with
-plan C2, the kernel debugger with plan D.
+plan C2. The kernel debugger has read-only routes of its own, under
+[Kernel debugger](api.md#kernel-debugger), and no MCP tool.
 
 The MCP server exposes no inventory run and nothing that acts on the box:
 `tdc_drivers_list`, `tdc_driver_report` and `tdc_posture` read,

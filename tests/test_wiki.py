@@ -162,6 +162,14 @@ RESOURCE_SHAPES = [
 ]
 
 
+
+def _utc_now():
+    """Now in UTC, naive, the way the generator reads it: ``utcnow()`` is deprecated from Python
+    3.12 on and ``scripts/build-wiki.py`` already says so at both of its own clock reads. The
+    tests compare against what the generator writes, so they read the clock the same way."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def test_the_wiki_is_one_file_that_needs_no_network(real_wiki):
     html = _no_mermaid(real_wiki)
     chrome = _own_chrome(real_wiki)
@@ -202,13 +210,13 @@ def test_the_wiki_is_one_file_that_needs_no_network(real_wiki):
 
 def test_the_navigation_follows_the_index(real_wiki):
     order = wiki.page_order(_read("docs", "README.md"))
-    # The index and seventeen pages, the set the design fixes (FIREWALL added one, the
-    # RIZIN tab's API rows another when they outgrew docs/api.md, and the DRIVERS tab
-    # two: the tab's page and its API page). A pin, not a floor - but one that says
-    # what to do (round 4, Minor 2): a page added to the guide is a change of that
-    # design, so this number moves with it.
-    assert order[0] == "README.md" and len(order) == 18, \
-        "the guide is the index and seventeen pages; it has %d. If docs/ gained " \
+    # The index and nineteen pages, the set the design fixes (FIREWALL added one, the
+    # RIZIN tab's API rows another when they outgrew docs/api.md, the DRIVERS tab
+    # two: the tab's page and its API page, EDR HUNTING one, and the kernel views one).
+    # A pin, not a floor - but one that says what to do (round 4, Minor 2): a page added
+    # to the guide is a change of that design, so this number moves with it.
+    assert order[0] == "README.md" and len(order) == 20, \
+        "the guide is the index and nineteen pages; it has %d. If docs/ gained " \
         "or lost a page on purpose, update this number: %s" % (len(order), order)
     nav = real_wiki[real_wiki.index('<nav id="toc"'):real_wiki.index("</nav>")]
     pages = re.findall(r'<a class="toc-page" href="#([^"]+)"', nav)
@@ -363,7 +371,7 @@ def test_page_order_reads_the_index():
     order = wiki.page_order(_read("docs", "README.md"))
     assert order == ["README.md", "setup.md", "installation.md", "configuration.md",
                      "workflow.md", "memory.md", "pipes.md", "rizin.md", "logs.md",
-                     "firewall.md", "drivers.md", "updates.md", "web-ui.md", "api.md",
+                     "firewall.md", "drivers.md", "edr-hunting.md", "kernel-views.md", "updates.md", "web-ui.md", "api.md",
                      "api-rizin.md", "api-drivers.md",
                      "development.md", "troubleshooting.md"], order
     # A link that is not a page of the guide is not a page of the wiki
@@ -553,7 +561,7 @@ def test_the_search_index_keeps_names_whole(real_wiki):
     assert [r for r in records if "**" in r["t"]] == [], "a bold marker in a hit"
     # Every page of the guide has lines in the index, and a long row is in it
     # whole: the rows of docs/api-rizin.md run past 1800 characters
-    assert len({r["p"] for r in records}) == 18
+    assert len({r["p"] for r in records}) == 20
     assert max(len(r["t"]) for r in records) <= wiki.MAX_SEARCH_LINE
 
 
@@ -730,9 +738,9 @@ def test_the_build_refuses_a_missing_or_changed_mermaid(tmp_path):
 
 
 def test_the_footer_carries_the_build_date(tmp_path):
-    before = datetime.datetime.utcnow() - datetime.timedelta(seconds=2)
+    before = _utc_now() - datetime.timedelta(seconds=2)
     html = _build(tmp_path, {"page.md": "# P\n\nWhat it answers.\n"})
-    after = datetime.datetime.utcnow() + datetime.timedelta(seconds=2)
+    after = _utc_now() + datetime.timedelta(seconds=2)
     footer = html[html.index('<footer'):html.index("</footer>")]
     assert re.search(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\b", footer), footer
     # Genuinely UTC, not the host's clock with a UTC label on it (round 1,

@@ -842,10 +842,43 @@ def _iso(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
 def _instant(text: str) -> datetime.datetime | None:
-    """An ISO-8601 time as an aware datetime, None where it is not one. A time with no zone is read as UTC."""
+    """An ISO-8601 time as an aware datetime, None where it is not one. A time with no zone is read as UTC.
+
+    Two spellings are normalised before ``fromisoformat`` reads them, because it only learned both in Python
+    3.11 and this project supports 3.10 and up (``docs/setup.md``): a trailing ``Z``, and a fraction of other
+    than three or six digits - Windows writes seven. Eight other places in this repository read an ISO time the
+    same way; two of them do both of these (``firewall.epoch_of`` and ``log_store._sysmon_epoch``, whose comment
+    names the same reason), five replace the ``Z`` alone (``app.py`` at 1763, 1764, 3546, 3769 and here in
+    spirit at 1398), and ``app.py:1398`` and ``pipe_analysis._epoch`` cut a long fraction without padding a
+    short one, so ``.12Z`` is still refused there on the floor.
+
+    **What reaches this function today, measured 04.12.2026:** only ``now`` and ``signed_at``. ``now`` comes from
+    ``app._driver_stamp``, which writes an aware UTC ``isoformat`` and therefore ``+00:00``, and ``signed_at`` is
+    ``None`` on every path of ``app.py`` - the verifier gives a signing time only on Windows. So in the product
+    no ``Z`` arrives here, and the mis-read this normalisation prevents was, before it, a mis-read of the tests
+    alone. It is kept because the contract of ``signature_facts`` writes ``Z`` in ``not_before``/``not_after``
+    and a caller that hands one of those back is the obvious next caller, and because a reader that cannot read
+    the spelling its own module writes is a trap whatever reaches it now.
+
+    Written as the siblings write it, down to replacing *every* ``Z`` rather than only a trailing one, and the
+    difference is not cosmetic: on the floor's parser ``...00ZZ`` becomes ``...00Z+00:00`` under a trailing-only
+    replacement and is then *accepted*, because ``fromisoformat`` before 3.11 swallows one stray character ahead
+    of an offset. Replacing every ``Z`` turns it into ``...00+00:00+00:00``, which is refused. That stray-character
+    hole is still open for other junk (``...00x+00:00`` reads as a time on 3.10) and is open in all six siblings
+    too; it is named here because it was not closed, not because it was checked. A lowercase ``z`` is not read,
+    for the same reason the siblings do not read one: nothing in this repository writes it.
+    """
+    if not isinstance(text, str):
+        return None
+    # three transformations, not two: the surrounding space goes as well, which is what every sibling does
+    stripped = _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6],
+                             text.strip().replace("Z", "+00:00"), count=1)
     try:
-        moment = datetime.datetime.fromisoformat(text)
-    except (TypeError, ValueError):
+        moment = datetime.datetime.fromisoformat(stripped)
+    except ValueError:              # a non-string returned above, so TypeError cannot arrive here
         return None
     return moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)

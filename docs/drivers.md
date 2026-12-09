@@ -335,8 +335,10 @@ the first step.
 
 ### What is not here yet
 
-Loading a driver, and the diff of what a load changed, come with plan C2; the
-kernel debugger with plan D. Switching the posture exists now, loading does not.
+Loading a driver, and the diff of what a load changed, come with plan C2.
+Switching the posture exists now, loading does not. The kernel debugger is
+here already: the KERNEL section of the dossier asks it, once the box has been
+measured to allow it (see [Kernel views](kernel-views.md)).
 
 ## The list and the dossier
 
@@ -352,9 +354,10 @@ PE says it is (`kind`, `arch`, `subsystem` — a `.sys` extension decides
 nothing, and a renamed DLL is not a driver), the signature with the facts read
 out of its certificate table (see below), the catalog entry with its tags and
 its link, and the posture the record was taken under. **STATIC** holds the
-static findings of the file ([below](#static-findings)). **DYNAMIC** and
-**KERNEL** name the later piece of work that fills them: the effect diff of a
-load (plan C2), and what a kernel debugger says (plan D).
+static findings of the file ([below](#static-findings)). **KERNEL** says what
+a local kernel debugger says about the driver, where this box was measured to
+allow one ([Kernel views](kernel-views.md)). **DYNAMIC** names the later piece
+of work that fills it: the effect diff of a load (plan C2).
 
 The findings column of the list shows the number of static findings, and a dash
 where nothing was measured: a `0` is a measurement ("no finding in what was
@@ -505,6 +508,17 @@ press in the tab. `tdc_driver_analyze` takes a digest and never a path. The
 routes are in
 [API Reference — Drivers](api-drivers.md).
 
+## Kernel Workbench
+
+DRIVERS and the **EDR HUNTING** tab behind it are one workbench and carry one
+heading, *Kernel Workbench*, and one banner, the posture of the box (see above).
+They ask about different things. A driver record here is a **file**, identified
+by its SHA-256. An EDR is a **bundle** — a protected process, its driver, its
+minifilter, its services — so its tab answers about a *product*: which parts the
+box has, found by name and checked by signature. The drivers of such a product
+are the same records as here, and its part list links to them. The page is
+[EDR hunting](edr-hunting.md).
+
 ## Limitations
 
 - **A page-hash rule matches nothing**, and no field can say that it was one:
@@ -548,9 +562,10 @@ routes are in
   callbacks — each is a named limit. The code pass needs rizin on the VM (`503`
   with the path where it is not), analyses one driver at a time and cannot run
   off Windows for a stored record (`501`).
-- **Loading a driver, the effect diff and the kernel view** are not in this
-  release, and the two panels that will hold them say so: switching the posture
-  exists, loading comes with plan C2 and the kernel debugger with plan D.
+- **Loading a driver and the effect diff** are not in this release, and the
+  panel that will hold them says so: switching the posture exists, loading comes
+  with plan C2. The kernel view is here, behind a measurement of the box
+  ([Kernel views](kernel-views.md)).
 - Building the inventory is **Windows only**: off Windows `POST
   /api/drivers/inventory` answers `501`, every switch of the posture is `null`
   with that as the reason, and the list answers with whatever records are
@@ -564,4 +579,4 @@ routes are in
   with the reason, and it has no dossier, because a missing digest is not an
   identity.
 
-**Next:** [Tool updates](updates.md)
+**Next:** [EDR hunting](edr-hunting.md)
