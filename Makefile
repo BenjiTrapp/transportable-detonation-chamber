@@ -72,6 +72,7 @@ DEPLOY_MODE    ?= auto
 UTM_VM_IP      ?= 192.168.64.4
 UTM_USER       ?= vagrant
 UTM_PASS       ?= vagrant
+UTM_VM         ?= Transportable Detonation Chamber
 UTM_DEPLOY     := python3 scripts/deploy-utm.py --vm-ip $(UTM_VM_IP) --vm-user $(UTM_USER) --vm-pass $(UTM_PASS)
 
 # Shell snippet that echoes the effective mode ("vagrant" or "utm").
@@ -126,6 +127,7 @@ help:
 	@echo "    make logs            Show recent Web UI logs"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
 	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
+	@echo "    make workbench-prep  The host's step before the workbench posture (UTM: steps by hand; Hyper-V: make.ps1)"
 	@echo ""
 	@echo "  Interaction:"
 	@echo "    make ssh             SSH into the VM"
@@ -560,6 +562,19 @@ geoip:  ## Refresh the offline IP-to-country/ASN index (needs internet)
 loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (needs internet)
 	@echo "[loldrivers] into prebuilt/loldrivers; run 'make provision' afterwards to carry it up"
 	python3 scripts/fetch-loldrivers.py
+
+# The step before `set-workbench-mode.ps1 -On` in the guest, which refuses while
+# Secure Boot is on. On macOS (UTM) the script only reads the VM's bundle and
+# prints what to do by hand (the TPM 2.0 device that brings the Secure Boot
+# firmware is switched off in UTM's editor); it writes nothing. Hyper-V is
+# `.\make.ps1 workbench-prep`, which turns Secure Boot off in the firmware.
+.PHONY: workbench-prep
+workbench-prep:  ## Prepare the host for the workbench posture (UTM: what to do by hand; Hyper-V: make.ps1)
+	@if [ "$(UNAME_S)" = "Darwin" ]; then \
+		python3 scripts/workbench-prep-utm.py --vm-name "$(UTM_VM)"; \
+	else \
+		echo "[workbench-prep] Hyper-V is '.\make.ps1 workbench-prep' (Windows host); nothing to do here"; \
+	fi
 
 .PHONY: unit-test
 unit-test: $(VENV_DIR)/bin/activate

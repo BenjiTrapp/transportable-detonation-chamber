@@ -23,7 +23,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers',
+        'site','site-serve','submit','loldrivers','workbench-prep',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -179,6 +179,19 @@ switch ($Target) {
             Write-Host "[loldrivers] not everything was refreshed - see prebuilt\loldrivers\SOURCES.md" -ForegroundColor Yellow
             exit $LASTEXITCODE
         }
+    }
+
+    'workbench-prep' {
+        # The step before 'C:\tdc\scripts\set-workbench-mode.ps1 -On' in the
+        # guest, which refuses while Secure Boot is on: the VM is stopped, its
+        # firmware's Secure Boot is turned off, and it is started again. The
+        # in-guest step is not run from here - no route and no make target
+        # changes the posture of the box except that script.
+        Stop-VM -Name DetonationChamber -Force
+        Set-VMFirmware -VMName DetonationChamber -EnableSecureBoot Off
+        Start-VM -Name DetonationChamber
+        Write-Host "[workbench-prep] Secure Boot is off in the firmware of DetonationChamber." -ForegroundColor Cyan
+        Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
     }
 
     'docs' {

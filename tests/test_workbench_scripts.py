@@ -8,9 +8,11 @@ run does and does not call.
 """
 
 import os
+import plistlib
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -370,3 +372,144 @@ def test_off_undoes_the_changes_even_with_secure_boot_on(tmp_path):
     assert any(c.startswith("Set-ItemProperty") and "VulnerableDriverBlocklistEnable" in c and "1" in c.split()
                for c in calls)
     assert "reboot is needed" in proc.stdout
+
+
+# --- make workbench-prep on the host --------------------------------------------------------------------------------
+
+PREP = os.path.join(ROOT, "scripts", "workbench-prep-utm.py")
+DISK = "0A1B2C3D-4E5F-6789-ABCD-0123456789AB.qcow2"
+
+
+def write_plist(tmp_path, TPMDevice=True, drives=None, as_bundle=False, **qemu):
+    """A UTM 4 bundle shaped like the real one: QEMU/TPMDevice, QEMU/UEFIBoot, System/Architecture, a Drive array."""
+    bundle = tmp_path / "Transportable Detonation Chamber.utm"
+    (bundle / "Data").mkdir(parents=True)
+    config = {
+        "ConfigurationVersion": 4,
+        "Backend": "QEMU",
+        "Information": {"Name": "Transportable Detonation Chamber"},
+        "System": {"Architecture": "aarch64", "Target": "virt"},
+        "QEMU": {"UEFIBoot": True},
+        "Drive": [
+            {"ImageType": "CD", "Interface": "USB", "ImageName": "windows.iso", "Identifier": "A"},
+            {"ImageType": "Disk", "Interface": "NVMe", "ImageName": DISK, "Identifier": "B"},
+        ] if drives is None else drives,
+    }
+    if TPMDevice is not None:
+        config["QEMU"]["TPMDevice"] = TPMDevice
+    config["QEMU"].update(qemu)
+    path = bundle / "config.plist"
+    with open(path, "wb") as f:
+        plistlib.dump(config, f, fmt=plistlib.FMT_BINARY)
+    return str(path)
+
+
+def run_prep(*args):
+    proc = subprocess.run([sys.executable, PREP, *args], capture_output=True, text=True, timeout=30)
+    return proc.stdout + proc.stderr, proc.returncode
+
+
+def test_a_bundle_with_a_tpm_needs_a_step_by_hand(tmp_path):
+    plist = write_plist(tmp_path, TPMDevice=True)
+    out, code = run_prep("--bundle", plist)
+    assert code == 2, out
+    assert "TPM" in out and "manage-bde -status C:" in out and "qemu-img snapshot -c tdc-before-workbench" in out
+    # the path of the disk comes from the bundle
+    assert os.path.join(os.path.dirname(plist), "Data", DISK) in out
+    assert "windows.iso" not in out
+    # the five steps are there, in the order of the brief
+    order = ["qemu-img snapshot", "manage-bde", "TPM 2.0 Device", "set-workbench-mode.ps1 -Status", "set-workbench-mode.ps1 -On"]
+    at = [out.index(marker) for marker in order[:-1]] + [out.rindex(order[-1])]
+    assert at == sorted(at), at
+    assert re.search(r"(?m)^\s*[1-5]\.", out)
+
+
+def test_a_bundle_without_a_tpm_has_nothing_to_do(tmp_path):
+    out, code = run_prep("--bundle", write_plist(tmp_path, TPMDevice=False))
+    assert code == 0, out
+    assert "does not use the TPM" in out and "set-workbench-mode.ps1 -On" in out
+    assert "qemu-img" not in out
+
+
+def test_a_tpm_setting_that_is_not_there_is_not_taken_for_off(tmp_path):
+    out, code = run_prep("--bundle", write_plist(tmp_path, TPMDevice=None))
+    assert code == 2, out
+    assert "could not be read" in out and "qemu-img snapshot" in out
+
+
+def test_no_bundle_names_where_it_looked(tmp_path):
+    missing = str(tmp_path / "Nowhere.utm" / "config.plist")
+    out, code = run_prep("--bundle", missing)
+    assert code == 1 and missing in out
+    # without --bundle the path is the VM's name under UTM's documents folder
+    out, code = run_prep("--vm-name", "No Such VM %s" % os.getpid())
+    assert code == 1 and "No Such VM %s.utm" % os.getpid() in out and "com.utmapp.UTM" in out
+
+
+def test_a_bundle_directory_is_taken_for_its_config_plist(tmp_path):
+    plist = write_plist(tmp_path, TPMDevice=True)
+    out, code = run_prep("--bundle", os.path.dirname(plist))
+    assert code == 2, out
+
+
+def test_a_plist_that_cannot_be_read_exits_1_with_the_reason(tmp_path):
+    bad = tmp_path / "config.plist"
+    bad.write_text("this is not a plist")
+    out, code = run_prep("--bundle", str(bad))
+    assert code == 1 and str(bad) in out and "Could not read" in out
+
+
+def test_the_prep_never_writes_the_bundle(tmp_path):
+    for tpm in (True, False, None):
+        sub = tmp_path / str(tpm)
+        sub.mkdir()
+        plist = write_plist(sub, TPMDevice=tpm)
+        os.utime(plist, (1_000_000_000, 1_000_000_000))
+        before_bytes = open(plist, "rb").read()
+        before = os.stat(plist)
+        before_tree = sorted(os.listdir(os.path.dirname(plist)))
+        run_prep("--bundle", plist)
+        after = os.stat(plist)
+        assert open(plist, "rb").read() == before_bytes
+        assert after.st_mtime_ns == before.st_mtime_ns
+        assert sorted(os.listdir(os.path.dirname(plist))) == before_tree
+    # and the code has no way to write: no open for writing, no plist dump, no subprocess
+    code = _code(_read("scripts", "workbench-prep-utm.py"))
+    assert not re.search(r"""open\([^)]*['"][wax+]""", code)
+    assert not re.search(r"plistlib\.dump|subprocess|os\.system|\.write\(|shutil|os\.(remove|rename|replace)", code)
+
+
+def test_the_prep_reads_the_disk_wherever_the_drive_entry_sits(tmp_path):
+    drives = [{"Nested": [{"ImageName": "deep.qcow2"}]}, {"ImageName": "second.QCOW2"}]
+    out, code = run_prep("--bundle", write_plist(tmp_path, True, drives=drives))
+    assert code == 2 and "deep.qcow2" in out and "second.QCOW2" in out
+
+
+def test_workbench_prep_is_a_target_of_both_makes_and_in_the_table():
+    make = _read("Makefile")
+    assert re.search(r"(?m)^\.PHONY:\s*workbench-prep\s*$", make)
+    assert re.search(r"(?m)^workbench-prep:[^\n]*##", make), "the target has no ## help line"
+    assert re.search(r"(?m)^UTM_VM\s*\?=\s*Transportable Detonation Chamber\s*$", make)
+    rule = re.search(r"(?m)^workbench-prep:[^\n]*\n((?:\t[^\n]*\n|\n(?=\t))*)", make).group(1)
+    assert 'python3 scripts/workbench-prep-utm.py --vm-name "$(UTM_VM)"' in rule
+    assert "Darwin" in rule and "make.ps1 workbench-prep" in rule
+    ps1 = _read("make.ps1")
+    start = ps1.index("[ValidateSet(")
+    assert "'workbench-prep'" in ps1[start:ps1.index(")]", start)]
+    table = _read("docs", "installation.md")
+    assert re.search(r"(?m)^\| `workbench-prep` \|", table)
+
+
+def test_the_hyper_v_prep_stops_switches_and_starts_in_that_order():
+    ps1 = _read("make.ps1")
+    case = re.search(r"(?ms)^    'workbench-prep' \{\n(.*?)^    \}\n", ps1)
+    assert case, "make.ps1 has no 'workbench-prep' case"
+    body = _code(case.group(1))
+    stop = body.index("Stop-VM -Name DetonationChamber -Force")
+    firmware = body.index("Set-VMFirmware -VMName DetonationChamber -EnableSecureBoot Off")
+    start = body.index("Start-VM -Name DetonationChamber")
+    assert stop < firmware < start
+    after = case.group(1)[case.group(1).index("Start-VM"):]
+    assert "C:\\tdc\\scripts\\set-workbench-mode.ps1 -On" in after and re.search(r"reboot|restart", after, re.I)
+    # the name is the one the Vagrantfile gives the Hyper-V VM
+    assert 'hv.vmname = "DetonationChamber"' in _read("Vagrantfile")

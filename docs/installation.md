@@ -70,6 +70,7 @@ The project includes a cross-platform build system:
 | `logs` | Tail Web UI logs from VM |
 | `docs` | Build the offline wiki from `docs/` into `webui/static/wiki.html` |
 | `loldrivers` | Fetch the DRIVERS tab's two data files on the host into `prebuilt/loldrivers`: the LOLDrivers catalog and Microsoft's recommended driver block rules (needs internet). The Vagrant paths and `scripts/deploy-utm.py --install install-loldrivers.ps1` carry that folder into the VM; the guided UTM setup does not, and the installer downloads both inside the VM instead (see [Drivers](drivers.md#the-two-files-and-where-they-come-from)) |
+| `workbench-prep` | The host's step before the workbench posture (`set-workbench-mode.ps1 -On` in the guest, which refuses while Secure Boot is on). Hyper-V (`make.ps1`): stops the VM, turns Secure Boot off in its firmware, starts it. UTM (`make`): reads the VM's bundle and prints what to do by hand (snapshot, check BitLocker, switch the TPM 2.0 device off in UTM); it writes nothing. `UTM_VM` names the VM |
 | `ssh` / `rdp` | Connect to VM |
 | `clean` | Destroy VM + remove .vagrant |
 | `clean-all` | Also remove cached Vagrant boxes |
