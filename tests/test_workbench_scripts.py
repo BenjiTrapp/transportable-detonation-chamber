@@ -17,10 +17,16 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join("scripts", "set-workbench-mode.ps1")
 
-# Every command that changes the box, in the form the script would write it
+# Every command that changes the box, or the machine, in the form the script would write it: bcdedit with anything but
+# /enum (in its - and / forms), reg's writers, the registry and file cmdlets and their short names, and the ways to
+# restart or stop the machine
 WRITERS = re.compile(
-    r"bcdedit(?:\.exe)?\s+/(?:set|debug|dbgsettings)\b"
-    r"|\b(?:Set-ItemProperty|New-ItemProperty|New-Item|Restart-Computer)\b",
+    r"\bbcdedit(?:\.exe)?\s+[/-](?!enum\b)\w+"
+    r"|\breg(?:\.exe)?\s+(?:add|delete|import|copy|save|restore|load|unload)\b"
+    r"|\b(?:Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Rename-ItemProperty|Clear-ItemProperty|Set-Item|"
+    r"New-Item|Remove-Item|Set-Content|Add-Content|Out-File|Restart-Computer|Stop-Computer)\b"
+    r"|\bshutdown(?:\.exe)?\b"
+    r"|(?<![\w-])(?:sp|ni|rp|rni|ri|sc|ac)(?=\s+-)",
     re.I)
 
 
@@ -85,6 +91,9 @@ def test_on_and_off_together_is_refused_before_anything_else():
     match = re.search(r"if \(\$On -and \$Off\) \{[^}]*exit 1[^}]*\}", code)
     assert match, "-On with -Off is not refused with exit 1"
     assert match.start() < re.search(r"(?m)^if \(\$On\) \{", code).start()
+    status = re.search(r"if \(\$Status -and \(\$On -or \$Off\)\) \{[^}]*exit 1[^}]*\}", code)
+    assert status, "-Status with -On or -Off is not refused with exit 1"
+    assert status.start() < re.search(r"(?m)^if \(\$On\) \{", code).start()
 
 
 def test_on_refuses_before_any_write_when_secure_boot_is_on():
@@ -166,11 +175,13 @@ def test_the_script_parses():
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def _run(tmp_path, args, secure_boot="0", bcdedit_fail_on=None):
+def _run(tmp_path, args, secure_boot="0", bcdedit_fail_on=None, blocklist="1", services="0"):
     """Run the script in pwsh with stand-ins for every command that touches the box.
 
     Functions win over cmdlets and programs, so these stand in for the real ones. Each writer appends its call to
-    calls.log; the registry and CIM answers are the test's own. `secure_boot` is "0", "1" or "unreadable"."""
+    calls.log; the registry and CIM answers are the test's own. `secure_boot` is "0", "1", "missing" (no key) or
+    "unreadable" (denied); `blocklist` is "0", "1" or "missing"; `services` is the SecurityServicesRunning ids, joined
+    by commas, or "" for none."""
     log = tmp_path / "calls.log"
     log.write_text("", encoding="utf-8")
     fail = bcdedit_fail_on or ""
@@ -182,13 +193,17 @@ function Get-ItemProperty {{
     [CmdletBinding()]
     param([string]$Path, [string]$Name)
     if ($Path -like '*SecureBoot*') {{
-        if ('{secure_boot}' -eq 'unreadable') {{ throw 'Cannot find path because it does not exist.' }}
+        if ('{secure_boot}' -eq 'missing') {{ throw [System.Management.Automation.ItemNotFoundException]::new('Cannot find path because it does not exist.') }}
+        if ('{secure_boot}' -eq 'unreadable') {{ throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }}
         return [pscustomobject]@{{ UEFISecureBootEnabled = [int]'{secure_boot}' }}
     }}
-    if ($Path -like '*CI\\Config*') {{ return [pscustomobject]@{{ VulnerableDriverBlocklistEnable = 1 }} }}
+    if ($Path -like '*CI\\Config*') {{
+        if ('{blocklist}' -eq 'missing') {{ throw [System.Management.Automation.ItemNotFoundException]::new('Cannot find path because it does not exist.') }}
+        return [pscustomobject]@{{ VulnerableDriverBlocklistEnable = [int]'{blocklist}' }}
+    }}
     throw "unexpected read of $Path"
 }}
-function Get-CimInstance {{ [pscustomobject]@{{ SecurityServicesRunning = @(0) }} }}
+function Get-CimInstance {{ [pscustomobject]@{{ SecurityServicesRunning = @('{services}' -split ',' | Where-Object {{ $_ -ne '' }} | ForEach-Object {{ [int]$_ }}) }} }}
 function bcdedit {{
     Log ('bcdedit ' + ($args -join ' '))
     if ($args[0] -eq '/enum') {{ 'testsigning             Yes'; 'debug                   Yes'; 'description             Windows'; $global:LASTEXITCODE = 0; return }}
@@ -230,14 +245,51 @@ def test_status_says_unread_when_secure_boot_cannot_be_read(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+@pytest.mark.parametrize("secure_boot,blocklist,expected_sb,expected_bl", [
+    ("1", "1", "on", "on"),
+    ("1", "0", "on", "off"),
+    ("0", "1", "off", "on"),
+    ("0", "0", "off", "off"),
+])
+def test_status_says_on_for_a_switch_that_is_on_and_off_for_one_that_is_off(tmp_path, secure_boot, blocklist,
+                                                                           expected_sb, expected_bl):
+    proc, calls = _run(tmp_path, "-Status", secure_boot=secure_boot, blocklist=blocklist)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    sb = [l for l in proc.stdout.splitlines() if l.startswith("Secure Boot (UEFISecureBootEnabled):")]
+    bl = [l for l in proc.stdout.splitlines() if l.startswith("Driver blocklist (VulnerableDriverBlocklistEnable):")]
+    assert len(sb) == 1 and len(bl) == 1, proc.stdout
+    assert sb[0].split("):", 1)[1].strip() == expected_sb, sb[0]
+    assert bl[0].split("):", 1)[1].strip() == expected_bl, bl[0]
+    assert "False" not in proc.stdout and "True" not in proc.stdout
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+def test_status_says_unread_for_a_blocklist_value_that_is_not_there(tmp_path):
+    proc, calls = _run(tmp_path, "-Status", blocklist="missing")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = [l for l in proc.stdout.splitlines() if l.startswith("Driver blocklist")][0]
+    assert "unread" in line and line.split("):", 1)[1].strip() != "off"
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+@pytest.mark.parametrize("services,expected", [("0", "not running"), ("1,2", "running"), ("", "not read")])
+def test_status_says_hvci_only_for_what_it_read(tmp_path, services, expected):
+    proc, calls = _run(tmp_path, "-Status", services=services)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = [l for l in proc.stdout.splitlines() if l.startswith("HVCI")][0]
+    assert line.split("):", 1)[1].strip().startswith(expected) and (expected != "running" or "not" not in line.split("):", 1)[1]), line
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
 def test_reboot_alone_does_not_reboot(tmp_path):
     proc, calls = _run(tmp_path, "-Reboot")
     assert _writes(calls) == [] and "Restart-Computer" not in " ".join(calls)
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
-def test_on_together_with_off_is_an_error_and_writes_nothing(tmp_path):
-    proc, calls = _run(tmp_path, "-On -Off")
+@pytest.mark.parametrize("args", ["-On -Off", "-Status -On", "-Status -Off", "-Status -On -Reboot"])
+def test_two_of_on_off_and_status_together_is_an_error_and_does_nothing(tmp_path, args):
+    proc, calls = _run(tmp_path, args)
     assert proc.returncode == 1 and calls == []
 
 
@@ -247,9 +299,17 @@ def test_on_refuses_while_secure_boot_is_on_or_unread_and_writes_nothing(tmp_pat
     proc, calls = _run(tmp_path, "-On -Reboot", secure_boot=state)
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert calls == []
-    assert "make workbench-prep" in proc.stdout + proc.stderr or state == "unreadable"
+    assert "make workbench-prep" in proc.stdout + proc.stderr
     if state == "unreadable":
-        assert "Cannot find path" in proc.stdout + proc.stderr
+        assert "Access to the path is denied" in proc.stdout + proc.stderr
+        assert "no UEFI Secure Boot state" not in proc.stdout
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+def test_on_says_so_when_the_box_has_no_secure_boot_state_at_all(tmp_path):
+    proc, calls = _run(tmp_path, "-On", secure_boot="missing")
+    assert proc.returncode == 1 and calls == []
+    assert "no UEFI Secure Boot state" in proc.stdout and "make workbench-prep" in proc.stdout
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
@@ -271,10 +331,35 @@ def test_on_with_reboot_restarts_at_the_end(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
-def test_on_stops_at_the_first_failure(tmp_path):
+def test_on_stops_at_the_first_failure_and_names_off_as_the_way_back(tmp_path):
     proc, calls = _run(tmp_path, "-On -Reboot", bcdedit_fail_on="/debug on")
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert calls == ["bcdedit /set testsigning on", "bcdedit /debug on"]
+    assert "-Off" in proc.stdout
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+def test_on_that_fails_before_anything_changed_does_not_claim_a_way_back_is_needed(tmp_path):
+    proc, calls = _run(tmp_path, "-On", bcdedit_fail_on="/set testsigning on")
+    assert proc.returncode == 1 and calls == ["bcdedit /set testsigning on"]
+    assert "nothing was changed" in proc.stdout
+
+
+def test_every_partial_failure_of_on_names_off():
+    body = _function_span(_code(_script()), "Enable-Workbench")[2]
+    stops = [m.group(0) for m in re.finditer(r"(?m)^\s*Write-Host \"\[!\][^\n]*already[^\n]*$", body)]
+    assert len(stops) == 3
+    for line in stops:
+        assert "-Off" in line, line
+
+
+def test_the_writer_list_catches_what_it_is_meant_to():
+    for line in ("bcdedit /set testsigning on", "bcdedit -set testsigning on", "bcdedit.exe /debug on", "bcdedit /dbgsettings local",
+                 "bcdedit /bootdebug on", "bcdedit /deletevalue x", "reg add HKLM\\X", "Remove-ItemProperty -Path x", "Set-Content a b",
+                 "Stop-Computer", "shutdown /r", "sp -Path x", "Set-ItemProperty -Path x", "Restart-Computer -Force"):
+        assert WRITERS.search(line), line
+    for line in ("bcdedit /enum '{current}' | Out-Host", "bcdedit -enum", "Get-ItemProperty -Path x", "Write-Host spoon -ForegroundColor Red"):
+        assert not WRITERS.search(line), line
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")

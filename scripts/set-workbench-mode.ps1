@@ -7,6 +7,7 @@
 #   set-workbench-mode.ps1 -Status              what the box is set to now (also what a run with no switch does)
 #   set-workbench-mode.ps1 -On  [-Reboot]       workbench posture: drivers that are not signed by Microsoft load
 #   set-workbench-mode.ps1 -Off [-Reboot]       back to the normal posture
+# Any two of -On, -Off and -Status together are an error (exit 1).
 #
 # What -On changes, and says before it does:
 #   bcdedit /set testsigning on                 test signing
@@ -38,19 +39,24 @@ if ($On -and $Off) {
     Write-Host "[!] -On and -Off together is a contradiction: say which one." -ForegroundColor Red
     exit 1
 }
+if ($Status -and ($On -or $Off)) {
+    Write-Host "[!] -Status together with -On or -Off is a contradiction: say which one." -ForegroundColor Red
+    exit 1
+}
 
 $SecureBootKey = "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State"
 $CiConfigKey = "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config"
 
 # One registry switch, read the way /api/posture reads it: Enabled is $true, $false, or $null when it could not be
-# read, and then Error says why.
+# read, and then Error says why; Missing is $true when the key or the value is not there at all.
 function Read-RegistrySwitch([string]$Path, [string]$Name) {
     try {
         $value = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name
         if ($null -eq $value) { throw "the value $Name is empty" }
-        return [pscustomobject]@{ Enabled = ([int]$value -ne 0); Error = $null }
+        return [pscustomobject]@{ Enabled = ([int]$value -ne 0); Error = $null; Missing = $false }
     } catch {
-        return [pscustomobject]@{ Enabled = $null; Error = "$($_.Exception.Message)" }
+        $missing = $_.CategoryInfo.Category -in "ObjectNotFound", "InvalidArgument"
+        return [pscustomobject]@{ Enabled = $null; Error = "$($_.Exception.Message)"; Missing = $missing }
     }
 }
 
@@ -60,7 +66,7 @@ function Get-SecureBootState {
 
 function Format-Switch($Switch, [string]$OnText, [string]$OffText) {
     if ($null -eq $Switch.Enabled) { return "unread ($($Switch.Error))" }
-    if ($Switch.Enabled) { return $On }
+    if ($Switch.Enabled) { return $OnText }
     return $OffText
 }
 
@@ -71,8 +77,12 @@ function Show-Status {
     Write-Host ("Driver blocklist (VulnerableDriverBlocklistEnable):  " + (Format-Switch $blocklist "on" "off"))
     try {
         $guard = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard -ErrorAction Stop
-        $running = @($guard.SecurityServicesRunning) -contains 2
-        Write-Host ("HVCI (Win32_DeviceGuard):                            " + $(if ($running) { "running" } else { "not running" }))
+        $services = @($guard.SecurityServicesRunning | Where-Object { $null -ne $_ })
+        if ($services.Count -eq 0) {
+            Write-Host "HVCI (Win32_DeviceGuard):                            not read (SecurityServicesRunning is empty)"
+        } else {
+            Write-Host ("HVCI (Win32_DeviceGuard):                            " + $(if ($services -contains 2) { "running" } else { "not running" }))
+        }
     } catch {
         Write-Host "HVCI (Win32_DeviceGuard):                            unread ($($_.Exception.Message))"
     }
@@ -90,7 +100,11 @@ function Show-Status {
 function Enable-Workbench {
     $secureBoot = Get-SecureBootState
     if ($null -eq $secureBoot.Enabled) {
-        Write-Host "[!] Secure Boot could not be read ($($secureBoot.Error)), and an unread switch is never taken for off. Nothing was changed." -ForegroundColor Red
+        if ($secureBoot.Missing) {
+            Write-Host "[!] This box reports no UEFI Secure Boot state ($($secureBoot.Error)), and a switch that is not there is never taken for off. Nothing was changed." -ForegroundColor Red
+        } else {
+            Write-Host "[!] Secure Boot could not be read ($($secureBoot.Error)), and an unread switch is never taken for off. Nothing was changed." -ForegroundColor Red
+        }
         Write-Host "    Run 'make workbench-prep' on the host to turn Secure Boot off, then run this again."
         exit 1
     }
@@ -114,12 +128,12 @@ function Enable-Workbench {
     }
     bcdedit /debug on
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "[!] bcdedit /debug on failed with exit code $LASTEXITCODE. Stopped; testsigning is already on." -ForegroundColor Red
+        Write-Host "[!] bcdedit /debug on failed with exit code $LASTEXITCODE. Stopped; testsigning is already on. Run with -Off to go back." -ForegroundColor Red
         exit 1
     }
     bcdedit /dbgsettings local
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "[!] bcdedit /dbgsettings local failed with exit code $LASTEXITCODE. Stopped; testsigning and debug are already on." -ForegroundColor Red
+        Write-Host "[!] bcdedit /dbgsettings local failed with exit code $LASTEXITCODE. Stopped; testsigning and debug are already on. Run with -Off to go back." -ForegroundColor Red
         exit 1
     }
     try {
@@ -128,7 +142,7 @@ function Enable-Workbench {
         }
         Set-ItemProperty -Path $CiConfigKey -Name VulnerableDriverBlocklistEnable -Value 0 -Type DWord -ErrorAction Stop
     } catch {
-        Write-Host "[!] The driver blocklist could not be switched off: $($_.Exception.Message). Stopped; the three bcdedit changes are already made." -ForegroundColor Red
+        Write-Host "[!] The driver blocklist could not be switched off: $($_.Exception.Message). Stopped; the three bcdedit changes are already made. Run with -Off to go back." -ForegroundColor Red
         exit 1
     }
     Write-Host "[+] Workbench posture set." -ForegroundColor Green
