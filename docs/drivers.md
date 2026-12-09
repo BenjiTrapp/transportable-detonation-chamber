@@ -295,7 +295,8 @@ two ways are
   Secure Boot off.
 
 The order is: snapshot, `make workbench-prep`, `-Status`, `-On -Reboot`, then
-look at the banner. `-Off` does not need Secure Boot to be off.
+look at the banner. On UTM the BitLocker check comes before the snapshot, while
+the guest still runs (the steps below). `-Off` does not need Secure Boot to be off.
 
 **The snapshot comes first.** The posture is switched in the machine that holds
 the samples, and a driver loaded in a kernel with the blocklist off is not
@@ -316,12 +317,13 @@ behaviour, not something the script measures, which is why step 4 below checks
 the result instead of assuming it. With a TPM on, it exits with 2 and prints
 what is to be done by hand:
 
-1. Shut the VM down and take the snapshot: `qemu-img snapshot -c
-   tdc-before-workbench "<the .qcow2 disk>"`.
-2. In the guest, `manage-bde -status C:`. **If BitLocker is on, switching the
+1. While the guest still runs, `manage-bde -status C:` in it (it needs a running
+   guest, so it comes before the shutdown). **If BitLocker is on, switching the
    TPM off can require a BitLocker recovery.** Know the recovery key before
    going on.
-3. In UTM, with the VM shut down: Edit, QEMU, turn "TPM 2.0 Device" off.
+2. Shut the VM down and take the snapshot: `qemu-img snapshot -c
+   tdc-before-workbench "<the .qcow2 disk>"`.
+3. In UTM, with the VM still shut down: Edit, QEMU, turn "TPM 2.0 Device" off.
 4. Start the VM and run `set-workbench-mode.ps1 -Status` in it. It must report
    Secure Boot off; if it does not, the TPM was not the reason and `-On` still
    refuses.

@@ -2,8 +2,8 @@
 """What `make workbench-prep` does on a UTM host: read the VM's bundle, say what stands in the way, print the steps.
 
 The workbench posture (set-workbench-mode.ps1 -On in the guest) refuses while Secure Boot is on. Under UTM's QEMU
-backend a VM with a TPM 2.0 device boots the Secure Boot firmware (edk2-aarch64-secure-code.fd), and the switch lives in
-UTM's editor, not in anything this script may write. So the script only reads: it opens config.plist of the bundle with
+backend a VM with a TPM 2.0 device boots the Secure Boot firmware (edk2-aarch64-secure-code.fd), per UTM's behaviour
+(not measured by this script), and the switch lives in UTM's editor, not in anything this script may write. So the script only reads: it opens config.plist of the bundle with
 plistlib, reports Backend, UEFIBoot, TPMDevice and Architecture, and prints the steps to take by hand. It never writes
 the bundle and never starts, stops or edits the VM.
 
@@ -112,13 +112,15 @@ def report(plist_path, facts):
                      % firmware)
     lines.append("")
     disks = facts["disks"] or ["<the VM's .qcow2 disk: none is listed in config.plist>"]
-    lines.append("  1. Take a snapshot: shut the VM down, then")
+    lines += [
+        "  1. While the guest still runs, check manage-bde -status C: in it, because if BitLocker is on,",
+        "     switching the TPM off can require a BitLocker recovery.",
+        "  2. Take a snapshot: shut the VM down, then",
+    ]
     for disk in disks:
         lines.append('       qemu-img snapshot -c %s "%s"' % (SNAPSHOT, disk))
     lines += [
-        "  2. In the guest, check manage-bde -status C: because if BitLocker is on, switching the TPM off can",
-        "     require a BitLocker recovery.",
-        '  3. In UTM: shut the VM down, then Edit -> QEMU -> turn "TPM 2.0 Device" off.',
+        '  3. In UTM, with the VM still shut down: Edit -> QEMU -> turn "TPM 2.0 Device" off.',
         "  4. Start the VM, then in the guest run C:\\tdc\\scripts\\set-workbench-mode.ps1 -Status. It must report",
         "     Secure Boot off; if it does not, the TPM was not the reason, and -On still refuses.",
         "  5. Run set-workbench-mode.ps1 -On, then restart the guest.",

@@ -417,8 +417,10 @@ def test_a_bundle_with_a_tpm_needs_a_step_by_hand(tmp_path):
     # the path of the disk comes from the bundle
     assert os.path.join(os.path.dirname(plist), "Data", DISK) in out
     assert "windows.iso" not in out
-    # the five steps are there, in the order of the brief
-    order = ["qemu-img snapshot", "manage-bde", "TPM 2.0 Device", "set-workbench-mode.ps1 -Status", "set-workbench-mode.ps1 -On"]
+    # the five steps are there; manage-bde needs the guest running, so the BitLocker check comes before the
+    # shutdown and the snapshot (final review, M4)
+    order = ["manage-bde", "shut the VM down", "qemu-img snapshot", "TPM 2.0 Device", "set-workbench-mode.ps1 -Status",
+             "set-workbench-mode.ps1 -On"]
     at = [out.index(marker) for marker in order[:-1]] + [out.rindex(order[-1])]
     assert at == sorted(at), at
     assert re.search(r"(?m)^\s*[1-5]\.", out)
@@ -593,3 +595,23 @@ def test_every_script_says_workbench_prep_is_the_chambers_and_names_the_way_for_
     for line in code.splitlines():
         if "make workbench-prep" in line and re.search(r"Write-Host|Finish ", line):
             assert GUIDANCE in line, line
+
+
+def test_the_drivers_page_checks_bitlocker_while_the_guest_runs_before_the_snapshot():
+    text = _read("docs", "drivers.md")
+    utm = text[text.index("### On UTM"):text.index("### On Hyper-V")]
+    steps = utm[utm.index("\n1. "):]
+    at = [steps.index(marker) for marker in ("manage-bde -status C:", "Shut the VM down", "qemu-img snapshot",
+                                             "TPM 2.0 Device", "-Status", "-On")]
+    assert at == sorted(at), at
+    assert "while the guest" in steps[:steps.index("Shut the VM down")].lower()
+
+
+def test_the_tpm_to_secure_boot_link_is_hedged_as_utms_behaviour():
+    """Final review, M5: that a TPM 2.0 device brings the Secure Boot firmware is UTM's behaviour, not measured."""
+    doc = _read("scripts", "workbench-prep-utm.py").split('"""')[1]
+    head = " ".join(doc.split("\n\n")[1].split())
+    assert "per UTM's behaviour" in head, head
+    setup = _read("docs", "setup.md")
+    row = next(line for line in setup.splitlines() if line.startswith("| Switching the posture"))
+    assert "per UTM's behaviour" in row, row
