@@ -479,6 +479,7 @@ function switchTab(tabName) {
         networkRecordShown();
     }
     if (tabName === 'submit') {
+        submitLoadPosture();
         refreshSubmissions();
     }
     if (tabName === 'etw') {
@@ -8220,6 +8221,8 @@ async function viewDetonationResult(lbHash, sha256, pid, filename) {
     }
     html += `</div>`;
 
+    html += submitPostureLine(detData && detData.submission_posture);
+
     // --- Verdict banner ---
     if (verdict && verdict.label) {
         const cls = verdict.label === 'MALICIOUS' ? 'malicious' : (verdict.label === 'SUSPICIOUS' ? 'suspicious' : 'clean');
@@ -9514,6 +9517,62 @@ function submitErrorText(data) {
     return `Error: ${JSON.stringify(data)}`;
 }
 
+// The posture of the box, as the Submit tab says it. Only the workbench posture is said here: a sample detonated in
+// it sees a difference, so the tab warns before the click, and the server asks again at the click. The other three
+// postures show nothing in this tab; the DRIVERS tab names them. The stance is worked out by driverPostureStance
+// from the six switches, the one rule of the DRIVERS tab, and the words are the `means` of the switches it names.
+function submitPostureHtml(posture) {
+    if (driverPostureStance(posture) !== 'workbench') return '';
+    const means = driverPostureChips(posture).filter(chip => chip.stance === 'workbench').map(chip => chip.means);
+    return '<div class="submit-posture" role="alert">'
+        + '<span class="submit-posture-said">This box stands in the workbench posture: '
+        + `${escapeHtml(means.join('; '))}. A sample detonated now sees this and behaves differently, and `
+        + 'Detonate will ask before it starts.</span> '
+        + '<a href="#" class="submit-posture-link" onclick="switchTab(\'drivers\'); return false;">DRIVERS tab</a></div>';
+}
+
+let _submitPostureGen = 0;
+
+// Read the posture and show it above the form; a read that fails shows nothing, and the server still asks at the click
+async function submitLoadPosture() {
+    const gen = ++_submitPostureGen;
+    const slot = document.getElementById('submit-posture');
+    if (!slot) return;
+    let html = '';
+    try {
+        const resp = await fetch('/api/posture');
+        if (resp.ok) html = submitPostureHtml(await resp.json());
+    } catch (e) {
+        html = '';
+    }
+    if (gen !== _submitPostureGen) return;
+    slot.innerHTML = html;
+    slot.hidden = !html;
+}
+
+// A refusal of the workbench posture: 409 with `posture_refused`. The busy 409 of an online submission has no such key
+function submitPostureRefused(resp, data) {
+    return !!resp && resp.status === 409 && !!data && typeof data === 'object' && data.posture_refused === true;
+}
+
+// The one question: the server's sentence, asked as it came
+function submitPostureAsk(data) {
+    const said = typeof data.error === 'string' && data.error ? data.error
+        : 'This box stands in the workbench posture. Detonate anyway?';
+    return typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(said) === true;
+}
+
+// What a result says of the posture it was detonated in: a line for the workbench posture only
+function submitPostureLine(posture) {
+    if (!posture || typeof posture !== 'object' || posture.stance !== 'workbench') return '';
+    const names = Array.isArray(posture.visible) ? posture.visible : [];
+    const said = names.map(name => {
+        const known = DRIVER_POSTURE.find(switchOf => switchOf.key === name);
+        return known ? known.means : String(name);
+    }).join('; ');
+    return `<div class="submit-posture submit-posture-line">Detonated in the workbench posture${said ? `: ${escapeHtml(said)}` : ''}.</div>`;
+}
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
@@ -9539,8 +9598,23 @@ async function submitSample() {
 
     try {
         LoadingSpinner.start();
-        const resp = await fetch('/api/submit', { method: 'POST', body: formData });
+        let resp = await fetch('/api/submit', { method: 'POST', body: formData });
         let data = await resp.json();
+        if (submitPostureRefused(resp, data)) {
+            // Asked once. A second refusal after the acknowledgement is shown as the error it is, and never asked again.
+            if (!submitPostureAsk(data)) {
+                LoadingSpinner.stop();
+                result.className = 'submit-result visible warning';
+                result.textContent = 'Nothing was detonated: this box stands in the workbench posture and you did not confirm. '
+                    + 'The sample was not sent.';
+                btn.disabled = false;
+                btn.textContent = 'Detonate';
+                return;
+            }
+            formData.append('acknowledge_posture', '1');
+            resp = await fetch('/api/submit', { method: 'POST', body: formData });
+            data = await resp.json();
+        }
         let ok = resp.ok;
         if (resp.status === 202 && data && data.submission) {
             // An isolated submission (Ruling 187): the answer comes at once, the session's start, the agent and the
@@ -9552,7 +9626,11 @@ async function submitSample() {
         }
         LoadingSpinner.stop();
 
-        if (ok) {
+        if (submitPostureRefused(resp, data)) {
+            // refused again after the acknowledgement: the sentence of the server, as an error
+            result.className = 'submit-result visible error';
+            result.textContent = submitErrorText(data);
+        } else if (ok) {
             result.className = 'submit-result visible success';
             renderDetonationResults(data, result);
         } else {
@@ -9867,7 +9945,7 @@ function renderDetonationPanels(data) {
 
     _detRawPayloads = [];
     state.detonationNetwork = data && data.network ? networkReportOf(data) : null;
-    let html = '';
+    let html = submitPostureLine(data && data.submission_posture);
 
     // --- Verdict banner (aggregated CLEAN / SUSPICIOUS / MALICIOUS) ---
     if (data.verdict && data.verdict.label) {
@@ -20261,12 +20339,24 @@ async function lbRunAnalysis(type, md5) {
     if (!md5) return;
     showToast('info', 'LitterBox', `Starting ${type} analysis...`, 3000);
     try {
-        const resp = await fetch(`/api/litterbox/analyze/${type}/${md5}`, { method: 'POST' });
+        const url = `/api/litterbox/analyze/${type}/${md5}`;
+        let resp = await fetch(url, { method: 'POST' });
+        let text = resp.ok ? '' : await resp.text();
+        let refusal = null;
+        try { refusal = JSON.parse(text); } catch (e) { refusal = null; }
+        if (submitPostureRefused(resp, refusal)) {
+            // Asked once, as the Submit tab does: a second refusal is shown below and never asked again
+            if (!submitPostureAsk(refusal)) {
+                showToast('warning', 'LitterBox', `The ${type} analysis was not started: you did not confirm the workbench posture.`, 5000);
+                return;
+            }
+            resp = await fetch(`${url}?acknowledge_posture=1`, { method: 'POST' });
+            text = resp.ok ? '' : await resp.text();
+        }
         if (resp.ok) {
             showToast('success', 'LitterBox', `${type} analysis started for ${md5.substring(0,8)}...`, 4000);
             setTimeout(refreshLitterbox, 5000);
         } else {
-            const text = await resp.text();
             showToast('error', 'Analysis failed', text.substring(0, 150), 5000);
         }
     } catch (e) {

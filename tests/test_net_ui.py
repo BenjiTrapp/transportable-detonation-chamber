@@ -2581,7 +2581,7 @@ def test_the_blocked_attempts_say_which_source_saw_each():
 
 
 SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml",
-              "submitErrorText"]
+              "submitErrorText", "submitPostureRefused", "submitPostureAsk"]
 
 
 def _submit_page(script, answers):

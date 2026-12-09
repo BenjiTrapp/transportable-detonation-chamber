@@ -4667,6 +4667,21 @@ body.hex-resizing {
 .submit-result.error { border-color: var(--accent-red); }
 .submit-result.warning { border-color: var(--accent-orange); }
 
+/* The workbench posture in the Submit tab: the amber of a warning, not the red of the DRIVERS banner */
+.submit-posture-slot { padding: 0 14px; }
+.submit-posture-slot[hidden] { display: none; }
+.submit-posture {
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(var(--severity-medium-rgb), 0.08);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--severity-medium);
+    border-radius: var(--radius);
+}
+.submit-posture-said { font-weight: 600; }
+.submit-posture-line { margin-bottom: 8px; }
+
 /* --- Detonation Results Panel --- */
 .det-results { display: flex; flex-direction: column; gap: 12px; }
 .det-results-header {
