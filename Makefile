@@ -28,7 +28,11 @@
 #
 # Prerequisites:
 #   macOS:  Run 'make prerequisites-fix' to install automatically
-#   Linux:  Vagrant + Hyper-V or libvirt
+#   Linux:  Vagrant + VirtualBox >= 7 ('make prerequisites' says what is missing)
+#
+# Provider: macOS picks Vagrantfile.utm + qemu, Linux Vagrantfile + virtualbox.
+#   Both can be overridden, e.g. on an Intel Mac:
+#     make up PROVIDER=virtualbox VAGRANT_FILE=Vagrantfile
 #
 # Deploy modes:
 #   Dev targets (deploy, restart, logs, services, status) auto-detect whether
@@ -42,13 +46,13 @@
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
     PLATFORM       := macos
-    VAGRANT_FILE   := Vagrantfile.utm
-    PROVIDER       := qemu
+    VAGRANT_FILE   ?= Vagrantfile.utm
+    PROVIDER       ?= qemu
     OPEN_CMD       := open
 else
     PLATFORM       := linux
-    VAGRANT_FILE   := Vagrantfile
-    PROVIDER       := hyperv
+    VAGRANT_FILE   ?= Vagrantfile
+    PROVIDER       ?= virtualbox
     OPEN_CMD       := xdg-open
 endif
 

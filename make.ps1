@@ -11,6 +11,7 @@
     .\make.ps1 install
     .\make.ps1 run
     .\make.ps1 up
+    .\make.ps1 up -Provider virtualbox
     .\make.ps1 deploy
     .\make.ps1 deploy-restart
     .\make.ps1 submit -File .\sample.exe -Target both
@@ -39,6 +40,14 @@ param(
     [Alias('IP')]
     [string]$VMIp = '172.17.251.7',
 
+    # The hypervisor `up` hands to Vagrant; both read the same Vagrantfile.
+    # Hyper-V gives the guest a routable IP, VirtualBox's NAT does not - the
+    # Development targets below talk to -VMIp, so under VirtualBox they need a
+    # network the user adds (docs/setup.md).
+    [Parameter()]
+    [ValidateSet('hyperv','virtualbox')]
+    [string]$Provider = 'hyperv',
+
     # The documentation website: the build folder and the port the local
     # preview listens on - the same two knobs the Makefile has (SITE_DIR,
     # SITE_PORT), so the two front ends cannot drift apart.
@@ -52,7 +61,6 @@ param(
 # --- Configuration ---
 $ErrorActionPreference = 'Stop'
 $VagrantFile = 'Vagrantfile'
-$Provider = 'hyperv'
 $WebuiUrl = "http://${VMIp}:9000"
 $env:VAGRANT_VAGRANTFILE = $VagrantFile
 
@@ -105,6 +113,8 @@ switch ($Target) {
         Write-Host "    .\make.ps1 reload          Restart the VM (halt + up)"
         Write-Host "    .\make.ps1 provision       Re-run all provisioning scripts"
         Write-Host "    .\make.ps1 provision-webui Re-run webui provisioner only"
+        Write-Host "    -Provider virtualbox       Run the lifecycle targets on VirtualBox instead of Hyper-V;"
+        Write-Host "                               the Development targets then need a routable guest IP (-VMIp)"
         Write-Host ""
         Write-Host "  Development (VM):" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 deploy          Sync webui files (HTML/CSS/JS) to VM"

@@ -90,3 +90,61 @@ def test_rdp_is_forwarded_to_the_port_the_utm_path_already_uses():
 
 def test_the_repository_is_not_mounted_into_the_chamber():
     assert 'config.vm.synced_folder ".", "/vagrant", disabled: true' in _read("Vagrantfile")
+
+
+# --- Who picks the provider: the Makefile and make.ps1 -----------------------
+
+def _platform_block():
+    make = _read("Makefile")
+    start = make.index("ifeq ($(UNAME_S),Darwin)")
+    return make[start:make.index("endif", start)]
+
+
+def _ps1_param_block():
+    ps1 = _read("make.ps1")
+    m = re.search(r"^param\s*\((.*?)^\)", ps1, re.S | re.M)
+    assert m, "no param( block in make.ps1"
+    return m.group(1)
+
+
+def test_the_linux_branch_picks_virtualbox_and_the_x64_vagrantfile():
+    block = _platform_block()
+    linux = block[block.index("\nelse"):]
+    assert "PLATFORM       := linux" in linux
+    assert "VAGRANT_FILE   ?= Vagrantfile\n" in linux
+    assert "PROVIDER       ?= virtualbox" in linux
+
+
+def test_the_macos_branch_still_picks_the_utm_file_and_qemu():
+    block = _platform_block()
+    macos = block[:block.index("\nelse")]
+    assert "VAGRANT_FILE   ?= Vagrantfile.utm" in macos
+    assert "PROVIDER       ?= qemu" in macos
+
+
+def test_hyperv_is_never_the_provider_the_makefile_picks():
+    assert not re.search(r"PROVIDER\s*[?:]?=\s*hyperv", _read("Makefile")), \
+        "Hyper-V is make.ps1's default on Windows; the Makefile must not select it"
+
+
+def test_both_knobs_can_be_overridden_per_host():
+    """An Intel Mac runs PROVIDER=virtualbox VAGRANT_FILE=Vagrantfile make up."""
+    make = _read("Makefile")
+    assert make.count("VAGRANT_FILE   ?=") == 2 and make.count("PROVIDER       ?=") == 2
+    assert "VAGRANT_FILE   :=" not in make and "PROVIDER       :=" not in make
+
+
+def test_the_makefile_header_no_longer_promises_hyper_v_on_linux():
+    make = _read("Makefile")
+    assert "Hyper-V or libvirt" not in make
+    assert "VirtualBox" in make[:make.index(".DEFAULT_GOAL")]
+
+
+def test_make_ps1_takes_a_provider_and_hands_it_to_vagrant():
+    ps1 = _read("make.ps1")
+    block = _ps1_param_block()
+    assert "[ValidateSet('hyperv','virtualbox')]" in block
+    assert "[string]$Provider = 'hyperv'" in block
+    body = ps1[ps1.index("# --- Configuration ---"):]
+    assert "$Provider =" not in body, "the parameter must not be overwritten by a script variable"
+    assert "vagrant up --provider=$Provider" in ps1
