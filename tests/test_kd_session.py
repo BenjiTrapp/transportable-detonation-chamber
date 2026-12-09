@@ -511,3 +511,29 @@ def _swallow(call, *args):
         call(*args)
     except Exception:                                   # noqa: BLE001 - the thread is a prop
         pass
+
+
+def test_close_all_stops_the_reaper_that_watches_the_sessions(log):
+    """`close_all()` ended the session and left its reaper thread running for ever.
+
+    Measured: five managers, each closed, left five live `kd-reaper` threads. In the web UI
+    that is one thread for the life of the process and harmless; in the tests it accumulates
+    (seventeen were alive in one run's timeout dump), and either way `close_all` did not mean
+    what its name says. A manager that is closed is finished with.
+    """
+    manager = sessions()
+    assert not manager.stopped.is_set()
+    manager.open()
+    manager.close_all()
+    assert manager.stopped.is_set()
+    # and a reaper loop written against it ends at once instead of sleeping out its interval
+    assert manager.stopped.wait(0.1) is True
+
+
+def test_a_manager_that_was_closed_opens_nothing_more(log):
+    """The other half of what `stopped` has to mean: it is not a pause."""
+    manager = sessions()
+    manager.close_all()
+    with pytest.raises(KdDied) as exc:
+        manager.open()
+    assert "closed" in str(exc.value).lower(), str(exc.value)

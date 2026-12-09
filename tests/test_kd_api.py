@@ -273,3 +273,21 @@ def test_an_architecture_this_build_has_no_name_for_names_no_debugger_path(kdbox
     second = client.post("/api/kd/open")
     assert second.status_code == 500, second.get_json()
     assert "architecture" in (second.get_json().get("error") or "").lower()
+
+
+def test_the_reaper_thread_of_a_closed_manager_does_not_outlive_it(kdbox, client, tdc):
+    """The route side of the same defect: conftest resets `_kd_sessions` per test, so every
+    test that touched it left another `kd-reaper` asleep. Seventeen were alive in one run."""
+    import threading
+    import time as clock
+    before = sum(1 for t in threading.enumerate() if t.name == "kd-reaper" and t.is_alive())
+    for _ in range(3):
+        tdc._kd_sessions = None
+        tdc._kd_manager()
+        tdc._kd_sessions.close_all()
+    for _ in range(40):
+        alive = sum(1 for t in threading.enumerate() if t.name == "kd-reaper" and t.is_alive())
+        if alive <= before:
+            break
+        clock.sleep(0.05)
+    assert alive <= before, f"{alive - before} reaper threads outlived their managers"
