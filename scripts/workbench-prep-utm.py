@@ -101,11 +101,15 @@ def report(plist_path, facts):
         print("\n".join(lines))
         return 0
     if facts["tpm"] is None:
-        lines.append("The TPM setting (QEMU/TPMDevice) could not be read from config.plist, so the TPM is not "
-                     "assumed to be off. The steps are the same:")
+        lines.append("The TPM setting (QEMU/TPMDevice) is not set or is not a yes/no value in config.plist, so the TPM "
+                     "is not assumed to be off. The steps are the same:")
     else:
-        lines.append("This VM has a TPM 2.0 device, so UTM boots it with the Secure Boot firmware "
-                     "(edk2-aarch64-secure-code.fd), and set-workbench-mode.ps1 -On will refuse. By hand:")
+        firmware = ""
+        if facts["arch"] == "aarch64" and facts["uefi"] is True:
+            firmware = " (edk2-aarch64-secure-code.fd)"
+        lines.append("This VM has a TPM 2.0 device, so UTM boots it with a Secure Boot firmware%s "
+                     "(per UTM's behaviour; not measured here), and set-workbench-mode.ps1 -On will refuse. By hand:"
+                     % firmware)
     lines.append("")
     disks = facts["disks"] or ["<the VM's .qcow2 disk: none is listed in config.plist>"]
     lines.append("  1. Take a snapshot: shut the VM down, then")
@@ -113,7 +117,7 @@ def report(plist_path, facts):
         lines.append('       qemu-img snapshot -c %s "%s"' % (SNAPSHOT, disk))
     lines += [
         "  2. In the guest, check manage-bde -status C: because if BitLocker is on, switching the TPM off can",
-        "     ask for the recovery key.",
+        "     require a BitLocker recovery.",
         '  3. In UTM: shut the VM down, then Edit -> QEMU -> turn "TPM 2.0 Device" off.',
         "  4. Start the VM, then in the guest run C:\\tdc\\scripts\\set-workbench-mode.ps1 -Status. It must report",
         "     Secure Boot off; if it does not, the TPM was not the reason, and -On still refuses.",

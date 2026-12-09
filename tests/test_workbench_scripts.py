@@ -422,6 +422,29 @@ def test_a_bundle_with_a_tpm_needs_a_step_by_hand(tmp_path):
     at = [out.index(marker) for marker in order[:-1]] + [out.rindex(order[-1])]
     assert at == sorted(at), at
     assert re.search(r"(?m)^\s*[1-5]\.", out)
+    # what is not measured is said so, and the firmware is named for aarch64 with UEFI boot
+    assert "per UTM's behaviour; not measured here" in out and "edk2-aarch64-secure-code.fd" in out
+    assert "require a BitLocker recovery" in out and "recovery key" not in out
+
+
+def test_the_firmware_is_not_named_where_the_bundle_does_not_say_it_is_aarch64_with_uefi(tmp_path):
+    for sub, uefi, arch in (("x86", True, "x86_64"), ("nouefi", False, "aarch64")):
+        (tmp_path / sub).mkdir()
+        plist = write_plist(tmp_path / sub, TPMDevice=True, UEFIBoot=uefi)
+        with open(plist, "rb") as f:
+            config = plistlib.load(f)
+        config["System"]["Architecture"] = arch
+        with open(plist, "wb") as f:
+            plistlib.dump(config, f)
+        out, code = run_prep("--bundle", plist)
+        assert code == 2, out
+        assert "edk2" not in out and "per UTM's behaviour; not measured here" in out, (sub, out)
+
+
+def test_an_empty_drive_array_prints_the_placeholder_and_no_none(tmp_path):
+    out, code = run_prep("--bundle", write_plist(tmp_path, TPMDevice=True, drives=[]))
+    assert code == 2, out
+    assert "none is listed in config.plist" in out and "None" not in out
 
 
 def test_a_bundle_without_a_tpm_has_nothing_to_do(tmp_path):
@@ -434,7 +457,7 @@ def test_a_bundle_without_a_tpm_has_nothing_to_do(tmp_path):
 def test_a_tpm_setting_that_is_not_there_is_not_taken_for_off(tmp_path):
     out, code = run_prep("--bundle", write_plist(tmp_path, TPMDevice=None))
     assert code == 2, out
-    assert "could not be read" in out and "qemu-img snapshot" in out
+    assert "is not set or is not a yes/no value" in out and "qemu-img snapshot" in out
 
 
 def test_no_bundle_names_where_it_looked(tmp_path):
