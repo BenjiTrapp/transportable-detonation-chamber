@@ -240,7 +240,7 @@ ISOLATED blocks the default way out and switches off Windows' own outbound Allow
 ## MCP Server
 
 `mcp/server.py` exposes the lab to MCP clients (Claude Code, Claude Desktop, ...)
-over stdio (52 tools). It talks to the web UI API, so the VM must be reachable.
+over stdio (53 tools). It talks to the web UI API, so the VM must be reachable.
 
 ```bash
 make mcp-setup        # creates mcp/.venv (Python >= 3.10) from mcp/requirements.txt
@@ -254,6 +254,7 @@ there if the VM is not at `http://192.168.64.4:9000`.
 | Status | `tdc_status`, `tdc_service_launch`, `tdc_tools_status`, `tdc_rustinel_info` |
 | Tool updates | `tdc_updates_status`, `tdc_updates_check`, `tdc_updates_apply` |
 | Detonation | `tdc_submit_file`, `tdc_submissions`, `tdc_detonation_results`, `tdc_detonation_memory` |
+| Posture (read-only) | `tdc_posture` |
 | Alerts | `tdc_alerts`, `tdc_alert_detail`, `tdc_sessions`, `tdc_search` |
 | Processes | `tdc_processes`, `tdc_process_detail`, `tdc_process_graph`, `tdc_process_lookup`, `tdc_powershell_activity` |
 | Events | `tdc_sysmon_events`, `tdc_sysmon_stats`, `tdc_etw_events`, `tdc_etw_channels` |
@@ -264,6 +265,17 @@ there if the VM is not at `http://192.168.64.4:9000`.
 | Firewall (read-only) | `tdc_firewall_connections`, `tdc_firewall_captures` |
 | Drivers | `tdc_drivers_list`, `tdc_driver_report` (read-only), `tdc_driver_analyze` (reads the code of one stored driver; writes only its own result) |
 | Live memory | `tdc_memory_scan`, `tdc_memory_dump`, `tdc_memory_evidence`, `tdc_memory_baseline`, `tdc_memory_sweep`, `tdc_memory_sweep_status`, `tdc_processdump_baseline`, `tdc_scan_beacons`, `tdc_scan_beaconeye` |
+
+`tdc_posture` reads `GET /api/posture` and prints the stance with a line of what it
+means, the six switches with their group and value (`on`, `off`, or `not read:` and
+the reason, never `off` for a switch nothing could read) and, where a switch stands
+on its workbench value, what that does; then when it was read. No tool changes the
+posture. `tdc_submit_file(file_path, target, acknowledge_posture=False)` answers the
+`409` of a box in the workbench posture as text, not as an error: the stance, the
+switches a sample can see and what each means, and that calling again with
+`acknowledge_posture=True` (sent as the form field `acknowledge_posture=1`)
+detonates anyway and the result carries the posture. Every other error of the
+route, the busy `409` included, still raises.
 
 Every request of the MCP server carries `X-TDC-Client: mcp` and
 `X-TDC-MCP-Tool: <tool name>`; the web UI logs them as `mcp` events, so a search
