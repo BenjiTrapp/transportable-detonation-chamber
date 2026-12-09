@@ -168,7 +168,7 @@ try {
     $secureBoot = $null
 }
 if ($secureBoot -eq $true) {
-    Finish 'refused' "Secure Boot is on (UEFISecureBootEnabled is 1), so this boot cannot have kernel debugging enabled; kd was not started. Two things have to change, and this probe changes neither: turn Secure Boot off in the VM's firmware settings (on the host: make workbench-prep), then, in the guest as Administrator, 'bcdedit /debug on' and restart (scripts\set-workbench-mode.ps1 -On -Reboot does that, and also turns test signing on and the driver blocklist off). Probe again afterwards."
+    Finish 'refused' "Secure Boot is on (UEFISecureBootEnabled is 1), so this boot cannot have kernel debugging enabled; kd was not started. Two things have to change, and this probe changes neither: turn Secure Boot off in the VM's firmware settings (for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off)), then, in the guest as Administrator, 'bcdedit /debug on' and restart (scripts\set-workbench-mode.ps1 -On -Reboot does that, and also turns test signing on and the driver blocklist off). Probe again afterwards."
 }
 
 # --- 4. Kernel debugging on, as the kernel itself says ----------------------

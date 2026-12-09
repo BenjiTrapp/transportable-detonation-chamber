@@ -134,7 +134,8 @@ Set-Content -LiteralPath $marker -Value "debuggers $version ($nativeDir) $(Get-D
 
 Write-Host "[+] kd.exe $version is at $kdExe" -ForegroundColor Green
 Write-Host "    Local kernel debugging also needs Secure Boot off and bcdedit /debug on:" -ForegroundColor Gray
-Write-Host "    both are the operator's to change, not this script's (make workbench-prep on" -ForegroundColor Gray
-Write-Host "    the host, then scripts\set-workbench-mode.ps1 -On -Reboot in the guest)." -ForegroundColor Gray
+Write-Host "    both are the operator's to change, not this script's: Secure Boot off first," -ForegroundColor Gray
+Write-Host "    for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off);" -ForegroundColor Gray
+Write-Host "    then scripts\set-workbench-mode.ps1 -On -Reboot in the guest." -ForegroundColor Gray
 Write-Host "    Then run scripts\probe-local-kd.ps1 to measure whether a session opens." -ForegroundColor Gray
 exit 0

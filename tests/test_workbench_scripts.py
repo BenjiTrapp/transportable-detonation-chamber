@@ -528,11 +528,68 @@ def test_the_hyper_v_prep_stops_switches_and_starts_in_that_order():
     case = re.search(r"(?ms)^    'workbench-prep' \{\n(.*?)^    \}\n", ps1)
     assert case, "make.ps1 has no 'workbench-prep' case"
     body = _code(case.group(1))
-    stop = body.index("Stop-VM -Name DetonationChamber -Force")
-    firmware = body.index("Set-VMFirmware -VMName DetonationChamber -EnableSecureBoot Off")
-    start = body.index("Start-VM -Name DetonationChamber")
+    stop = body.index("Stop-VM -Name $VMName -Force")
+    firmware = body.index("Set-VMFirmware -VMName $VMName -EnableSecureBoot Off")
+    start = body.index("Start-VM -Name $VMName")
     assert stop < firmware < start
     after = case.group(1)[case.group(1).index("Start-VM"):]
     assert "C:\\tdc\\scripts\\set-workbench-mode.ps1 -On" in after and re.search(r"reboot|restart", after, re.I)
     # the name is the one the Vagrantfile gives the Hyper-V VM
     assert 'hv.vmname = "DetonationChamber"' in _read("Vagrantfile")
+
+
+# --- which VM workbench-prep acts on (final review, Important 3; M3) ----------------------------------------------
+
+def _prep_case():
+    return re.search(r"(?ms)^    'workbench-prep' \{\n(.*?)^    \}\n", _read("make.ps1")).group(1)
+
+
+def test_the_hyper_v_prep_takes_the_vm_name_and_defaults_to_the_chamber():
+    ps1 = _read("make.ps1")
+    params = ps1[ps1.index("param("):ps1.index("# --- Configuration ---")]
+    assert re.search(r"\[Parameter\(\)\]\s*\[string\]\$VMName = 'DetonationChamber'", params), params
+    case = _prep_case()
+    assert "DetonationChamber" not in _code(case), "the name is the parameter's, not the case's"
+    # it says which VM it acts on before it stops it
+    said = re.search(r'Write-Host "\[workbench-prep\] Acting on the Hyper-V VM \$VMName[^"]*"', case)
+    assert said and said.start() < case.index("Stop-VM"), case
+    assert "-VMName" in ps1.split("param(")[0], "the synopsis does not show the parameter"
+
+
+def test_the_utm_prep_says_which_bundle_it_reads():
+    make = _read("Makefile")
+    rule = re.search(r"(?m)^workbench-prep:[^\n]*\n((?:\t[^\n]*\n|\n(?=\t))*)", make).group(1)
+    assert "reads the UTM bundle of $(UTM_VM)" in rule, rule
+    assert rule.index("reads the UTM bundle") < rule.index("workbench-prep-utm.py")
+
+
+def test_the_utm_prep_maps_a_step_by_hand_to_success_and_keeps_a_failure(tmp_path):
+    """Exit 2 (a step by hand is needed) is a successful read: make must not print Error 2 after it. 1 stays."""
+    make = _read("Makefile")
+    rule = re.search(r"(?m)^workbench-prep:[^\n]*\n((?:\t[^\n]*\n|\n(?=\t))*)", make).group(1)
+    darwin = rule[rule.index("Darwin"):rule.index("else")]
+    script = re.sub(r"\\\n\s*", " ", darwin[darwin.index("python3"):])
+    # run the recipe's mapping against a stand-in for the script that exits with each code
+    for code, expected in ((0, 0), (2, 0), (1, 1)):
+        stub = tmp_path / "prep.py"
+        stub.write_text("import sys; sys.exit(%d)" % code)
+        line = script.replace("scripts/workbench-prep-utm.py", str(stub)).replace("$(UTM_VM)", "x")
+        line = re.sub(r"\$\$", "$", line).strip().rstrip(";")
+        proc = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == expected, (code, line, proc.stdout, proc.stderr)
+    assert "exit 2" in _read("docs", "installation.md") or "exits 2" in _read("docs", "installation.md")
+
+
+GUIDANCE = ("for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in "
+            "that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off)")
+
+
+@pytest.mark.parametrize("name", ["probe-local-kd.ps1", "install-makemeppl.ps1", "install-debuggers.ps1",
+                                  "set-workbench-mode.ps1"])
+def test_every_script_says_workbench_prep_is_the_chambers_and_names_the_way_for_another_vm(name):
+    code = _code(_read("scripts", name))
+    assert GUIDANCE in code, name
+    # no printed line names make workbench-prep without the chamber beside it
+    for line in code.splitlines():
+        if "make workbench-prep" in line and re.search(r"Write-Host|Finish ", line):
+            assert GUIDANCE in line, line

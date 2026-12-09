@@ -14,6 +14,7 @@
     .\make.ps1 deploy
     .\make.ps1 deploy-restart
     .\make.ps1 submit -File .\sample.exe -Target both
+    .\make.ps1 workbench-prep -VMName DetonationChamber
 #>
 
 param(
@@ -38,6 +39,11 @@ param(
     [Parameter()]
     [Alias('IP')]
     [string]$VMIp = '172.17.251.7',
+
+    # The Hyper-V VM that workbench-prep stops, switches and starts: the
+    # detonation chamber's name in the Vagrantfile unless another is named.
+    [Parameter()]
+    [string]$VMName = 'DetonationChamber',
 
     # The documentation website: the build folder and the port the local
     # preview listens on - the same two knobs the Makefile has (SITE_DIR,
@@ -220,11 +226,13 @@ switch ($Target) {
         # guest, which refuses while Secure Boot is on: the VM is stopped, its
         # firmware's Secure Boot is turned off, and it is started again. The
         # in-guest step is not run from here - no route and no make target
-        # changes the posture of the box except that script.
-        Stop-VM -Name DetonationChamber -Force
-        Set-VMFirmware -VMName DetonationChamber -EnableSecureBoot Off
-        Start-VM -Name DetonationChamber
-        Write-Host "[workbench-prep] Secure Boot is off in the firmware of DetonationChamber." -ForegroundColor Cyan
+        # changes the posture of the box except that script. -VMName names the
+        # VM (default: the chamber's), and the target says which one it acts on.
+        Write-Host "[workbench-prep] Acting on the Hyper-V VM $VMName (-VMName names another)." -ForegroundColor Cyan
+        Stop-VM -Name $VMName -Force
+        Set-VMFirmware -VMName $VMName -EnableSecureBoot Off
+        Start-VM -Name $VMName
+        Write-Host "[workbench-prep] Secure Boot is off in the firmware of $VMName." -ForegroundColor Cyan
         Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
     }
 

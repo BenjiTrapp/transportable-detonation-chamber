@@ -595,12 +595,16 @@ loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (n
 # The step before `set-workbench-mode.ps1 -On` in the guest, which refuses while
 # Secure Boot is on. On macOS (UTM) the script only reads the VM's bundle and
 # prints what to do by hand (the TPM 2.0 device that brings the Secure Boot
-# firmware is switched off in UTM's editor); it writes nothing. Hyper-V is
-# `.\make.ps1 workbench-prep`, which turns Secure Boot off in the firmware.
+# firmware is switched off in UTM's editor); it writes nothing. The script's exit 2
+# (a step by hand is needed) is a successful read, so the recipe maps it to 0;
+# 1 (no bundle, or one that could not be read) stays a failure. Hyper-V is
+# `.\make.ps1 workbench-prep [-VMName <name>]`, which turns Secure Boot off in the firmware.
 .PHONY: workbench-prep
 workbench-prep:  ## Prepare the host for the workbench posture (UTM: what to do by hand; Hyper-V: make.ps1)
 	@if [ "$(UNAME_S)" = "Darwin" ]; then \
-		python3 scripts/workbench-prep-utm.py --vm-name "$(UTM_VM)"; \
+		echo "[workbench-prep] reads the UTM bundle of $(UTM_VM) (UTM_VM=<name> names another VM)"; \
+		python3 scripts/workbench-prep-utm.py --vm-name "$(UTM_VM)"; rc=$$?; \
+		if [ $$rc -eq 2 ]; then rc=0; fi; exit $$rc; \
 	else \
 		echo "[workbench-prep] Hyper-V is '.\make.ps1 workbench-prep' (Windows host); nothing to do here"; \
 	fi

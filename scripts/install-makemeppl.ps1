@@ -204,8 +204,9 @@ $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if (-not $service -or $service.Status -ne "Running") {
     Write-Host "[!] The $ServiceName service would not start." -ForegroundColor Red
     Write-Host "    A test-signed driver needs test signing on and Secure Boot off; that is" -ForegroundColor Yellow
-    Write-Host "    the operator's to change, not this script's (make workbench-prep on the host," -ForegroundColor Yellow
-    Write-Host "    then scripts\set-workbench-mode.ps1 -On -Reboot in the guest)." -ForegroundColor Yellow
+    Write-Host "    the operator's to change, not this script's: Secure Boot off first," -ForegroundColor Yellow
+    Write-Host "    for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off);" -ForegroundColor Yellow
+    Write-Host "    then scripts\set-workbench-mode.ps1 -On -Reboot in the guest." -ForegroundColor Yellow
     & sc.exe delete $ServiceName | Out-Null
     Remove-TrustAndFiles $trusted $cert.Thumbprint
     Write-Host "    The service, the trusted certificate and the copied files were removed again." -ForegroundColor Gray

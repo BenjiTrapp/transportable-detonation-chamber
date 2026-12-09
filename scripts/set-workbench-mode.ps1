@@ -105,12 +105,12 @@ function Enable-Workbench {
         } else {
             Write-Host "[!] Secure Boot could not be read ($($secureBoot.Error)), and an unread switch is never taken for off. Nothing was changed." -ForegroundColor Red
         }
-        Write-Host "    Run 'make workbench-prep' on the host to turn Secure Boot off, then run this again."
+        Write-Host "    Turn Secure Boot off, for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off), then run this again."
         exit 1
     }
     if ($secureBoot.Enabled) {
         Write-Host "[!] Secure Boot is on, and it will not start a kernel with test signing. Nothing was changed." -ForegroundColor Red
-        Write-Host "    Run 'make workbench-prep' on the host to turn it off, then run this again."
+        Write-Host "    Turn it off, for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off), then run this again."
         exit 1
     }
 
