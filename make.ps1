@@ -61,6 +61,11 @@ param(
 # --- Configuration ---
 $ErrorActionPreference = 'Stop'
 $VagrantFile = 'Vagrantfile'
+# VirtualBox's NAT gives the guest no address the host reaches; its forwards
+# are on the loopback. An -VMIp the user names (a host-only network) wins.
+if ($Provider -eq 'virtualbox' -and -not $PSBoundParameters.ContainsKey('VMIp')) {
+    $VMIp = '127.0.0.1'
+}
 $WebuiUrl = "http://${VMIp}:9000"
 $env:VAGRANT_VAGRANTFILE = $VagrantFile
 

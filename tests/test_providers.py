@@ -10,8 +10,10 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SERVICE_PORTS = (5000, 8000, 8080, 1337, 9000, 8888)
-# Read out of VBoxManageModifyVM.cpp (VirtualBox 7.x): a flag VBoxManage does not know aborts `vagrant up`.
-VERIFIED_FLAGS = {"--clipboard-mode", "--clipboard-file-transfers", "--drag-and-drop", "--nested-hw-virt"}
+# Read out of VBoxManageModifyVM.cpp of v7.0.0 and v7.1.0: a flag VBoxManage does not know aborts `vagrant up`.
+# --clipboard-file-transfers is not one of them: it is compiled only with VBOX_WITH_SHARED_CLIPBOARD_TRANSFERS,
+# which Config.kmk leaves off in 7.0 and turns on for win and linux only from 7.1 - no Mac build has it.
+VERIFIED_FLAGS = {"--clipboard-mode", "--drag-and-drop", "--nested-hw-virt"}
 
 
 def _read(*parts):
@@ -26,7 +28,8 @@ def _provider_block(name, file="Vagrantfile"):
 
 
 def _forward(port, file="Vagrantfile"):
-    lines = [l for l in _read(file).splitlines() if "forwarded_port" in l and "guest: %d," % port in l]
+    lines = [l for l in _read(file).splitlines()
+             if "forwarded_port" in l and "guest: %d," % port in l and "disabled: true" not in l]
     assert len(lines) == 1, "guest port %d is forwarded %d times in %s" % (port, len(lines), file)
     return lines[0]
 
@@ -63,8 +66,8 @@ def test_the_window_stays_closed_unless_the_env_asks_for_it():
 
 def test_the_chamber_shares_no_clipboard_no_files_and_no_nested_virt():
     block = _provider_block("virtualbox")
-    for flag, value in (("--clipboard-mode", "disabled"), ("--clipboard-file-transfers", "disabled"),
-                        ("--drag-and-drop", "disabled"), ("--nested-hw-virt", "off")):
+    for flag, value in (("--clipboard-mode", "disabled"), ("--drag-and-drop", "disabled"),
+                        ("--nested-hw-virt", "off")):
         assert '"modifyvm", :id, "%s", "%s"' % (flag, value) in block, flag
 
 
@@ -90,6 +93,19 @@ def test_rdp_is_forwarded_to_the_port_the_utm_path_already_uses():
     line = _forward(3389)
     assert "host: 53389" in line and 'id: "rdp"' in line
     assert "host: 53389" in _forward(3389, "Vagrantfile.utm")
+
+
+def test_the_box_s_own_rdp_forward_is_switched_off():
+    """The box's embedded virtualbox.Vagrantfile forwards 3389 -> 53389 on every interface,
+    under Vagrant's default id "tcp53389" (host_ip + protocol + host). The project's forward
+    has another id, so both survive the merge and both reach VirtualBox - RDP with an admin
+    account of a malware machine on the LAN. The override with the box's id switches it off."""
+    block = _provider_block("virtualbox")
+    assert re.search(r'config\.vm\.provider "virtualbox" do \|vb, override\|', block)
+    line = [l for l in block.splitlines() if "override.vm.network" in l]
+    assert len(line) == 1, block
+    for part in ('"forwarded_port"', 'id: "tcp53389"', "guest: 3389", "host: 53389", "disabled: true"):
+        assert part in line[0], part
 
 
 def test_the_repository_is_not_mounted_into_the_chamber():
@@ -142,6 +158,27 @@ def test_the_makefile_header_no_longer_promises_hyper_v_on_linux():
     make = _read("Makefile")
     assert "Hyper-V or libvirt" not in make
     assert "VirtualBox" in make[:make.index(".DEFAULT_GOAL")]
+
+
+def _ps1_help_vmip(*args):
+    import shutil
+    pwsh = shutil.which("pwsh") or ("/opt/homebrew/bin/pwsh" if os.path.exists("/opt/homebrew/bin/pwsh") else None)
+    if not pwsh:
+        pytest.skip("pwsh not installed")
+    proc = subprocess.run([pwsh, "-NoProfile", "-File", os.path.join(ROOT, "make.ps1"), "help"] + list(args),
+                          capture_output=True, text=True, timeout=120)
+    m = re.search(r"VM: (\S+)", proc.stdout)
+    assert m, proc.stdout + proc.stderr
+    return m.group(1)
+
+
+def test_under_virtualbox_make_ps1_talks_to_the_loopback():
+    """VirtualBox's NAT gives the guest no address the host can reach; the forwards are on
+    127.0.0.1. Hyper-V's default address would make `open` and `status` point at nothing."""
+    assert _ps1_help_vmip() == "172.17.251.7"
+    assert _ps1_help_vmip("-Provider", "virtualbox") == "127.0.0.1"
+    assert _ps1_help_vmip("-Provider", "virtualbox", "-VMIp", "10.0.0.5") == "10.0.0.5", \
+        "an address the user names wins, e.g. a host-only network"
 
 
 def test_make_ps1_takes_a_provider_and_hands_it_to_vagrant():
@@ -356,7 +393,8 @@ def test_troubleshooting_covers_the_ways_a_virtualbox_host_fails():
     assert "## Linux: VirtualBox won't start" in page
     section = page[page.index("## Linux: VirtualBox won't start"):]
     section = section[:section.index("\n## ")]
-    for needle in ("vboxdrv", "Secure Boot", "53389", "VERR_VMX_IN_VMX_ROOT_MODE", "already in use"):
+    for needle in ("vboxdrv", "Secure Boot", "53389", "VERR_VMX_IN_VMX_ROOT_MODE", "already in use",
+                   "xfreerdp3"):
         assert needle in section, needle
 
 
@@ -366,3 +404,11 @@ def test_the_readme_names_three_hosts_and_the_badge():
     section = readme[readme.index("## Platform support"):readme.index("## Documentation")]
     for needle in ("Hyper-V", "UTM", "VirtualBox", "Linux"):
         assert needle in section, needle
+
+
+def test_the_rdp_client_vagrant_looks_for_is_named():
+    """Vagrant 2.4.9 on Linux runs xfreerdp or rdesktop (plugins/hosts/linux/cap/rdp.rb); Arch's
+    freerdp 3 installs xfreerdp3 only, so `make rdp` finds no client on a stock Arch host."""
+    assert "xfreerdp3" in _linux_section()
+    body = _shell_function("linux_prerequisites")
+    assert "xfreerdp3" in body and "command -v xfreerdp" in body

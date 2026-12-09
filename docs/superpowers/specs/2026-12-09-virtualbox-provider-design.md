@@ -93,7 +93,9 @@ mehr. **Vagrant ist nicht mehr in den Arch-Repos**, nur noch im AUR (2.4.9-1).
   heute nicht; `Vagrantfile.utm` mappt 3389 → 53389.
 - **VBoxManage-Flags** (geprüft in `VBoxManageModifyVM.cpp`, VirtualBox 7.x):
   `--clipboard-mode`, `--drag-and-drop` (alias `--draganddrop`),
-  `--clipboard-file-transfers`, `--nested-hw-virt`. Ein falsch geschriebenes
+  `--nested-hw-virt` (in v7.0.0 und v7.1.0 nachgesehen). *Bei der Umsetzung
+  gestrichen:* `--clipboard-file-transfers`, das es nur in den Windows- und
+  Linux-Builds ab 7.1 gibt. Ein falsch geschriebenes
   Flag bricht `vagrant up` ab, deshalb steht keins im Vagrantfile, das nicht in
   dieser Tabelle steht.
 - **Windows 11s TPM- und Secure-Boot-Pflicht** greift bei der *Installation*.
@@ -152,7 +154,7 @@ mehr. **Vagrant ist nicht mehr in den Arch-Repos**, nur noch im AUR (2.4.9-1).
   editieren. Es bleibt der einzige Env-Schalter; Speicher und Kerne stehen wie
   in den anderen zwei Blöcken fest.
 - `vb.customize` auf `--clipboard-mode disabled`,
-  `--clipboard-file-transfers disabled`, `--drag-and-drop disabled`: eine
+  `--drag-and-drop disabled`: eine
   Detonationskammer teilt keine Ablage und keinen Dateitransfer mit dem Host.
   VirtualBox hat diese Werte schon als Standard; sie stehen trotzdem da, weil
   eine Box sie anders mitbringen kann.
@@ -228,7 +230,7 @@ reicht und in keine der bestehenden Dateien gehört. Sie hält fest: beide
 Provider-Blöcke stehen in `Vagrantfile` und die Hyper-V-Werte sind unverändert;
 jeder Service-Port bindet auf `127.0.0.1`; 3389 ist mit `id: "rdp"` auf denselben
 Host-Port wie im UTM-File gelegt; der VirtualBox-Block setzt Namen, Speicher,
-Kerne, Linked Clone und die vier `modifyvm`-Werte, und benutzt kein Flag
+Kerne, Linked Clone und die drei `modifyvm`-Werte, und benutzt kein Flag
 außerhalb der geprüften Liste; der Linux-Zweig des Makefiles wählt `Vagrantfile`
 und `virtualbox`, beide überschreibbar; make.ps1 nimmt `-Provider virtualbox`
 und gibt ihn an `vagrant up`; `check-prerequisites.sh` bricht auf Linux nicht
@@ -254,7 +256,7 @@ der Beweis, dass Ansatz 1 gehalten hat.
 | Die Box hat einen `virtualbox`-Provider für amd64 | Box-API, `gusztavvargadr/windows-11` 2607.1.0 |
 | `virtualbox` 7.2.22 und `virtualbox-host-dkms` in Arch `extra`, `virtualbox-host-modules-arch` weg | archlinux.org Paket-API |
 | Vagrant nur im AUR (2.4.9-1) | archlinux.org Paket-API (leer), AUR-RPC |
-| `--clipboard-mode`, `--drag-and-drop`, `--clipboard-file-transfers`, `--nested-hw-virt` | `VBoxManageModifyVM.cpp` (VirtualBox 7.x) |
+| `--clipboard-mode`, `--drag-and-drop`, `--nested-hw-virt` seit 7.0; `--clipboard-file-transfers` erst ab 7.1 und nur für win/linux | `VBoxManageModifyVM.cpp` und `Config.kmk`, v7.0.0/v7.0.6/v7.1.0/v7.2.22 (Review) |
 | `vagrant rdp` sucht bei 127.0.0.1 den Forward auf 3389 | Vagrant, `plugins/commands/rdp/command.rb` |
 | Der Linux-Zweig des Makefiles setzt heute `hyperv` | `Makefile`, Zeilen 48–53 |
 | Die sechs Parity-Stellen über beide Vagrantfiles | `tests/test_tool_update_scripts.py`, `tests/test_driver_scripts.py` |

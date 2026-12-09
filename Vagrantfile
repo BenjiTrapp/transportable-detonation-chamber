@@ -57,7 +57,7 @@ Vagrant.configure("2") do |config|
 
   # VirtualBox provider settings - the same machine as the Hyper-V one above.
   # Vagrant evaluates only the block of the provider it starts with.
-  config.vm.provider "virtualbox" do |vb|
+  config.vm.provider "virtualbox" do |vb, override|
     vb.name = "DetonationChamber"
     # VirtualBox has no dynamic memory: Hyper-V's ceiling, the UTM path's value
     vb.memory = 8192
@@ -65,13 +65,18 @@ Vagrant.configure("2") do |config|
     vb.linked_clone = true
     # Headless; TDC_VBOX_GUI=1 opens the window, e.g. to watch the first boot
     vb.gui = ENV["TDC_VBOX_GUI"] == "1"
-    # A detonation chamber shares no clipboard and no files with its host.
-    # These are VirtualBox's defaults; a box may bring others.
+    # A detonation chamber shares no clipboard with its host - and with the
+    # clipboard off, no file goes over it either. (--clipboard-file-transfers
+    # exists only in the Windows and Linux builds of 7.1+, and aborts
+    # `vagrant up` everywhere else.) These are VirtualBox's defaults; a box may
+    # bring others.
     vb.customize ["modifyvm", :id, "--clipboard-mode", "disabled"]
-    vb.customize ["modifyvm", :id, "--clipboard-file-transfers", "disabled"]
     vb.customize ["modifyvm", :id, "--drag-and-drop", "disabled"]
     # The counterpart of hv.enable_virtualization_extensions = false
     vb.customize ["modifyvm", :id, "--nested-hw-virt", "off"]
+    # The box's own Vagrantfile forwards RDP to 53389 on every interface, under
+    # Vagrant's default id "tcp53389". The loopback forward above replaces it.
+    override.vm.network "forwarded_port", id: "tcp53389", guest: 3389, host: 53389, disabled: true
   end
 
   # Increase boot timeout for Windows

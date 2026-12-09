@@ -30,12 +30,13 @@ What has to be in place before the VM can be provisioned, per host.
 Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
 ```
 
-VirtualBox works on a Windows host too: `.\make.ps1 up -Provider virtualbox` (and the
-same `-Provider` on `halt`, `destroy` and the other lifecycle targets). The `deploy`,
-`restart`, `logs` and `services` targets of `make.ps1` talk PowerShell remoting to
-`-VMIp`, which Hyper-V's switch gives the guest and VirtualBox's NAT does not; under
-VirtualBox they need a host-only network you add yourself, or the `make` targets
-from Git Bash or WSL.
+VirtualBox works on a Windows host too: `.\make.ps1 up -Provider virtualbox`.
+With `-Provider virtualbox`, `open` and the HTTP targets go to `127.0.0.1`, where
+the forwards are. The `deploy`, `restart`, `logs` and `services` targets of
+`make.ps1` talk PowerShell remoting to `-VMIp`, which Hyper-V's switch gives the
+guest and VirtualBox's NAT does not; under VirtualBox they need a host-only network
+you add yourself (and its address as `-VMIp`), or the `make` targets from Git Bash
+or WSL.
 
 ### Linux Host (VirtualBox)
 
@@ -63,7 +64,10 @@ make up                   # pulls the box on its first run, then provisions
 `make` picks `Vagrantfile` and `virtualbox` on Linux by itself; on an Intel Mac
 the same is `make up PROVIDER=virtualbox VAGRANT_FILE=Vagrantfile`. The VM runs
 headless; `TDC_VBOX_GUI=1 make up` opens its window, to watch the first boot.
-`make rdp` connects to `127.0.0.1:53389`.
+`make rdp` connects to `127.0.0.1:53389` with `xfreerdp` or `rdesktop`, the two
+clients Vagrant looks for. Arch's `freerdp` installs only `xfreerdp3`: link it
+(`sudo ln -s /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp`) or connect by hand,
+`xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant`.
 
 Where it can go wrong before the first boot:
 

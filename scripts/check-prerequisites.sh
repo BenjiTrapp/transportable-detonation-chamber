@@ -416,6 +416,18 @@ linux_prerequisites() {
         info "User $(id -un) is not in vboxusers - only needed for USB passthrough, which TDC does not use"
     fi
 
+    # `make rdp` (vagrant rdp) runs xfreerdp or rdesktop; Arch's freerdp 3
+    # installs only xfreerdp3. Not an error: any RDP client reaches 127.0.0.1:53389.
+    if command -v xfreerdp &>/dev/null || command -v rdesktop &>/dev/null; then
+        ok "RDP client for 'make rdp' found"
+    elif command -v xfreerdp3 &>/dev/null; then
+        info "xfreerdp3 found, but 'make rdp' looks for xfreerdp. Either link it:"
+        info "  sudo ln -s /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp"
+        info "or connect by hand: xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant"
+    else
+        info "No RDP client for 'make rdp' (it looks for xfreerdp or rdesktop); any client reaches 127.0.0.1:53389"
+    fi
+
     # ========================================================================
     header "Vagrant"
     # ========================================================================

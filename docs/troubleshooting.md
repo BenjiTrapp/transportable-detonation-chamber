@@ -120,7 +120,11 @@ make prerequisites              # names what is missing and the command for it
   port would make `make open` point at nothing. Stop the other service, or change
   the `host:` of that forward in `Vagrantfile`.
 - **`vagrant rdp`** connects to `127.0.0.1:53389`, the forward of the guest's 3389.
-  Every forward binds on the loopback only, so the Web UI is not on the LAN.
+  Every forward binds on the loopback only, so the Web UI is not on the LAN; the
+  box's own RDP forward, which would bind on every interface, is switched off.
+  "No RDP client" on Arch: Vagrant looks for `xfreerdp` or `rdesktop`, and
+  `freerdp` 3 installs `xfreerdp3` — link it, or run
+  `xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant`.
 
 ## SYSCALLS tab shows no baseline
 
