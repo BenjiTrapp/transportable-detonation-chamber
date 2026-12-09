@@ -19744,8 +19744,9 @@ def _kd_reaper(manager):
     Without this the one local debugger slot the kernel allows is held until the web UI goes,
     and `idle_seconds` would be a number with no caller.
     """
-    while True:
-        time.sleep(KD_REAP_INTERVAL)
+    # Waits on the manager's own stop signal rather than sleeping: a closed manager ends its
+    # reaper at once instead of leaving a thread asleep for the life of the process.
+    while not manager.stopped.wait(KD_REAP_INTERVAL):
         try:
             manager.reap()
         except Exception as e:

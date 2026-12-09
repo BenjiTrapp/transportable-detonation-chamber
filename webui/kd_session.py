@@ -370,6 +370,11 @@ class KdSessions:
                  gate_wait=GATE_WAIT, symbol_path=None):
         self.exe = self._command(exe)
         self.symbol_path = symbol_path if isinstance(symbol_path, str) and symbol_path.strip() else None
+        # Set by `close_all`, so a reaper written against this manager can end with it. Without
+        # it `close_all` ended the session and left its thread sleeping for ever: measured, five
+        # managers each closed left five live `kd-reaper` threads, and seventeen were alive in
+        # one suite run's timeout dump. A manager that is closed is finished with.
+        self.stopped = threading.Event()
         self.idle_seconds = float(idle_seconds)
         self.command_timeout = float(command_timeout)
         self.query_timeout = float(query_timeout)
@@ -414,6 +419,8 @@ class KdSessions:
 
     def open(self):
         """Start the one session. `KdBusy` while one is open, `KdDied` when kd will not run."""
+        if self.stopped.is_set():
+            raise KdDied("this session manager was closed; nothing more is opened through it")
         with self._guard:
             if self._session is not None:
                 raise KdBusy("a local kernel debugging session is already open, and the kernel allows only one")
@@ -509,7 +516,12 @@ class KdSessions:
         return sid
 
     def close_all(self):
-        """End whatever is open. Used at shutdown and by the tests."""
+        """End whatever is open and finish this manager. Used at shutdown and by the tests.
+
+        `stopped` is set, so a reaper loop ends at once rather than sleeping out its interval,
+        and a later `open` is refused: this is the end of the manager, not a pause.
+        """
+        self.stopped.set()
         with self._guard:
             session, self._session = self._session, None
         if session is not None:
