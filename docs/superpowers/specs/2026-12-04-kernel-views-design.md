@@ -225,6 +225,11 @@ darüber.
 - Danach gilt der **vorhandene** Weg: `make deploy`, `install-debuggers.ps1`,
   `install-makemeppl.ps1`, `set-workbench-mode.ps1 -On`. Die x64-Box ist für TDC
   eine Box wie jede andere.
+
+  > **Nachtrag 2026-12-09: Reihenfolge korrigiert, weil install-makemeppl.ps1 ohne Test-Signing zurückrollt.**
+  > Die Liste oben bleibt als das, was zuerst geschrieben stand. Gültig ist:
+  > `install-debuggers.ps1` → `set-workbench-mode.ps1 -On -Reboot` → (nach dem
+  > Neustart) `install-makemeppl.ps1` → `probe-local-kd.ps1`.
 - **Die Doku sagt die Kosten ohne Beschönigung:** unter Emulation läuft die VM um
   etwa eine Größenordnung langsamer; sie ist **nicht zum Detonieren** gedacht,
   weil ein Sample die Zeitverzerrung messen kann, sondern eine

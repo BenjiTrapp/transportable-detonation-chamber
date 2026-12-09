@@ -167,9 +167,11 @@ switch ($Target) {
         # Hyper-V VM, with no emulation and no script of ours.
         Write-Host "[workbench-vm] On Windows an x64 workbench is a normal Hyper-V VM:" -ForegroundColor Cyan
         Write-Host "    make a Gen2 VM, 'Set-VMFirmware -EnableSecureBoot Off' while it is off," -ForegroundColor Gray
-        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1," -ForegroundColor Gray
-        Write-Host "    install-makemeppl.ps1 in it, then scripts\set-workbench-mode.ps1 -On -Reboot" -ForegroundColor Gray
-        Write-Host "    (test signing and kernel debugging on; Secure Boot is already off)." -ForegroundColor Gray
+        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1 in it," -ForegroundColor Gray
+        Write-Host "    then scripts\set-workbench-mode.ps1 -On -Reboot (test signing and kernel" -ForegroundColor Gray
+        Write-Host "    debugging on; Secure Boot is already off), after that reboot" -ForegroundColor Gray
+        Write-Host "    install-makemeppl.ps1 (it rolls back without test signing), then" -ForegroundColor Gray
+        Write-Host "    scripts\probe-local-kd.ps1." -ForegroundColor Gray
         Write-Host "    That box is a workbench, not a detonation chamber." -ForegroundColor Yellow
     }
 

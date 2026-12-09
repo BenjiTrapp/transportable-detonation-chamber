@@ -123,7 +123,7 @@ The only route to the upstream MakeMePPL on an Apple Silicon host is to run x86_
 make workbench-vm ISO=path/to/windows-x64.iso
 ```
 
-The script creates the disk, a firmware copy without Secure Boot, no TPM, and a start script, and prints the steps that follow: install Windows, turn on WinRM, `make deploy`, `install-debuggers.ps1`, `install-makemeppl.ps1`, test signing on (`set-workbench-mode.ps1 -On`; this firmware has no Secure Boot to turn off), reboot, `probe-local-kd.ps1`.
+The script creates the disk, a firmware copy without Secure Boot, no TPM, and a start script, and prints the steps that follow: install Windows, turn on WinRM, `make deploy`, `install-debuggers.ps1`, test signing on (`set-workbench-mode.ps1 -On -Reboot`; this firmware has no Secure Boot to turn off), after that reboot `install-makemeppl.ps1` (it rolls back without test signing, so it cannot come first), then `probe-local-kd.ps1`.
 
 What it costs, and what that makes it: the VM runs about an order of magnitude slower than the native box. It is a **workbench, not a detonation chamber**. A sample can measure the timing of a box this slow, and a verdict taken there would be a verdict about the emulator. Defender runs in it like in any Windows VM, which is what makes it useful — and MakeMePPL can be built in it, without touching the chamber.
 
