@@ -132,13 +132,14 @@ RULES_REMOTE_DIR = r"C:\DetonationChamberUI\rules\network"
 SCRIPTS_REMOTE_DIR = r"C:\tdc\scripts"
 # (plus configure-logging.ps1, which an existing VM runs once to turn on the logs of the LOGS and FIREWALL tabs,
 # tdc-unisolate.ps1, the way out of ISOLATED when the web UI cannot be reached, and build-binary-graph.ps1, which
-# builds the binary graph cache)
+# builds the binary graph cache, and set-workbench-mode.ps1, which switches the posture of the box)
 SCRIPT_FILES = {
     f"scripts/{os.path.basename(path)}": SCRIPTS_REMOTE_DIR + "\\" + os.path.basename(path)
     for path in sorted(glob.glob(os.path.join(REPO, "scripts", "install-*.ps1"))
                        + [os.path.join(REPO, "scripts", "configure-logging.ps1"),
                           os.path.join(REPO, "scripts", "tdc-unisolate.ps1"),
-                          os.path.join(REPO, "scripts", "build-binary-graph.ps1")])
+                          os.path.join(REPO, "scripts", "build-binary-graph.ps1"),
+                          os.path.join(REPO, "scripts", "set-workbench-mode.ps1")])
 }
 
 RESTART_PS = (

@@ -101,6 +101,10 @@ def test_scripts_reach_the_vm():
     assert re.search(r"(?m)^[^#\n]*SCRIPT_FILES = \{.*?build-binary-graph\.ps1", _read("scripts", "deploy-utm.py"), re.S)
     assert re.search(r"(?m)^[^#\n]*for f in [^\n]*scripts/build-binary-graph\.ps1[^\n]*; do", _read("Makefile"))
     assert re.search(r"(?m)^[^#\n]*foreach \(\$installScript in [^\n]*scripts\\build-binary-graph\.ps1", _read("make.ps1"))
+    # the same for set-workbench-mode.ps1, which switches the posture of the box and is run by hand
+    assert 'os.path.join(REPO, "scripts", "set-workbench-mode.ps1")' in _read("scripts", "deploy-utm.py")
+    assert "scripts/set-workbench-mode.ps1" in _read("Makefile")
+    assert "'scripts\\set-workbench-mode.ps1'" in _read("make.ps1")
 
 
 @pytest.mark.parametrize("name", ["capa", "beaconeye", "process-dump", "scanner-tools"])
