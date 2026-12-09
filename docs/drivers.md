@@ -219,7 +219,7 @@ says:
 | Group | Switch and its workbench value | What it means |
 |---|---|---|
 | `visible` — a sample sees the difference | `testsigning` on, `kernel_debug` on, `makemeppl` loaded | A watermark and the code-integrity options a sample can read; `KdDebuggerEnabled`, readable by every process; a tool driver in the module list that any sample can list |
-| `capable` — the box *can* do workbench work | `secure_boot` off, `hvci` off, `blocklist` off | Allows a driver to load that would not otherwise. Changes nothing a sample sees |
+| `capable` — a switch that only loosens what may load stands away from a detonation chamber | `secure_boot` off, `hvci` off, `blocklist` off | Allows a driver to load that would not otherwise. Changes nothing a sample sees |
 
 From them the box stands in one of four **stances**, decided in this order
 (`webui/driver_posture.py`):

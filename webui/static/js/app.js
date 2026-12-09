@@ -33052,7 +33052,7 @@ function binaryGraphMetricGo(id) {
 // here is readable without it, and it is the one thing in this tab that may be
 // red: a box in the workbench posture - one switch a sample can see is away from
 // a detonation chamber - answers differently, and so does a sample detonated in
-// it. A box that only *can* do workbench work is not red. `makemeppl` of the posture is read off the loaded kernel
+// it. A box where a switch only loosens what may load is not red. `makemeppl` of the posture is read off the loaded kernel
 // modules, so it means *loaded*, never *registered*.
 //
 // Three words, and not one of them means what it looks like:
