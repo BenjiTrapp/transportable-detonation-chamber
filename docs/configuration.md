@@ -151,6 +151,12 @@ Set-MpPreference -DisableRealtimeMonitoring $true
 > **This VM is designed for malware analysis — treat it as compromised.**
 
 - Use **snapshots** before each detonation (`vagrant snapshot save clean_state`)
+- Take a snapshot before **switching the box into the workbench posture**
+  (`make workbench-prep`, `set-workbench-mode.ps1 -On`): on UTM shut the VM
+  down and run `qemu-img snapshot -c <name> <the VM's .qcow2>`, on Hyper-V
+  `Checkpoint-VM` or `vagrant snapshot save`. In that posture a submission needs
+  an acknowledgement. How to switch, and why Secure Boot comes first, is in
+  [Drivers](drivers.md#switching-to-the-workbench-posture)
 - **Network isolation** recommended (Hyper-V internal/private switch)
 - Defender exclusions configured for detonation paths only
 - Rustinel active response is **disabled by default**

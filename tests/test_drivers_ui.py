@@ -212,7 +212,7 @@ def test_the_dossier_has_the_four_sections_with_the_later_ones_disabled():
         assert "drivers-panel-later" not in sections[name], name
         assert 'id="drivers-%s-body"' % name in sections[name], name
     assert not re.search(r"[Pp]lan B\b", re.sub(r"<[^>]+>", " ", sections["static"])), "the placeholder sentence is gone"
-    for name, plan in (("dynamic", "C"), ("kernel", "D")):
+    for name, plan in (("dynamic", "C2"), ("kernel", "D")):
         assert 'data-plan="%s"' % plan in sections[name], (name, plan)
         text = re.sub(r"<[^>]+>", " ", sections[name])
         assert re.search(r"[Pp]lan %s\b" % plan, text), f"the {name} section does not name plan {plan}"

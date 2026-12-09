@@ -143,7 +143,13 @@ warning; a box in its normal state (Secure Boot on, blocklist on, HVCI off) is
 `capable`.
 
 A record carries its own copy of this object, because a BYOVD finding is only
-readable in the posture it was taken in.
+readable in the posture it was taken in. In the `workbench` stance `POST
+/api/submit` and the passthroughs that detonate on the box refuse a request
+without `acknowledge_posture` (409 with `posture_refused`); the route, what a
+refusal holds and what a submission records of the posture are in
+[`docs/api.md`](api.md) and [Drivers](drivers.md#what-a-submission-does-in-the-workbench-posture).
+`stance` is worked out here from the six values, and a client that has a stored
+record without it classes it by the same table.
 
 ## GET `/api/drivers`
 
@@ -193,7 +199,7 @@ one never reads as "nothing came up short":
 | `analyzed_at`, `took` | When it started, and how many seconds it took |
 | `detail` | Why it failed, where it did |
 | `sources` | One entry per enumeration — `kernel_modules`, `kernel_services`, `driver_files` — each with `state` (`ok`, `partial`, `failed`), `count`, `skipped` and `detail`. This is what keeps a short inventory from reading as a complete one |
-| `signatures` | What the Authenticode batch answered: `state` (`ok`, `partial`, `failed`), `asked`, `answered` and `detail` where a path has no answer. It is one PowerShell run with one timeout for every path of the run, so it fails for the whole box at once — and every record then carries no signer and a `detail`, which is *not asked* and not *no signer* |
+| `signatures` | What the Authenticode batch answered: `state` (`ok`, `partial`, `failed`), `asked`, `answered` and `detail` where a path has no answer. It is one PowerShell run with one timeout (180 s) for every path of the run: past it the process is killed and its pipes are read for 10 s more, and where they are still open then, reading them is given up, so a run is never kept waiting by a process that inherited them. It fails for the whole box at once — and every record then carries no signer and a `detail`, which is *not asked* and not *no signer* |
 | `count`, `found`, `known_vulnerable`, `blocked`, `allowed`, `unknown`, `flag_count` | The counters of that run: records, rows before the merge, and the verdicts among them. `allowed: n` is "no rule matched for n of them" and is only readable with the `uncompared` of those records beside it |
 | `catalog`, `policy`, `posture` | What it was read against |
 | `phase` | Where the run stands: `enumerate`, `read`, `verify`, `build`, `store`, `done` |
@@ -458,11 +464,19 @@ an empty catalog would leave every driver `unknown` and look like an answer.
 
 ## What is not here
 
-There is no route in this release that loads a driver, unloads one, or talks to
-a kernel debugger, and the MCP server exposes no inventory run and nothing that
-acts on the box: `tdc_drivers_list` and `tdc_driver_report` read, and
+There is no route that loads a driver, unloads one, or talks to a kernel
+debugger, and none that switches the posture: switching it is
+`scripts/set-workbench-mode.ps1` in the guest and `make workbench-prep` on the
+host ([Drivers](drivers.md#switching-to-the-workbench-posture)), and a route
+only ever *reads* it. Loading a driver and the effect diff of a load come with
+plan C2, the kernel debugger with plan D.
+
+The MCP server exposes no inventory run and nothing that acts on the box:
+`tdc_drivers_list`, `tdc_driver_report` and `tdc_posture` read,
 `tdc_driver_analyze` reads the code of one stored driver (it takes a digest and
-never a path) and keeps only its own result
-([MCP Server](api.md#mcp-server)). An agent does not put code in a kernel.
+never a path) and keeps only its own result, and `tdc_submit_file` detonates a
+sample, which in the workbench posture it does only with
+`acknowledge_posture=True` ([MCP Server](api.md#mcp-server)). An agent does not
+put code in a kernel.
 
 **Next:** [Development](development.md)
