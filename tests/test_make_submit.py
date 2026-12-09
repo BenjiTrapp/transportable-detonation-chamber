@@ -77,6 +77,23 @@ def test_a_refusal_is_printed_and_fails_the_target(tmp_path, target):
     assert "409" in out, out
     assert "SUCCESS" not in out
     assert "acknowledge_posture" not in server.received[0]
+    assert "ACK=1 acknowledges the workbench posture" in out, out
+
+
+@needs_make
+@pytest.mark.parametrize("target", ["submit", "test"])
+def test_the_ack_hint_is_only_for_a_posture_refusal(tmp_path, target):
+    """Another non-2xx answer (a busy 409, a 500) is no posture refusal: ACK=1 would not help, so it is not offered."""
+    sample = tmp_path / "a.exe"
+    sample.write_bytes(b"MZ")
+    server = _Server(409, {"error": "an online submission is already running", "busy": True})
+    try:
+        proc = _make(server, target, "FILE=%s" % sample)
+    finally:
+        server.close()
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and "already running" in out and "HTTP 409" in out, out
+    assert "ACK=1" not in out, out
 
 
 @needs_make

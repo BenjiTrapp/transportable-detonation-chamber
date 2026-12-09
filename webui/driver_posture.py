@@ -91,7 +91,7 @@ def compact(posture):
 # What an acknowledged detonation keeps of the posture: a submission's own record carries it; a passthrough's run
 # is the service's, so only TDC's LOGS event of the acknowledgement does.
 _KEPT = {False: "the result will carry the posture.",
-         True: "the run's own result does not carry the posture; this acknowledgement is kept in LOGS."}
+         True: "the run's own result does not carry the posture; this acknowledgement is noted in the LOGS source drivers, which keeps it only until the ring ages it out or the web UI restarts."}
 
 
 def refusal(posture, passthrough=False):

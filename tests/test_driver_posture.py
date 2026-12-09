@@ -154,5 +154,6 @@ def test_a_passthrough_refusal_promises_no_record_it_never_writes():
     text = refusal(dict(NORMAL, testsigning=True), passthrough=True)
     assert "the result will carry the posture" not in text
     assert text.endswith("Send acknowledge_posture to detonate anyway; the run's own result does not carry the "
-                         "posture; this acknowledgement is kept in LOGS.")
+                         "posture; this acknowledgement is noted in the LOGS source drivers, which keeps it only until the "
+                         "ring ages it out or the web UI restarts.")
     assert text.startswith("This box stands in the workbench posture: test signing is on")

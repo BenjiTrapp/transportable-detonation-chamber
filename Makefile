@@ -709,8 +709,9 @@ SUBMIT_ACK  = $(if $(filter 1,$(ACK)),-F "acknowledge_posture=1",)
 # $(call submit_post,<file>,<target>,<tag>): POST it, print the answer, exit 1 on anything but 2xx
 submit_post = out=$$(mktemp); \
 	code=$$(curl -s -o "$$out" -w '%{http_code}' -X POST $(WEBUI_URL)/api/submit -F "file=@$(1)" -F "target=$(2)" $(SUBMIT_ACK)); \
-	python3 -m json.tool "$$out" 2>/dev/null || cat "$$out"; rm -f "$$out"; \
-	case "$$code" in 2??) ;; *) echo "[$(3)] FAILED: HTTP $$code (ACK=1 acknowledges the workbench posture)"; exit 1;; esac
+	python3 -m json.tool "$$out" 2>/dev/null || cat "$$out"; \
+	if grep -q '"posture_refused": *true' "$$out"; then refused=true; else refused=false; fi; rm -f "$$out"; \
+	case "$$code" in 2??) ;; *) echo "[$(3)] FAILED: HTTP $$code"; $$refused && echo "[$(3)] ACK=1 acknowledges the workbench posture"; exit 1;; esac
 
 .PHONY: test
 test:

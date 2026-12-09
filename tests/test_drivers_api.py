@@ -2543,7 +2543,9 @@ def test_a_passthrough_refusal_does_not_promise_the_result_carries_the_posture(t
     monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
     error = client.post(route).get_json()["error"]
     assert "the result will carry the posture" not in error
-    assert error == tdc.driver_posture.refusal(raw, passthrough=True) and "kept in LOGS" in error
+    assert error == tdc.driver_posture.refusal(raw, passthrough=True) and "kept in LOGS" not in error
+    assert error.endswith("is noted in the LOGS source drivers, which keeps it only until the ring ages it out or "
+                          "the web UI restarts.")
     assert _acknowledgements(tdc) == []
 
 
@@ -2576,6 +2578,9 @@ def test_an_acknowledged_passthrough_detonation_writes_one_logs_event(tdc, clien
     assert event["fields"] == {"finding": "posture_acknowledged", "path": path, "stance": "workbench",
                                "visible": "testsigning, makemeppl", "read_at": "2026-12-09T10:00:00+00:00"}
     assert path in event["message"]
+    # written before the upstream call: it says the request was acknowledged and sent, never that it ran
+    assert "acknowledged the workbench posture and sent" in event["message"] and "POST" in event["message"]
+    assert "detonated" not in event["message"]
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT"])

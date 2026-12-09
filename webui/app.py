@@ -4177,24 +4177,25 @@ def _request_posture_acknowledged():
 
 def _proxy_posture_refused(service, path):
     """The 409 of a passthrough detonation in the workbench posture without an acknowledgement, else None. An
-    acknowledged one goes through and is kept in LOGS (`_proxy_posture_log`): the service's own result does not
-    carry the posture, so this event is the one record of it."""
+    acknowledged one goes through and is noted in LOGS (`_proxy_posture_log`, source `drivers`, in memory only): the
+    service's own result does not carry the posture, so this event is the one record of it."""
     raw = _posture()
     acknowledged = _request_posture_acknowledged()
     refused = _posture_refusal(raw, acknowledged, passthrough=True)
     if refused is None and acknowledged and driver_posture.stance(raw)["stance"] == "workbench":
-        _proxy_posture_log(service, path, raw)
+        _proxy_posture_log(service, request.method, path, raw)
     return refused
 
 
-def _proxy_posture_log(service, path, raw):
-    """One `drivers` event for a passthrough detonation that acknowledged the workbench posture: the resolved path,
-    the stance, the visible switches that were on and when the posture was read."""
+def _proxy_posture_log(service, method, path, raw):
+    """One `drivers` event for a passthrough request that acknowledged the workbench posture: the resolved path,
+    the stance, the visible switches that were on and when the posture was read. It is written before the upstream
+    call, so it says the request was acknowledged and sent, never that the sample ran."""
     reading = driver_posture.stance(raw)
     visible = ", ".join(reading["visible"])
     fields = {"finding": "posture_acknowledged", "path": path, "stance": reading["stance"], "visible": visible,
               "read_at": raw.get("read_at")}
-    message = f"{service} {path}: detonated in the workbench posture, acknowledged ({visible})"
+    message = (f"{service} {method} {path}: acknowledged the workbench posture and sent ({visible})")
     try:
         _logs.add("drivers", _log_now(), message, fields)
     except Exception:       # an event that cannot be stored must not stop the detonation it records
