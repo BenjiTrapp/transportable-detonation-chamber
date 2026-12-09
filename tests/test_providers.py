@@ -1,7 +1,11 @@
 """The three hypervisor paths: which provider sits in which file, who picks it, and what a host needs."""
 
 import os
+import platform
 import re
+import subprocess
+
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -148,3 +152,155 @@ def test_make_ps1_takes_a_provider_and_hands_it_to_vagrant():
     body = ps1[ps1.index("# --- Configuration ---"):]
     assert "$Provider =" not in body, "the parameter must not be overwritten by a script variable"
     assert "vagrant up --provider=$Provider" in ps1
+
+
+# --- What a host needs: scripts/check-prerequisites.sh -----------------------
+
+def _prereq():
+    return _read("scripts", "check-prerequisites.sh")
+
+
+def _shell_function(name, script=None):
+    script = script or _prereq()
+    start = script.index("%s() {" % name)
+    return script[start:script.index("\n}\n", start) + 3]
+
+
+def test_a_warning_does_not_kill_the_script():
+    """set -euo pipefail plus ((WARNINGS++)) ends the script on the first warning or error:
+    the expression evaluates to the old value 0, so the status is 1. Measured on a Mac
+    before the fix - the run stopped at the first missing item, without a summary."""
+    helpers = _prereq()
+    helpers = helpers[helpers.index("# --- Colors ---"):helpers.index("# --- ISO download helper ---")]
+    proc = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                           helpers + '\nwarn a\nwarn b\nfail c\nfail d\necho "ALIVE:$WARNINGS:$ERRORS"'],
+                          capture_output=True, text=True, timeout=30)
+    assert "ALIVE:2:2" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_the_script_runs_to_its_summary_on_this_host():
+    """Whatever is missing, the run ends in the summary and the exit code is the number of
+    errors it printed - on a Mac through the QEMU branch, on Linux through the new one.
+    On a host neither branch supports the script stops at the architecture, by design."""
+    host = (platform.system(), platform.machine())
+    if host not in (("Darwin", "arm64"), ("Linux", "x86_64")):
+        pytest.skip("neither of the two supported hosts: %s" % (host,))
+    proc = subprocess.run(["bash", os.path.join(ROOT, "scripts", "check-prerequisites.sh")],
+                          capture_output=True, text=True, timeout=180)
+    assert "--- Summary ---" in proc.stdout
+    assert proc.returncode == proc.stdout.count("[-]"), proc.stdout[-2000:]
+
+
+def test_linux_is_a_branch_of_its_own():
+    script = _prereq()
+    assert "linux_prerequisites" in script and "macos_prerequisites" in script
+    assert "This script is for macOS" not in script, "a Linux host is no longer turned away"
+
+
+def test_the_linux_branch_checks_virtualbox_the_module_and_the_group():
+    body = _shell_function("linux_prerequisites")
+    for needle in ("VBoxManage --version", "vboxdrv", "vboxusers", "x86_64"):
+        assert needle in body, needle
+    assert "Secure Boot" in body and "secure_boot_on" in body, \
+        "an unsigned vboxdrv does not load under Secure Boot; the reason gets named"
+    assert "mokutil" in _shell_function("secure_boot_on")
+    assert "/proc/meminfo" in body and "df -BG" in body, "macOS' sysctl and df -g do not exist here"
+    assert "30" in body, "the x64 guest needs ~30 GB, not the 80 of the ARM64 one"
+
+
+def test_the_linux_branch_says_where_vagrant_comes_from_and_needs_no_plugin():
+    body = _shell_function("linux_prerequisites")
+    assert "AUR" in body, "Vagrant left the Arch repositories"
+    assert "gusztavvargadr/windows-11" in body
+    assert "plugin" in body, "the VirtualBox provider ships with Vagrant: that is worth one line"
+
+
+def test_fix_mode_prints_the_commands_on_linux_and_runs_none():
+    """Which headers package applies depends on the running kernel, vboxusers needs a new
+    login, and Vagrant comes from the AUR - so --fix says the line instead of running it.
+    A line may ask whether pacman exists; none may run it."""
+    script = _prereq()
+    for line in script.splitlines():
+        code = line.strip()
+        if code.startswith("#") or not re.search(r"(?<![\w$-])pacman\s+-", code):
+            continue
+        assert re.match(r"(info|warn|ok|fail|echo)\b", code), line
+    body = _shell_function("linux_prerequisites")
+    for headers in ("linux-headers", "linux-lts-headers", "linux-zen-headers", "linux-hardened-headers"):
+        assert headers in body, headers
+    assert "command -v pacman" in body, "the pacman lines only show up where pacman exists"
+
+
+@pytest.mark.parametrize("release, package", [
+    ("7.3.7-arch1-1", "linux-headers"),
+    ("6.18.67-1-lts", "linux-lts-headers"),
+    ("7.3.7-zen1-1-zen", "linux-zen-headers"),
+    ("7.3.7-hardened1-1-hardened", "linux-hardened-headers"),
+    ("7.2.15-rt3-arch1-1-rt", "linux-rt-headers"),
+    ("6.18.67-rt10-1-rt-lts", "linux-rt-lts-headers"),
+])
+def test_the_headers_package_follows_the_running_kernel(release, package):
+    """dkms builds vboxdrv against the headers of the kernel that runs: the wrong package
+    installs fine and leaves the module unbuilt."""
+    function = _shell_function("arch_headers_package")
+    proc = subprocess.run(["bash", "-c", function + '\narch_headers_package "%s"' % release],
+                          capture_output=True, text=True, timeout=30)
+    assert proc.stdout.strip() == package, proc.stdout + proc.stderr
+
+
+def test_the_macos_branch_keeps_every_check_it_had():
+    body = _shell_function("macos_prerequisites")
+    for needle in ("brew", "qemu-system-aarch64", "edk2-aarch64-code.fd", "swtpm", "vagrant-qemu",
+                   "win11-arm", "build-box-macos.sh"):
+        assert needle in body, needle
+
+
+def test_the_project_file_check_asks_for_the_vagrantfile_of_the_host():
+    script = _prereq()
+    assert "Vagrantfile.utm" in script and "REQUIRED_VAGRANTFILE" in script
+
+
+def test_the_summary_only_offers_the_box_builder_to_a_mac():
+    """build-box-macos.sh builds an ARM64 box; on Linux `vagrant up` pulls the published
+    one, so the closing hint must not send a Linux host to the builder."""
+    script = _prereq()
+    summary = script[script.index('header "Summary"'):]
+    assert "build-box-macos.sh" in summary
+    assert "Darwin" in summary or "HOST_OS" in summary
+
+
+def _kvm_conflict(vbox, kernel):
+    function = _shell_function("kvm_blocks_virtualbox")
+    proc = subprocess.run(["bash", "-c", function + '\nkvm_blocks_virtualbox "%s" "%s" && echo BLOCKS || echo FINE'
+                           % (vbox, kernel)], capture_output=True, text=True, timeout=30)
+    return proc.stdout.strip()
+
+
+@pytest.mark.parametrize("vbox, kernel, verdict", [
+    ("7.2.22r171213", "7.3.7-arch1-1", "FINE"),       # Arch today: both fixes present
+    ("7.2.2r170484", "6.16.0-1", "FINE"),            # the first pair that works
+    ("7.2.1r170000", "6.18.67-1-lts", "BLOCKS"),     # VirtualBox too old for the KVM API
+    ("7.2.22r171213", "6.12.43-1-lts", "BLOCKS"),    # kernel too old to offer it
+    ("7.1.4r165100", "6.11.9-arch1-1", "FINE"),      # before 6.12 KVM grabbed nothing at load
+])
+def test_a_loaded_kvm_module_is_only_a_problem_where_it_grabs_vt_x(vbox, kernel, verdict):
+    """From 6.12 KVM takes VT-x when its module loads (VERR_VMX_IN_VMX_ROOT_MODE); VirtualBox
+    7.2.2 borrows it through the KVM API, which kernel 6.16 brought."""
+    assert _kvm_conflict(vbox, kernel) == verdict
+
+
+@pytest.mark.parametrize("vagrant, vbox, verdict", [
+    ("2.4.9", "7.2.22r171213", "OK"),    # Arch today: AUR vagrant, extra/virtualbox
+    ("2.4.8", "7.2.22r171213", "NO"),    # meta.rb of 2.4.8 maps 7.0 and 7.1 only
+    ("2.4.2", "7.1.4r165100", "OK"),     # 7.1 arrived in 2.4.2
+    ("2.4.1", "7.1.4r165100", "NO"),
+    ("2.4.1", "7.0.20r163906", "OK"),
+    ("2.10.0", "7.2.22r171213", "OK"),   # compared as numbers, not as text
+])
+def test_vagrant_knows_the_virtualbox_it_drives(vagrant, vbox, verdict):
+    """Vagrant maps each VirtualBox minor to a driver (plugins/providers/virtualbox/driver/meta.rb)
+    and refuses a version it has no driver for: 7.2 needs Vagrant 2.4.9."""
+    function = _shell_function("vagrant_drives_virtualbox")
+    proc = subprocess.run(["bash", "-c", function + '\nvagrant_drives_virtualbox "%s" "%s" && echo OK || echo NO'
+                           % (vagrant, vbox)], capture_output=True, text=True, timeout=30)
+    assert proc.stdout.strip() == verdict, proc.stdout + proc.stderr
