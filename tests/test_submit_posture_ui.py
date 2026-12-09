@@ -21,7 +21,6 @@ import re
 
 import pytest
 
-from test_drivers_ui import BLOCK_CONSTS
 from test_frontend import _function_source, _run_node as _run, needs_node
 from test_theme import INDEX_HTML, STYLE_CSS, _const_source, _read
 
@@ -39,6 +38,8 @@ DETONATION = {"secure_boot": True, "hvci": True, "blocklist": True, "testsigning
 CAPABLE = dict(DETONATION, hvci=False)
 UNREAD = dict(DETONATION, kernel_debug=None)
 
+UNREAD_SENTENCE = "The posture of this box could not be read just now; Detonate will still ask if the box stands in the workbench posture."
+
 REFUSED = {"error": WORKBENCH_SENTENCE, "posture_refused": True, "stance": "workbench", "visible": ["testsigning"],
            "posture": dict(WORKBENCH, stance="workbench")}
 BUSY = {"error": "an online submission is already running", "busy": True, "session": "s1"}
@@ -50,6 +51,7 @@ FUNCTIONS = ["submitPostureHtml", "submitLoadPosture", "submitPostureRefused", "
 
 PRELUDE = r"""
 let _submitPostureGen = 0;
+let _submitInFlight = false;
 const els = {};
 const element = (id, extra) => els[id] = Object.assign({ id, innerHTML: '', textContent: '', value: '', hidden: false,
     className: '', disabled: false, files: [] }, extra || {});
@@ -65,6 +67,7 @@ globalThis.FormData = class {
     constructor() { this.items = []; }
     append(k, v) { this.items.push([k, v]); }
     get(k) { const hit = this.items.find(item => item[0] === k); return hit ? hit[1] : null; }
+    entries() { return this.items.slice(); }
 };
 globalThis.LoadingSpinner = { start() {}, stop() {} };
 globalThis.networkSessionKick = () => {};
@@ -86,7 +89,8 @@ globalThis.fetch = async (url, options) => {
     const opts = options || {};
     const body = opts.body;
     posts.push({ url, method: opts.method || 'GET',
-                 ack: body && typeof body.get === 'function' ? body.get('acknowledge_posture') : null });
+                 ack: body && typeof body.get === 'function' ? body.get('acknowledge_posture') : null,
+                 fields: body && typeof body.entries === 'function' ? body.entries() : null });
     if (!answers.length) throw new Error('no answer left for ' + url);
     const next = answers.shift();
     return answer(next[0], next[1]);
@@ -95,7 +99,7 @@ globalThis.fetch = async (url, options) => {
 
 
 def run(script):
-    consts = "\n".join(_const_source(c) for c in BLOCK_CONSTS if c == "DRIVER_POSTURE")
+    consts = "\n".join([_const_source("DRIVER_POSTURE"), _const_source("SUBMIT_POSTURE_UNREAD_HTML")])
     return _run(FUNCTIONS, "(async () => {\n" + script + "\n})();", OUT + consts + "\n" + PRELUDE)
 
 
@@ -138,7 +142,7 @@ def test_the_submit_tab_warns_in_the_workbench_posture_and_is_quiet_otherwise():
 
 
 @needs_node
-def test_the_tab_loads_the_posture_into_its_slot_and_hides_it_when_there_is_nothing_to_say():
+def test_the_tab_loads_the_posture_into_its_slot_and_hides_it_only_when_there_is_nothing_to_say():
     out = run(f"""
         const slot = els['submit-posture'];
         answers = [[200, {json.dumps(dict(WORKBENCH, stance="workbench"))}]];
@@ -147,8 +151,6 @@ def test_the_tab_loads_the_posture_into_its_slot_and_hides_it_when_there_is_noth
         answers = [[200, {json.dumps(dict(DETONATION, stance="detonation"))}]];
         await submitLoadPosture();
         const quiet = {{ hidden: slot.hidden, html: slot.innerHTML }};
-        answers = [[200, {json.dumps(dict(WORKBENCH, stance="workbench"))}]];
-        await submitLoadPosture();
         answers = [[500, {{ error: 'no' }}]];
         await submitLoadPosture();
         const failed = {{ hidden: slot.hidden, html: slot.innerHTML }};
@@ -157,7 +159,35 @@ def test_the_tab_loads_the_posture_into_its_slot_and_hides_it_when_there_is_noth
     assert out["shown"]["url"] == "/api/posture"
     assert out["shown"]["hidden"] is False and "workbench posture" in out["shown"]["html"]
     assert out["quiet"] == {"hidden": True, "html": ""}
-    assert out["failed"] == {"hidden": True, "html": ""}
+    # a read that failed is said, in the muted tone and not in red
+    assert out["failed"]["hidden"] is False
+    assert UNREAD_SENTENCE in out["failed"]["html"]
+    assert "submit-posture-unread" in out["failed"]["html"]
+    assert "role=\"alert\"" not in out["failed"]["html"]
+
+
+@needs_node
+def test_a_workbench_read_followed_by_a_failed_read_says_it_could_not_read_and_does_not_go_quiet():
+    out = run(f"""
+        const slot = els['submit-posture'];
+        answers = [[200, {json.dumps(dict(WORKBENCH, stance="workbench"))}]];
+        await submitLoadPosture();
+        const before = slot.innerHTML;
+        answers = [[500, {{ error: 'no' }}]];
+        await submitLoadPosture();
+        const afterStatus = {{ hidden: slot.hidden, html: slot.innerHTML }};
+        answers = [[200, {json.dumps(dict(WORKBENCH, stance="workbench"))}]];
+        await submitLoadPosture();
+        globalThis.fetch = async () => {{ throw new Error('offline'); }};
+        await submitLoadPosture();
+        const afterThrow = {{ hidden: slot.hidden, html: slot.innerHTML }};
+        out({{ before, afterStatus, afterThrow }});
+    """)
+    assert "workbench posture" in out["before"]
+    for after in (out["afterStatus"], out["afterThrow"]):
+        assert after["hidden"] is False
+        assert UNREAD_SENTENCE in after["html"]
+        assert "workbench posture:" not in after["html"]
 
 
 @needs_node
@@ -267,6 +297,61 @@ def test_hostile_text_in_the_refusal_is_escaped():
         out({{ line: submitPostureLine({json.dumps({"stance": "workbench", "visible": [hostile]})}) }});
     """)
     assert "<img" not in page["line"] and "&lt;img" in page["line"]
+
+
+@needs_node
+def test_the_resent_request_carries_the_same_file_and_fields_plus_only_the_acknowledgement():
+    out = run(f"""
+        answers = [[409, {json.dumps(REFUSED)}], [200, {json.dumps(OK_BODY)}]];
+        yes = true;
+        els['submit-netmode'].value = 'isolated+passthrough';
+        els['submit-passthrough'].value = 'a.example, b.example';
+        els['submit-target'].value = 'both';
+        await submitSample();
+        out({{ posts }});
+    """)
+    first, second = out["posts"][0]["fields"], out["posts"][1]["fields"]
+    assert first[0] == ["file", {"name": "x.exe"}]
+    assert ["target", "both"] in first and ["netmode", "isolated+passthrough"] in first
+    assert [["passthrough", "a.example"], ["passthrough", "b.example"]] == [f for f in first if f[0] == "passthrough"]
+    assert "acknowledge_posture" not in [k for k, _ in first]
+    assert second[:-1] == first
+    assert second[-1] == ["acknowledge_posture", "1"]
+
+
+@needs_node
+def test_a_second_click_while_a_submission_is_in_flight_starts_no_second_request():
+    out = run(f"""
+        let release;
+        const gate = new Promise(resolve => {{ release = resolve; }});
+        const slow = answer(200, {json.dumps(OK_BODY)});
+        slow.json = async () => {{ await gate; return {json.dumps(OK_BODY)}; }};
+        let sent = 0;
+        globalThis.fetch = async () => {{ sent++; return slow; }};
+        const first = submitSample();
+        const second = submitSample();
+        const during = {{ sent, disabled: els['submit-btn'].disabled, text: els['submit-btn'].textContent }};
+        release();
+        await first; await second;
+        // and when it is over the next click goes through
+        await submitSample();
+        out({{ during, sent, rendered: rendered.length, disabled: els['submit-btn'].disabled }});
+    """)
+    assert out["during"] == {"sent": 1, "disabled": True, "text": "Detonating..."}
+    assert out["sent"] == 2 and out["rendered"] == 2 and out["disabled"] is False
+
+
+@needs_node
+def test_a_declined_confirm_frees_the_button_for_the_next_click():
+    out = run(f"""
+        answers = [[409, {json.dumps(REFUSED)}], [409, {json.dumps(REFUSED)}], [200, {json.dumps(OK_BODY)}]];
+        yes = false;
+        await submitSample();
+        yes = true;
+        await submitSample();
+        out({{ posts: posts.map(p => p.ack), rendered: rendered.length }});
+    """)
+    assert out["posts"] == [None, None, "1"] and out["rendered"] == 1
 
 
 # --- The LitterBox tab ----------------------------------------------------------

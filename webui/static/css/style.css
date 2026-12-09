@@ -4681,6 +4681,8 @@ body.hex-resizing {
 }
 .submit-posture-said { font-weight: 600; }
 .submit-posture-line { margin-bottom: 8px; }
+/* A posture that could not be read: said in the muted tone, not the amber of a warning */
+.submit-posture-unread { background: transparent; border-left-color: var(--border-primary); color: var(--text-muted); }
 
 /* --- Detonation Results Panel --- */
 .det-results { display: flex; flex-direction: column; gap: 12px; }

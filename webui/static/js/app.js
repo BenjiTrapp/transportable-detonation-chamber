@@ -9533,7 +9533,11 @@ function submitPostureHtml(posture) {
 
 let _submitPostureGen = 0;
 
-// Read the posture and show it above the form; a read that fails shows nothing, and the server still asks at the click
+// A posture that could not be read is said, not hidden: a warning that was true must not turn into a calm silence
+const SUBMIT_POSTURE_UNREAD_HTML = '<div class="submit-posture submit-posture-unread">The posture of this box could not be read just now; '
+    + 'Detonate will still ask if the box stands in the workbench posture.</div>';
+
+// Read the posture and show it above the form; the server asks at the click whatever this read says
 async function submitLoadPosture() {
     const gen = ++_submitPostureGen;
     const slot = document.getElementById('submit-posture');
@@ -9541,9 +9545,9 @@ async function submitLoadPosture() {
     let html = '';
     try {
         const resp = await fetch('/api/posture');
-        if (resp.ok) html = submitPostureHtml(await resp.json());
+        html = resp.ok ? submitPostureHtml(await resp.json()) : SUBMIT_POSTURE_UNREAD_HTML;
     } catch (e) {
-        html = '';
+        html = SUBMIT_POSTURE_UNREAD_HTML;
     }
     if (gen !== _submitPostureGen) return;
     slot.innerHTML = html;
@@ -9573,6 +9577,8 @@ function submitPostureLine(posture) {
     return `<div class="submit-posture submit-posture-line">Detonated in the workbench posture${said ? `: ${escapeHtml(said)}` : ''}.</div>`;
 }
 
+let _submitInFlight = false;
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
@@ -9581,6 +9587,9 @@ async function submitSample() {
     const result = document.getElementById('submit-result');
 
     if (!input.files.length) return;
+    // one request at a time: a second click, or Enter, while one is in flight starts nothing
+    if (_submitInFlight) return;
+    _submitInFlight = true;
 
     btn.disabled = true;
     btn.textContent = 'Detonating...';
@@ -9609,6 +9618,7 @@ async function submitSample() {
                     + 'The sample was not sent.';
                 btn.disabled = false;
                 btn.textContent = 'Detonate';
+                _submitInFlight = false;
                 return;
             }
             formData.append('acknowledge_posture', '1');
@@ -9643,6 +9653,7 @@ async function submitSample() {
         result.textContent = `Network error: ${e.message}`;
     }
 
+    _submitInFlight = false;
     btn.disabled = false;
     btn.textContent = 'Detonate';
     networkSessionKick();
