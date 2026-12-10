@@ -723,3 +723,152 @@ def test_the_signature_facts_say_they_were_not_verified(api):
     api({"/api/drivers/" + "aa" * 32: {"driver": record}})
     out = server.tdc_driver_report("aa" * 32)
     assert "not verified" in out and "outer signature SHA-1 only" in out
+
+
+# --- Posture: the stance of the box, and a submission that has to be acknowledged -------------------------
+
+
+def _posture_answer(stance, **switches):
+    """What GET /api/posture answers: the six switches, `detail`, `read_at`, the stance and its lists."""
+    values = {"secure_boot": True, "hvci": True, "blocklist": True,
+              "testsigning": False, "kernel_debug": False, "makemeppl": False}
+    values.update(switches)
+    detail = {name: ("read from the registry" if value is not None else f"{name} could not be read: no answer")
+              for name, value in values.items()}
+    from driver_posture import SWITCHES
+    visible = [n for n, s in SWITCHES.items() if s["group"] == "visible" and values[n] is s["workbench"]]
+    capable = [n for n, s in SWITCHES.items() if s["group"] == "capable" and values[n] is s["workbench"]]
+    unread = [n for n in SWITCHES if values[n] is None]
+    return dict(values, detail=detail, read_at="2026-12-09T10:00:00Z", stance=stance,
+                visible=visible, capable=capable, unread=unread)
+
+
+def test_tdc_posture_names_the_stance_and_every_switch(api):
+    fake = api({"/api/posture": _posture_answer("workbench", testsigning=True, secure_boot=False,
+                                                kernel_debug=None)})
+    out = server.tdc_posture()
+    assert fake.calls[0][0] == "/api/posture"
+    assert out.splitlines()[0].startswith("Stance: workbench")
+    for name in ("secure_boot", "hvci", "blocklist", "testsigning", "kernel_debug", "makemeppl"):
+        assert name in out, name
+    line = {name: next(l for l in out.splitlines() if l.strip().startswith(name))
+            for name in ("secure_boot", "hvci", "testsigning", "kernel_debug", "makemeppl")}
+    assert "(visible)" in line["testsigning"] and "on" in line["testsigning"]
+    assert "(capable)" in line["secure_boot"] and "off" in line["secure_boot"]
+    # a switch standing on its workbench value says what it means; one that does not, says nothing of the kind
+    assert server._POSTURE_MEANS["testsigning"] in line["testsigning"]
+    assert server._POSTURE_MEANS["secure_boot"] in line["secure_boot"]
+    assert server._POSTURE_MEANS["hvci"] not in line["hvci"]
+    assert server._POSTURE_MEANS["makemeppl"] not in line["makemeppl"]
+    # a switch nothing could read is never "off"
+    assert "not read: kernel_debug could not be read: no answer" in line["kernel_debug"]
+    assert "off" not in line["kernel_debug"]
+    assert "Read at: 2026-12-09T10:00:00Z" in out
+
+
+def test_tdc_posture_on_the_normal_box_says_capable_and_that_a_sample_sees_nothing(api):
+    api({"/api/posture": _posture_answer("capable", secure_boot=False)})
+    first = server.tdc_posture().splitlines()[0]
+    assert first.startswith("Stance: capable")
+    assert "sees nothing" in first
+    api({"/api/posture": _posture_answer("detonation")})
+    assert server.tdc_posture().splitlines()[0].startswith("Stance: detonation")
+    api({"/api/posture": _posture_answer("unread", makemeppl=None)})
+    unread = server.tdc_posture().splitlines()[0]
+    assert unread.startswith("Stance: unread") and "not known" in unread
+
+
+def test_the_posture_means_texts_are_the_ones_of_the_web_ui():
+    """The MCP server cannot import the web UI, so it carries a copy of the texts: this is what keeps them one."""
+    from driver_posture import SWITCHES
+    assert set(server._POSTURE_MEANS) == set(SWITCHES)
+    for name, switch in SWITCHES.items():
+        assert server._POSTURE_MEANS[name] == switch["means"], name
+    assert [name for name, *_ in server._POSTURE_ORDER] == list(SWITCHES)
+    assert {name: group for name, group, *_ in server._POSTURE_ORDER} == {n: s["group"] for n, s in SWITCHES.items()}
+
+
+class _Reply:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+        self.is_error = status >= 400
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+def _refused_body():
+    return {"error": "This box stands in the workbench posture: ...", "posture_refused": True,
+            "stance": "workbench", "visible": ["testsigning", "kernel_debug"],
+            "posture": _posture_answer("workbench", testsigning=True, kernel_debug=True)}
+
+
+def _submit_with(monkeypatch, tmp_path, status, body):
+    sent = []
+
+    def fake_post(url, **kwargs):
+        sent.append({"url": url, **kwargs})
+        return _Reply(status, body)
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+    return sent, str(sample)
+
+
+def test_a_refused_submission_is_text_naming_the_switches_not_an_exception(monkeypatch, tmp_path):
+    sent, path = _submit_with(monkeypatch, tmp_path, 409, _refused_body())
+    out = server.tdc_submit_file(path)
+    assert "workbench" in out and "testsigning" in out and "kernel_debug" in out
+    assert server._POSTURE_MEANS["testsigning"] in out and server._POSTURE_MEANS["kernel_debug"] in out
+    assert "makemeppl" not in out                                  # only the switches the answer names
+    assert "acknowledge_posture=True" in out and "posture" in out.split("acknowledge_posture=True", 1)[1]
+    assert "nothing was detonated" in out
+    assert "acknowledge_posture" not in (sent[0]["data"] or {})
+
+
+def test_the_acknowledgement_is_sent_as_a_form_field(monkeypatch, tmp_path):
+    sent, path = _submit_with(monkeypatch, tmp_path, 202, {"status": "submitted"})
+    server.tdc_submit_file(path, acknowledge_posture=True)
+    assert sent[0]["data"] == {"target": "both", "acknowledge_posture": "1"}
+    assert sent[0]["url"].endswith("/api/submit")
+    sent2, path2 = _submit_with(monkeypatch, tmp_path, 202, {"status": "submitted"})
+    server.tdc_submit_file(path2, target="agent")
+    assert sent2[0]["data"] == {"target": "agent"}                 # no acknowledgement unless it was asked for
+
+
+def test_every_other_submit_error_is_still_an_exception(monkeypatch, tmp_path):
+    _, path = _submit_with(monkeypatch, tmp_path, 409, {"error": "a network session is running", "busy": True,
+                                                       "session": "abc"})
+    with pytest.raises(RuntimeError, match="HTTP 409: a network session is running"):
+        server.tdc_submit_file(path)
+    _, path = _submit_with(monkeypatch, tmp_path, 400, {"error": "unknown netmode"})
+    with pytest.raises(RuntimeError, match="HTTP 400: unknown netmode"):
+        server.tdc_submit_file(path)
+
+
+def test_there_is_still_no_mcp_tool_that_changes_the_posture():
+    import inspect
+    names = {n for n in dir(server) if n.startswith("tdc_")}
+    assert "tdc_posture" in names
+    assert not {"tdc_set_posture", "tdc_workbench"} & names
+    source = inspect.getsource(server)
+    for token in ("bcdedit", "set-workbench-mode", "makemeppl_load", "/api/posture/set"):
+        assert token not in source, token
+    tool = inspect.getsource(server.tdc_posture)
+    assert "_get(" in tool and "_post(" not in tool and "_call(" not in tool
+
+
+def test_tdc_posture_claims_no_capability_the_capable_box_does_not_have(api):
+    """Final review, Important 4: `capable` says a switch only loosens what may load, never that the box can do
+    workbench work; with Secure Boot read on it says the workbench posture cannot be switched on yet."""
+    blocked = "Secure Boot is on, so the workbench posture cannot be switched on yet."
+    api({"/api/posture": _posture_answer("capable", hvci=False)})
+    first = server.tdc_posture().splitlines()[0]
+    assert "only loosens what may load" in first and "workbench work" not in first
+    assert first.endswith(blocked)
+    api({"/api/posture": _posture_answer("capable", secure_boot=False)})
+    assert blocked not in server.tdc_posture()
+    api({"/api/posture": _posture_answer("capable", hvci=False, secure_boot=None)})
+    assert blocked not in server.tdc_posture(), "an unread Secure Boot is not on"

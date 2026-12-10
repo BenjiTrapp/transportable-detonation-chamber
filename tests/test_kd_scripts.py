@@ -76,9 +76,14 @@ def _inside_a_string(code, fragment):
 
 def test_the_probe_does_not_call_or_duplicate_the_posture_script():
     text = _script()
-    # The two steps, named - not a script that is in no branch of this repository (see
-    # tests/test_named_things_exist.py, which is what caught that).
+    # The two steps, named, and the script and target that take them now that both exist
+    # (plan C1; tests/test_named_things_exist.py holds that they do). Named, never called.
     assert "firmware settings" in text and "bcdedit /debug on" in text
+    assert "set-workbench-mode.ps1" in _code(text) and "make workbench-prep" in _code(text)
+    assert "not written yet" not in text
+    for line in _code(text).splitlines():
+        if "set-workbench-mode" in line:
+            assert not re.match(r"\s*(&|\.\s|Invoke-|Start-Process|powershell)", line), line
     for line in text.splitlines():
         if "bcdedit /debug on" in line and not line.strip().startswith("#"):
             # named inside the sentence of the verdict, never a command

@@ -102,6 +102,7 @@ FILES = {
     "webui/edr_system.py": r"C:\DetonationChamberUI\edr_system.py",
     "webui/driver_static.py": r"C:\DetonationChamberUI\driver_static.py",
     "webui/driver_code.py": r"C:\DetonationChamberUI\driver_code.py",
+    "webui/driver_posture.py": r"C:\DetonationChamberUI\driver_posture.py",
     "webui/static/js/app.js": r"C:\DetonationChamberUI\static\js\app.js",
     "webui/static/css/style.css": r"C:\DetonationChamberUI\static\css\style.css",
     "webui/static/css/theme-layout.css": r"C:\DetonationChamberUI\static\css\theme-layout.css",
@@ -136,14 +137,16 @@ RULES_REMOTE_DIR = r"C:\DetonationChamberUI\rules\network"
 SCRIPTS_REMOTE_DIR = r"C:\tdc\scripts"
 # (plus configure-logging.ps1, which an existing VM runs once to turn on the logs of the LOGS and FIREWALL tabs,
 # tdc-unisolate.ps1, the way out of ISOLATED when the web UI cannot be reached, build-binary-graph.ps1, which
-# builds the binary graph cache, and probe-local-kd.ps1, which measures whether local kernel debugging works)
+# builds the binary graph cache, probe-local-kd.ps1, which measures whether local kernel debugging works,
+# and set-workbench-mode.ps1, which switches the posture of the box)
 SCRIPT_FILES = {
     f"scripts/{os.path.basename(path)}": SCRIPTS_REMOTE_DIR + "\\" + os.path.basename(path)
     for path in sorted(glob.glob(os.path.join(REPO, "scripts", "install-*.ps1"))
                        + [os.path.join(REPO, "scripts", "configure-logging.ps1"),
                           os.path.join(REPO, "scripts", "tdc-unisolate.ps1"),
                           os.path.join(REPO, "scripts", "build-binary-graph.ps1"),
-                          os.path.join(REPO, "scripts", "probe-local-kd.ps1")])
+                          os.path.join(REPO, "scripts", "probe-local-kd.ps1"),
+                          os.path.join(REPO, "scripts", "set-workbench-mode.ps1")])
 }
 
 RESTART_PS = (

@@ -76,6 +76,7 @@ DEPLOY_MODE    ?= auto
 UTM_VM_IP      ?= 192.168.64.4
 UTM_USER       ?= vagrant
 UTM_PASS       ?= vagrant
+UTM_VM         ?= Transportable Detonation Chamber
 UTM_DEPLOY     := python3 scripts/deploy-utm.py --vm-ip $(UTM_VM_IP) --vm-user $(UTM_USER) --vm-pass $(UTM_PASS)
 
 # Shell snippet that echoes the effective mode ("vagrant" or "utm").
@@ -130,6 +131,7 @@ help:
 	@echo "    make logs            Show recent Web UI logs"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
 	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
+	@echo "    make workbench-prep  The host's step before the workbench posture (UTM: steps by hand; Hyper-V: make.ps1)"
 	@echo ""
 	@echo "  Interaction:"
 	@echo "    make ssh             SSH into the VM"
@@ -137,8 +139,8 @@ help:
 	@echo "    make status          Show VM status + service health"
 	@echo "    make services        List all service states"
 	@echo "    make alerts          Show recent detection alerts"
-	@echo "    make test            Submit test sample to verify pipeline"
-	@echo "    make submit FILE=x   Submit a file for detonation"
+	@echo "    make test            Submit test sample to verify pipeline (ACK=1: acknowledge the workbench posture)"
+	@echo "    make submit FILE=x   Submit a file for detonation (ACK=1: acknowledge the workbench posture)"
 	@echo ""
 	@echo "  Cleanup:"
 	@echo "    make clean           Destroy VM + remove .vagrant"
@@ -409,6 +411,7 @@ deploy:
 		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
+		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -417,7 +420,7 @@ deploy:
 		if [ -f webui/static/wiki.html ]; then \
 			vagrant upload webui/static/wiki.html C:\\DetonationChamberUI\\static\\wiki.html || echo "[deploy] the wiki did not upload; the rest is synced"; \
 		else echo "[deploy] no webui/static/wiki.html - build the wiki with: make docs"; fi; \
-		for f in scripts/install-*.ps1 scripts/configure-logging.ps1 scripts/tdc-unisolate.ps1 scripts/build-binary-graph.ps1; do \
+		for f in scripts/install-*.ps1 scripts/configure-logging.ps1 scripts/tdc-unisolate.ps1 scripts/build-binary-graph.ps1 scripts/set-workbench-mode.ps1; do \
 			vagrant upload $$f C:\\tdc\\scripts\\$$(basename $$f); \
 		done; \
 		echo "[deploy] Done."; \
@@ -497,6 +500,7 @@ deploy-app:
 		vagrant upload webui/edr_system.py C:\\DetonationChamberUI\\edr_system.py; \
 		vagrant upload webui/driver_static.py C:\\DetonationChamberUI\\driver_static.py; \
 		vagrant upload webui/driver_code.py C:\\DetonationChamberUI\\driver_code.py; \
+		vagrant upload webui/driver_posture.py C:\\DetonationChamberUI\\driver_posture.py; \
 		vagrant winrm -c "New-Item -ItemType Directory -Force -Path C:\\DetonationChamberUI\\data,C:\\DetonationChamberUI\\static\\data | Out-Null" >/dev/null; \
 		for f in webui/data/* webui/static/data/*; do \
 			vagrant upload $$f C:\\DetonationChamberUI\\$$(printf '%s' "$${f#webui/}" | tr / '\\'); \
@@ -592,6 +596,23 @@ loldrivers:  ## Fetch the LOLDrivers catalog and Microsoft's driver blocklist (n
 	@echo "[loldrivers] into prebuilt/loldrivers; run 'make provision' afterwards to carry it up"
 	python3 scripts/fetch-loldrivers.py
 
+# The step before `set-workbench-mode.ps1 -On` in the guest, which refuses while
+# Secure Boot is on. On macOS (UTM) the script only reads the VM's bundle and
+# prints what to do by hand (the TPM 2.0 device that brings the Secure Boot
+# firmware is switched off in UTM's editor); it writes nothing. The script's exit 2
+# (a step by hand is needed) is a successful read, so the recipe maps it to 0;
+# 1 (no bundle, or one that could not be read) stays a failure. Hyper-V is
+# `.\make.ps1 workbench-prep [-VMName <name>]`, which turns Secure Boot off in the firmware.
+.PHONY: workbench-prep
+workbench-prep:  ## Prepare the host for the workbench posture (UTM: what to do by hand; Hyper-V: make.ps1)
+	@if [ "$(UNAME_S)" = "Darwin" ]; then \
+		echo "[workbench-prep] reads the UTM bundle of $(UTM_VM) (UTM_VM=<name> names another VM)"; \
+		python3 scripts/workbench-prep-utm.py --vm-name "$(UTM_VM)"; rc=$$?; \
+		if [ $$rc -eq 2 ]; then rc=0; fi; exit $$rc; \
+	else \
+		echo "[workbench-prep] Hyper-V is '.\make.ps1 workbench-prep' (Windows host); nothing to do here"; \
+	fi
+
 # An existing venv is not re-made by the target above - its stamp is newer than
 # requirements.txt - so the floor is read off the venv that is actually there, right
 # before the tests run. That is the machine the check is for: this repository's own
@@ -685,19 +706,30 @@ site-serve: site
 	echo "[site-serve] http://localhost:$(SITE_PORT)/ - Ctrl-C stops it"; \
 	cd $(SITE_DIR) && $$PY -m http.server $(SITE_PORT)
 
+# A submission's answer is printed whatever its status: the 409 of a box in the workbench posture names what a
+# sample would see, and `curl -f` used to drop it. A status that is not 2xx fails the target. ACK=1 sends
+# acknowledge_posture=1, which detonates although the box stands in the workbench posture.
+SUBMIT_ACK  = $(if $(filter 1,$(ACK)),-F "acknowledge_posture=1",)
+# $(call submit_post,<file>,<target>,<tag>): POST it, print the answer, exit 1 on anything but 2xx
+submit_post = out=$$(mktemp); \
+	code=$$(curl -s -o "$$out" -w '%{http_code}' -X POST $(WEBUI_URL)/api/submit -F "file=@$(1)" -F "target=$(2)" $(SUBMIT_ACK)); \
+	python3 -m json.tool "$$out" 2>/dev/null || cat "$$out"; \
+	if grep -q '"posture_refused": *true' "$$out"; then refused=true; else refused=false; fi; rm -f "$$out"; \
+	case "$$code" in 2??) ;; *) echo "[$(3)] FAILED: HTTP $$code"; $$refused && echo "[$(3)] ACK=1 acknowledges the workbench posture"; exit 1;; esac
+
 .PHONY: test
 test:
 	@echo "[test] Submitting test sample..."
 	@echo "MZ_test_payload_data" > /tmp/_tdc_test_sample.exe
-	@curl -sf -X POST $(WEBUI_URL)/api/submit -F "file=@/tmp/_tdc_test_sample.exe" -F "target=agent" | python3 -m json.tool && echo "[test] SUCCESS" || echo "[test] FAILED"
-	@rm -f /tmp/_tdc_test_sample.exe
+	@( $(call submit_post,/tmp/_tdc_test_sample.exe,agent,test) ); rc=$$?; rm -f /tmp/_tdc_test_sample.exe; \
+	[ $$rc -eq 0 ] && echo "[test] SUCCESS"; exit $$rc
 
 .PHONY: submit
 submit:
 ifndef FILE
-	@echo "Usage: make submit FILE=path/to/sample.exe [TARGET=agent|litterbox|both]"
+	@echo "Usage: make submit FILE=path/to/sample.exe [TARGET=agent|litterbox|both] [ACK=1]"
 else
-	@curl -sf -X POST $(WEBUI_URL)/api/submit -F "file=@$(FILE)" -F "target=$(or $(TARGET),both)" | python3 -m json.tool
+	@$(call submit_post,$(FILE),$(or $(TARGET),both),submit)
 endif
 
 # --- Cleanup ---

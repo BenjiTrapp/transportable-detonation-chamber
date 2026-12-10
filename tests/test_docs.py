@@ -47,8 +47,10 @@ ROUTES = {_norm(p) for p in re.findall(r'@app\.route\("(/api/[^"]+)"', APP)}
 # The API reference is these pages together. The RIZIN tab's 37 routes were 59%
 # of docs/api.md and the site caps a page at 100,000 characters
 # (test_site.py::test_the_index_is_fetched_not_inlined), so they have a page of
-# their own. A new route belongs on the page of its tab, and on exactly one.
-API_PAGES = ("api.md", "api-rizin.md")
+# their own. The DRIVERS tab's rows followed when the drivers and the kernel
+# workbench together pushed docs/api.md past the cap again. A new route belongs on
+# the page of its tab, and on exactly one.
+API_PAGES = ("api.md", "api-rizin.md", "api-drivers.md")
 
 
 def test_api_page_documents_every_route_and_nothing_else():
@@ -258,11 +260,21 @@ def test_the_submit_row_names_the_network_mode_in_the_reference_and_in_the_help(
     row = next(line for line in _doc("api.md").splitlines() if re.match(r"\|\s*POST\s*\|\s*`/api/submit`", line))
     help_row = next(line for line in HELP.splitlines() if "<code>/api/submit</code>" in line)
     for text in (row, help_row):
-        for part in ("netmode", "passthrough", "online", "isolated+passthrough"):
+        for part in ("netmode", "passthrough", "online", "isolated+passthrough", "acknowledge_posture",
+                     "posture_refused"):
             assert part in text, (part, text)
     for part in ("409", "400"):
         assert part in row, part
     assert "network_session" in row
+
+
+def test_the_results_row_names_the_posture_of_the_submission():
+    """Plan C1: /api/detonation/results carries `submission_posture`, in the reference and in the help."""
+    row = next(line for line in _doc("api.md").splitlines()
+               if re.match(r"\|\s*GET\s*\|\s*`/api/detonation/results`", line))
+    help_row = next(line for line in HELP.splitlines() if "<code>/api/detonation/results</code>" in line)
+    for text in (row, help_row):
+        assert "submission_posture" in text, text
 
 
 def test_help_modal_only_mentions_existing_routes():

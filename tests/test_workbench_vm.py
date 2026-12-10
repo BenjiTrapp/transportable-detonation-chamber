@@ -157,3 +157,42 @@ def test_the_page_promises_neither_view_will_open():
     for forbidden in ("plan D", "plan E"):
         assert forbidden not in page, forbidden
     assert "will open" not in page.lower()
+
+
+def _workbench_vm_block():
+    text = read("make.ps1")
+    start = text.index("'workbench-vm' {")
+    return text[start:text.index("\n    }\n", start)]
+
+
+def _x64_steps(name):
+    """The x64 workbench's steps as each place names them."""
+    if name == "script":
+        return _script()
+    if name == "make.ps1":
+        return _workbench_vm_block()
+    if name == "kernel-views.md":
+        text = read("docs", "kernel-views.md")
+        start = text.index("## The third way")
+        return text[start:text.index("\n## ", start + 1)]
+    text = read("docs", "superpowers", "specs", "2026-12-04-kernel-views-design.md")
+    start = text.index("Nachtrag 2026-12-09")
+    return text[text.index("\n", start):]       # the corrected order, after the note's own heading line
+
+
+@pytest.mark.parametrize("where", ["script", "make.ps1", "kernel-views.md", "spec"])
+def test_test_signing_comes_before_makemeppl_in_every_list_of_steps(where):
+    """Final review, Important 2: install-makemeppl.ps1 rolls back without test signing, so the reboot into the
+    workbench mode comes first, then MakeMePPL, then the probe."""
+    text = _x64_steps(where)
+    order = ["install-debuggers.ps1", "set-workbench-mode.ps1 -On -Reboot", "install-makemeppl.ps1",
+             "probe-local-kd.ps1"]
+    where_at = [text.find(step) for step in order]
+    assert -1 not in where_at, dict(zip(order, where_at))
+    assert where_at == sorted(where_at), dict(zip(order, where_at))
+
+
+def test_the_spec_keeps_its_old_order_and_says_why_it_was_corrected():
+    text = read("docs", "superpowers", "specs", "2026-12-04-kernel-views-design.md")
+    assert "Nachtrag 2026-12-09: Reihenfolge korrigiert, weil install-makemeppl.ps1 ohne Test-Signing zurückrollt" \
+        in text

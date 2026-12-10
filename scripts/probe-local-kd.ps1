@@ -21,8 +21,8 @@
 # It changes nothing: no boot setting, no registry value, no service, no firewall. It creates C:\tools\kd when that
 # is missing and writes the marker there, and that is all. Changing the posture of the box belongs to
 # the operator: this script names the two steps in the reason of a refusal and takes
-# neither. (The design's set-workbench-mode.ps1 would do them; it is not written yet,
-# and naming a script that is not in the repository is an instruction that does not work.)
+# neither. scripts\set-workbench-mode.ps1 (in the guest) and `make workbench-prep` (on the
+# host) are the two that take them, and the reason names both; this script never calls either.
 #
 # Marker: C:\tools\kd\probe.json
 #   {"at", "build", "arch", "kd", "secure_boot", "debug", "elevated", "verdict", "reason", "command", "output"}
@@ -168,7 +168,7 @@ try {
     $secureBoot = $null
 }
 if ($secureBoot -eq $true) {
-    Finish 'refused' "Secure Boot is on (UEFISecureBootEnabled is 1), so this boot cannot have kernel debugging enabled; kd was not started. Two things have to change, and TDC changes neither: turn Secure Boot off in the VM's firmware settings, then, in the guest as Administrator, 'bcdedit /debug on' and restart. Probe again afterwards."
+    Finish 'refused' "Secure Boot is on (UEFISecureBootEnabled is 1), so this boot cannot have kernel debugging enabled; kd was not started. Two things have to change, and this probe changes neither: turn Secure Boot off in the VM's firmware settings (for the detonation chamber: make workbench-prep on the host; for another VM: turn Secure Boot off in that VM's firmware (Hyper-V: Set-VMFirmware -VMName <name> -EnableSecureBoot Off)), then, in the guest as Administrator, 'bcdedit /debug on' and restart (scripts\set-workbench-mode.ps1 -On -Reboot does that, and also turns test signing on and the driver blocklist off). Probe again afterwards."
 }
 
 # --- 4. Kernel debugging on, as the kernel itself says ----------------------
@@ -208,7 +208,7 @@ if ($status -ne 0) {
 }
 $debug = [bool]$enabledFlag
 if (-not $debug) {
-    Finish 'refused' "The kernel reports no kernel debugger enabled for this boot (KernelDebuggerEnabled is False); kd was not started. Enable it in the guest as Administrator with 'bcdedit /debug on' - TDC does not, because a posture change is the operator's - then restart and probe again."
+    Finish 'refused' "The kernel reports no kernel debugger enabled for this boot (KernelDebuggerEnabled is False); kd was not started. Enable it in the guest as Administrator with 'bcdedit /debug on' (scripts\set-workbench-mode.ps1 -On does that, together with test signing on and the driver blocklist off) - this probe does not, because a posture change is the operator's - then restart and probe again."
 }
 
 # --- 5. One session, one read command ---------------------------------------

@@ -1226,3 +1226,43 @@ def test_the_dead_mans_switch_gives_the_proxy_back_only_when_it_still_points_at_
     for call in (".SetValue(", ".DeleteValue("):
         assert call in branch and call not in outside
     assert "$bp = ''" in smoke.deadman_script(7, True)        # no BEFORE read: the proxy is left alone
+
+
+def test_a_posture_refusal_of_the_submission_is_a_skip_with_its_reason_and_not_a_failure(monkeypatch):
+    """Final review, M2: a box in the workbench posture refuses the probe's submission. That is the box's rule, not a
+    broken pipeline: the run reports a skip with the server's sentence and does not acknowledge it by itself."""
+    run = _run_with(_FakeGuest(), created=False)
+    run.goarch = "arm64"
+    monkeypatch.setattr(smoke, "build_probe", lambda out, goarch: __file__)
+    sent = []
+    refusal = {"error": "This box stands in the workbench posture: test signing is on.", "posture_refused": True,
+               "stance": "workbench", "visible": ["testsigning"], "posture": {}}
+
+    def submit(name, content, fields, timeout=180):
+        sent.append(fields)
+        return 409, refusal
+
+    monkeypatch.setattr(run.web, "submit", submit)
+    run.isolated_run()
+    assert len(sent) == 1 and not any(name == "acknowledge_posture" for name, _ in sent[0])
+    assert not [i for i in run.checks.items if not i["ok"] and i["mandatory"]], run.checks.items
+    assert run.checks.skipped == [{"name": "the isolated run (POST /api/submit)", "reason": refusal["error"]}]
+    assert run.data["skipped"] == run.checks.skipped
+    assert run.session_live is False
+
+
+def test_a_skip_is_printed_with_its_reason(capsys):
+    checks = smoke.Checks()
+    checks.skip("the isolated run", "the box stands in the workbench posture")
+    assert "SKIP  the isolated run: the box stands in the workbench posture" in capsys.readouterr().out
+    assert checks.items == []
+
+
+def test_another_409_is_still_a_failure(monkeypatch):
+    run = _run_with(_FakeGuest(), created=False)
+    run.goarch = "arm64"
+    monkeypatch.setattr(smoke, "build_probe", lambda out, goarch: __file__)
+    monkeypatch.setattr(run.web, "submit", lambda *a, **kw: (409, {"error": "busy", "busy": True}))
+    run.isolated_run()
+    assert [i for i in run.checks.items if not i["ok"] and i["mandatory"]]
+    assert run.checks.skipped == []

@@ -9,7 +9,9 @@ catalog), and does a Code Integrity policy on this machine refuse to load it
 (its deny rules)? Both halves are files on the VM, and the tab says what state
 they are in. Nothing in this tab loads, unloads or installs a driver, nothing
 changes the Microsoft blocklist, and nothing asks a kernel debugger: the whole
-feature reads.
+feature reads. The posture of the box can be switched, but only by a script in
+the guest and a make target on the host ([below](#switching-to-the-workbench-posture)),
+never from here.
 
 The question is the BYOVD one — *bring your own vulnerable driver*. An attacker
 does not write a kernel exploit; they bring a signed driver with a known hole
@@ -211,16 +213,138 @@ the kernel (`NtQuerySystemInformation`) and from the registry, never from
 `bcdedit`, which says what the next boot was asked for and says it in the
 system's language.
 
-It turns red in the **workbench** posture — one of those switches away from a
-detonation chamber. That matters because a sample detonated in that state
-behaves differently, and because a BYOVD finding is only readable in the
-posture it was taken in: every record keeps its own copy of it, and the dossier
-shows which switches were away when the record was made. A switch nothing could
-read is named as *not read* and never as *off*: the default of a value Windows
-does not write is not ours to know.
+The six switches fall into two groups, and the group decides what the banner
+says:
 
-Switching the box into that posture is not part of this release; the banner
-reports what it finds.
+| Group | Switch and its workbench value | What it means |
+|---|---|---|
+| `visible` — a sample sees the difference | `testsigning` on, `kernel_debug` on, `makemeppl` loaded | A watermark and the code-integrity options a sample can read; `KdDebuggerEnabled`, readable by every process; a tool driver in the module list that any sample can list |
+| `capable` — a switch that only loosens what may load stands away from a detonation chamber | `secure_boot` off, `hvci` off, `blocklist` off | Allows a driver to load that would not otherwise. Changes nothing a sample sees |
+
+From them the box stands in one of four **stances**, decided in this order
+(`webui/driver_posture.py`):
+
+| Stance | When | Banner |
+|---|---|---|
+| `workbench` | at least one `visible` switch is on its workbench value | **red**: a sample detonated now behaves differently, and every record taken now carries that |
+| `unread` | otherwise, a `visible` switch could not be read | the medium-severity colour: whether a sample would see a difference is not known |
+| `capable` | otherwise, a `capable` switch is on its workbench value | its own colour, **not red**: nothing is switched that a sample could read |
+| `detonation` | everything else | no warning |
+
+Only a real yes or no counts as read. A switch nothing could read is named as
+*not read* and never counted as *off*: the default of a value Windows does not
+write is not ours to know. An unread `capable` switch is listed but does not
+change the stance. Only `workbench` is red, because a banner that is red on a
+box in its normal state teaches nobody to look at it: a box in its normal state
+(Secure Boot on, the blocklist on, HVCI off) is `capable`, not `workbench`.
+
+That matters because a sample detonated in the workbench posture behaves
+differently, and because a BYOVD finding is only readable in the posture it was
+taken in: every record keeps its own copy of it, and the dossier shows which
+switches were away when the record was made. `GET /api/posture` carries the
+stance and the lists, and the same rules are held in the tab's own table by a
+test, so a record stored before the stance existed is classed the same way (see
+[API Reference — Drivers](api-drivers.md#get-apiposture)).
+
+### What a submission does in the workbench posture
+
+`POST /api/submit` checks the posture **first**, before it looks at the file or
+the network mode. In the `workbench` stance a submission that does not carry the
+form field `acknowledge_posture` (`1`, `true`, `yes` or `on`, in any case) is
+refused with `409` and `posture_refused: true`, a sentence that names each
+switch a sample would see, the `stance`, the `visible` switches and the
+`posture`; nothing is saved, nothing runs and nothing is recorded, as for every
+other refusal of that route. The same gate stands in front of what detonates on
+the box through the passthroughs: LitterBox's `analyze/dynamic`, the agent's
+`execute` and every POST or PUT to the Detonator, where the acknowledgement may
+also come as a query parameter or a JSON key. A passthrough's run is the
+service's own, so its result does not carry the posture; its refusal says so,
+and an acknowledged one writes one `drivers` event to LOGS (`finding`
+`posture_acknowledged`, the resolved `path`, `stance`, `visible`, `read_at`)
+as the record of it. `unread` does not refuse — a box
+with one unreadable switch would then take no submission at all — but the
+switch is named in the submission.
+
+Every submission, online or isolated, carries `posture` (the stance, the
+switches that were on, `unread`, `read_at` and the six values) and
+`posture_acknowledged`, which is true only where the box was in the workbench
+posture **and** the request acknowledged it. `/api/detonation/results` shows it
+as `submission_posture`. The **Submit** tab warns above its form while the box
+is in the workbench posture and says so where the posture could not be read, and
+**Detonate** asks once with a confirmation before it sends the sample again with
+the acknowledgement; a LitterBox dynamic run started from its tab does the same.
+
+## Switching to the workbench posture
+
+Switching the box is deliberate and happens outside the web UI. No button, no
+route and no MCP tool writes `bcdedit`, the registry or the firmware; the only
+two ways are
+
+- **`scripts/set-workbench-mode.ps1`**, run as Administrator in the guest
+  (`C:\tdc\scripts\`, put there by `make deploy`): `-Status` prints what the
+  box is set to now, as `bcdedit` says it, never parsed (it is localized);
+  `-On` sets test signing, `/debug on`, `dbgsettings local` and the blocklist
+  value to 0; `-Off` takes test signing and `/debug` off and the blocklist
+  back to 1. `-Reboot` restarts the guest at the end of `-On` or `-Off`;
+  nothing takes effect before a restart.
+  **`-On` refuses, and changes nothing, while Secure Boot is on**, because
+  Secure Boot will not start a kernel with test signing — and it refuses just the
+  same while Secure Boot is unreadable or not reported, since a switch nothing
+  read is not off.
+- **`make workbench-prep`** on the host, the step before it: the one that turns
+  Secure Boot off.
+
+The order is: snapshot, `make workbench-prep`, `-Status`, `-On -Reboot`, then
+look at the banner. On UTM the BitLocker check comes before the snapshot, while
+the guest still runs (the steps below). `-Off` does not need Secure Boot to be off.
+
+**The snapshot comes first.** The posture is switched in the machine that holds
+the samples, and a driver loaded in a kernel with the blocklist off is not
+something to undo by hand. Take one before: on UTM, shut the VM down and run
+`qemu-img snapshot -c <name> <the VM's .qcow2>`; on Hyper-V, `Checkpoint-VM`
+(or `vagrant snapshot save`). Loading a driver is plan C2 and is not part of this
+release; it is meant to need such a snapshot, and nothing here takes one for you.
+
+### On UTM (macOS, ARM64)
+
+`make workbench-prep` changes nothing on the Mac. `scripts/workbench-prep-utm.py`
+reads the VM's bundle (`config.plist`) and says what it found: the backend, the
+architecture, whether the VM boots through UEFI and whether it has a TPM 2.0
+device. What was measured is that the QEMU process of the real VM loads
+`edk2-aarch64-secure-code.fd` and that its bundle has a TPM device. That UTM
+chooses the Secure Boot firmware **because** the TPM is on is UTM's known
+behaviour, not something the script measures, which is why step 4 below checks
+the result instead of assuming it. With a TPM on, it exits with 2 and prints
+what is to be done by hand:
+
+1. While the guest still runs, `manage-bde -status C:` in it (it needs a running
+   guest, so it comes before the shutdown). **If BitLocker is on, switching the
+   TPM off can require a BitLocker recovery.** Know the recovery key before
+   going on.
+2. Shut the VM down and take the snapshot: `qemu-img snapshot -c
+   tdc-before-workbench "<the .qcow2 disk>"`.
+3. In UTM, with the VM still shut down: Edit, QEMU, turn "TPM 2.0 Device" off.
+4. Start the VM and run `set-workbench-mode.ps1 -Status` in it. It must report
+   Secure Boot off; if it does not, the TPM was not the reason and `-On` still
+   refuses.
+5. Run `set-workbench-mode.ps1 -On`, then restart the guest.
+
+A bundle without a TPM setting gets the same steps and says that the TPM is not
+assumed to be off; with the TPM off it exits with 0 and says so.
+
+### On Hyper-V
+
+`.\make.ps1 workbench-prep` stops the VM `DetonationChamber`, runs
+`Set-VMFirmware -EnableSecureBoot Off` and starts it again. Then, in the guest,
+`set-workbench-mode.ps1 -Status` and `-On -Reboot`. Take the checkpoint before
+the first step.
+
+### What is not here yet
+
+Loading a driver, and the diff of what a load changed, come with plan C2.
+Switching the posture exists now, loading does not. The kernel debugger is
+here already: the KERNEL section of the dossier asks it, once the box has been
+measured to allow it (see [Kernel views](kernel-views.md)).
 
 ## The list and the dossier
 
@@ -236,9 +360,10 @@ PE says it is (`kind`, `arch`, `subsystem` — a `.sys` extension decides
 nothing, and a renamed DLL is not a driver), the signature with the facts read
 out of its certificate table (see below), the catalog entry with its tags and
 its link, and the posture the record was taken under. **STATIC** holds the
-static findings of the file ([below](#static-findings)). **DYNAMIC** and
-**KERNEL** name the later piece of work that fills them: the effect diff of a
-load, and what a kernel debugger says.
+static findings of the file ([below](#static-findings)). **KERNEL** says what
+a local kernel debugger says about the driver, where this box was measured to
+allow one ([Kernel views](kernel-views.md)). **DYNAMIC** names the later piece
+of work that fills it: the effect diff of a load (plan C2).
 
 The findings column of the list shows the number of static findings, and a dash
 where nothing was measured: a `0` is a measurement ("no finding in what was
@@ -352,7 +477,7 @@ of both.
 
 ## From an MCP client
 
-Three tools, wired to the routes above:
+Four tools, wired to the routes above:
 `tdc_drivers_list(state, source, limit)` lists the records with the BYOVD
 answer, the loudest first, capped, with the last run's report and how the last
 code analysis ended beside the head
@@ -368,8 +493,22 @@ report the state in the API's own word *and* in the words that say what it
 means, keep what *this file* could not answer apart from what *the policy* could
 not be asked, and name the page-hash blind spot that is in neither.
 
-There is deliberately **no** tool for loading or unloading a driver, none for a
-kernel debugger, and none that starts an inventory run: an agent does not put
+`tdc_posture()` is the fourth, and it only reads `GET /api/posture`: the stance
+with a line of what it means, and the six switches with their group and value —
+`on`, `off`, or *not read* with the reason, never `off` for a switch nothing
+could read — and, where a switch stands on its workbench value, what that does
+to a sample. No tool changes the posture.
+
+`tdc_submit_file(file_path, target, acknowledge_posture=False)` meets the gate
+of [`/api/submit`](#what-a-submission-does-in-the-workbench-posture): while the
+box stands in the workbench posture it does not raise on the `409`, it answers
+with a text that names the switches a sample would see and says what to do —
+call it again with `acknowledge_posture=True`, which sends the form field
+`acknowledge_posture=1`, and the result carries the posture. Every other error
+of the route, the busy `409` included, still raises.
+
+There is deliberately **no** tool for loading or unloading a driver, none that
+switches the posture, none for a kernel debugger, and none that starts an inventory run: an agent does not put
 code in a kernel, and a 240-second run that writes to the shared timeline is a
 press in the tab. `tdc_driver_analyze` takes a digest and never a path. The
 routes are in
@@ -429,8 +568,10 @@ are the same records as here, and its part list links to them. The page is
   callbacks — each is a named limit. The code pass needs rizin on the VM (`503`
   with the path where it is not), analyses one driver at a time and cannot run
   off Windows for a stored record (`501`).
-- **Loading a driver and the kernel view** are not in this release, and the
-  two panels that will hold them say so.
+- **Loading a driver and the effect diff** are not in this release, and the
+  panel that will hold them says so: switching the posture exists, loading comes
+  with plan C2. The kernel view is here, behind a measurement of the box
+  ([Kernel views](kernel-views.md)).
 - Building the inventory is **Windows only**: off Windows `POST
   /api/drivers/inventory` answers `501`, every switch of the posture is `null`
   with that as the reason, and the list answers with whatever records are

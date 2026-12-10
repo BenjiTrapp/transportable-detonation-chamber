@@ -22,6 +22,8 @@ import json
 import ntpath
 import os
 import struct
+import subprocess
+import threading
 import time
 
 import pytest
@@ -1191,6 +1193,228 @@ def test_a_run_that_broke_names_what_broke_and_publishes_what_it_had(tdc, client
     assert run["sources"]["kernel_modules"]["state"] == "ok" and run["count"] is None
 
 
+class SlowMachine(FakeMachine):
+    """A box of `files` drivers on disk, each with bytes of its own (so each is a record),
+    whose every read takes `per_file` seconds.
+
+    The inventory reads every file once and `driver_record.build` once more, so read
+    number `files` is the first read of `build`. `on_read` maps a read's number to what
+    happens just before it. `hold_in_build` holds that first read of `build`: `held` is
+    set when it waits there, and `release` lets it go on."""
+
+    def __init__(self, *, per_file=0.0, files=20, hold_in_build=False, on_read=None):
+        paths = [rf"C:\Windows\System32\drivers\slow{at:02d}.sys" for at in range(files)]
+        super().__init__(files={path: TINY + bytes([at]) for at, path in enumerate(paths)},
+                         disk=paths)
+        self.per_file, self.count, self.hold_in_build = per_file, files, hold_in_build
+        self.on_read = dict(on_read or {})
+        self.held, self.release = threading.Event(), threading.Event()
+
+    def read_file(self, path):
+        hook = self.on_read.pop(len(self.reads), None)
+        if hook is not None:
+            hook()
+        if self.hold_in_build and len(self.reads) == self.count:
+            self.held.set()
+            self.release.wait(10)
+        time.sleep(self.per_file)
+        return super().read_file(path)
+
+
+def install(tdc, monkeypatch, reader):
+    """`inventory`, and the signature batch answers for nothing at once, as off Windows."""
+    monkeypatch.setattr(tdc, "_driver_verify_batch", lambda paths: ({}, "not on this box"))
+    return inventory(tdc, monkeypatch, reader)
+
+
+def wait_for_run(client, done, seconds=10):
+    """The run of `GET /api/drivers` once `done(run)` holds; fails after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        run = client.get("/api/drivers").get_json()["run"]
+        if run is not None and done(run):
+            return run
+        time.sleep(0.02)
+    pytest.fail(f"the run never got there: {run}")
+
+
+def past_the_deadline(tdc, monkeypatch):
+    """What happens before a read that makes the run late: the deadline shrinks to 0.2 s
+    and the read takes longer than that, so the run's next check finds it past it - at a
+    point the test chose, however slow the runner is before it."""
+    def late():
+        monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0.2)
+        time.sleep(0.25)
+    return late
+
+
+def test_a_run_past_its_deadline_fails_names_its_phase_and_frees_the_lock(tdc, client, monkeypatch):
+    """A run that hangs keeps the tab locked for good: every later POST is a 409 until the
+    web UI restarts. The thread has a deadline of its own now, checked cooperatively before
+    every phase and every file, and a run past it fails at its next check with where it
+    stood."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    # the third file's read is the late one; the check before the fourth finds it
+    install(tdc, monkeypatch, SlowMachine(files=20, on_read={2: past_the_deadline(tdc, monkeypatch)}))
+    client.post("/api/drivers/inventory")
+    run = wait_for_run(client, lambda r: r["state"] != "running")
+    assert run["state"] == "failed" and run["phase"] == "read"
+    assert run["progress"] == {"done": 3, "total": 20}
+    assert run["detail"] == ("the run was past its deadline of 0.2 s at its next check, "
+                             "in phase read after 3 of 20")
+    assert client.get("/api/drivers").get_json()["drivers"] == []
+    assert tdc._driver_inventory_running is False
+    assert client.post("/api/drivers/inventory").status_code != 409
+
+
+def test_a_running_inventory_publishes_its_phase_and_progress(tdc, client, monkeypatch):
+    """What the run is doing is readable while it does it, not only once it is over."""
+    reader = install(tdc, monkeypatch, SlowMachine(files=3, hold_in_build=True))
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_TIMEOUT", 0.05)
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_GRACE", 0.05)
+    try:
+        assert client.post("/api/drivers/inventory").status_code == 504
+        assert reader.held.wait(10), "the run never reached build"
+        run = wait_for_run(client, lambda r: r["phase"] == "build")
+        assert run["state"] == "running" and run["progress"]["total"] == 3
+        assert 0 <= run["progress"]["done"] <= run["progress"]["total"]
+    finally:
+        reader.release.set()
+    assert tdc._driver_inventory_wait(10)
+    run = client.get("/api/drivers").get_json()["run"]
+    assert run["state"] == "done" and run["phase"] == "done"
+
+
+def test_a_run_past_its_deadline_in_build_stores_nothing(tdc, client, monkeypatch):
+    """Stopped while it builds, a run stores none of what it built: a half-built inventory
+    is not stored as if it were the box."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    # read number 3 is the first of build; the check before its second row finds it late
+    install(tdc, monkeypatch, SlowMachine(files=3, on_read={3: past_the_deadline(tdc, monkeypatch)}))
+    assert client.post("/api/drivers/inventory").status_code == 500
+    run = client.get("/api/drivers").get_json()
+    assert run["run"]["state"] == "failed" and run["run"]["phase"] == "build"
+    assert run["run"]["progress"] == {"done": 1, "total": 3}
+    assert run["drivers"] == []
+
+
+def test_a_run_that_reached_its_store_stores_everything_past_its_deadline(tdc, client, monkeypatch):
+    """The store is not cut: storing is cheap, and stopping there would throw away what was
+    built and leave the store half refreshed."""
+    monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 900)
+    store = tdc._driver_store
+
+    def late_store(record, into):
+        monkeypatch.setattr(tdc, "DRIVER_INVENTORY_DEADLINE", 0)
+        time.sleep(0.01)
+        return store(record, into)
+
+    monkeypatch.setattr(tdc, "_driver_store", late_store)
+    install(tdc, monkeypatch, SlowMachine(files=3))
+    answer = client.post("/api/drivers/inventory")
+    assert answer.status_code == 200, answer.get_json()
+    listed = client.get("/api/drivers").get_json()
+    assert listed["run"]["state"] == "done" and listed["count"] == 3
+
+
+def test_progress_is_published_every_25_files_and_at_every_phase(tdc, client, monkeypatch):
+    """Often enough to see a run move, and not once per file of some 400."""
+    seen = []
+    publish = tdc._driver_run_publish
+
+    def recording(run):
+        seen.append((run["state"], run["phase"], (run["progress"] or {}).get("done")))
+        return publish(run)
+
+    monkeypatch.setattr(tdc, "_driver_run_publish", recording)
+    install(tdc, monkeypatch, SlowMachine(files=60))
+    assert client.post("/api/drivers/inventory").status_code == 200
+    assert seen == [("running", "enumerate", 0),
+                    ("running", "read", 0), ("running", "read", 25), ("running", "read", 50),
+                    ("running", "verify", 0),
+                    ("running", "build", 0), ("running", "build", 25), ("running", "build", 50),
+                    ("running", "store", 0), ("running", "store", 25), ("running", "store", 50),
+                    ("done", "done", 60)]
+
+
+class _BatchThatHangs:
+    """A `subprocess.Popen` whose child never answers within the timeout, and whose
+    pipes answer at once after it was killed. A `communicate()` without a timeout is
+    the unbounded wait on Windows this replaced, so it fails the test."""
+
+    made = []
+
+    def __init__(self, args, **kwargs):
+        self.args, self.kwargs, self.killed, self.timeouts = args, kwargs, False, []
+        _BatchThatHangs.made.append(self)
+
+    def communicate(self, input=None, timeout=None):
+        if timeout is None:
+            pytest.fail("communicate() without a timeout can wait forever on Windows")
+        self.timeouts.append(timeout)
+        if not self.killed:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return b"", b""
+
+    def kill(self):
+        self.killed = True
+
+
+def test_a_batch_that_outlives_its_timeout_is_killed_and_read_with_a_bound(tdc, monkeypatch):
+    _BatchThatHangs.made = []
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", _BatchThatHangs)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers == {} and f"did not answer within {tdc.DRIVER_VERIFY_TIMEOUT}s" in detail
+    (batch,) = _BatchThatHangs.made
+    assert batch.killed and batch.timeouts == [tdc.DRIVER_VERIFY_TIMEOUT, 10]
+
+
+def test_a_batch_whose_pipes_stay_open_after_the_kill_gives_up_reading(tdc, monkeypatch):
+    """A child of the batch that inherited the pipes keeps them open past the kill; the
+    read after it gives up after its own bound and says so. The pipes are abandoned and
+    not closed: communicate's reader threads still block in a read of them, and closing a
+    buffered pipe waits for the lock that read holds - it would hang as the read does."""
+
+    class Stuck(_BatchThatHangs):
+        def communicate(self, input=None, timeout=None):
+            if timeout is None:
+                pytest.fail("communicate() without a timeout can wait forever on Windows")
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    class Pipe:
+        def close(self):
+            pytest.fail("a pipe a reader thread still reads was closed: that close() blocks")
+
+    def stuck(args, **kwargs):
+        batch = Stuck(args, **kwargs)
+        batch.stdout, batch.stderr = Pipe(), Pipe()
+        return batch
+
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", stuck)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers == {} and detail == (
+        f"Get-AuthenticodeSignature did not answer within {tdc.DRIVER_VERIFY_TIMEOUT}s, and "
+        "its pipes were still open 10s after it was killed: reading them was given up")
+
+
+def test_a_batch_that_answers_is_decoded_as_run_cmd_decodes(tdc, monkeypatch):
+    class Answers(_BatchThatHangs):
+        returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            if timeout is None:
+                pytest.fail("communicate() without a timeout can wait forever on Windows")
+            out = json.dumps([{"path": r"C:\a.sys", "status": "Valid", "subject": "CN=Ä"}])
+            return out.encode("utf-8"), b""
+
+    monkeypatch.setattr(tdc.os, "name", "nt")
+    monkeypatch.setattr(tdc.subprocess, "Popen", Answers)
+    answers, detail = tdc._driver_verify_batch([r"C:\a.sys"])
+    assert answers[r"c:\a.sys"]["status"] == "Valid", (answers, detail)
+
+
 def test_a_run_while_one_is_going_on_is_refused(tdc, client, monkeypatch):
     """Two runs would read every driver file on the box twice over, at the same time."""
     monkeypatch.setattr(tdc, "_driver_inventory_running", True)
@@ -1865,3 +2089,526 @@ def test_the_dossier_carries_the_last_analysis_of_its_own_driver_only(tdc, clien
     assert client.get(f"/api/drivers/{sha}").get_json()["analysis"]["state"] == "done"
     other = inventory_with("tiny.sys")
     assert client.get(f"/api/drivers/{other}").get_json()["analysis"] is None
+
+
+# --- submit and the posture (plan C1, task 4) ---------------------------------------------------
+
+import io  # noqa: E402
+
+NORMAL = {"secure_boot": True, "hvci": False, "blocklist": True, "testsigning": False,
+          "kernel_debug": False, "makemeppl": False,
+          "detail": {name: "read in the test" for name in POSTURE_FIELDS}, "read_at": "2026-12-03T10:00:00+00:00"}
+SUBMIT_PID = 4812
+
+
+class _SubmitAgent:
+    ok, status_code, text = True, 200, ""
+
+    def json(self):
+        return {"pid": SUBMIT_PID, "file_path": "C:\\Users\\Public\\a.exe"}
+
+
+@pytest.fixture
+def submit_box(tdc, monkeypatch):
+    """A submission with everything outside the web UI faked as tests/test_net_ui.py's `submit_world` does, but
+    with the real `_record_submission` writing the test's own submissions.json: `calls` lists what the agent was
+    sent, `iocs` what the IOC feed was given, and `load()` reads the submissions back."""
+    box = type("Box", (), {})()
+    box.calls, box.iocs = [], []
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([], f)
+
+    def load():
+        with open(tdc.SUBMISSIONS_FILE) as f:
+            return json.load(f)
+
+    box.load = load
+    monkeypatch.setattr(tdc, "_load_submissions", load)
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: box.calls.append(url) or _SubmitAgent())
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (True, None))
+    monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: None)
+    monkeypatch.setattr(tdc, "_exit_capture_disarm", lambda name: None)
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: box.iocs.append(a) or {"status": "test"})
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    return box
+
+
+def submit(client, data, **fields):
+    form = dict({"target": "agent"}, **fields)
+    form["file"] = (io.BytesIO(data), "a.exe")
+    return client.post("/api/submit", data=form, content_type="multipart/form-data")
+
+
+def no_file_was_kept(box):
+    """Nothing of a refused submission left the web UI: the agent was sent nothing, the IOC feed was given no
+    hash, and no submission was recorded."""
+    return box.calls == [] and box.iocs == [] and box.load() == []
+
+
+def test_submit_in_the_workbench_posture_without_acknowledgement_is_409(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 409
+    d = r.get_json()
+    assert d["posture_refused"] is True and d["visible"] == ["testsigning"] and "watermark" in d["error"]
+    assert tdc._load_submissions() == [] and no_file_was_kept(submit_box)
+
+
+def test_the_refusal_is_the_whole_posture_and_no_busy_answer(tdc, client, monkeypatch, submit_box):
+    raw = dict(NORMAL, testsigning=True, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    d = submit(client, b"MZ...").get_json()
+    assert set(d) == {"error", "posture_refused", "stance", "visible", "posture"} and "busy" not in d
+    assert d["stance"] == "workbench" and d["visible"] == ["testsigning", "makemeppl"]
+    assert d["posture"] == raw | tdc.driver_posture.stance(raw)
+    assert d["error"] == tdc.driver_posture.refusal(raw)
+
+
+@pytest.mark.parametrize("value", ["no", "0", "", "false", "acknowledged"])
+def test_anything_but_a_yes_is_no_acknowledgement(tdc, client, monkeypatch, submit_box, value):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=True))
+    r = submit(client, b"MZ...", acknowledge_posture=value)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True
+    assert no_file_was_kept(submit_box)
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_an_acknowledged_submission_goes_through_and_says_so(tdc, client, monkeypatch, submit_box, value):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", acknowledge_posture=" %s " % value)
+    assert r.status_code == 200, r.get_json()
+    assert submit_box.calls, "the acknowledged sample was never sent to the agent"
+    [sub] = submit_box.load()
+    assert sub["posture_acknowledged"] is True
+    assert sub["posture"]["stance"] == "workbench" and sub["posture"]["visible"] == ["testsigning"]
+    assert sub["posture"]["switches"]["testsigning"] is True
+    assert sub["posture"]["read_at"] == NORMAL["read_at"]
+
+
+def test_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch, submit_box):      # Review Focus 1
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 200, r.get_json()
+    [sub] = submit_box.load()
+    assert sub["posture"] == tdc.driver_posture.compact(NORMAL)
+    assert sub["posture"]["stance"] == "capable" and sub["posture_acknowledged"] is False
+
+
+def test_an_unread_switch_does_not_refuse_but_is_named(tdc, client, monkeypatch, submit_box): # Review Focus 2
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=None))
+    r = submit(client, b"MZ...")
+    assert r.status_code == 200, r.get_json()
+    [sub] = submit_box.load()
+    assert sub["posture"]["stance"] == "unread" and sub["posture"]["unread"] == ["kernel_debug"]
+    assert sub["posture"]["switches"]["kernel_debug"] is None
+
+
+def test_the_posture_is_read_once_per_submission(tdc, client, monkeypatch, submit_box):
+    reads = []
+    monkeypatch.setattr(tdc, "_posture", lambda: reads.append(1) or copy.deepcopy(NORMAL))
+    assert submit(client, b"MZ...").status_code == 200
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("fields", [{"netmode": "isolated"}, {"netmode": "bogus"},
+                                    {"netmode": "online", "passthrough": "a.example"},
+                                    {"netmode": "isolated", "target": "litterbox"}])
+def test_the_posture_is_checked_before_the_network_mode(tdc, client, monkeypatch, submit_box, fields):  # Focus 4
+    """Werkbank and any netmode, a valid one or one that would be 400: the answer is posture_refused, not 400 and
+    not busy, and the network mode is never looked at."""
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, makemeppl=True))
+    monkeypatch.setattr(tdc, "_submit_network_mode", lambda *a: pytest.fail("the network mode was settled first"))
+    r = submit(client, b"MZ...", **fields)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True
+    assert no_file_was_kept(submit_box)
+
+
+@pytest.fixture
+def isolated_runner(tdc, tmp_path, monkeypatch):
+    """The module's network session runner on a fake machine, as tests/test_net_api.py's `machine` fixture builds
+    it; whatever is left running is stopped after the test."""
+    import net_runner
+    import net_system
+    from test_net_api import _Clock
+    runner = net_runner.SessionRunner(
+        ops=net_system.FakeSystemOps(), index=7, artifact_root=str(tmp_path / "network"),
+        state_path=str(tmp_path / "session_adapter.json"), ca_state_path=str(tmp_path / "session_ca.json"),
+        clock=_Clock(), store=lambda report: tdc._net_store_report(report), network=None)
+    monkeypatch.setattr(tdc, "_net_runner", runner)
+    yield runner
+    assert tdc._net_jobs_wait(30)
+    if runner.status()["busy"]:
+        try:
+            runner.stop()
+        except Exception:
+            pass
+
+
+def test_an_isolated_submission_carries_its_posture(tdc, client, monkeypatch, submit_box, isolated_runner):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", netmode="isolated", acknowledge_posture="yes")
+    assert r.status_code == 202, r.get_json()
+    assert tdc._net_jobs_wait(30)
+    assert client.get("/api/network/session").get_json()["submission"]["phase"] == "done"
+    [sub] = submit_box.load()
+    assert sub["posture"] == tdc.driver_posture.compact(dict(NORMAL, testsigning=True))
+    assert sub["posture_acknowledged"] is True
+
+
+def _results_without_the_vm(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_fetch_many", lambda specs: {})
+    monkeypatch.setattr(tdc, "_litterbox_online", lambda: False)
+    monkeypatch.setattr(tdc, "_is_fibratus_running", lambda: False)
+    monkeypatch.setattr(tdc, "_is_rustinel_running", lambda: False)
+    monkeypatch.setattr(tdc, "_network_beaconing_for_pid", lambda pid: {"available": False})
+    monkeypatch.setattr(tdc, "_pipe_activity_for", lambda pid, sha256=None, at=None: {"available": False})
+
+
+def test_the_results_name_the_posture_of_their_submission(tdc, client, monkeypatch, submit_box):
+    _results_without_the_vm(tdc, monkeypatch)
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    assert submit(client, b"MZ...", acknowledge_posture="1").status_code == 200
+    sha = hashlib.sha256(b"MZ...").hexdigest()
+    d = client.get(f"/api/detonation/results?sha256={sha}&pid={SUBMIT_PID}").get_json()
+    assert d["submission_posture"]["stance"] == "workbench"
+    assert d["submission_posture"] == submit_box.load()[0]["posture"]
+
+
+def test_the_results_take_the_posture_of_the_submission_the_verdict_is_kept_on(tdc, client, monkeypatch,
+                                                                                submit_box):
+    """The newest submission of this sample that ran as this PID, the rule `_store_submission_verdict` keeps the
+    verdict by; one from before this plan has no posture, and no submission at all is None too."""
+    _results_without_the_vm(tdc, monkeypatch)
+    sha = "ab" * 32
+    workbench = tdc.driver_posture.compact(dict(NORMAL, testsigning=True))
+    capable = tdc.driver_posture.compact(NORMAL)
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([
+            {"id": "other-pid", "sha256": sha, "agent_pid": 7000, "posture": capable, "verdict": None},
+            {"id": "new", "sha256": sha.upper(), "agent_pid": 5000, "posture": workbench, "verdict": None},
+            {"id": "old", "sha256": sha, "agent_pid": 5000, "posture": capable, "verdict": None},
+            {"id": "before-c1", "sha256": "cd" * 32, "agent_pid": 5000, "verdict": None},
+        ], f)
+
+    def posture_of(sha256, pid):
+        return client.get(f"/api/detonation/results?sha256={sha256}&pid={pid}").get_json()["submission_posture"]
+
+    assert posture_of(sha, 5000) == workbench
+    assert posture_of(sha, 7000) == capable
+    assert posture_of("cd" * 32, 5000) is None
+    assert posture_of("ef" * 32, 5000) is None
+    assert posture_of(sha, 1234) is None
+    assert tdc._submission_for(sha, "5000")["id"] == "new"
+    assert submit_box.load()[1]["verdict"] is not None, "the verdict went to another submission than the posture"
+
+
+def test_a_submission_from_before_the_posture_still_lists(tdc, client, monkeypatch, submit_box):
+    with open(tdc.SUBMISSIONS_FILE, "w") as f:
+        json.dump([{"id": "before-c1", "sha256": "cd" * 32, "agent_pid": 5000, "filename": "old.exe",
+                    "timestamp": "2026-11-01T10:00:00", "verdict": None}], f)
+    r = client.get("/api/submissions")
+    assert r.status_code == 200 and r.get_json()[0]["id"] == "before-c1"
+
+
+def test_a_history_that_cannot_be_read_leaves_the_results_without_a_posture(tdc, client, monkeypatch):
+    _results_without_the_vm(tdc, monkeypatch)
+
+    def unreadable():
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    monkeypatch.setattr(tdc, "_load_submissions", unreadable)
+    r = client.get(f"/api/detonation/results?sha256={'ab' * 32}&pid=5000")
+    assert r.status_code == 200 and r.get_json()["submission_posture"] is None
+
+
+def test_an_acknowledgement_is_recorded_only_where_one_was_needed(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert submit(client, b"MZ...", acknowledge_posture="yes").status_code == 200
+    [sub] = submit_box.load()
+    assert sub["posture"]["stance"] == "capable" and sub["posture_acknowledged"] is False
+
+
+def test_an_isolated_submission_reads_the_posture_once(tdc, client, monkeypatch, submit_box, isolated_runner):
+    reads = []
+    monkeypatch.setattr(tdc, "_posture", lambda: reads.append(1) or dict(NORMAL, testsigning=True))
+    r = submit(client, b"MZ...", netmode="isolated", acknowledge_posture="on")
+    assert r.status_code == 202, r.get_json()
+    assert tdc._net_jobs_wait(30)
+    assert submit_box.load()[0]["posture_acknowledged"] is True
+    assert len(reads) == 1
+
+
+# --- the passthroughs that detonate on the box pass the same gate -------------------------------
+
+class _Relayed:
+    status_code, content, headers = 200, b'{"relayed": true}', {"Content-Type": "application/json"}
+
+
+@pytest.fixture
+def passthrough(tdc, monkeypatch):
+    """LitterBox and the agent faked behind their proxies: `sent` lists (method, url) of what reached them."""
+    box = type("Passthrough", (), {})()
+    box.sent = []
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: box.sent.append(("POST", url)) or _Relayed())
+    monkeypatch.setattr(tdc.requests, "get", lambda url, **kw: box.sent.append(("GET", url)) or _Relayed())
+    return box
+
+
+DETONATING = ["/api/litterbox/analyze/dynamic/abc123", "/api/litterbox/api/analyze/dynamic/abc123",
+              "/api/agent/execute/exec", "/api/agent/execute"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_in_the_workbench_posture_is_409(tdc, client, monkeypatch, passthrough, route):
+    raw = dict(NORMAL, kernel_debug=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    r = client.post(route)
+    assert r.status_code == 409
+    d = r.get_json()
+    assert set(d) == {"error", "posture_refused", "stance", "visible", "posture"}
+    assert d["posture_refused"] is True and d["visible"] == ["kernel_debug"]
+    assert d["posture"] == raw | tdc.driver_posture.stance(raw) and d["error"] == tdc.driver_posture.refusal(raw, passthrough=True)
+    assert passthrough.sent == []
+
+
+@pytest.mark.parametrize("route", DETONATING)
+@pytest.mark.parametrize("how", ["query", "form", "json", "json-true"])
+def test_a_passthrough_detonation_goes_through_when_acknowledged(tdc, client, monkeypatch, passthrough, route, how):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    if how == "query":
+        r = client.post(route + "?acknowledge_posture=YES")
+    elif how == "form":
+        r = client.post(route, data={"acknowledge_posture": " on "})
+    elif how == "json":
+        r = client.post(route, json={"acknowledge_posture": "1"})
+    else:
+        r = client.post(route, json={"acknowledge_posture": True})
+    assert r.status_code == 200 and r.get_json() == {"relayed": True}
+    assert [m for m, _ in passthrough.sent] == ["POST"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_that_says_no_is_still_refused(tdc, client, monkeypatch, passthrough, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, makemeppl=True))
+    r = client.post(route + "?acknowledge_posture=no", json={"acknowledge_posture": "false"})
+    assert r.status_code == 409 and passthrough.sent == []
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_detonation_on_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch,
+                                                                             passthrough, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.post(route).status_code == 200 and len(passthrough.sent) == 1
+
+
+@pytest.mark.parametrize("method,route", [
+    ("POST", "/api/litterbox/upload"), ("POST", "/api/litterbox/analyze/static/abc123"),
+    ("GET", "/api/litterbox/analyze/dynamic/abc123"), ("GET", "/api/litterbox/api/results/dynamic/abc123"),
+    ("POST", "/api/agent/lock/release"), ("POST", "/api/agent/executed"),
+    ("GET", "/api/agent/execute/exec"), ("GET", "/api/agent/logs/execution")])
+def test_the_other_passthroughs_are_untouched(tdc, client, monkeypatch, passthrough, method, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a passthrough that runs nothing read the posture"))
+    r = client.open(route, method=method)
+    assert r.status_code == 200 and [m for m, _ in passthrough.sent] == [method]
+
+
+# --- the path that is checked is the path that is proxied (dot segments, re-review) ------------
+
+class _Sent:
+    """What reached the faked service behind a proxy: (method, url) as `requests` would send it, its dot segments
+    resolved, as `requests` resolves them before it sends."""
+
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, method):
+        def send(url, **kw):
+            self.sent.append((method, tdc_requests().Request(method, url).prepare().url))
+            return _Relayed()
+        return send
+
+
+def tdc_requests():
+    import requests
+    return requests
+
+
+@pytest.fixture
+def relayed(tdc, monkeypatch):
+    sent = _Sent()
+    for method in ("get", "post", "put", "delete"):
+        monkeypatch.setattr(tdc.requests, method, sent(method.upper()))
+    return sent
+
+
+CLIMBING = [
+    ("/api/litterbox/foo/../analyze/dynamic/x", "/analyze/dynamic/x"),
+    ("/api/litterbox/api/../analyze/dynamic/x", "/analyze/dynamic/x"),
+    ("/api/litterbox/Analyze/Dynamic/x", "/Analyze/Dynamic/x"),
+    ("/api/litterbox/./analyze/./dynamic//x", "/analyze/dynamic/x"),
+    ("/api/agent/./execute/exec", "/api/execute/exec"),
+    ("/api/agent/x/%2e%2e/execute/exec", "/api/execute/exec"),
+    ("/api/agent/foo/../execute/exec", "/api/execute/exec"),
+    ("/api/agent/foo\\..\\execute\\exec", "/api/execute/exec"),
+    ("/api/agent/execute;x", "/api/execute%3Bx"),
+]
+
+
+@pytest.mark.parametrize("route,upstream", CLIMBING)
+def test_a_dot_segment_does_not_walk_past_the_gate(tdc, client, monkeypatch, relayed, route, upstream):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route)
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True and relayed.sent == []
+
+
+@pytest.mark.parametrize("route,upstream", CLIMBING)
+def test_the_path_that_was_checked_is_the_path_that_is_proxied(tdc, client, monkeypatch, relayed, route, upstream):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route + "?acknowledge_posture=1")
+    assert r.status_code == 200
+    method, url = relayed.sent[0]
+    assert method == "POST" and url.endswith(upstream), (url, upstream)
+
+
+@pytest.mark.parametrize("route", ["/api/litterbox/../../x", "/api/agent/../x", "/api/agent/a/../../x",
+                                   "/api/detonator/../../submissions", "/api/litterbox/x/%2e%2e/%2e%2e/y"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_path_that_climbs_above_the_root_is_400(tdc, client, monkeypatch, relayed, route, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    r = client.open(route, method=method)
+    assert r.status_code == 400 and relayed.sent == []
+
+
+def test_a_literal_percent_reaches_the_service_as_one(tdc, client, monkeypatch, relayed):
+    """A `%2e` that was `%252e` on the wire is no dot: it is sent quoted, so the service cannot decode it into one."""
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    assert client.get("/api/agent/x/%252e%252e/execute/exec").status_code == 200
+    assert relayed.sent[0][1].endswith("/api/x/%252e%252e/execute/exec")
+
+
+@pytest.mark.parametrize("route", ["/api/litterbox/analyze/dynamic/x", "/api/agent/execute/exec",
+                                   "/api/detonator/submissions"])
+def test_a_malformed_json_body_to_a_detonating_route_does_not_raise(tdc, client, monkeypatch, relayed, route):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.post(route, data=b'{"acknowledge_posture": tru', content_type="application/json")
+    assert r.status_code == 409 and r.get_json()["posture_refused"] is True and relayed.sent == []
+
+
+# --- the Detonator proxy: every POST and PUT passes the gate --------------------------------------
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize("path", ["submissions", "profiles/1", "Foo/../submissions"])
+def test_a_detonator_write_in_the_workbench_posture_is_409(tdc, client, monkeypatch, relayed, method, path):
+    raw = dict(NORMAL, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    r = client.open(f"/api/detonator/{path}", method=method, json={"file": "x"})
+    assert r.status_code == 409 and relayed.sent == []
+    assert r.get_json() == {"error": tdc.driver_posture.refusal(raw, passthrough=True), "posture_refused": True,
+                            "stance": "workbench", "visible": ["makemeppl"],
+                            "posture": raw | tdc.driver_posture.stance(raw)}
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_a_detonator_write_goes_through_when_acknowledged(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    r = client.open("/api/detonator/Foo/../submissions", method=method, json={"acknowledge_posture": "yes"})
+    assert r.status_code == 200
+    assert relayed.sent == [(method, tdc.DETONATOR_API + "/api/submissions")]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_a_detonator_write_on_the_normal_box_needs_no_acknowledgement(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.open("/api/detonator/submissions", method=method, json={}).status_code == 200
+    assert [m for m, _ in relayed.sent] == [method]
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_a_detonator_read_or_delete_is_untouched(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: pytest.fail("a Detonator read or delete read the posture"))
+    assert client.open("/api/detonator/./submissions/1", method=method).status_code == 200
+    assert relayed.sent == [(method, tdc.DETONATOR_API + "/api/submissions/1")]
+
+
+# --- an acknowledged passthrough is kept in LOGS (final review, Important 1) --------------------
+
+def _acknowledgements(tdc):
+    return [e for e in tdc._logs.snapshot() if e["fields"].get("finding") == "posture_acknowledged"]
+
+
+@pytest.mark.parametrize("route", DETONATING)
+def test_a_passthrough_refusal_does_not_promise_the_result_carries_the_posture(tdc, client, monkeypatch,
+                                                                               passthrough, route):
+    raw = dict(NORMAL, kernel_debug=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    error = client.post(route).get_json()["error"]
+    assert "the result will carry the posture" not in error
+    assert error == tdc.driver_posture.refusal(raw, passthrough=True) and "kept in LOGS" not in error
+    assert error.endswith("is noted in the LOGS source drivers, which keeps it only until the ring ages it out or "
+                          "the web UI restarts.")
+    assert _acknowledgements(tdc) == []
+
+
+def test_a_detonator_refusal_does_not_promise_the_result_carries_the_posture(tdc, client, monkeypatch, relayed):
+    raw = dict(NORMAL, makemeppl=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    error = client.post("/api/detonator/submissions", json={}).get_json()["error"]
+    assert error == tdc.driver_posture.refusal(raw, passthrough=True)
+
+
+def test_the_submit_refusal_keeps_its_sentence(tdc, client, monkeypatch, submit_box):
+    raw = dict(NORMAL, testsigning=True)
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    assert submit(client, b"MZ...").get_json()["error"] == tdc.driver_posture.refusal(raw)
+
+
+@pytest.mark.parametrize("route,path", [
+    ("/api/litterbox/analyze/dynamic/abc123", "analyze/dynamic/abc123"),
+    ("/api/litterbox/foo/../api/analyze/dynamic/abc123", "api/analyze/dynamic/abc123"),
+    ("/api/agent/./execute/exec", "execute/exec")])
+def test_an_acknowledged_passthrough_detonation_writes_one_logs_event(tdc, client, monkeypatch, passthrough,
+                                                                      route, path):
+    raw = dict(NORMAL, testsigning=True, makemeppl=True, read_at="2026-12-09T10:00:00+00:00")
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(raw))
+    assert client.post(route + "?acknowledge_posture=1").status_code == 200
+    events = _acknowledgements(tdc)
+    assert len(events) == 1
+    event = events[0]
+    assert event["source"] == "drivers"
+    assert event["fields"] == {"finding": "posture_acknowledged", "path": path, "stance": "workbench",
+                               "visible": "testsigning, makemeppl", "read_at": "2026-12-09T10:00:00+00:00"}
+    assert path in event["message"]
+    # written before the upstream call: it says the request was acknowledged and sent, never that it ran
+    assert "acknowledged the workbench posture and sent" in event["message"] and "POST" in event["message"]
+    assert "detonated" not in event["message"]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_an_acknowledged_detonator_write_writes_one_logs_event(tdc, client, monkeypatch, relayed, method):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, kernel_debug=True, read_at="t"))
+    r = client.open("/api/detonator/Foo/../submissions", method=method, json={"acknowledge_posture": "yes"})
+    assert r.status_code == 200
+    [event] = _acknowledgements(tdc)
+    assert event["fields"]["path"] == "submissions" and event["fields"]["visible"] == "kernel_debug"
+
+
+def test_an_acknowledgement_on_the_normal_box_writes_nothing(tdc, client, monkeypatch, passthrough):
+    monkeypatch.setattr(tdc, "_posture", lambda: copy.deepcopy(NORMAL))
+    assert client.post("/api/agent/execute?acknowledge_posture=1").status_code == 200
+    assert _acknowledgements(tdc) == []
+
+
+def test_an_acknowledged_submit_writes_no_passthrough_event(tdc, client, monkeypatch, submit_box):
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    submit(client, b"MZ...", acknowledge_posture="1")
+    assert _acknowledgements(tdc) == []
+
+
+def test_an_event_that_cannot_be_stored_does_not_stop_the_detonation(tdc, client, monkeypatch, passthrough):
+    class Broken:
+        def add(self, *a, **kw):
+            raise RuntimeError("full")
+    monkeypatch.setattr(tdc, "_posture", lambda: dict(NORMAL, testsigning=True))
+    monkeypatch.setattr(tdc, "_logs", Broken())
+    assert client.post("/api/agent/execute?acknowledge_posture=1").status_code == 200
+    assert len(passthrough.sent) == 1

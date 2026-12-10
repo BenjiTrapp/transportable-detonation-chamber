@@ -270,6 +270,10 @@
     --drivers-state-allowed-rgb: var(--cp-amber-rgb);
     --drivers-state-unknown: #7a6fa0;
     --drivers-state-unknown-rgb: 122, 111, 160;
+    /* the banner when the box only can do workbench work: the violet of the palette, not red,
+       not amber, not green */
+    --drivers-posture-capable: var(--cp-violet);
+    --drivers-posture-capable-rgb: var(--cp-violet-rgb);
     /* EDR HUNTING: a part the definition names and the source does not have, dimmed and never
        green (the other states of the tab take the severities) */
     --edr-state-expected: #9d8fc9;

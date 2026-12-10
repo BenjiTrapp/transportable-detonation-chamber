@@ -479,6 +479,7 @@ function switchTab(tabName) {
         networkRecordShown();
     }
     if (tabName === 'submit') {
+        submitLoadPosture();
         refreshSubmissions();
     }
     if (tabName === 'etw') {
@@ -8224,6 +8225,8 @@ async function viewDetonationResult(lbHash, sha256, pid, filename) {
     }
     html += `</div>`;
 
+    html += submitPostureLine(detData && detData.submission_posture);
+
     // --- Verdict banner ---
     if (verdict && verdict.label) {
         const cls = verdict.label === 'MALICIOUS' ? 'malicious' : (verdict.label === 'SUSPICIOUS' ? 'suspicious' : 'clean');
@@ -9518,6 +9521,70 @@ function submitErrorText(data) {
     return `Error: ${JSON.stringify(data)}`;
 }
 
+// The posture of the box, as the Submit tab says it. Only the workbench posture is said here: a sample detonated in
+// it sees a difference, so the tab warns before the click, and the server asks again at the click. The other three
+// postures show nothing in this tab; the DRIVERS tab names them. The stance is worked out by driverPostureStance
+// from the six switches, the one rule of the DRIVERS tab, and the words are the `means` of the switches it names.
+function submitPostureHtml(posture) {
+    if (driverPostureStance(posture) !== 'workbench') return '';
+    const means = driverPostureChips(posture).filter(chip => chip.stance === 'workbench').map(chip => chip.means);
+    return '<div class="submit-posture" role="alert">'
+        + '<span class="submit-posture-said">This box stands in the workbench posture: '
+        + `${escapeHtml(means.join('; '))}. A sample detonated now sees this and behaves differently, and `
+        + 'Detonate will ask before it starts.</span> '
+        + '<a href="#" class="submit-posture-link" onclick="switchTab(\'drivers\'); return false;">DRIVERS tab</a></div>';
+}
+
+let _submitPostureGen = 0;
+
+// A posture that could not be read is said, not hidden: a warning that was true must not turn into a calm silence
+const SUBMIT_POSTURE_UNREAD_HTML = '<div class="submit-posture submit-posture-unread">The posture of this box could not be read just now; '
+    + 'Detonate will still ask if the box stands in the workbench posture.</div>';
+
+// Read the posture and show it above the form; the server asks at the click whatever this read says
+async function submitLoadPosture() {
+    const gen = ++_submitPostureGen;
+    const slot = document.getElementById('submit-posture');
+    if (!slot) return;
+    let html = '';
+    try {
+        const resp = await fetch('/api/posture');
+        html = resp.ok ? submitPostureHtml(await resp.json()) : SUBMIT_POSTURE_UNREAD_HTML;
+    } catch (e) {
+        html = SUBMIT_POSTURE_UNREAD_HTML;
+    }
+    if (gen !== _submitPostureGen) return;
+    slot.innerHTML = html;
+    slot.hidden = !html;
+}
+
+// A refusal of the workbench posture: 409 with `posture_refused`. The busy 409 of an online submission has no such key
+function submitPostureRefused(resp, data) {
+    return !!resp && resp.status === 409 && !!data && typeof data === 'object' && data.posture_refused === true;
+}
+
+// The one question: the server's sentence, asked as it came
+function submitPostureAsk(data) {
+    const said = typeof data.error === 'string' && data.error ? data.error
+        : 'This box stands in the workbench posture. Detonate anyway?';
+    // The server's sentence as it came, then the page's own line: what the two buttons of the confirm do
+    return typeof window !== 'undefined' && typeof window.confirm === 'function'
+        && window.confirm(`${said}\n\nOK detonates anyway; Cancel sends nothing.`) === true;
+}
+
+// What a result says of the posture it was detonated in: a line for the workbench posture only
+function submitPostureLine(posture) {
+    if (!posture || typeof posture !== 'object' || posture.stance !== 'workbench') return '';
+    const names = Array.isArray(posture.visible) ? posture.visible : [];
+    const said = names.map(name => {
+        const known = DRIVER_POSTURE.find(switchOf => switchOf.key === name);
+        return known ? known.means : String(name);
+    }).join('; ');
+    return `<div class="submit-posture submit-posture-line">Detonated in the workbench posture${said ? `: ${escapeHtml(said)}` : ''}.</div>`;
+}
+
+let _submitInFlight = false;
+
 async function submitSample() {
     const input = document.getElementById('file-input');
     const target = document.getElementById('submit-target').value;
@@ -9526,6 +9593,9 @@ async function submitSample() {
     const result = document.getElementById('submit-result');
 
     if (!input.files.length) return;
+    // one request at a time: a second click, or Enter, while one is in flight starts nothing
+    if (_submitInFlight) return;
+    _submitInFlight = true;
 
     btn.disabled = true;
     btn.textContent = 'Detonating...';
@@ -9543,8 +9613,24 @@ async function submitSample() {
 
     try {
         LoadingSpinner.start();
-        const resp = await fetch('/api/submit', { method: 'POST', body: formData });
+        let resp = await fetch('/api/submit', { method: 'POST', body: formData });
         let data = await resp.json();
+        if (submitPostureRefused(resp, data)) {
+            // Asked once. A second refusal after the acknowledgement is shown as the error it is, and never asked again.
+            if (!submitPostureAsk(data)) {
+                LoadingSpinner.stop();
+                result.className = 'submit-result visible warning';
+                result.textContent = 'Nothing was detonated: this box stands in the workbench posture and you did not confirm. '
+                    + 'The sample was not sent.';
+                btn.disabled = false;
+                btn.textContent = 'Detonate';
+                _submitInFlight = false;
+                return;
+            }
+            formData.append('acknowledge_posture', '1');
+            resp = await fetch('/api/submit', { method: 'POST', body: formData });
+            data = await resp.json();
+        }
         let ok = resp.ok;
         if (resp.status === 202 && data && data.submission) {
             // An isolated submission (Ruling 187): the answer comes at once, the session's start, the agent and the
@@ -9556,7 +9642,11 @@ async function submitSample() {
         }
         LoadingSpinner.stop();
 
-        if (ok) {
+        if (submitPostureRefused(resp, data)) {
+            // refused again after the acknowledgement: the sentence of the server, as an error
+            result.className = 'submit-result visible error';
+            result.textContent = submitErrorText(data);
+        } else if (ok) {
             result.className = 'submit-result visible success';
             renderDetonationResults(data, result);
         } else {
@@ -9569,6 +9659,7 @@ async function submitSample() {
         result.textContent = `Network error: ${e.message}`;
     }
 
+    _submitInFlight = false;
     btn.disabled = false;
     btn.textContent = 'Detonate';
     networkSessionKick();
@@ -9871,7 +9962,7 @@ function renderDetonationPanels(data) {
 
     _detRawPayloads = [];
     state.detonationNetwork = data && data.network ? networkReportOf(data) : null;
-    let html = '';
+    let html = submitPostureLine(data && data.submission_posture);
 
     // --- Verdict banner (aggregated CLEAN / SUSPICIOUS / MALICIOUS) ---
     if (data.verdict && data.verdict.label) {
@@ -20265,12 +20356,24 @@ async function lbRunAnalysis(type, md5) {
     if (!md5) return;
     showToast('info', 'LitterBox', `Starting ${type} analysis...`, 3000);
     try {
-        const resp = await fetch(`/api/litterbox/analyze/${type}/${md5}`, { method: 'POST' });
+        const url = `/api/litterbox/analyze/${type}/${md5}`;
+        let resp = await fetch(url, { method: 'POST' });
+        let text = resp.ok ? '' : await resp.text();
+        let refusal = null;
+        try { refusal = JSON.parse(text); } catch (e) { refusal = null; }
+        if (submitPostureRefused(resp, refusal)) {
+            // Asked once, as the Submit tab does: a second refusal is shown below and never asked again
+            if (!submitPostureAsk(refusal)) {
+                showToast('warning', 'LitterBox', `The ${type} analysis was not started: you did not confirm the workbench posture.`, 5000);
+                return;
+            }
+            resp = await fetch(`${url}?acknowledge_posture=1`, { method: 'POST' });
+            text = resp.ok ? '' : await resp.text();
+        }
         if (resp.ok) {
             showToast('success', 'LitterBox', `${type} analysis started for ${md5.substring(0,8)}...`, 4000);
             setTimeout(refreshLitterbox, 5000);
         } else {
-            const text = await resp.text();
             showToast('error', 'Analysis failed', text.substring(0, 150), 5000);
         }
     } catch (e) {
@@ -32947,8 +33050,9 @@ function binaryGraphMetricGo(id) {
 //
 // The posture banner stands over all of it (/api/posture) because no finding
 // here is readable without it, and it is the one thing in this tab that may be
-// red: a box in the workbench posture answers differently, and so does a sample
-// detonated in it. `makemeppl` of the posture is read off the loaded kernel
+// red: a box in the workbench posture - one switch a sample can see is away from
+// a detonation chamber - answers differently, and so does a sample detonated in
+// it. A box where a switch only loosens what may load is not red. `makemeppl` of the posture is read off the loaded kernel
 // modules, so it means *loaded*, never *registered*.
 //
 // Three words, and not one of them means what it looks like:
@@ -32972,19 +33076,30 @@ function binaryGraphMetricGo(id) {
 // catalog link is only a link when it is http(s).
 const DRIVER_STATES = ['blocked', 'allowed', 'unknown'];
 // The posture, in the order the banner reads it: the switch, what it is called,
-// the words of its two positions and the value that puts the box in the
-// workbench posture (the design's table: MakeMePPL needs test signing on and
-// Secure Boot and HVCI off, the kd session needs kernel debugging on, loading a
-// driver needs the blocklist off). MakeMePPL is read off the loaded kernel
-// modules, so its words are loaded and not loaded: `sc query` would say
-// "registered", which is a weaker thing and not what the banner means.
+// the words of its two positions, the value that puts it away from a detonation
+// chamber, which group it is in and what that means. `visible` switches change
+// what a sample can read (test signing: the watermark and the code-integrity
+// options; kernel debugging: KdDebuggerEnabled; MakeMePPL: a tool driver in the
+// module list), so a box with one of them on is in the `workbench` posture and
+// that is the red one. `capable` switches only allow a workbench box to load what
+// a normal one refuses (Secure Boot, HVCI, the blocklist off) and change nothing a
+// sample reads. MakeMePPL is read off the loaded kernel modules, so its words are
+// loaded and not loaded: `sc query` would say "registered", which is a weaker
+// thing and not what the banner means. The table and `means` are kept equal to
+// webui/driver_posture.py SWITCHES by a test.
 const DRIVER_POSTURE = [
-    { key: 'secure_boot', label: 'Secure Boot', words: ['on', 'off'], workbench: false },
-    { key: 'hvci', label: 'HVCI', words: ['on', 'off'], workbench: false },
-    { key: 'blocklist', label: 'MS driver blocklist', words: ['on', 'off'], workbench: false },
-    { key: 'testsigning', label: 'Test signing', words: ['on', 'off'], workbench: true },
-    { key: 'kernel_debug', label: 'Kernel debugging', words: ['on', 'off'], workbench: true },
-    { key: 'makemeppl', label: 'MakeMePPL', words: ['loaded', 'not loaded'], workbench: true },
+    { key: 'secure_boot', label: 'Secure Boot', words: ['on', 'off'], workbench: false, group: 'capable',
+      means: 'Secure Boot is off: unsigned boot components and test-signed drivers can load' },
+    { key: 'hvci', label: 'HVCI', words: ['on', 'off'], workbench: false, group: 'capable',
+      means: 'HVCI is off: drivers that memory integrity would refuse can load' },
+    { key: 'blocklist', label: 'MS driver blocklist', words: ['on', 'off'], workbench: false, group: 'capable',
+      means: 'the vulnerable-driver blocklist is off: drivers Microsoft denies can load' },
+    { key: 'testsigning', label: 'Test signing', words: ['on', 'off'], workbench: true, group: 'visible',
+      means: 'test signing is on: Windows draws a watermark and a sample can read the code-integrity options' },
+    { key: 'kernel_debug', label: 'Kernel debugging', words: ['on', 'off'], workbench: true, group: 'visible',
+      means: 'kernel debugging is on: every process can read KdDebuggerEnabled' },
+    { key: 'makemeppl', label: 'MakeMePPL', words: ['loaded', 'not loaded'], workbench: true, group: 'visible',
+      means: 'MakeMePPL is loaded: a sample that lists the kernel modules sees a tool driver' },
 ];
 // Where a driver was found, strongest claim first (driver_inventory.SOURCES)
 const DRIVER_SOURCES = {
@@ -33103,40 +33218,78 @@ function driversNumber(value) {
 // --- The posture of the box ---------------------------------------------------
 
 // One chip per switch: what it is called, the word it stands at, which posture
-// that word belongs to, and the reason the read gives for it. A switch nothing
-// could read is `unread` and never "off" - the default of a value Windows does
-// not write is not ours to know, and "off" would be an answer.
+// that word belongs to, and the reason the read gives for it. Only a real boolean
+// is a reading: a switch nothing could read, or one that came as anything else, is
+// `unread` and never "off" - the default of a value Windows does not write is not
+// ours to know, and "off" would be an answer. A switch away from a detonation
+// chamber is `workbench` when a sample can see it and `capable` when it only
+// allows; the others are `detonation`.
 function driverPostureChips(posture) {
     const read = posture && typeof posture === 'object' ? posture : {};
     const detail = read.detail && typeof read.detail === 'object' ? read.detail : {};
     return DRIVER_POSTURE.map(switchOf => {
-        const value = read[switchOf.key];
-        const stance = value === null || value === undefined ? 'unread'
-            : value === switchOf.workbench ? 'workbench' : 'detonation';
+        const value = typeof read[switchOf.key] === 'boolean' ? read[switchOf.key] : null;
+        const stance = value === null ? 'unread'
+            : value !== switchOf.workbench ? 'detonation'
+            : switchOf.group === 'visible' ? 'workbench' : 'capable';
         return {
-            key: switchOf.key, label: switchOf.label,
+            key: switchOf.key, label: switchOf.label, group: switchOf.group, means: switchOf.means,
             word: stance === 'unread' ? 'not read' : switchOf.words[value ? 0 : 1],
             stance, detail: typeof detail[switchOf.key] === 'string' ? detail[switchOf.key] : '',
         };
     });
 }
 
-// Which posture the box stands in: `workbench` as soon as one switch stands
-// there, `unread` while nothing does but a switch could not be read, and
-// `detonation` only when every one of the six was read and none is workbench.
+// Which posture the box stands in, worked out here from the six switches and never
+// taken from a `stance` key: the same rule serves a stored record, which has none,
+// and the live answer, and it is the one of driver_posture.stance. `workbench` as
+// soon as a switch a sample can see is away from a detonation chamber, else
+// `unread` while one of those could not be read, else `capable` when a switch
+// that only allows is away, else `detonation`. An unread switch that only allows
+// colours nothing; it is named by its chip.
 function driverPostureStance(posture) {
     const chips = driverPostureChips(posture);
     if (chips.some(chip => chip.stance === 'workbench')) return 'workbench';
-    return chips.some(chip => chip.stance === 'unread') ? 'unread' : 'detonation';
+    if (chips.some(chip => chip.stance === 'unread' && chip.group === 'visible')) return 'unread';
+    return chips.some(chip => chip.stance === 'capable') ? 'capable' : 'detonation';
 }
 
+// The sentence of the banner. {visible}, {capable} and {unread} are the `means` of
+// the switches of that stance, joined by "; ", and the names of the ones nothing read.
+// A detonation or capable box with a switch nothing read cannot say that all six were
+// looked at: it says so of the ones that were, and names the others (`alsoUnread`).
+// Only a submission's own result carries the posture; a passthrough's run is the
+// service's. A capable box has loosened what may load, which is not yet the
+// workbench posture: while Secure Boot was read on, it cannot be switched on
+// (`secureBootOn`).
 const DRIVER_POSTURE_SAID = {
-    workbench: 'This box stands in the workbench posture. A sample detonated now behaves differently, and every '
-        + 'finding below was taken in this state: each record keeps its own copy of it.',
+    workbench: 'This box stands in the workbench posture: {visible}. A sample detonated now sees this and behaves '
+        + "differently, and a submission's result carries the posture.",
+    capable: 'A switch that only loosens what may load stands away from a detonation chamber: {capable}. '
+        + 'A sample sees none of this.',
+    secureBootOn: ' Secure Boot is on, so the workbench posture cannot be switched on yet.',
     detonation: 'This box stands in the detonation posture: none of the six switches is away from it.',
-    unread: 'The posture of this box is not fully known: a switch below could not be read, and a switch nothing '
-        + 'read is not "off".',
+    alsoUnread: ' {unread} could not be read, and a switch nothing read is not "off".',
+    detonationUnread: 'This box stands in the detonation posture: none of the switches that were read is away from it.',
+    unread: 'Whether a sample would see a difference is not known: {unread} could not be read, and a switch '
+        + 'nothing read is not "off".',
 };
+
+// How a record or a pass says which posture it was taken in. It names the switches
+// a sample can see in the workbench case and, in the capable one, only the switches
+// that loosened what may load; a posture with a switch nothing read is not called a
+// detonation posture.
+function driversPostureTaken(posture) {
+    const chips = driverPostureChips(posture);
+    const named = stance => chips.filter(chip => chip.stance === stance).map(chip => `${chip.label} ${chip.word}`).join(', ');
+    const stance = driverPostureStance(posture);
+    if (stance === 'workbench') return `Taken in the workbench posture: ${named('workbench')}.`;
+    if (stance === 'unread') return 'Taken in a posture that is not fully known.';
+    if (stance === 'capable') {
+        return `Taken on a box where a switch that only loosens what may load stood away from a detonation chamber: ${named('capable')}.`;
+    }
+    return 'Taken in the detonation posture.';
+}
 
 function driversPostureHtml(posture, error) {
     if (error) {
@@ -33149,13 +33302,23 @@ function driversPostureHtml(posture, error) {
             + '<span class="drivers-posture-said">The posture of this box has not been read yet.</span></div>';
     }
     const stance = driverPostureStance(posture);
-    const chips = driverPostureChips(posture).map(chip =>
+    const read = driverPostureChips(posture);
+    const listed = (of, say, joiner) => read.filter(chip => chip.stance === of).map(say).join(joiner);
+    const unreadAlso = stance === 'detonation' || stance === 'capable' ? read.some(chip => chip.stance === 'unread') : false;
+    const secureBootOn = stance === 'capable' && posture.secure_boot === true;
+    const said = (DRIVER_POSTURE_SAID[stance === 'detonation' && unreadAlso ? 'detonationUnread' : stance]
+        + (secureBootOn ? DRIVER_POSTURE_SAID.secureBootOn : '')
+        + (unreadAlso ? DRIVER_POSTURE_SAID.alsoUnread : ''))
+        .replace('{visible}', () => listed('workbench', chip => chip.means, '; '))
+        .replace('{capable}', () => listed('capable', chip => chip.means, '; '))
+        .replace('{unread}', () => listed('unread', chip => chip.label, ', '));
+    const chips = read.map(chip =>
         `<span class="drivers-posture-chip" data-stance="${cssToken(chip.stance)}" title="${escapeHtml(chip.detail)}">`
         + `<span class="drivers-posture-name">${escapeHtml(chip.label)}</span>`
         + `<span class="drivers-posture-word">${escapeHtml(chip.word)}</span></span>`).join('');
     const when = posture.read_at ? ` <span class="drivers-muted">read ${escapeHtml(formatAlertTime(posture.read_at))}</span>` : '';
     return `<div class="drivers-posture-box" data-stance="${cssToken(stance)}">`
-        + `<span class="drivers-posture-said">${escapeHtml(DRIVER_POSTURE_SAID[stance])}</span>${when}`
+        + `<span class="drivers-posture-said">${escapeHtml(said)}</span>${when}`
         + `<div class="drivers-posture-chips">${chips}</div></div>`;
 }
 
@@ -33503,12 +33666,8 @@ function driversRecordPostureHtml(record) {
             + 'a row of the list' + (record && record.sha256 ? '.' : ', which a record without a digest has no way to.')
             + '</p>';
     }
-    const chips = driverPostureChips(posture);
-    const away = chips.filter(chip => chip.stance === 'workbench');
-    const unread = chips.filter(chip => chip.stance === 'unread');
-    const said = away.length
-        ? `Taken in the workbench posture: ${away.map(chip => `${chip.label} ${chip.word}`).join(', ')}.`
-        : 'Taken in the detonation posture.';
+    const unread = driverPostureChips(posture).filter(chip => chip.stance === 'unread');
+    const said = driversPostureTaken(posture);
     const missed = unread.length
         ? ` ${unread.map(chip => chip.label).join(', ')} could not be read when the record was made.`
         : '';
@@ -33663,7 +33822,6 @@ function driversPassHtml(label, pass) {
     const state = String(one.state || 'not_run');
     const limits = (Array.isArray(one.limits) ? one.limits : []).map(String);
     const posture = one.posture && typeof one.posture === 'object' ? one.posture : null;
-    const away = posture ? driverPostureChips(posture).filter(chip => chip.stance === 'workbench') : [];
     let html = `<div class="drivers-pass" data-state="${cssToken(state)}">`
         + `<span class="drivers-pass-name">${escapeHtml(label)}</span>`
         + `<span class="drivers-pass-state">${escapeHtml(state.replace(/_/g, ' '))}</span>`;
@@ -33674,9 +33832,7 @@ function driversPassHtml(label, pass) {
     if (state === 'not_run') html += '<p class="drivers-note">This pass has not been run on this record, so it says nothing about the file.</p>';
     if (one.detail) html += `<p class="drivers-note">${escapeHtml(String(one.detail))}</p>`;
     if (posture) {
-        html += `<p class="drivers-note">${escapeHtml(away.length
-            ? `Taken in the workbench posture: ${away.map(chip => `${chip.label} ${chip.word}`).join(', ')}.`
-            : 'Taken in the detonation posture.')}</p>`;
+        html += `<p class="drivers-note">${escapeHtml(driversPostureTaken(posture))}</p>`;
     }
     if (limits.length) html += `<ul class="drivers-limits">${limits.map(limit => `<li>${escapeHtml(limit)}</li>`).join('')}</ul>`;
     return html + '</div>';

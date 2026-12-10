@@ -529,6 +529,7 @@ transportable-detonation-chamber/
 │   ├── edr_system.py              # EDR HUNTING tab: processes with their protection level, services and minifilters, read without a driver
 │   ├── driver_static.py           # DRIVERS tab: a driver's imports and strings read into findings, and its signature chain
 │   ├── driver_code.py             # DRIVERS tab: DriverEntry, the IOCTL handler and its codes, read from a rizin session's answers
+│   ├── driver_posture.py          # DRIVERS tab: the six posture switches in their two groups, and which stance the box stands in
 │   ├── data/                      # Offline geo index (iptoasn.com, CC0) and country centroids; `make geoip` refreshes it
 │   ├── memory_baseline.json       # Host memory baseline (git-ignored)
 │   ├── dev_server.py              # Dev server with live-reload

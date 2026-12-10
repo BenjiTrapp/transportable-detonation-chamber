@@ -537,16 +537,105 @@ def tdc_process_lookup(name: str) -> str:
 # --- Submissions & Detonation ---
 
 
+# The six posture switches in the order the API lists them: name, group, and the value that puts the box in
+# the workbench posture. The texts are a copy of webui/driver_posture.py SWITCHES (this server does not import
+# the web UI); tests/test_mcp.py holds the two together.
+_POSTURE_ORDER = (("testsigning", "visible", True), ("kernel_debug", "visible", True),
+                  ("makemeppl", "visible", True), ("secure_boot", "capable", False),
+                  ("hvci", "capable", False), ("blocklist", "capable", False))
+_POSTURE_MEANS = {
+    "testsigning": "test signing is on: Windows draws a watermark and a sample can read the code-integrity options",
+    "kernel_debug": "kernel debugging is on: every process can read KdDebuggerEnabled",
+    "makemeppl": "MakeMePPL is loaded: a sample that lists the kernel modules sees a tool driver",
+    "secure_boot": "Secure Boot is off: unsigned boot components and test-signed drivers can load",
+    "hvci": "HVCI is off: drivers that memory integrity would refuse can load",
+    "blocklist": "the vulnerable-driver blocklist is off: drivers Microsoft denies can load",
+}
+_POSTURE_STANCES = {
+    "workbench": "a switch a sample can see is on - a sample detonated now sees it and behaves differently, "
+                 "so a submission has to acknowledge it",
+    "unread": "a switch a sample could see could not be read - whether a sample sees a difference is not known",
+    "capable": "a switch that only loosens what may load stands away from a detonation chamber; a sample sees "
+               "nothing different from a normal box",
+    "detonation": "a sample sees nothing different and nothing is loosened: the detonation posture",
+}
+
+
 @mcp.tool()
-def tdc_submit_file(file_path: str, target: str = "both") -> str:
+def tdc_posture() -> str:
+    """Read the posture of the box: which stance it stands in and each of the six switches.
+
+    The stance says what a sample would see: 'workbench' (a switch a sample can see is on: test signing,
+    kernel debugging, a loaded MakeMePPL - a sample behaves differently, and tdc_submit_file refuses
+    until acknowledged), 'unread' (such a switch could not be read), 'capable' (Secure Boot, HVCI or the driver
+    blocklist is off: a switch that only loosens what may load stands away from a detonation chamber, a sample
+    sees nothing; with Secure Boot on the workbench posture cannot be switched on yet) or 'detonation'. A switch
+    nothing could read is 'not read' with the reason, never 'off'. This only reads; no tool changes the posture - that is a
+    script run in the guest and a make target on the host.
+    """
+    r = _get("/api/posture")
+    if not isinstance(r, dict):
+        return "Unexpected answer from /api/posture"
+    if r.get("error"):
+        return f"Error: {r['error']}"
+    stance = r.get("stance")
+    said = _POSTURE_STANCES.get(stance, "not a stance this server knows")
+    if stance == "capable" and r.get("secure_boot") is True:
+        said += ". Secure Boot is on, so the workbench posture cannot be switched on yet."
+    lines = [f"Stance: {stance or '?'} - {said}"]
+    detail = r.get("detail") if isinstance(r.get("detail"), dict) else {}
+    for name, group, workbench in _POSTURE_ORDER:
+        value = r.get(name)
+        if not isinstance(value, bool):
+            lines.append(f"  {name} ({group}): not read: {_one_line(detail.get(name) or 'no reason given', 200)}")
+            continue
+        line = f"  {name} ({group}): {'on' if value else 'off'}"
+        if value is workbench:
+            line += f" - {_POSTURE_MEANS[name]}"
+        lines.append(line)
+    lines.append(f"Read at: {r.get('read_at') or '?'}")
+    return "\n".join(lines)
+
+
+def _post_submit(data: dict, files: dict, timeout: float) -> dict:
+    """POST /api/submit; the one 4xx it answers as a body is the posture refusal, every other one raises."""
+    r = httpx.post(f"{TDC_BASE_URL}/api/submit", data=data, files=files, timeout=timeout, headers=_mcp_headers())
+    if r.status_code == 409:
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and body.get("posture_refused"):
+            return body
+    _raise_with_body(r)
+    return r.json()
+
+
+def _posture_refusal_text(body: dict) -> str:
+    visible = [n for n in (body.get("visible") or []) if isinstance(n, str)]
+    lines = [f"Not submitted: nothing was detonated. The box stands in the {body.get('stance') or 'workbench'} "
+             "posture, and a sample detonated now sees this and behaves differently:"]
+    lines += [f"  {name}: {_POSTURE_MEANS.get(name, 'on')}" for name in visible]
+    lines.append("To detonate anyway, call tdc_submit_file again with acknowledge_posture=True; the result will "
+                 "carry the posture. tdc_posture shows all six switches.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def tdc_submit_file(file_path: str, target: str = "both", acknowledge_posture: bool = False) -> str:
     """Submit a malware sample for detonation and analysis.
 
     The file is sent to DetonatorAgent for execution and optionally to LitterBox for
     static+dynamic analysis. Sysmon, Rustinel, and Fibratus will monitor the execution.
 
+    While the box stands in the workbench posture (see tdc_posture) a sample would see test signing, kernel
+    debugging or a MakeMePPL driver, so the submission is refused with the switches named and nothing is
+    detonated. Acknowledging it detonates anyway, and the submission carries the posture it was made in.
+
     Args:
         file_path: Local path to the file to submit
         target: Where to submit - 'agent' (execute only), 'litterbox' (analyze only), 'both' (default)
+        acknowledge_posture: True to detonate although the box stands in the workbench posture (default False)
     """
     if not os.path.isfile(file_path):
         return f"Error: File not found: {file_path}"
@@ -555,10 +644,14 @@ def tdc_submit_file(file_path: str, target: str = "both") -> str:
     with open(file_path, "rb") as f:
         files = {"file": (filename, f)}
         data = {"target": target}
+        if acknowledge_posture:
+            data["acknowledge_posture"] = "1"
         # target=both runs agent, upload, static and dynamic analysis in one
         # request (up to ~11 min); a shorter client timeout reported a failure
         # for a detonation that had in fact started.
-        result = _post("/api/submit", data=data, files=files, timeout=720.0)
+        result = _post_submit(data, files, timeout=720.0)
+    if isinstance(result, dict) and result.get("posture_refused"):
+        return _posture_refusal_text(result)
     return json.dumps(result, indent=2, default=str)
 
 

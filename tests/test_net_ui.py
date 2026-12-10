@@ -2581,7 +2581,7 @@ def test_the_blocked_attempts_say_which_source_saw_each():
 
 
 SUBMIT_FNS = ["submitSample", "submitFollow", "submitFollowHtml", "submitPassthroughNames", "networkText", "escapeHtml",
-              "submitErrorText"]
+              "submitErrorText", "submitPostureRefused", "submitPostureAsk"]
 
 
 def _submit_page(script, answers):
@@ -2611,7 +2611,7 @@ def _submit_page(script, answers):
         globalThis.setTimeout = (fn, ms) => { seen.html.push(els['submit-result'].innerHTML); fn(); return 0; };
     """.replace("ANSWERS", json.dumps(answers))
     return _run_node(SUBMIT_FNS, head + "(async () => {\n" + script + "\n})().catch(e => { console.error(e.stack); process.exit(1); });",
-                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000; const SUBMIT_READ_MS = 10000;")
+                     "const SUBMIT_FOLLOW_MS = 2000; const SUBMIT_FOLLOW_MAX_MS = 1200000; const SUBMIT_READ_MS = 10000; let _submitInFlight = false;")
 
 
 ACCEPTED = {"submission": {"id": "S1", "phase": "pending"}, "network_session": {"id": "N1", "mode": "isolated"},

@@ -15,6 +15,8 @@
     .\make.ps1 deploy
     .\make.ps1 deploy-restart
     .\make.ps1 submit -File .\sample.exe -Target both
+    .\make.ps1 submit -File .\sample.exe -Ack
+    .\make.ps1 workbench-prep -VMName DetonationChamber
 #>
 
 param(
@@ -24,7 +26,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers','symbols','workbench-vm',
+        'site','site-serve','submit','loldrivers','workbench-prep','symbols','workbench-vm',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -47,6 +49,16 @@ param(
     [Parameter()]
     [ValidateSet('hyperv','virtualbox')]
     [string]$Provider = 'hyperv',
+
+    # The Hyper-V VM that workbench-prep stops, switches and starts: the
+    # detonation chamber's name in the Vagrantfile unless another is named.
+    [Parameter()]
+    [string]$VMName = 'DetonationChamber',
+
+    # submit and test: send acknowledge_posture=1, which detonates although the
+    # box stands in the workbench posture (the Makefile's ACK=1)
+    [Parameter()]
+    [switch]$Ack,
 
     # The documentation website: the build folder and the port the local
     # preview listens on - the same two knobs the Makefile has (SITE_DIR,
@@ -182,8 +194,11 @@ switch ($Target) {
         # Hyper-V VM, with no emulation and no script of ours.
         Write-Host "[workbench-vm] On Windows an x64 workbench is a normal Hyper-V VM:" -ForegroundColor Cyan
         Write-Host "    make a Gen2 VM, 'Set-VMFirmware -EnableSecureBoot Off' while it is off," -ForegroundColor Gray
-        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1," -ForegroundColor Gray
-        Write-Host "    install-makemeppl.ps1 in it, then turn Secure Boot off and test signing on." -ForegroundColor Gray
+        Write-Host "    install Windows x64, then deploy and run install-debuggers.ps1 in it," -ForegroundColor Gray
+        Write-Host "    then scripts\set-workbench-mode.ps1 -On -Reboot (test signing and kernel" -ForegroundColor Gray
+        Write-Host "    debugging on; Secure Boot is already off), after that reboot" -ForegroundColor Gray
+        Write-Host "    install-makemeppl.ps1 (it rolls back without test signing), then" -ForegroundColor Gray
+        Write-Host "    scripts\probe-local-kd.ps1." -ForegroundColor Gray
         Write-Host "    That box is a workbench, not a detonation chamber." -ForegroundColor Yellow
     }
 
@@ -225,6 +240,21 @@ switch ($Target) {
             Write-Host "[loldrivers] not everything was refreshed - see prebuilt\loldrivers\SOURCES.md" -ForegroundColor Yellow
             exit $LASTEXITCODE
         }
+    }
+
+    'workbench-prep' {
+        # The step before 'C:\tdc\scripts\set-workbench-mode.ps1 -On' in the
+        # guest, which refuses while Secure Boot is on: the VM is stopped, its
+        # firmware's Secure Boot is turned off, and it is started again. The
+        # in-guest step is not run from here - no route and no make target
+        # changes the posture of the box except that script. -VMName names the
+        # VM (default: the chamber's), and the target says which one it acts on.
+        Write-Host "[workbench-prep] Acting on the Hyper-V VM $VMName (-VMName names another)." -ForegroundColor Cyan
+        Stop-VM -Name $VMName -Force
+        Set-VMFirmware -VMName $VMName -EnableSecureBoot Off
+        Start-VM -Name $VMName
+        Write-Host "[workbench-prep] Secure Boot is off in the firmware of $VMName." -ForegroundColor Cyan
+        Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
     }
 
     'docs' {
@@ -516,6 +546,7 @@ switch ($Target) {
             Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_posture.py' -Destination 'C:\DetonationChamberUI\driver_posture.py' -ToSession $s -Force
             Copy-Item 'webui\templates\index.html' -Destination 'C:\DetonationChamberUI\templates\index.html' -ToSession $s -Force
             Copy-Item 'webui\static\css\style.css' -Destination 'C:\DetonationChamberUI\static\css\style.css' -ToSession $s -Force
             Copy-Item 'webui\static\css\theme-layout.css' -Destination 'C:\DetonationChamberUI\static\css\theme-layout.css' -ToSession $s -Force
@@ -539,7 +570,7 @@ switch ($Target) {
             }
             # Install scripts for the tool updates, the logging set-up and the way out of ISOLATED
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\tdc\scripts' -Force | Out-Null }
-            foreach ($installScript in @(Get-ChildItem 'scripts' -Filter 'install-*.ps1') + @(Get-Item 'scripts\configure-logging.ps1', 'scripts\tdc-unisolate.ps1', 'scripts\build-binary-graph.ps1')) {
+            foreach ($installScript in @(Get-ChildItem 'scripts' -Filter 'install-*.ps1') + @(Get-Item 'scripts\configure-logging.ps1', 'scripts\tdc-unisolate.ps1', 'scripts\build-binary-graph.ps1', 'scripts\set-workbench-mode.ps1')) {
                 Copy-Item $installScript.FullName -Destination "C:\tdc\scripts\$($installScript.Name)" -ToSession $s -Force
             }
             Write-Host "[deploy] Files synced successfully." -ForegroundColor Green
@@ -619,6 +650,7 @@ switch ($Target) {
             Copy-Item 'webui\edr_system.py' -Destination 'C:\DetonationChamberUI\edr_system.py' -ToSession $s -Force
             Copy-Item 'webui\driver_static.py' -Destination 'C:\DetonationChamberUI\driver_static.py' -ToSession $s -Force
             Copy-Item 'webui\driver_code.py' -Destination 'C:\DetonationChamberUI\driver_code.py' -ToSession $s -Force
+            Copy-Item 'webui\driver_posture.py' -Destination 'C:\DetonationChamberUI\driver_posture.py' -ToSession $s -Force
             # What the modules need at run time: the FIREWALL data and the way out of ISOLATED
             Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\DetonationChamberUI\data', 'C:\DetonationChamberUI\static\data', 'C:\tdc\scripts' -Force | Out-Null }
             foreach ($dataDir in @('data', 'static\data')) {
@@ -751,7 +783,11 @@ switch ($Target) {
         $fileBytes = [IO.File]::ReadAllBytes((Resolve-Path $testFile))
         $enc = [Text.Encoding]::GetEncoding('iso-8859-1')
         $nl = "`r`n"
-        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary--${nl}"
+        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}"
+        if ($Ack) {
+            $body += "--$boundary${nl}Content-Disposition: form-data; name=`"acknowledge_posture`"${nl}${nl}1${nl}"
+        }
+        $body += "--$boundary--${nl}"
         try {
             $r = Invoke-WebRequest -Uri "$WebuiUrl/api/submit" -Method POST `
                 -ContentType "multipart/form-data; boundary=$boundary" `
@@ -760,12 +796,21 @@ switch ($Target) {
             $r.Content | ConvertFrom-Json | Format-List
         } catch {
             Write-Host "[test] FAILED: $($_.Exception.Message)" -ForegroundColor Red
+            # The body of an error answer: the 409 of a box in the workbench posture names what a sample would see
+            $detail = $_.ErrorDetails.Message
+            if ($detail) {
+                $said = $detail
+                try { $parsed = $detail | ConvertFrom-Json; if ($parsed.error) { $said = $parsed.error } } catch { }
+                Write-Host "    $said" -ForegroundColor Yellow
+                Write-Host "    (-Ack sends acknowledge_posture=1, which detonates although the box stands in the workbench posture)" -ForegroundColor Gray
+            }
+            exit 1
         }
     }
 
     'submit' {
         if (-not $File) {
-            Write-Host "Usage: .\make.ps1 submit -File path\to\sample.exe [-Target2 agent|litterbox|both]" -ForegroundColor Yellow
+            Write-Host "Usage: .\make.ps1 submit -File path\to\sample.exe [-Target2 agent|litterbox|both] [-Ack]" -ForegroundColor Yellow
             return
         }
         if (-not (Test-Path $File)) {
@@ -777,7 +822,11 @@ switch ($Target) {
         $fileBytes = [IO.File]::ReadAllBytes((Resolve-Path $File))
         $enc = [Text.Encoding]::GetEncoding('iso-8859-1')
         $nl = "`r`n"
-        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary${nl}Content-Disposition: form-data; name=`"target`"${nl}${nl}$Target2${nl}--$boundary--${nl}"
+        $body = "--$boundary${nl}Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"${nl}Content-Type: application/octet-stream${nl}${nl}$($enc.GetString($fileBytes))${nl}--$boundary${nl}Content-Disposition: form-data; name=`"target`"${nl}${nl}$Target2${nl}"
+        if ($Ack) {
+            $body += "--$boundary${nl}Content-Disposition: form-data; name=`"acknowledge_posture`"${nl}${nl}1${nl}"
+        }
+        $body += "--$boundary--${nl}"
         try {
             $r = Invoke-WebRequest -Uri "$WebuiUrl/api/submit" -Method POST `
                 -ContentType "multipart/form-data; boundary=$boundary" `
@@ -786,6 +835,15 @@ switch ($Target) {
             $r.Content | ConvertFrom-Json | Format-List
         } catch {
             Write-Host "Submit failed: $($_.Exception.Message)" -ForegroundColor Red
+            # The body of an error answer: the 409 of a box in the workbench posture names what a sample would see
+            $detail = $_.ErrorDetails.Message
+            if ($detail) {
+                $said = $detail
+                try { $parsed = $detail | ConvertFrom-Json; if ($parsed.error) { $said = $parsed.error } } catch { }
+                Write-Host "    $said" -ForegroundColor Yellow
+                Write-Host "    (-Ack sends acknowledge_posture=1, which detonates although the box stands in the workbench posture)" -ForegroundColor Gray
+            }
+            exit 1
         }
     }
 

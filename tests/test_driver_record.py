@@ -872,3 +872,37 @@ def test_severity_is_the_ladder_read_off_the_record():
     record = with_flags(built([found()])[0], {"broken": True})
     assert driver_record.severity(record) == "low"
     assert driver_record.severity(built([found()], catalog=catalog_of(TINY_SHA256))[0]) in ("high", "medium")
+
+
+def test_build_calls_check_before_every_row():
+    """The same cooperative deadline as `collect`: one check before each row is read."""
+    read_paths = []
+    files = reads({r"C:\a.sys": TINY, r"C:\b.sys": RENAMED})
+
+    def read(path):
+        read_paths.append(path)
+        return files(path)
+    seen = []
+    built([found(r"C:\a.sys"), found(r"C:\b.sys")], read=read,
+          check=lambda: seen.append(len(read_paths)))
+    assert seen == [0, 1]
+
+
+def test_a_check_that_raises_stops_build_before_the_next_row():
+    read_paths = []
+    files = reads({r"C:\a.sys": TINY, r"C:\b.sys": RENAMED})
+
+    def read(path):
+        read_paths.append(path)
+        return files(path)
+
+    def check():
+        if read_paths:
+            raise TimeoutError("past the deadline")
+    try:
+        built([found(r"C:\a.sys"), found(r"C:\b.sys")], read=read, check=check)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("the check's exception was swallowed")
+    assert read_paths == [r"C:\a.sys"]

@@ -39,6 +39,10 @@ import json
 import os
 import re
 
+import pytest
+
+import driver_posture
+
 from test_frontend import SOURCE, _function_source, _run_node as _run, needs_node
 from test_theme import (INDEX_HTML, STYLE_CSS, THEME_CSS, _const_source, _contrast, _css_blocks, _cyberpunk_palette,
                         _Elements, _raw, _read, _root_values, _rules, _same_value, _strip_comments, _tab_markup)
@@ -55,7 +59,7 @@ BLOCK_CONSTS = ["DRIVER_STATES", "DRIVER_POSTURE", "DRIVER_SOURCES", "DRIVER_STA
 HELPERS = ["escapeHtml", "jsArg", "cssToken", "formatAlertTime", "driversHasNumber", "driversNumber",
            "driversSourceWord", "driversLink", "driversFieldHtml", "driversTextField", "driverUnknownCause",
            "driverStateWord", "driverStateText", "driverBasisWords", "driverUncomparedWords",
-           "driverSignerWord", "driverPostureChips", "driverPostureStance", "openInRizin", "rizinSeek",
+           "driverSignerWord", "driverPostureChips", "driverPostureStance", "driversPostureTaken", "openInRizin", "rizinSeek",
            "driversMeasured", "driversFlagSeverity", "driversSortedFlags", "driversFlagLineHtml",
            "driversNoFindingsHtml", "driversTriWord", "driversSignatureFactsHtml", "driversRowFlagsWord",
            "driversPassHtml", "driversFlagHtml", "driversFlagEvidenceHtml", "driversEvidenceValueHtml",
@@ -210,7 +214,7 @@ def test_the_dossier_has_the_four_sections_with_the_later_ones_disabled():
     for name, plan in (("static", "B"), ("kernel", "D")):
         text = re.sub(r"<[^>]+>", " ", sections[name])
         assert not re.search(r"[Pp]lan %s\b" % plan, text), f"the placeholder sentence of {name} is gone"
-    for name, plan in (("dynamic", "C"),):
+    for name, plan in (("dynamic", "C2"),):
         assert 'data-plan="%s"' % plan in sections[name], (name, plan)
         text = re.sub(r"<[^>]+>", " ", sections[name])
         assert re.search(r"[Pp]lan %s\b" % plan, text), f"the {name} section does not name plan {plan}"
@@ -270,7 +274,7 @@ def test_the_findings_panel_title_keeps_this_file_and_this_policy_apart():
 
 def test_the_assets_moved_on():
     html = _read(INDEX_HTML)
-    for asset, minimum in (("style.css", 113), ("theme-cyberpunk.css", 44), ("app.js", 192)):
+    for asset, minimum in (("style.css", 117), ("theme-cyberpunk.css", 46), ("app.js", 200)):
         version = int(re.search(rf"{re.escape(asset)}\?v=(\d+)", html).group(1))
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
@@ -355,6 +359,17 @@ def test_only_the_posture_banner_may_be_red():
                 continue
             offenders += [f"{os.path.basename(sheet)} {selector}: {c}" for c in RED_COLOURS if c in body]
     assert not offenders, "red outside the posture banner:\n" + "\n".join(offenders)
+
+
+def test_the_capable_and_unread_posture_rules_use_no_red():
+    offenders = []
+    for sheet in (STYLE_CSS, THEME_CSS):
+        for selector, body in _rules(sheet).items():
+            if "drivers-posture" not in selector or not re.search(r'data-stance="(capable|unread)"', selector):
+                continue
+            offenders += [f"{os.path.basename(sheet)} {selector}: {c}" for c in RED_COLOURS if c in body]
+    assert not offenders, offenders
+    assert [s for s in _rules(STYLE_CSS) if 'data-stance="capable"' in s], "the capable rules are missing"
 
 
 # --- The three causes of `unknown` ----------------------------------------------
@@ -518,27 +533,210 @@ def test_the_basis_keys_are_spelled_out():
 
 # --- The posture banner ---------------------------------------------------------
 
-WORKBENCH = [("secure_boot", False), ("hvci", False), ("blocklist", False),
-             ("testsigning", True), ("kernel_debug", True), ("makemeppl", True)]
+VISIBLE = [("testsigning", True), ("kernel_debug", True), ("makemeppl", True)]
+CAPABLE = [("secure_boot", False), ("hvci", False), ("blocklist", False)]
+# The real box in its normal state (measured): HVCI is off and nothing a sample can read is switched
+NORMAL = _posture(hvci=False)
 
 
-@needs_node
-def test_the_banner_is_red_only_when_the_box_stands_in_the_workbench_posture():
-    cases = {"detonation": _posture(), "unread": _posture(secure_boot=None)}
-    for name, value in WORKBENCH:
-        cases[name] = _posture(**{name: value})
-    r = _run_node(["driversPostureHtml"], """
+def _banners(cases):
+    return _run_node(["driversPostureHtml"], """
       const cases = %s;
       out(Object.fromEntries(Object.entries(cases).map(([key, posture]) => [key, {
         stance: driverPostureStance(posture), html: driversPostureHtml(posture, '') }])));
     """ % json.dumps(cases))
+
+
+def _banner(posture):
+    return _banners({"one": posture})["one"]["html"]
+
+
+@needs_node
+def test_the_js_table_and_the_python_table_agree():
+    r = _run_node([], "out(DRIVER_POSTURE.map(s => [s.key, s.group, s.workbench, s.means, s.label]));")
+    assert len(r) == len(driver_posture.SWITCHES)
+    assert {key: (group, workbench) for key, group, workbench, _, _ in r} == \
+        {k: (v["group"], v["workbench"]) for k, v in driver_posture.SWITCHES.items()}
+    assert {key: means for key, _, _, means, _ in r} == {k: v["means"] for k, v in driver_posture.SWITCHES.items()}
+    assert {key: label for key, _, _, _, label in r} == {k: v["label"] for k, v in driver_posture.SWITCHES.items()}
+
+
+JUNK = ("False", 0, 1, "", [], {}, "on")
+
+
+def _stance_cases():
+    cases = {"detonation": _posture(), "normal": NORMAL, "empty": {}, "not an object": None}
+    for name, value in VISIBLE + CAPABLE:
+        cases[f"{name} on its workbench value"] = _posture(**{name: value})
+        cases[f"{name} unread"] = _posture(**{name: None})
+        cases[f"{name} missing"] = {k: v for k, v in _posture().items() if k != name}
+        for n, junk in enumerate(JUNK):
+            cases[f"{name} junk {n}"] = _posture(**{name: junk})
+    cases["visible on, visible unread"] = _posture(testsigning=True, kernel_debug=None)
+    cases["capable on, visible unread"] = _posture(hvci=False, kernel_debug=None)
+    cases["capable unread"] = _posture(hvci=None, secure_boot=None, blocklist=None)
+    cases["capable on, capable unread"] = _posture(hvci=False, secure_boot=None)
+    cases["everything on its workbench value"] = _posture(**dict(VISIBLE + CAPABLE))
+    return cases
+
+
+@needs_node
+def test_the_js_stance_is_the_python_stance_for_every_kind_of_posture():
+    cases = _stance_cases()
+    r = _run_node([], """
+      const cases = %s;
+      out(Object.fromEntries(Object.entries(cases).map(([key, posture]) => [key, driverPostureStance(posture)])));
+    """ % json.dumps(cases))
+    wrong = {k: (r[k], driver_posture.stance(p or {})["stance"]) for k, p in cases.items()
+             if r[k] != driver_posture.stance(p or {})["stance"]}
+    assert not wrong, wrong
+    assert {"workbench", "unread", "capable", "detonation"} <= set(r.values())
+
+
+@needs_node
+def test_the_js_works_the_stance_out_itself_and_never_trusts_the_key_it_is_given():
+    r = _run_node([], """
+      out([driverPostureStance(%s), driverPostureStance(%s)]);
+    """ % (json.dumps(dict(_posture(testsigning=True), stance="detonation")),
+           json.dumps(dict(_posture(), stance="workbench"))))
+    assert r == ["workbench", "detonation"], r
+
+
+@needs_node
+@pytest.mark.parametrize("name,value", VISIBLE)
+def test_only_a_switch_a_sample_sees_turns_the_banner_red(name, value):
+    html = _banner(_posture(**{name: value}))
+    assert 'data-stance="workbench"' in html and "behaves differently" in html, html
+    assert driver_posture.SWITCHES[name]["means"] in html
+    # the banner names the switch a sample sees and none of the ones that only allow
+    assert "stands away from a detonation chamber" not in html
+    # and says what carries the posture without promising it for a passthrough's run (final review, Important 1)
+    assert "a submission&#39;s result carries the posture" in html and "its result carries" not in html
+
+
+@needs_node
+@pytest.mark.parametrize("name,value", CAPABLE)
+def test_a_switch_that_only_allows_is_capable_and_not_red(name, value):
+    html = _banner(_posture(**{name: value}))
+    assert 'data-stance="capable"' in html and "behaves differently" not in html, html
+    assert 'data-stance="workbench"' not in html
+    assert ("A switch that only loosens what may load stands away from a detonation chamber: "
+            + driver_posture.SWITCHES[name]["means"] + ". A sample sees none of this.") in html
+    # no capability is claimed the box does not have (final review, Important 4)
+    assert "can do workbench work" not in html and "could do workbench work" not in html
+    blocked = " Secure Boot is on, so the workbench posture cannot be switched on yet."
+    assert (blocked in html) is (name != "secure_boot"), html
+
+
+@needs_node
+def test_a_capable_banner_says_secure_boot_blocks_the_workbench_only_when_it_was_read_on():
+    blocked = "Secure Boot is on, so the workbench posture cannot be switched on yet."
+    r = _banners({"on": _posture(hvci=False), "off": _posture(hvci=False, secure_boot=False),
+                  "unread": _posture(hvci=False, secure_boot=None)})
+    assert all(r[k]["stance"] == "capable" for k in r), r
+    assert blocked in r["on"]["html"]
+    assert blocked not in r["off"]["html"]
+    # an unread Secure Boot is not "on" either
+    assert blocked not in r["unread"]["html"] and "Secure Boot " + UNREAD_TAIL in r["unread"]["html"]
+
+
+@needs_node
+def test_the_real_box_is_not_red():
+    html = _banner(NORMAL)
+    assert 'data-stance="capable"' in html and 'data-stance="workbench"' not in html
+    assert "behaves differently" not in html
+
+
+@needs_node
+def test_a_capable_switch_next_to_a_visible_one_is_named_by_the_visible_one_alone():
+    html = _banner(_posture(testsigning=True, hvci=False))
+    assert 'class="drivers-posture-box" data-stance="workbench"' in html
+    said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
+    assert driver_posture.SWITCHES["testsigning"]["means"] in said
+    assert driver_posture.SWITCHES["hvci"]["means"] not in said, said
+    # its chip is there, and it is not the red one
+    assert re.search(r'drivers-posture-chip" data-stance="capable"[^>]*><span class="drivers-posture-name">HVCI', html)
+    assert re.search(r'drivers-posture-chip" data-stance="workbench"[^>]*><span class="drivers-posture-name">Test signing', html)
+
+
+@needs_node
+def test_an_unread_banner_says_what_could_not_be_read_and_is_neither_red_nor_capable():
+    html = _banner(_posture(kernel_debug=None, hvci=False))
+    assert 'class="drivers-posture-box" data-stance="unread"' in html, html
+    assert "Whether a sample would see a difference is not known: " in html
+    assert "Kernel debugging" in html and "could not be read, and a switch nothing read is not &quot;off&quot;." in html
+    assert "behaves differently" not in html and "stands away from a detonation chamber" not in html
+
+
+@needs_node
+def test_the_detonation_banner_says_what_it_said_before():
+    html = _banner(_posture())
+    assert 'class="drivers-posture-box" data-stance="detonation"' in html
+    assert "none of the six switches is away from it" in html
+    assert "could not be read" not in html
+
+
+UNREAD_TAIL = "could not be read, and a switch nothing read is not &quot;off&quot;."
+
+
+@needs_node
+def test_a_detonation_banner_with_a_switch_nothing_read_does_not_say_all_six_were_looked_at():
+    html = _banner(_posture(hvci=None))
+    assert 'class="drivers-posture-box" data-stance="detonation"' in html, html
+    assert "none of the six" not in html
+    assert "none of the switches that were read is away from it." in html
+    assert "HVCI " + UNREAD_TAIL in html, html
+    # and the chip says the same
+    assert re.search(r'drivers-posture-chip" data-stance="unread"[^>]*><span class="drivers-posture-name">HVCI</span>'
+                     r'<span class="drivers-posture-word">not read', html)
+
+
+@needs_node
+def test_a_capable_banner_with_a_switch_nothing_read_names_it():
+    html = _banner(_posture(hvci=False, blocklist=None))
+    said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
+    assert 'class="drivers-posture-box" data-stance="capable"' in html, html
+    assert driver_posture.SWITCHES["hvci"]["means"] in said
+    assert ("A sample sees none of this. Secure Boot is on, so the workbench posture cannot be switched on yet. "
+            in said), said
+    assert "MS driver blocklist " + UNREAD_TAIL in said, said
+    assert "HVCI " + UNREAD_TAIL not in said, "an HVCI that was read is not an HVCI nothing read"
+
+
+@needs_node
+def test_no_banner_says_none_of_the_six_while_a_switch_is_unread():
+    cases = {k: p for k, p in _stance_cases().items() if isinstance(p, dict)}
+    r = _banners(cases)
+    wrong = []
+    for key, posture in cases.items():
+        unread = [n for n in driver_posture.SWITCHES if not isinstance(posture.get(n), bool)]
+        html = r[key]["html"]
+        if unread and "none of the six" in html:
+            wrong.append(key)
+        # the workbench sentence is the brief's own and names what a sample sees; its chips name the rest
+        if unread and r[key]["stance"] != "workbench":
+            labels = [driver_posture.SWITCHES[n]["label"] for n in unread]
+            said = html[html.index("drivers-posture-said"):html.index("drivers-posture-chips")]
+            wrong += [f"{key}: {label} not named" for label in labels if label not in said]
+    assert not wrong, wrong
+
+
+@needs_node
+def test_the_banner_is_red_only_when_a_sample_would_see_the_posture():
+    cases = {"detonation": _posture(), "unread": _posture(kernel_debug=None), "capable": NORMAL}
+    for name, value in VISIBLE + CAPABLE:
+        cases[name] = _posture(**{name: value})
+    r = _banners(cases)
     assert r["detonation"]["stance"] == "detonation"
-    assert 'data-stance="detonation"' in r["detonation"]["html"]
-    for name, _ in WORKBENCH:
+    assert r["capable"]["stance"] == "capable"
+    for name, _ in VISIBLE:
         assert r[name]["stance"] == "workbench", name
-        assert 'data-stance="workbench"' in r[name]["html"], name
+        assert 'class="drivers-posture-box" data-stance="workbench"' in r[name]["html"], name
+    for name, _ in CAPABLE:
+        assert r[name]["stance"] == "capable", name
+        assert 'class="drivers-posture-box" data-stance="workbench"' not in r[name]["html"], name
     # a switch nothing could read is neither posture: the banner says so and is not red
-    assert r["unread"]["stance"] == "unread", r["unread"]["stance"]
+    assert r["unread"]["stance"] == "unread"
     assert 'data-stance="workbench"' not in r["unread"]["html"]
     assert "not read" in r["unread"]["html"]
     # and the banner says what the posture costs, not only that it stands
@@ -550,7 +748,7 @@ def test_the_banner_is_red_only_when_the_box_stands_in_the_workbench_posture():
 def test_makemeppl_in_the_posture_means_loaded_and_not_registered():
     r = _run_node([], """
       out(driverPostureChips(%s).map(chip => [chip.key, chip.label, chip.word, chip.stance]));
-    """ % json.dumps(_posture(makemeppl=True)))
+    """ % json.dumps(_posture(makemeppl=True, hvci=False)))
     chips = {key: (label, word, stance) for key, label, word, stance in r}
     assert set(chips) == set(POSTURE_FIELDS)
     label, word, stance = chips["makemeppl"]
@@ -558,6 +756,51 @@ def test_makemeppl_in_the_posture_means_loaded_and_not_registered():
     assert "registered" not in (label + word).lower(), (label, word)
     assert stance == "workbench"
     assert chips["blocklist"][2] == "detonation", chips["blocklist"]
+    assert chips["hvci"][2] == "capable", chips["hvci"]
+
+
+def test_the_capable_colour_is_in_both_sheets_and_is_neither_red_nor_success():
+    classic, cyberpunk = _root_values(), _cyberpunk_palette()
+    style, theme = _strip_comments(_raw(STYLE_CSS)), _strip_comments(_raw(THEME_CSS))
+    assert "--drivers-posture-capable" in style and "--drivers-posture-capable" in theme
+    assert "--drivers-posture-capable-rgb" in style and "--drivers-posture-capable-rgb" in theme
+    assert not _same_value(classic["--drivers-posture-capable"], cyberpunk["--drivers-posture-capable"])
+    box = _rules(STYLE_CSS)['.drivers-posture-box[data-stance="capable"]']
+    assert "var(--drivers-posture-capable)" in box
+    chip = _rules(STYLE_CSS)['.drivers-posture-chip[data-stance="capable"]']
+    assert "var(--drivers-posture-capable)" in chip
+    for name, values in (("Classic", classic), ("Cyberpunk", cyberpunk)):
+        capable = re.sub(r"\s+", "", values["--drivers-posture-capable"]).lower()
+        others = {"red": RED_COLOURS, "success": SUCCESS_COLOURS,
+                  "unread": ("--severity-medium",),
+                  "state": tuple(f"--drivers-state-{s}" for s in STATES)}
+        for kind, names in others.items():
+            taken = {re.sub(r"\s+", "", values[n]).lower() for n in names if n in values}
+            assert capable not in taken, (name, kind, capable)
+        assert _contrast(values["--drivers-posture-capable"], values["--bg-card"]) >= 4.5, name
+
+
+@needs_node
+def test_the_dossier_names_only_the_switches_a_sample_sees_and_says_what_a_capable_box_is():
+    postures = {"workbench": _posture(testsigning=True, hvci=False), "capable": NORMAL, "detonation": _posture(),
+                "unread": _posture(kernel_debug=None, hvci=False)}
+    r = _run_node(["driversRecordPostureHtml", "driversWholeRecord"], """
+      const postures = %s;
+      out(Object.fromEntries(Object.entries(postures).map(([key, posture]) => [key, {
+        record: driversRecordPostureHtml({ sha256: 'a'.repeat(64), posture }),
+        pass: driversPassHtml('Code', { state: 'done', limits: [], posture }) }])));
+    """ % json.dumps(postures))
+    for where in ("record", "pass"):
+        assert "Taken in the workbench posture: Test signing on." in r["workbench"][where], r["workbench"][where]
+        assert "HVCI" not in r["workbench"][where], r["workbench"][where]
+        assert ("Taken on a box where a switch that only loosens what may load stood away from a detonation "
+                "chamber: HVCI off." in r["capable"][where]), r["capable"][where]
+        assert "could do workbench work" not in r["capable"][where]
+        assert "workbench posture" not in r["capable"][where]
+        assert "Taken in the detonation posture." in r["detonation"][where]
+        assert "detonation posture" not in r["unread"][where], r["unread"][where]
+        assert "not fully known" in r["unread"][where], r["unread"][where]
+    assert "Kernel debugging could not be read when the record was made." in r["unread"]["record"]
 
 
 @needs_node
@@ -1272,7 +1515,7 @@ def test_the_run_line_says_what_each_source_answered_even_while_it_still_runs():
     # client that polls after a 504 reads those as "not known yet", never as zero.
     running = dict({key: None for key in
                     ("took", "detail", "count", "found", "known_vulnerable", "blocked", "allowed", "unknown",
-                     "flag_count", "catalog", "policy", "posture", "signatures")},
+                     "flag_count", "catalog", "policy", "posture", "signatures", "phase", "progress")},
                    state="running", analyzed_at="2026-11-30T10:00:00+00:00", sources=sources)
     done = dict(running, state="done", took=96.4, count=402, found=604, known_vulnerable=2, blocked=1,
                 allowed=1, unknown=400, flag_count=0,

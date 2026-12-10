@@ -237,6 +237,12 @@
     --drivers-state-allowed-rgb: 255, 191, 38;
     --drivers-state-unknown: #6f78a3;
     --drivers-state-unknown-rgb: 111, 120, 163;
+    /* The posture banner of the same tab when the box only *can* do workbench work: a
+       violet that is neither the red of the workbench posture, the amber of an unread
+       switch, the blue and amber of the states nor any green - nothing a sample can
+       see is switched, so it is not a warning and it is not "clean" either. */
+    --drivers-posture-capable: #a98bff;
+    --drivers-posture-capable-rgb: 169, 139, 255;
     /* The EDR HUNTING tab: a part the definition names and the source does not have. It is a
        finding and it is dimmed, a grey-violet and never a green: nothing found is not a clean
        result. The other states take the severities (a mismatch --severity-high, a part not
@@ -4689,6 +4695,23 @@ body.hex-resizing {
 .submit-result.success { border-color: var(--accent-green); }
 .submit-result.error { border-color: var(--accent-red); }
 .submit-result.warning { border-color: var(--accent-orange); }
+
+/* The workbench posture in the Submit tab: the amber of a warning, not the red of the DRIVERS banner */
+.submit-posture-slot { padding: 0 14px; }
+.submit-posture-slot[hidden] { display: none; }
+.submit-posture {
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(var(--severity-medium-rgb), 0.08);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--severity-medium);
+    border-radius: var(--radius);
+}
+.submit-posture-said { font-weight: 600; }
+.submit-posture-line { margin-bottom: 8px; }
+/* A posture that could not be read: said in the muted tone, not the amber of a warning */
+.submit-posture-unread { background: transparent; border-left-color: var(--border-primary); color: var(--text-muted); }
 
 /* --- Detonation Results Panel --- */
 .det-results { display: flex; flex-direction: column; gap: 12px; }
@@ -14530,6 +14553,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-posture-box[data-stance="unread"] {
     border-left-color: var(--severity-medium);
 }
+.drivers-posture-box[data-stance="capable"] {
+    border-left-color: var(--drivers-posture-capable);
+    background: rgba(var(--drivers-posture-capable-rgb), 0.08);
+}
 /* The one red of this tab: the box answers differently in this posture, and so does a
    sample detonated in it. */
 .drivers-posture-box[data-stance="workbench"] {
@@ -14566,6 +14593,10 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     color: var(--severity-medium);
     border-color: var(--severity-medium);
 }
+.drivers-posture-chip[data-stance="capable"] {
+    color: var(--drivers-posture-capable);
+    border-color: var(--drivers-posture-capable);
+}
 .drivers-posture-name {
     color: inherit;
 }
@@ -14573,6 +14604,7 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
     color: var(--text-muted);
 }
 .drivers-posture-chip[data-stance="workbench"] .drivers-posture-word,
+.drivers-posture-chip[data-stance="capable"] .drivers-posture-word,
 .drivers-posture-chip[data-stance="unread"] .drivers-posture-word {
     color: inherit;
 }
