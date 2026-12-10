@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # check-prerequisites.sh
-# Checks and installs all prerequisites for the Transportable Detonation Chamber
-# on macOS with Apple Silicon (UTM/QEMU provider)
+# Checks the prerequisites for the Transportable Detonation Chamber on two hosts:
+#   macOS on Apple Silicon - UTM/QEMU provider, Windows 11 ARM64 guest (Vagrantfile.utm)
+#   Linux on x86_64        - VirtualBox provider, Windows 11 x64 guest (Vagrantfile)
+# A Windows host uses .\scripts\check-prerequisites.ps1 instead.
 #
 # Usage:
 #   ./scripts/check-prerequisites.sh          # Check only
-#   ./scripts/check-prerequisites.sh --fix    # Check and auto-install missing dependencies
+#   ./scripts/check-prerequisites.sh --fix    # macOS: install what is missing via Homebrew
+#                                             # Linux: print the commands, run none of them -
+#                                             # the headers package depends on the running
+#                                             # kernel, vboxusers needs a new login, and
+#                                             # Vagrant comes from the AUR on Arch
 #
-# Prerequisites checked:
+# Prerequisites checked on macOS:
 #   1. macOS on Apple Silicon (M1/M2/M3/M4)
 #   2. Homebrew
 #   3. QEMU (with EFI firmware)
@@ -16,6 +22,15 @@
 #   6. Windows 11 ARM64 box (win11-arm)
 #   7. Sufficient disk space (80 GB)
 #   8. Sufficient RAM (16 GB recommended, 8 GB minimum)
+#
+# Prerequisites checked on Linux:
+#   1. x86_64
+#   2. VirtualBox >= 7 (VBoxManage), the vboxdrv module, the vboxusers group
+#   3. KVM not holding VT-x (kernel >= 6.12 with VirtualBox < 7.2.2 or kernel < 6.16)
+#   4. Vagrant (the VirtualBox provider is built in, no plugin)
+#   5. Windows 11 x64 box (gusztavvargadr/windows-11 - `vagrant up` pulls it)
+#   6. Sufficient disk space (30 GB)
+#   7. Sufficient RAM (16 GB recommended, 8 GB minimum)
 
 set -euo pipefail
 
@@ -31,16 +46,19 @@ NC='\033[0m' # No Color
 FIX_MODE=false
 ERRORS=0
 WARNINGS=0
+HOST_OS="$(uname -s)"
 
 if [[ "${1:-}" == "--fix" || "${1:-}" == "-f" ]]; then
     FIX_MODE=true
 fi
 
 # --- Helpers ---
+# The counters are plain assignments: under set -e, ((WARNINGS++)) evaluates to
+# the old value, so the first warning of a run (0) would end the script.
 info()    { echo -e "${CYAN}[*]${NC} $1"; }
 ok()      { echo -e "${GREEN}[+]${NC} $1"; }
-warn()    { echo -e "${YELLOW}[!]${NC} $1"; ((WARNINGS++)); }
-fail()    { echo -e "${RED}[-]${NC} $1"; ((ERRORS++)); }
+warn()    { echo -e "${YELLOW}[!]${NC} $1"; WARNINGS=$((WARNINGS + 1)); }
+fail()    { echo -e "${RED}[-]${NC} $1"; ERRORS=$((ERRORS + 1)); }
 header()  { echo -e "\n${BOLD}--- $1 ---${NC}"; }
 
 # --- ISO download helper ---
@@ -54,25 +72,10 @@ WIN11_ISO_PATH="$WIN11_ISO_DIR/$WIN11_ISO_NAME"
 WIN11_DOWNLOAD_PAGE="https://www.microsoft.com/software-download/windows11arm64"
 
 # ============================================================================
-header "Platform Detection"
+# macOS host: UTM/QEMU provider, Windows 11 ARM64 guest (Vagrantfile.utm)
 # ============================================================================
 
-# Check macOS
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    fail "This script is for macOS. On Windows, use: .\\scripts\\check-prerequisites.ps1"
-    exit 1
-fi
-ok "macOS detected"
-
-# Check Apple Silicon
-ARCH=$(uname -m)
-if [[ "$ARCH" != "arm64" ]]; then
-    fail "Apple Silicon (ARM64) required. Detected: $ARCH"
-    fail "The UTM/QEMU setup requires an M1/M2/M3/M4 Mac"
-    exit 1
-fi
-ok "Apple Silicon ($ARCH) detected"
-
+macos_prerequisites() {
 # ============================================================================
 header "Homebrew"
 # ============================================================================
@@ -87,7 +90,7 @@ else
         /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
         eval "$(/opt/homebrew/bin/brew shellenv)"
         ok "Homebrew installed"
-        ((ERRORS--))
+        ERRORS=$((ERRORS - 1))
     else
         info "Install with: /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
     fi
@@ -106,7 +109,7 @@ else
         info "Installing QEMU via Homebrew..."
         brew install qemu
         ok "QEMU installed"
-        ((ERRORS--))
+        ERRORS=$((ERRORS - 1))
     else
         info "Install with: brew install qemu"
     fi
@@ -127,7 +130,7 @@ else
         brew reinstall qemu
         if [[ -f "$EFI_PATH" ]] || [[ -f "$ALT_EFI" ]]; then
             ok "EFI firmware now available"
-            ((ERRORS--))
+            ERRORS=$((ERRORS - 1))
         else
             fail "EFI firmware still not found after reinstall"
         fi
@@ -146,7 +149,7 @@ else
         brew install swtpm
         if command -v swtpm &>/dev/null; then
             ok "swtpm installed"
-            ((WARNINGS--))
+            WARNINGS=$((WARNINGS - 1))
         fi
     else
         info "Install with: brew install swtpm"
@@ -166,7 +169,7 @@ else
         info "Installing Vagrant via Homebrew..."
         brew install --cask vagrant
         ok "Vagrant installed"
-        ((ERRORS--))
+        ERRORS=$((ERRORS - 1))
     else
         info "Install with: brew install --cask vagrant"
     fi
@@ -183,7 +186,7 @@ if command -v vagrant &>/dev/null; then
             info "Installing vagrant-qemu plugin..."
             vagrant plugin install vagrant-qemu
             ok "vagrant-qemu plugin installed"
-            ((ERRORS--))
+            ERRORS=$((ERRORS - 1))
         else
             info "Install with: vagrant plugin install vagrant-qemu"
         fi
@@ -285,6 +288,254 @@ elif [[ "$TOTAL_RAM_GB" -ge 8 ]]; then
 else
     fail "RAM: ${TOTAL_RAM_GB} GB total (minimum 8 GB needed, 16 GB recommended)"
 fi
+}
+
+# ============================================================================
+# Linux host: VirtualBox provider, Windows 11 x64 guest (Vagrantfile)
+# ============================================================================
+
+# The headers package dkms needs to build vboxdrv for the kernel that runs
+# (Arch: one headers package per kernel flavour).
+arch_headers_package() {
+    case "$1" in
+        *-rt-lts)   echo "linux-rt-lts-headers" ;;
+        *-rt)       echo "linux-rt-headers" ;;
+        *-lts)      echo "linux-lts-headers" ;;
+        *-zen)      echo "linux-zen-headers" ;;
+        *-hardened) echo "linux-hardened-headers" ;;
+        *)          echo "linux-headers" ;;
+    esac
+}
+
+# From kernel 6.12 KVM takes VT-x as soon as its module loads, and VirtualBox
+# fails with VERR_VMX_IN_VMX_ROOT_MODE. VirtualBox 7.2.2 borrows VT-x through
+# the KVM API that kernel 6.16 brought. Succeeds when the pair conflicts.
+kvm_blocks_virtualbox() {
+    local vbox="${1%%[!0-9.]*}" kernel="${2%%[!0-9.]*}"
+    local vmaj vmin vpat kmaj kmin
+    IFS=. read -r vmaj vmin vpat <<< "$vbox"
+    IFS=. read -r kmaj kmin _ <<< "$kernel"
+    local k=$(( ${kmaj:-0} * 1000 + ${kmin:-0} ))
+    local v=$(( ${vmaj:-0} * 1000000 + ${vmin:-0} * 1000 + ${vpat:-0} ))
+    (( k < 6012 )) && return 1
+    (( v >= 7002002 && k >= 6016 )) && return 1
+    return 0
+}
+
+# Vagrant has a driver per VirtualBox minor (plugins/providers/virtualbox/
+# driver/meta.rb) and refuses one it lacks: 7.1 arrived in 2.4.2, 7.2 in 2.4.9.
+# 0 = supported, 1 = too old, 2 = a VirtualBox newer than this script knows.
+vagrant_drives_virtualbox() {
+    local vagrant="${1%%[!0-9.]*}" vbox="${2%%[!0-9.]*}"
+    local amaj amin apat vmaj vmin need
+    IFS=. read -r amaj amin apat <<< "$vagrant"
+    IFS=. read -r vmaj vmin _ <<< "$vbox"
+    case "${vmaj:-0}.${vmin:-0}" in
+        7.0) need=2004000 ;;
+        7.1) need=2004002 ;;
+        7.2) need=2004009 ;;
+        *)   return 2 ;;
+    esac
+    (( ${amaj:-0} * 1000000 + ${amin:-0} * 1000 + ${apat:-0} >= need ))
+}
+
+secure_boot_on() {
+    if command -v mokutil &>/dev/null; then
+        [[ "$(mokutil --sb-state 2>/dev/null)" == *"SecureBoot enabled"* ]]
+        return
+    fi
+    local var
+    var=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1) || true
+    [[ -n "$var" ]] && [[ "$(od -An -t u1 "$var" 2>/dev/null | awk '{print $NF}')" == "1" ]]
+}
+
+linux_prerequisites() {
+    local headers vbox_version="" has_pacman=false
+
+    # VirtualBox runs an x64 guest on an x64 host; the ARM64 guest is the UTM path.
+    if [[ "$(uname -m)" != "x86_64" ]]; then
+        fail "x86_64 required for the VirtualBox path. Detected: $(uname -m)"
+        fail "The ARM64 guest runs under UTM on an Apple Silicon Mac (Vagrantfile.utm)"
+        exit 1
+    fi
+    ok "x86_64 detected"
+
+    headers=$(arch_headers_package "$(uname -r)")
+    command -v pacman &>/dev/null && has_pacman=true
+
+    # ========================================================================
+    header "VirtualBox"
+    # ========================================================================
+
+    if command -v VBoxManage &>/dev/null; then
+        vbox_version=$(VBoxManage --version 2>/dev/null | tail -1) || true
+        if [[ "${vbox_version%%.*}" =~ ^[0-9]+$ ]] && (( ${vbox_version%%.*} >= 7 )); then
+            ok "VirtualBox installed ($vbox_version)"
+        else
+            warn "VirtualBox $vbox_version is older than 7 (EFI and TPM 2.0 for Windows 11 came with 7)"
+        fi
+    else
+        fail "VirtualBox not installed (VBoxManage not found)"
+        if $has_pacman; then
+            info "Install with: sudo pacman -S --needed virtualbox virtualbox-host-dkms $headers"
+        else
+            info "Install VirtualBox >= 7 from your distribution or https://www.virtualbox.org/wiki/Linux_Downloads"
+        fi
+    fi
+
+    # The kernel module: without it no VM starts, whatever VBoxManage says.
+    if grep -q '^vboxdrv ' /proc/modules 2>/dev/null; then
+        ok "Kernel module vboxdrv loaded"
+    else
+        fail "Kernel module vboxdrv not loaded"
+        if secure_boot_on; then
+            info "Secure Boot is on: an unsigned vboxdrv does not load. Sign the module"
+            info "(dkms with a MOK key) or turn Secure Boot off in the firmware."
+        fi
+        if $has_pacman; then
+            info "dkms builds it for the running kernel ($(uname -r)), which needs its headers:"
+            info "  linux -> linux-headers, linux-lts -> linux-lts-headers,"
+            info "  linux-zen -> linux-zen-headers, linux-hardened -> linux-hardened-headers"
+            info "  sudo pacman -S --needed virtualbox-host-dkms $headers"
+        fi
+        info "Then load it: sudo modprobe vboxdrv"
+    fi
+
+    # KVM and VirtualBox cannot both hold VT-x on some kernel/VirtualBox pairs.
+    if grep -q '^kvm ' /proc/modules 2>/dev/null && [[ -n "$vbox_version" ]] \
+            && kvm_blocks_virtualbox "$vbox_version" "$(uname -r)"; then
+        fail "KVM is loaded and holds VT-x: VirtualBox $vbox_version on kernel $(uname -r) cannot start a VM"
+        info "Use VirtualBox >= 7.2.2 on kernel >= 6.16, or boot with kvm.enable_virt_at_load=0"
+    fi
+
+    # vboxusers is for USB passthrough, which the chamber does not use.
+    local groups=" $(id -nG 2>/dev/null) "
+    if [[ "$groups" == *" vboxusers "* ]]; then
+        ok "User $(id -un) is in vboxusers"
+    else
+        info "User $(id -un) is not in vboxusers - only needed for USB passthrough, which TDC does not use"
+    fi
+
+    # `make rdp` (vagrant rdp) runs xfreerdp or rdesktop; Arch's freerdp 3
+    # installs only xfreerdp3. Not an error: any RDP client reaches 127.0.0.1:53389.
+    if command -v xfreerdp &>/dev/null || command -v rdesktop &>/dev/null; then
+        ok "RDP client for 'make rdp' found"
+    elif command -v xfreerdp3 &>/dev/null; then
+        info "xfreerdp3 found, but 'make rdp' looks for xfreerdp. Either link it:"
+        info "  sudo ln -s /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp"
+        info "or connect by hand: xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant"
+    else
+        info "No RDP client for 'make rdp' (it looks for xfreerdp or rdesktop); any client reaches 127.0.0.1:53389"
+    fi
+
+    # ========================================================================
+    header "Vagrant"
+    # ========================================================================
+
+    if command -v vagrant &>/dev/null; then
+        local vagrant_version
+        vagrant_version=$(vagrant --version 2>/dev/null | awk '{print $2}') || true
+        ok "Vagrant installed ($vagrant_version)"
+        info "The VirtualBox provider is built into Vagrant: no plugin to install"
+        if [[ -n "$vbox_version" ]]; then
+            local drives=0
+            vagrant_drives_virtualbox "$vagrant_version" "$vbox_version" || drives=$?
+            if (( drives == 1 )); then
+                fail "Vagrant $vagrant_version has no driver for VirtualBox $vbox_version (7.2 needs Vagrant >= 2.4.9)"
+            elif (( drives == 2 )); then
+                warn "VirtualBox $vbox_version is newer than this check knows; vagrant up says whether Vagrant drives it"
+            fi
+        fi
+    else
+        fail "Vagrant not installed"
+        if $has_pacman; then
+            info "Vagrant left the Arch repositories; it is in the AUR: https://aur.archlinux.org/packages/vagrant"
+            info "Or HashiCorp's package: https://developer.hashicorp.com/vagrant/install"
+        else
+            info "Install it from https://developer.hashicorp.com/vagrant/install"
+        fi
+    fi
+
+    # ========================================================================
+    header "Windows 11 x64 Vagrant Box"
+    # ========================================================================
+
+    # Not an error: `vagrant up` pulls the published box on its first run.
+    if command -v vagrant &>/dev/null; then
+        local boxes line found=false
+        boxes=$(vagrant box list 2>/dev/null) || true
+        while IFS= read -r line; do
+            [[ "$line" == gusztavvargadr/windows-11\ *virtualbox* ]] && found=true
+        done <<< "$boxes"
+        if $found; then
+            ok "gusztavvargadr/windows-11 (virtualbox) box present"
+        else
+            info "gusztavvargadr/windows-11 (virtualbox) not downloaded yet - 'make up' pulls it"
+        fi
+    else
+        info "Checked once Vagrant is installed; 'make up' pulls gusztavvargadr/windows-11 itself"
+    fi
+
+    # ========================================================================
+    header "System Resources"
+    # ========================================================================
+
+    local disk_gb ram_gb
+    disk_gb=$(df -BG . | awk 'NR==2 {gsub("G", "", $4); print $4}')
+    if (( disk_gb >= 30 )); then
+        ok "Disk space: ${disk_gb} GB available (30 GB needed)"
+    elif (( disk_gb >= 20 )); then
+        warn "Disk space: ${disk_gb} GB available (30 GB recommended, may be tight)"
+    else
+        fail "Disk space: ${disk_gb} GB available (30 GB needed for the VM disk)"
+    fi
+
+    ram_gb=$(awk '/^MemTotal:/ {print int(($2 + 524288) / 1048576)}' /proc/meminfo)
+    if (( ram_gb >= 16 )); then
+        ok "RAM: ${ram_gb} GB total (8 GB allocated to VM)"
+    elif (( ram_gb >= 8 )); then
+        warn "RAM: ${ram_gb} GB total (8 GB allocated to VM - this leaves little for the host)"
+        info "Consider lowering vb.memory in Vagrantfile if you experience issues"
+    else
+        fail "RAM: ${ram_gb} GB total (minimum 8 GB needed, 16 GB recommended)"
+    fi
+
+    if $FIX_MODE; then
+        echo ""
+        info "--fix runs nothing on Linux: the commands to run are printed above."
+    fi
+}
+
+# ============================================================================
+header "Platform Detection"
+# ============================================================================
+
+case "$HOST_OS" in
+    Darwin)
+        ok "macOS detected"
+        # Check Apple Silicon
+        ARCH=$(uname -m)
+        if [[ "$ARCH" != "arm64" ]]; then
+            fail "Apple Silicon (ARM64) required. Detected: $ARCH"
+            fail "The UTM/QEMU setup requires an M1/M2/M3/M4 Mac"
+            exit 1
+        fi
+        ok "Apple Silicon ($ARCH) detected"
+        REQUIRED_VAGRANTFILE="Vagrantfile.utm"
+        PROVIDER="qemu"
+        macos_prerequisites
+        ;;
+    Linux)
+        ok "Linux detected"
+        REQUIRED_VAGRANTFILE="Vagrantfile"
+        PROVIDER="virtualbox"
+        linux_prerequisites
+        ;;
+    *)
+        fail "Unsupported host: $HOST_OS. On Windows, use: .\\scripts\\check-prerequisites.ps1"
+        exit 1
+        ;;
+esac
 
 # ============================================================================
 header "Project Files"
@@ -305,7 +556,7 @@ done
 
 # Check key files
 REQUIRED_FILES=(
-    "Vagrantfile.utm"
+    "$REQUIRED_VAGRANTFILE"
     "config/rustinel-config.toml"
     "config/fibratus.yml"
     "webui/app.py"
@@ -341,7 +592,7 @@ echo ""
 if [[ $ERRORS -eq 0 && $WARNINGS -eq 0 ]]; then
     echo -e "${GREEN}${BOLD}All prerequisites met! Ready to run:${NC}"
     echo "  make up"
-    echo "  # or: VAGRANT_VAGRANTFILE=Vagrantfile.utm vagrant up --provider=qemu"
+    echo "  # or: VAGRANT_VAGRANTFILE=$REQUIRED_VAGRANTFILE vagrant up --provider=$PROVIDER"
 elif [[ $ERRORS -eq 0 ]]; then
     echo -e "${YELLOW}${BOLD}Prerequisites met with $WARNINGS warning(s).${NC}"
     echo "You can proceed, but review the warnings above."
@@ -349,14 +600,19 @@ elif [[ $ERRORS -eq 0 ]]; then
     echo "  make up"
 else
     echo -e "${RED}${BOLD}$ERRORS error(s) and $WARNINGS warning(s) found.${NC}"
-    if ! $FIX_MODE; then
+    if [[ "$HOST_OS" == "Darwin" ]]; then
+        if ! $FIX_MODE; then
+            echo ""
+            echo "Run with --fix to auto-install missing dependencies:"
+            echo "  ./scripts/check-prerequisites.sh --fix"
+        fi
         echo ""
-        echo "Run with --fix to auto-install missing dependencies:"
-        echo "  ./scripts/check-prerequisites.sh --fix"
+        echo "If the only missing item is the Vagrant box, build it with:"
+        echo "  ./scripts/build-box-macos.sh --iso /path/to/Win11_ARM64.iso"
+    else
+        echo ""
+        echo "The commands for each missing item are printed above it."
     fi
-    echo ""
-    echo "If the only missing item is the Vagrant box, build it with:"
-    echo "  ./scripts/build-box-macos.sh --iso /path/to/Win11_ARM64.iso"
 fi
 echo ""
 

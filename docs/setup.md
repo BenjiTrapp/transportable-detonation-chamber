@@ -7,7 +7,12 @@ What your host needs before the VM exists, and what is different on an ARM64 Mac
 | Host OS | Hypervisor | Guest Arch | Vagrantfile | Performance |
 |---------|-----------|------------|-------------|-------------|
 | Windows 10/11 (x86_64) | Hyper-V | x86_64 | `Vagrantfile` | Native |
+| Linux (x86_64) | VirtualBox | x86_64 | `Vagrantfile` | Native |
 | macOS Apple Silicon (M1-M4) | QEMU via vagrant-qemu | ARM64 | `Vagrantfile.utm` | Near-native via hvf |
+
+Hyper-V and VirtualBox start the same machine from the same file: the same box
+(`gusztavvargadr/windows-11`), the same provisioners, the same ports. Vagrant reads
+only the provider block of the hypervisor it starts with.
 
 ## Prerequisites
 
@@ -24,6 +29,75 @@ What has to be in place before the VM can be provisioned, per host.
 # Enable Hyper-V (reboot required)
 Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
 ```
+
+VirtualBox works on a Windows host too: `.\make.ps1 up -Provider virtualbox`.
+With `-Provider virtualbox`, `open` and the HTTP targets go to `127.0.0.1`, where
+the forwards are. The `deploy`, `restart`, `logs` and `services` targets of
+`make.ps1` talk PowerShell remoting to `-VMIp`, which Hyper-V's switch gives the
+guest and VirtualBox's NAT does not; under VirtualBox they need a host-only network
+you add yourself (and its address as `-VMIp`), or the `make` targets from Git Bash
+or WSL.
+
+### Linux Host (VirtualBox)
+
+- Linux on **x86_64** (the guest is Windows 11 x64; there is no ARM64 path on Linux)
+- **VirtualBox** >= 7 with its kernel module `vboxdrv`
+- **Vagrant** >= 2.4.9 — the first release with a driver for VirtualBox 7.2; older
+  ones refuse it at `vagrant up`. The VirtualBox provider is built in, no plugin
+- ~30 GB disk, ~8 GB RAM for the VM (16 GB on the host recommended)
+
+On Arch:
+
+```bash
+# VirtualBox, and the headers dkms builds vboxdrv against: the package of the
+# kernel that runs (linux-lts -> linux-lts-headers, linux-zen -> linux-zen-headers ...)
+sudo pacman -S --needed virtualbox virtualbox-host-dkms linux-headers
+sudo modprobe vboxdrv
+
+# Vagrant left the Arch repositories; it is in the AUR
+yay -S vagrant            # or any AUR helper, or HashiCorp's package
+
+make prerequisites        # says what is still missing, and the command for it
+make up                   # pulls the box on its first run, then provisions
+```
+
+`make` picks `Vagrantfile` and `virtualbox` on Linux by itself; on an Intel Mac
+the same is `make up PROVIDER=virtualbox VAGRANT_FILE=Vagrantfile`. The VM runs
+headless; `TDC_VBOX_GUI=1 make up` opens its window, to watch the first boot.
+`make rdp` connects to `127.0.0.1:53389` with `xfreerdp` or `rdesktop`, the two
+clients Vagrant looks for. Arch's `freerdp` installs only `xfreerdp3`: link it
+(`sudo ln -s /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp`) or connect by hand,
+`xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant`.
+
+Where it can go wrong before the first boot:
+
+- **Secure Boot** on: an unsigned `vboxdrv` does not load. Sign it (dkms with a MOK
+  key) or switch Secure Boot off.
+- **KVM** loaded: from kernel 6.12 it takes VT-x when its module loads, and VirtualBox
+  fails with `VERR_VMX_IN_VMX_ROOT_MODE`. VirtualBox 7.2.2 and newer borrow it through
+  the KVM API of kernel 6.16 and newer; on an older pair, boot with
+  `kvm.enable_virt_at_load=0`.
+
+`scripts/check-prerequisites.sh` checks both, and `--fix` prints the commands on Linux
+instead of running them: which headers package is right depends on the running
+kernel, and Vagrant comes from the AUR.
+
+**What VirtualBox costs, compared with Hyper-V.** The box's VirtualBox build
+carries the Guest Additions: Packer does not attach their ISO
+(`guest_additions_mode = "disable"`), but the box's own provisioning installs them
+when it runs under VirtualBox, and the box lists them (7.2.22 in 2611.0.0). Their
+drivers (`VBoxGuest`, `VBoxMouse`, `VBoxSF`, `VBoxWddm`) and services (`VBoxService`,
+`VBoxTray`) are in the guest, so a sample that looks for VirtualBox finds it by
+name - besides the MAC prefix `08:00:27` and the firmware strings `innotek GmbH` and
+`VirtualBox`, which every VirtualBox VM shows. That is also why the Vagrantfile
+turns the shared clipboard and drag-and-drop off on the host side and mounts no
+synced folder: the additions in the guest would carry all three. The DRIVERS tab
+does not flag the additions: the only VirtualBox rule of Microsoft's blocklist is
+the publisher `innotek GmbH` (the builds of 2007 and 2008), today's additions are
+not signed by innotek, no file-name rule names a VirtualBox driver, and the LOLDrivers
+catalog matches digests of a few old `VBoxDrv.sys` (see [Drivers](drivers.md)). A
+sample that brings one of those old drivers is reported as it should be. Not yet
+seen in a running VirtualBox guest.
 
 ### macOS Host (Apple Silicon)
 

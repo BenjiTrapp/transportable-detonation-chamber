@@ -19,7 +19,9 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078D6?logo=windows&logoColor=white" alt="Windows 11">
   <img src="https://img.shields.io/badge/platform-macOS%20ARM64-000000?logo=apple&logoColor=white" alt="macOS ARM64">
+  <img src="https://img.shields.io/badge/platform-Linux%20x64-FCC624?logo=linux&logoColor=black" alt="Linux x64">
   <img src="https://img.shields.io/badge/hypervisor-Hyper--V-0078D6?logo=microsoft&logoColor=white" alt="Hyper-V">
+  <img src="https://img.shields.io/badge/hypervisor-VirtualBox-183A61?logo=virtualbox&logoColor=white" alt="VirtualBox">
   <img src="https://img.shields.io/badge/hypervisor-QEMU%2FUTM-FF6600?logo=qemu&logoColor=white" alt="QEMU">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white" alt="Python 3.12">
   <img src="https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white" alt=".NET 8">
@@ -202,7 +204,7 @@ flowchart TB
         MCP["MCP server"]
         MAKE["make / make.ps1"]
     end
-    subgraph vm["Windows 11 VM, Hyper-V x64 or UTM ARM64"]
+    subgraph vm["Windows 11 VM, Hyper-V or VirtualBox x64, or UTM ARM64"]
         WEBUI["Web UI :9000<br/>Flask: REST and the single page"]
         AGENT["DetonatorAgent :8080"]
         LITTERBOX["LitterBox :1337"]
@@ -318,7 +320,7 @@ make run            # http://localhost:9000
 
 ```bash
 ./scripts/setup-macos-utm.sh   # macOS on Apple Silicon: tools, VM, provisioning
-make up                        # or: Vagrant hosts, from a pre-built box
+make up                        # Linux with VirtualBox (or another Vagrant host)
 make open                      # http://<vm-ip>:9000
 ```
 
@@ -337,8 +339,9 @@ VM — is in [Installation](docs/installation.md).
 
 ## Platform support
 
-Two hosts carry the VM: **Windows 10/11 on x86_64** with Hyper-V
-(`Vagrantfile`), and **macOS on Apple Silicon**, where the guest is Windows 11
+Three hosts carry the VM: **Windows 10/11 on x86_64** with Hyper-V and
+**Linux on x86_64** with VirtualBox, both from the same `Vagrantfile` and the same
+Windows 11 x64 box, and **macOS on Apple Silicon**, where the guest is Windows 11
 ARM64 — with UTM and the guided `scripts/setup-macos-utm.sh`, or over the
 experimental headless Vagrant/QEMU path ([Setup](docs/setup.md)).
 

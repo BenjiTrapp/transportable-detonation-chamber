@@ -88,7 +88,7 @@ flowchart TB
         MCP["MCP server"]
         MAKE["make / make.ps1"]
     end
-    subgraph vm["Windows 11 VM, Hyper-V x64 or UTM ARM64"]
+    subgraph vm["Windows 11 VM, Hyper-V or VirtualBox x64, or UTM ARM64"]
         WEBUI["Web UI :9000<br/>Flask: REST and the single page"]
         AGENT["DetonatorAgent :8080"]
         LITTERBOX["LitterBox :1337"]

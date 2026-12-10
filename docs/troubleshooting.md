@@ -100,6 +100,32 @@ ls /opt/homebrew/share/qemu/edk2-aarch64-code.fd
 vagrant plugin list | grep qemu
 ```
 
+## Linux: VirtualBox won't start
+
+```bash
+VBoxManage --version            # 7.x; a warning above it says vboxdrv is missing
+lsmod | grep vboxdrv            # empty: the module is not loaded
+sudo modprobe vboxdrv           # "Key was rejected by service": Secure Boot
+sudo dkms autoinstall           # rebuild it after a kernel update (headers installed?)
+make prerequisites              # names what is missing and the command for it
+```
+
+- **Secure Boot** refuses an unsigned `vboxdrv`: sign the module (dkms with a MOK
+  key) or switch Secure Boot off.
+- **`VERR_VMX_IN_VMX_ROOT_MODE`** when the VM starts: KVM holds VT-x. VirtualBox
+  7.2.2 and newer share it on kernel 6.16 and newer; on an older pair, boot with
+  `kvm.enable_virt_at_load=0` or `sudo modprobe -r kvm_intel kvm_amd`.
+- **"The forwarded port to 9000 is already in use on the host"**: something else
+  listens there. The forwards are not moved to a free port on purpose — a moved
+  port would make `make open` point at nothing. Stop the other service, or change
+  the `host:` of that forward in `Vagrantfile`.
+- **`vagrant rdp`** connects to `127.0.0.1:53389`, the forward of the guest's 3389.
+  Every forward binds on the loopback only, so the Web UI is not on the LAN; the
+  box's own RDP forward, which would bind on every interface, is switched off.
+  "No RDP client" on Arch: Vagrant looks for `xfreerdp` or `rdesktop`, and
+  `freerdp` 3 installs `xfreerdp3` — link it, or run
+  `xfreerdp3 /v:127.0.0.1:53389 /u:vagrant /p:vagrant`.
+
 ## SYSCALLS tab shows no baseline
 
 The notice over the map names the view. *No baseline for build …* means none has

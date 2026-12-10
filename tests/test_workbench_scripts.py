@@ -569,7 +569,7 @@ def test_the_utm_prep_maps_a_step_by_hand_to_success_and_keeps_a_failure(tmp_pat
     """Exit 2 (a step by hand is needed) is a successful read: make must not print Error 2 after it. 1 stays."""
     make = _read("Makefile")
     rule = re.search(r"(?m)^workbench-prep:[^\n]*\n((?:\t[^\n]*\n|\n(?=\t))*)", make).group(1)
-    darwin = rule[rule.index("Darwin"):rule.index("else")]
+    darwin = rule[rule.index("Darwin"):rule.index("elif")]
     script = re.sub(r"\\\n\s*", " ", darwin[darwin.index("python3"):])
     # run the recipe's mapping against a stand-in for the script that exits with each code
     for code, expected in ((0, 0), (2, 0), (1, 1)):
@@ -615,3 +615,173 @@ def test_the_tpm_to_secure_boot_link_is_hedged_as_utms_behaviour():
     setup = _read("docs", "setup.md")
     row = next(line for line in setup.splitlines() if line.startswith("| Switching the posture"))
     assert "per UTM's behaviour" in row, row
+
+
+# --- make workbench-prep on a VirtualBox host ---------------------------------------------------------------------
+
+VBOX_PREP = os.path.join(ROOT, "scripts", "workbench-prep-vbox.sh")
+
+# A VBoxManage that answers from files and logs every call: --version, showvminfo (firmware, VMState),
+# controlvm acpipowerbutton (the guest goes off unless `nostop` exists), modifynvram, startvm.
+VBOX_STUB = r"""#!/bin/bash
+d="$(dirname "$0")"
+echo "$*" >> "$d/calls"
+case "$1" in
+  --version) cat "$d/version" ;;
+  showvminfo)
+    [ "$2" = "$(cat "$d/name")" ] || { echo "VBoxManage: error: Could not find a registered machine named '$2'" >&2; exit 1; }
+    echo "name=\"$2\""; echo "firmware=\"$(cat "$d/firmware")\""; echo "VMState=\"$(cat "$d/state")\"" ;;
+  controlvm) [ -e "$d/nostop" ] || echo poweroff > "$d/state" ;;
+  modifynvram) [ -e "$d/nvramfails" ] && { echo "VBoxManage: error: no UEFI variable store" >&2; exit 1; }; exit 0 ;;
+  startvm) echo running > "$d/state" ;;
+esac
+"""
+
+
+def run_vbox_prep(tmp_path, version="7.2.22r170012", firmware="EFI", state="running", name="DetonationChamber",
+                  *args, nostop=False, nvramfails=False, timeout="2"):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "VBoxManage"
+    stub.write_text(VBOX_STUB)
+    stub.chmod(0o755)
+    for key, value in (("version", version), ("firmware", firmware), ("state", state), ("name", name)):
+        (bin_dir / key).write_text(value + "\n")
+    if nostop:
+        (bin_dir / "nostop").touch()
+    if nvramfails:
+        (bin_dir / "nvramfails").touch()
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]),
+               TDC_VBOX_STOP_TIMEOUT=timeout, TDC_VBOX_POLL="1")
+    proc = subprocess.run(["bash", VBOX_PREP] + list(args), capture_output=True, text=True, timeout=60, env=env)
+    calls = (bin_dir / "calls").read_text().splitlines() if (bin_dir / "calls").exists() else []
+    return proc.stdout + proc.stderr, proc.returncode, calls
+
+
+def _writes(calls):
+    return [c for c in calls if c.split()[0] in ("controlvm", "modifynvram", "startvm")]
+
+
+def test_the_vbox_prep_stops_switches_and_starts_in_that_order(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path)
+    assert code == 0, out
+    assert _writes(calls) == ["controlvm DetonationChamber acpipowerbutton",
+                              "modifynvram DetonationChamber secureboot --disable",
+                              "startvm DetonationChamber --type headless"], calls
+    assert "Acting on the VirtualBox VM DetonationChamber" in out
+    assert "C:\\tdc\\scripts\\set-workbench-mode.ps1 -On" in out
+
+
+def test_the_vbox_prep_takes_another_vm_name(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, "7.2.22", "EFI", "running", "other", "--vm-name", "other")
+    assert code == 0, out
+    assert "modifynvram other secureboot --disable" in calls
+
+
+def test_a_vm_that_was_off_stays_off(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, state="poweroff")
+    assert code == 0, out
+    assert _writes(calls) == ["modifynvram DetonationChamber secureboot --disable"], calls
+    assert "stays off" in out
+
+
+def test_bios_firmware_has_no_secure_boot_and_nothing_is_written(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, firmware="BIOS")
+    assert code == 0 and _writes(calls) == [], (out, calls)
+    assert "no Secure Boot" in out
+
+
+@pytest.mark.parametrize("version", ["7.0.26r168464", "6.1.50", "garbage"])
+def test_a_virtualbox_without_the_nvram_switch_gets_the_step_by_hand_and_nothing_is_written(tmp_path, version):
+    """`modifynvram ... secureboot` is in VBoxManageModifyNvram.cpp from v7.1.0 on, not in v7.0.0-v7.0.26."""
+    out, code, calls = run_vbox_prep(tmp_path, version=version)
+    assert code == 2 and _writes(calls) == [], (out, calls)
+    assert "Enable Secure Boot" in out and "7.1" in out
+
+
+def test_an_unknown_vm_is_a_failure(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, name="SomethingElse")
+    assert code == 1 and _writes(calls) == [], (out, calls)
+    assert "no VM named DetonationChamber" in out
+
+
+def test_a_guest_that_does_not_shut_down_is_never_powered_off_hard(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, nostop=True)
+    assert code == 1, out
+    assert _writes(calls) == ["controlvm DetonationChamber acpipowerbutton"], calls
+    assert not any("poweroff" in c for c in calls)
+    assert "Secure Boot was not touched" in out
+
+
+def test_a_refused_switch_is_a_failure_and_the_vm_comes_back(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, nvramfails=True)
+    assert code == 1, out
+    assert calls[-1] == "startvm DetonationChamber --type headless"
+    assert "set-workbench-mode.ps1 -On" not in out
+
+
+def test_a_saved_state_is_not_switched_under(tmp_path):
+    out, code, calls = run_vbox_prep(tmp_path, state="saved")
+    assert code == 1 and _writes(calls) == [], (out, calls)
+
+
+def test_the_makefile_runs_the_vbox_prep_on_linux_and_maps_a_step_by_hand_to_success(tmp_path):
+    make = _read("Makefile")
+    assert re.search(r"(?m)^VBOX_VM\s*\?=\s*DetonationChamber\s*$", make)
+    rule = re.search(r"(?m)^workbench-prep:[^\n]*\n((?:\t[^\n]*\n|\n(?=\t))*)", make).group(1)
+    assert 'bash scripts/workbench-prep-vbox.sh --vm-name "$(VBOX_VM)"' in rule
+    branch = rule[rule.index('elif [ "$(PROVIDER)" = "virtualbox" ]'):]
+    script = re.sub(r"\\\n\s*", " ", branch[branch.index("bash scripts"):branch.index("else")])
+    for code, expected in ((0, 0), (2, 0), (1, 1)):
+        stub = tmp_path / "prep.sh"
+        stub.write_text("exit %d\n" % code)
+        line = script.replace("scripts/workbench-prep-vbox.sh", str(stub)).replace("$(VBOX_VM)", "x")
+        line = re.sub(r"\$\$", "$", line).strip().rstrip(";")
+        proc = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == expected, (code, line, proc.stdout, proc.stderr)
+
+
+def test_make_ps1_takes_the_virtualbox_way_before_any_hyper_v_cmdlet():
+    case = _prep_case()
+    body = _code(case)
+    vbox = body.index("$Provider -eq 'virtualbox'")
+    assert vbox < body.index("Stop-VM"), body
+    branch = body[vbox:body.index("Stop-VM")]
+    for needle in ("acpipowerbutton", "modifynvram $VMName secureboot --disable", "startvm $VMName --type headless"):
+        assert needle in branch, needle
+    assert "poweroff" not in branch.replace("'poweroff'", "").replace('"poweroff"', ""), "never a hard power-off"
+
+
+def test_the_docs_name_the_virtualbox_prep():
+    row = next(line for line in _read("docs", "installation.md").splitlines() if line.startswith("| `workbench-prep` |"))
+    assert "VirtualBox" in row and "secureboot --disable" in row and "7.1" in row
+    assert "### On VirtualBox" in _read("docs", "drivers.md")
+
+
+@pytest.mark.parametrize("version,state,expected", [
+    ("7.2.22r170012", "running", ["controlvm DetonationChamber acpipowerbutton",
+                                  "modifynvram DetonationChamber secureboot --disable",
+                                  "startvm DetonationChamber --type headless"]),
+    ("7.2.22r170012", "poweroff", ["modifynvram DetonationChamber secureboot --disable"]),
+    ("7.0.26r168464", "running", []),
+])
+def test_make_ps1_runs_the_virtualbox_prep_through_vboxmanage(tmp_path, version, state, expected):
+    pwsh = shutil.which("pwsh") or ("/opt/homebrew/bin/pwsh" if os.path.exists("/opt/homebrew/bin/pwsh") else None)
+    if not pwsh:
+        pytest.skip("pwsh not installed")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "VBoxManage").write_text(VBOX_STUB)
+    (bin_dir / "VBoxManage").chmod(0o755)
+    for key, value in (("version", version), ("firmware", "EFI"), ("state", state), ("name", "DetonationChamber")):
+        (bin_dir / key).write_text(value + "\n")
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]))
+    proc = subprocess.run([pwsh, "-NoProfile", "-File", os.path.join(ROOT, "make.ps1"), "workbench-prep",
+                           "-Provider", "virtualbox"], capture_output=True, text=True, timeout=120, env=env)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    calls = (bin_dir / "calls").read_text().splitlines()
+    assert _writes(calls) == expected, calls
+    assert "Acting on the VirtualBox VM DetonationChamber" in out
+    if not expected:
+        assert "Enable Secure Boot" in out
