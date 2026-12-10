@@ -249,6 +249,71 @@ switch ($Target) {
         # in-guest step is not run from here - no route and no make target
         # changes the posture of the box except that script. -VMName names the
         # VM (default: the chamber's), and the target says which one it acts on.
+        # Under -Provider virtualbox the same three steps go through VBoxManage
+        # (scripts/workbench-prep-vbox.sh is the Makefile's copy): an ACPI shutdown,
+        # never a hard one; `modifynvram ... secureboot --disable`, which VirtualBox
+        # has from 7.1 on; and a headless start if the VM was running.
+        if ($Provider -eq 'virtualbox') {
+            $VBox = (Get-Command VBoxManage -ErrorAction SilentlyContinue).Source
+            if (-not $VBox -and $env:VBOX_MSI_INSTALL_PATH) { $VBox = Join-Path $env:VBOX_MSI_INSTALL_PATH 'VBoxManage.exe' }
+            if (-not $VBox -or -not (Test-Path $VBox)) {
+                Write-Host "[workbench-prep] VBoxManage was not found - is VirtualBox installed?" -ForegroundColor Red
+                exit 1
+            }
+            Write-Host "[workbench-prep] Acting on the VirtualBox VM $VMName (-VMName names another)." -ForegroundColor Cyan
+            $Info = & $VBox showvminfo $VMName --machinereadable 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[workbench-prep] VirtualBox knows no VM named $VMName (VBoxManage list vms names them)." -ForegroundColor Red
+                exit 1
+            }
+            $Read = { param($Lines, $Key) foreach ($L in $Lines) { if ($L -match "^$Key=`"?([^`"]*)`"?$") { return $Matches[1] } } }
+            if ((& $Read $Info 'firmware') -eq 'BIOS') {
+                Write-Host "[workbench-prep] $VMName boots BIOS firmware, which has no Secure Boot - nothing to switch on the host." -ForegroundColor Cyan
+                Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
+                exit 0
+            }
+            $Version = (& $VBox --version) -replace 'r.*$', ''
+            $Parsed = $null
+            if (-not [version]::TryParse($Version, [ref]$Parsed) -or $Parsed -lt [version]'7.1') {
+                Write-Host "[workbench-prep] VirtualBox $Version has no 'modifynvram ... secureboot' (from 7.1 on); nothing was changed." -ForegroundColor Yellow
+                Write-Host "  By hand: shut $VMName down, then Settings > System > Motherboard > untick 'Enable Secure Boot', start it." -ForegroundColor Yellow
+                Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
+                exit 0
+            }
+            $State = & $Read $Info 'VMState'
+            if ($State -eq 'saved') {
+                Write-Host "[workbench-prep] $VMName is in a saved state; its firmware is not changed under a saved state. Start it and shut it down, then run this again." -ForegroundColor Red
+                exit 1
+            }
+            $WasRunning = $State -notin @('poweroff', 'aborted')
+            if ($WasRunning) {
+                Write-Host "[workbench-prep] Shutting $VMName down over ACPI (up to 300 s; it is never powered off hard)." -ForegroundColor Cyan
+                & $VBox controlvm $VMName acpipowerbutton | Out-Null
+                $Deadline = (Get-Date).AddSeconds(300)
+                while ((& $Read (& $VBox showvminfo $VMName --machinereadable) 'VMState') -ne 'poweroff') {
+                    if ((Get-Date) -gt $Deadline) {
+                        Write-Host "[workbench-prep] $VMName did not shut down within 300 s; Secure Boot was not touched. Shut the guest down and run this again." -ForegroundColor Red
+                        exit 1
+                    }
+                    Start-Sleep -Seconds 2
+                }
+            }
+            & $VBox modifynvram $VMName secureboot --disable
+            $Switched = $LASTEXITCODE -eq 0
+            if ($Switched) {
+                Write-Host "[workbench-prep] Secure Boot is off in the UEFI variable store of $VMName." -ForegroundColor Cyan
+            } else {
+                Write-Host "[workbench-prep] VBoxManage refused to turn Secure Boot off in $VMName (above). Nothing else was changed." -ForegroundColor Red
+            }
+            if ($WasRunning) {
+                & $VBox startvm $VMName --type headless | Out-Null
+            } else {
+                Write-Host "[workbench-prep] $VMName was off and stays off." -ForegroundColor Cyan
+            }
+            if (-not $Switched) { exit 1 }
+            Write-Host "  In the guest: C:\tdc\scripts\set-workbench-mode.ps1 -On   (then reboot the guest)" -ForegroundColor Cyan
+            return
+        }
         Write-Host "[workbench-prep] Acting on the Hyper-V VM $VMName (-VMName names another)." -ForegroundColor Cyan
         Stop-VM -Name $VMName -Force
         Set-VMFirmware -VMName $VMName -EnableSecureBoot Off

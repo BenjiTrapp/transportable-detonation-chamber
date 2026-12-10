@@ -339,6 +339,21 @@ assumed to be off; with the TPM off it exits with 0 and says so.
 `set-workbench-mode.ps1 -Status` and `-On -Reboot`. Take the checkpoint before
 the first step.
 
+### On VirtualBox
+
+`make workbench-prep` (Linux, or any host with `PROVIDER=virtualbox`) and
+`.\make.ps1 workbench-prep -Provider virtualbox` act on the VM
+`DetonationChamber` (`VBOX_VM=<name>` and `-VMName` name another). They shut it
+down over ACPI and wait up to 300 s, and they never power it off hard. Then
+they run `VBoxManage modifynvram DetonationChamber secureboot --disable`, and
+start the VM headless again if it was running. VirtualBox has that switch from
+7.1 on; on 7.0 nothing is changed, and the target prints the step by hand
+(Settings > System > Motherboard > untick "Enable Secure Boot"). A VM with BIOS
+firmware has no Secure Boot, so there is nothing to do. Take a snapshot
+(`VBoxManage snapshot DetonationChamber take tdc-before-workbench`) before the
+first step, and then in the guest run `set-workbench-mode.ps1 -Status` and
+`-On -Reboot`. This has not yet been tried against a real VirtualBox guest.
+
 ### What is not here yet
 
 Loading a driver, and the diff of what a load changed, come with plan C2.
