@@ -366,11 +366,14 @@ def test_setup_says_what_a_linux_host_needs():
 
 
 def test_setup_names_what_virtualbox_costs():
-    """Not fixed, documented - and as measured, not as guessed: the box is built with
-    guest_additions_mode = "disable" (gusztavvargadr/packer, src/windows/source.virtualbox.pkr.hcl),
-    and the blocklist's VirtualBox rules are the innotek builds of 2007/08, not today's drivers."""
+    """Not fixed, documented - and as read, not as guessed: Packer attaches no additions ISO
+    (guest_additions_mode = "disable"), but the box's Chef recipe installs them under VirtualBox
+    (gusztavvargadr/packer, recipes/initialize.rb, `if vbox?`) and the box lists 7.2.22. The
+    blocklist's VirtualBox rule is the innotek publisher of 2007/08, not today's Oracle drivers."""
     section = _linux_section()
     assert "Guest Additions" in section
+    assert "built without" not in section, "the additions are in the box; it was read wrong once"
+    assert "VBoxService" in section, "name what the additions put into the guest"
     assert "08:00:27" in section, "the VM is recognizable without the additions too: say how"
     assert "innotek" in section and "drivers.md" in section
 

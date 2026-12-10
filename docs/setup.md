@@ -82,17 +82,22 @@ Where it can go wrong before the first boot:
 instead of running them: which headers package is right depends on the running
 kernel, and Vagrant comes from the AUR.
 
-**What VirtualBox costs, compared with Hyper-V.** The box is built without the
-Guest Additions (`guest_additions_mode = "disable"` in the box's Packer template),
-so none of their drivers or services are in the guest. The VM is recognizable all
-the same, as every VM is: the network card carries VirtualBox's MAC prefix
-`08:00:27`, and the firmware names `innotek GmbH` and `VirtualBox`. A sample that
-looks for a hypervisor finds one, under Hyper-V too. The DRIVERS tab does not flag
-the VirtualBox guest: the VirtualBox drivers on Microsoft's blocklist and in the
-LOLDrivers catalog are the innotek builds of 2007 and 2008 and a few old
-`VBoxDrv.sys` (see [Drivers](drivers.md)); they are matched by signer and digest, and
-no file-name rule of the blocklist names a VirtualBox driver. A sample that brings
-one of those old drivers is reported as it should be.
+**What VirtualBox costs, compared with Hyper-V.** The box's VirtualBox build
+carries the Guest Additions: Packer does not attach their ISO
+(`guest_additions_mode = "disable"`), but the box's own provisioning installs them
+when it runs under VirtualBox, and the box lists them (7.2.22 in 2611.0.0). Their
+drivers (`VBoxGuest`, `VBoxMouse`, `VBoxSF`, `VBoxWddm`) and services (`VBoxService`,
+`VBoxTray`) are in the guest, so a sample that looks for VirtualBox finds it by
+name - besides the MAC prefix `08:00:27` and the firmware strings `innotek GmbH` and
+`VirtualBox`, which every VirtualBox VM shows. That is also why the Vagrantfile
+turns the shared clipboard and drag-and-drop off on the host side and mounts no
+synced folder: the additions in the guest would carry all three. The DRIVERS tab
+does not flag the additions: the only VirtualBox rule of Microsoft's blocklist is
+the publisher `innotek GmbH` (the builds of 2007 and 2008), today's additions are
+not signed by innotek, no file-name rule names a VirtualBox driver, and the LOLDrivers
+catalog matches digests of a few old `VBoxDrv.sys` (see [Drivers](drivers.md)). A
+sample that brings one of those old drivers is reported as it should be. Not yet
+seen in a running VirtualBox guest.
 
 ### macOS Host (Apple Silicon)
 

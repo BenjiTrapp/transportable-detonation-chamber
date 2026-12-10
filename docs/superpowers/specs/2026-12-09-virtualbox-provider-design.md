@@ -50,10 +50,12 @@ mehr. **Vagrant ist nicht mehr in den Arch-Repos**, nur noch im AUR (2.4.9-1).
 
 - **Keine Tarnung gegen VM-Erkennung.** Kein DMI-/CPUID-Maskieren, kein
   Entfernen von Treibern. Was die VM erkennbar macht, wird dokumentiert, nicht
-  behandelt. *Korrigiert bei der Umsetzung:* die zwei Befunde, die hier zuerst
-  standen, stimmen beide nicht. Die Box wird **ohne** Guest Additions gebaut
-  (`guest_additions_mode = "disable"` im Packer-Template der Box), und der
-  DRIVERS-Tab meldet den Gast **nicht**: die einzige VirtualBox-Regel der
+  behandelt. *Korrigiert bei der Umsetzung, und noch einmal vor dem Merge:* Die
+  Box **hat** Guest Additions. `guest_additions_mode = "disable"` im
+  Packer-Template heißt nur, dass Packer keine ISO einhängt; das Chef-Rezept der
+  Box (`recipes/initialize.rb`, `if vbox?`) installiert sie unter VirtualBox, und
+  die Box-Seite nennt 7.2.22 für 2611.0.0. Der DRIVERS-Tab meldet den Gast
+  trotzdem **nicht**: die einzige VirtualBox-Regel der
   Blockliste ist der Publisher `innotek GmbH` (Builds von 2007/08), keine
   Dateinamen-Regel nennt einen VirtualBox-Treiber, und der Katalog vergleicht nur
   Digests. Erkennbar bleibt die VM über die MAC-Präfix `08:00:27` und die
@@ -261,7 +263,7 @@ der Beweis, dass Ansatz 1 gehalten hat.
 | Der Linux-Zweig des Makefiles setzt heute `hyperv` | `Makefile`, Zeilen 48–53 |
 | Die sechs Parity-Stellen über beide Vagrantfiles | `tests/test_tool_update_scripts.py`, `tests/test_driver_scripts.py` |
 | README < 500 Zeilen, neun Abschnitte, Doku-Kette und Index getestet | `tests/test_docs.py` |
-| Box ohne Guest Additions | `gusztavvargadr/packer`, `src/windows/source.virtualbox.pkr.hcl` (bei der Umsetzung) |
+| Box mit Guest Additions (Packer hängt keine ISO ein, Chef installiert sie) | `gusztavvargadr/packer`, `src/windows/source.virtualbox.pkr.hcl`, `src/windows/chef/cookbooks/gusztavvargadr_packer_windows/recipes/initialize.rb`, `docs/site/images/windows-11/25h2-enterprise/index.md` (vor dem Merge) |
 | Blocklisten-Regel nur für Publisher `innotek GmbH`, keine vbox-Dateinamen-Regel | `prebuilt/loldrivers/policy.xml` (bei der Umsetzung) |
 | Vagrant treibt VirtualBox 7.1 ab 2.4.2, 7.2 ab 2.4.9 | `plugins/providers/virtualbox/driver/meta.rb`, Tags v2.4.1–v2.4.9 (bei der Umsetzung) |
 | KVM hält VT-x ab Kernel 6.12; VirtualBox 7.2.2 teilt es ab Kernel 6.16 | VirtualBox-Changelog 7.2.2, GitHub-Issues #139/#188 (bei der Umsetzung) |
