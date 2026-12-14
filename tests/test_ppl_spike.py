@@ -85,8 +85,11 @@ def run(grant=None, kd_ok=True, can_open=lambda pid: False, helper_answers=None,
     def ask_helper(proc, line):
         return answers.get(line.split()[0], {"error": "no"})
 
+    seen = []
     result = spike_ppl_kd.spike(open_kd, start, can_open, ask_helper, msmpeng_pid=lambda: 3412,
-                                still_alive=lambda: alive, sleep=lambda s: None, posture=lambda: posture)
+                                still_alive=lambda: alive, sleep=lambda s: None, posture=lambda: posture,
+                                on_step=lambda r: seen.append([s["name"] for s in r["steps"]]))
+    run.seen = seen
     run.opened = opened
     return result, grant, procs
 
@@ -182,3 +185,11 @@ def test_a_box_not_in_the_posture_is_incomplete_and_kd_is_not_asked(posture):
     assert [s["name"] for s in result["steps"]] == ["posture"] and result["steps"][0]["ok"] is False
     assert run.opened == [] and procs == [] and grant.granted == []
     assert "set-workbench-mode.ps1" in result["steps"][0]["detail"]
+
+
+def test_every_step_is_kept_as_it_is_measured():
+    """Measured on 2026-12-15: in the workbench posture the box stopped by itself 5 to 8 minutes after boot. A
+    result written only at the end would be lost in the ten-minute wait; each step is handed on as it is taken."""
+    result, _, _ = run()
+    assert run.seen[0] == ["posture"] and run.seen[-1] == [s["name"] for s in result["steps"]]
+    assert len(run.seen) == len(result["steps"])

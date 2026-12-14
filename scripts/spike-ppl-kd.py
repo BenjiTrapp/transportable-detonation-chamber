@@ -52,7 +52,8 @@ POSTURE_STEP = ("Secure Boot has to be off and kernel debugging on for this boot
                 "then set-workbench-mode.ps1 -On -Reboot in the guest; the spike measured nothing")
 
 
-def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=time.sleep, posture=None):
+def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=time.sleep, posture=None,
+          on_step=None):
     """The six steps and the verdict, with every effect on the box behind a parameter.
 
     `open_kd() -> grant` (a `ppl_grant.KdGrant` on an open session, which also has `raw_offset()`);
@@ -60,7 +61,9 @@ def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=
     suspended (`kind` is "test" for notepad or "helper" for TDC's helper of `target`);
     `can_open(pid) -> bool`: whether this unprotected process can open `pid` for reading;
     `ask_helper(process, line) -> dict`; `msmpeng_pid() -> int`; `still_alive() -> bool`;
-    `posture() -> {secure_boot, kernel_debug}` as /api/posture reads them.
+    `posture() -> {secure_boot, kernel_debug}` as /api/posture reads them; `on_step(result)` gets the result
+    so far after every step, so a box that stops in the middle (measured: the workbench posture of the UTM box
+    stopped 5 to 8 minutes after boot) still leaves what was measured.
 
     The posture comes first: with Secure Boot on or kernel debugging off, kd refuses whatever TDC does,
     and a verdict taken then is a verdict about the posture (measured on 2026-12-15, it said A). Only
@@ -69,6 +72,11 @@ def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=
 
     def step(name, ok, detail=""):
         steps.append({"name": name, "ok": bool(ok), "detail": str(detail)})
+        if on_step is not None:
+            try:
+                on_step({"steps": list(steps), "verdict": None})
+            except Exception:
+                pass
         return ok
 
     def result(verdict):
@@ -242,6 +250,16 @@ def _msmpeng_pid():
     raise RuntimeError("MsMpEng.exe is not running")
 
 
+def _keep(result):
+    """The result so far, on disk at once (written beside it, then put in its place)."""
+    os.makedirs(os.path.dirname(RESULT), exist_ok=True)
+    with open(RESULT + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(dict(result, partial=True, measured_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")), handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(RESULT + ".tmp", RESULT)
+
+
 class _Grant(ppl_grant.KdGrant):
     def raw_offset(self):
         import ppl_kd
@@ -271,7 +289,8 @@ def main():
             return False
 
     try:
-        result = spike(open_kd, _start, _can_open, _ask_helper, _msmpeng_pid, still_alive, posture=_posture)
+        result = spike(open_kd, _start, _can_open, _ask_helper, _msmpeng_pid, still_alive, posture=_posture,
+                       on_step=_keep)
     finally:
         if sessions is not None:
             sessions.close_all()
