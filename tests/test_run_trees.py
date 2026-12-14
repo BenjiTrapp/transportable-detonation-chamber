@@ -607,6 +607,16 @@ def test_samples_without_a_saved_tree_stay_static(tdc, client, monkeypatch):
     assert (s["executed"], s["run"], s["pid"]) == (False, None, None)
 
 
+def test_samples_open_an_older_run_when_the_newest_has_no_tree(tdc, client, monkeypatch):
+    newest = _submission(id="sub2", agent_pid=None, target="litterbox",
+                         timestamp=(SUBMITTED + datetime.timedelta(hours=1)).isoformat())
+    monkeypatch.setattr(tdc, "_load_submissions", lambda: [newest, _submission(target="agent")])
+    _saved_run(tdc, [_sample_run(), _child()])
+    s = client.get("/api/graph/samples").get_json()["samples"][0]
+    assert (s["executed"], s["run"], s["pid"]) == (True, "sub1", "4072")
+    assert s["submitted_at"] == newest["timestamp"]
+
+
 def test_sysmon_list_filters_a_saved_run(tdc, client, monkeypatch):
     def no_wevtutil(**kw):
         raise AssertionError("a saved run is not read from the event log")

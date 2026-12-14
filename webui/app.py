@@ -744,7 +744,7 @@ def _build_samples(proc_map, by_sha, by_name):
         s = samples.get(key)
         if s is None:
             s = {"sha256": sha, "filename": disp or nm or "--", "size": None,
-                 "target": None, "submitted_at": None, "agent_pid": None, "submission_id": None,
+                 "target": None, "submitted_at": None, "agent_pid": None, "submission_ids": [],
                  "scan_map": {}, "sources": set()}
             samples[key] = s
         return s
@@ -758,7 +758,8 @@ def _build_samples(proc_map, by_sha, by_name):
             s["submitted_at"] = sub.get("timestamp")
             s["target"] = sub.get("target")
             s["agent_pid"] = sub.get("agent_pid")
-            s["submission_id"] = sub.get("id")
+        if sub.get("id"):
+            s["submission_ids"].append(sub["id"])      # newest first: the first one with a saved tree is opened
         if s["size"] is None and sub.get("size") is not None:
             s["size"] = sub.get("size")
 
@@ -792,8 +793,11 @@ def _build_samples(proc_map, by_sha, by_name):
         scans = list(s["scan_map"].values())
         pid = sha2pid.get(s["sha256"]) if s["sha256"] else None
         node, run = (proc_map.get(pid) or {}), None
-        if pid is None and s["sha256"] and s["submission_id"]:
-            run, pid, node = _saved_sample_run(s["submission_id"], s["sha256"])
+        if pid is None and s["sha256"]:
+            for submission_id in s["submission_ids"]:
+                run, pid, node = _saved_sample_run(submission_id, s["sha256"])
+                if run:
+                    break
         out.append({
             "sha256": s["sha256"],
             "filename": s["filename"],
