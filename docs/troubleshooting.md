@@ -508,6 +508,7 @@ transportable-detonation-chamber/
 │   ├── run_results/               # Saved run trees, <submission id>.json (git-ignored)
 │   ├── win_procs.py               # Service and process checks through the Windows API, without sc.exe or tasklist.exe
 │   ├── ppl_kd.py                  # The kd commands of a PPL grant and the reading of their answers
+│   ├── ppl_helper.py              # The raised helper of the inside view: answers its questions about one protected process as JSON lines
 │   ├── rizin_sessions.py          # RIZIN tab: rizin processes, console allowlist, analysis steps, projects
 │   ├── rizin_emulation.py         # RIZIN tab: the emulation's pure logic (registers, stack words, hints)
 │   ├── rizin_projects/            # Renames, comments, breakpoints and hand patches per file, <sha256>.rzdb (git-ignored)

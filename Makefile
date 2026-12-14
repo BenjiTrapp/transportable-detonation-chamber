@@ -397,6 +397,7 @@ deploy:
 		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/win_procs.py C:\\DetonationChamberUI\\win_procs.py; \
 		vagrant upload webui/ppl_kd.py C:\\DetonationChamberUI\\ppl_kd.py; \
+		vagrant upload webui/ppl_helper.py C:\\DetonationChamberUI\\ppl_helper.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \
@@ -489,6 +490,7 @@ deploy-app:
 		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/win_procs.py C:\\DetonationChamberUI\\win_procs.py; \
 		vagrant upload webui/ppl_kd.py C:\\DetonationChamberUI\\ppl_kd.py; \
+		vagrant upload webui/ppl_helper.py C:\\DetonationChamberUI\\ppl_helper.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \

@@ -595,6 +595,7 @@ switch ($Target) {
             Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\win_procs.py' -Destination 'C:\DetonationChamberUI\win_procs.py' -ToSession $s -Force
             Copy-Item 'webui\ppl_kd.py' -Destination 'C:\DetonationChamberUI\ppl_kd.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_helper.py' -Destination 'C:\DetonationChamberUI\ppl_helper.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force
@@ -702,6 +703,7 @@ switch ($Target) {
             Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\win_procs.py' -Destination 'C:\DetonationChamberUI\win_procs.py' -ToSession $s -Force
             Copy-Item 'webui\ppl_kd.py' -Destination 'C:\DetonationChamberUI\ppl_kd.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_helper.py' -Destination 'C:\DetonationChamberUI\ppl_helper.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force
