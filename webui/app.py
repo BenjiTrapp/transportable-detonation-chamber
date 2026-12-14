@@ -2715,9 +2715,10 @@ def _build_full_process_map():
     return _process_map_from(sysmon_events), sysmon_events
 
 
-def _process_map_from(sysmon_events):
+def _process_map_from(sysmon_events, alert_procs=None):
     """The {key: proc} map with `children` links of `_build_full_process_map`, from the Sysmon events given
-    (their ProcessCreate and ProcessTerminate records) merged with the alert tree."""
+    (their ProcessCreate and ProcessTerminate records) merged with the alert tree. `alert_procs` is that
+    {key: proc} tree; without it the live one in `events_store` is used."""
     proc_map = {}
     if sysmon_events:
         # One node per ProcessCreate (EID 1): each is a distinct process,
@@ -2768,8 +2769,9 @@ def _process_map_from(sysmon_events):
                     proc_map[k]["exit_time"] = ev.get("timestamp")
 
     # Merge alert-derived enrichment (threats, severity, detonation, activity).
-    with store_lock:
-        alert_procs = dict(events_store.get("processes", {}))
+    if alert_procs is None:
+        with store_lock:
+            alert_procs = dict(events_store.get("processes", {}))
 
     sysmon_instances = _PidInstances(proc_map)
     for akey, aproc in alert_procs.items():
@@ -3866,6 +3868,11 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
             item["_EventId"] = int(eid.text) if eid is not None else 0
         except (TypeError, ValueError):
             item["_EventId"] = 0
+        rid = ev.find(f"{ns}System/{ns}EventRecordID")
+        try:
+            item["_RecordId"] = int(rid.text) if rid is not None else None
+        except (TypeError, ValueError):
+            item["_RecordId"] = None
         # SystemTime is UTC with 7 fractional digits; callers (and the
         # previous PowerShell path) use local time with an offset.
         st = tc.get("SystemTime", "") if tc is not None else ""
@@ -3885,6 +3892,7 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
         event = {
             "timestamp": item.get("_TimeCreated", ""),
             "event_id": eid,
+            "record_id": item.get("_RecordId"),
             "pid": item.get("ProcessId"),
             "image": item.get("Image", ""),
             "user": item.get("User", ""),

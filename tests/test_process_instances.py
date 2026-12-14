@@ -145,6 +145,24 @@ def test_unknown_sysmon_parent_is_not_a_nameless_stub(tdc, monkeypatch):
     assert proc_map["4072"]["parent_name"] == ""
 
 
+def test_process_map_takes_the_alert_processes_it_is_given(tdc):
+    ev = [_sysmon_create(4072, "2026-10-20T08:00:00+00:00", r"C:\x\injectsim.exe", 2964, r"C:\A\DetonatorAgent.exe")]
+    alert = {"4072": {"pid": 4072, "name": "injectsim.exe", "image": r"C:\x\injectsim.exe",
+                      "first_seen": "2026-10-20T08:00:01Z", "activity": {"threats": 2}, "alerts": [{}, {}],
+                      "detonated": True}}
+    procs = tdc._process_map_from(ev, alert_procs=alert)
+    assert procs["4072"]["detonated"] is True and procs["4072"]["activity"]["threats"] == 2
+    assert tdc.events_store["processes"] == {}
+
+
+def test_sysmon_events_carry_their_record_id(tdc, monkeypatch):
+    xml = ('<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>1</EventID>'
+           '<EventRecordID>4711</EventRecordID><TimeCreated SystemTime="2026-12-14T08:00:00.0000000Z"/></System>'
+           '<EventData><Data Name="ProcessId">42</Data></EventData></Event>')
+    monkeypatch.setattr(tdc, "_wevtutil_query", lambda *a, **k: (xml, type("P", (), {"returncode": 0, "stdout": xml})()))
+    assert tdc._read_sysmon_events(max_events=1, event_ids=[1])[0]["record_id"] == 4711
+
+
 def test_process_detail_route_accepts_instance_keys(tdc, client):
     tdc._store_alerts([
         make_alert(1, 1112, SEPT, r"C:\x\powershell.exe"),
