@@ -59,11 +59,15 @@ class FakeGrant:
         return True
 
 
-def run(grant=None, kd_ok=True, can_open=lambda pid: False, helper_answers=None, alive=True):
+WORKBENCH = {"secure_boot": False, "kernel_debug": True}
+
+
+def run(grant=None, kd_ok=True, can_open=lambda pid: False, helper_answers=None, alive=True, posture=WORKBENCH):
     grant = grant or FakeGrant()
-    procs = []
+    procs, opened = [], []
 
     def open_kd():
+        opened.append(True)
         if not kd_ok:
             raise OSError("local kernel debugging is not enabled")
         return grant
@@ -82,7 +86,8 @@ def run(grant=None, kd_ok=True, can_open=lambda pid: False, helper_answers=None,
         return answers.get(line.split()[0], {"error": "no"})
 
     result = spike_ppl_kd.spike(open_kd, start, can_open, ask_helper, msmpeng_pid=lambda: 3412,
-                                still_alive=lambda: alive, sleep=lambda s: None)
+                                still_alive=lambda: alive, sleep=lambda s: None, posture=lambda: posture)
+    run.opened = opened
     return result, grant, procs
 
 
@@ -90,9 +95,9 @@ def _steps(result):
     return {step["name"]: step["ok"] for step in result["steps"]}
 
 
-def test_all_six_steps_give_b():
+def test_all_steps_give_b():
     result, grant, procs = run()
-    assert [s["name"] for s in result["steps"]] == list(spike_ppl_kd.STEPS)
+    assert [s["name"] for s in result["steps"]] == ["posture"] + list(spike_ppl_kd.STEPS)
     assert all(_steps(result).values()) and result["verdict"] == "B"
     assert sorted(grant.cleared) == sorted(grant.granted) == [1000, 1001]
     assert all(p.killed for p in procs) and procs[1].resumed
@@ -100,7 +105,7 @@ def test_all_six_steps_give_b():
 
 def test_kd_that_does_not_answer_gives_a_and_stops():
     result, grant, procs = run(kd_ok=False)
-    assert result["verdict"] == "A" and [s["name"] for s in result["steps"]] == ["kd_works"]
+    assert result["verdict"] == "A" and [s["name"] for s in result["steps"]] == ["posture", "kd_works"]
     assert procs == []
 
 
@@ -163,3 +168,17 @@ def test_make_ppl_spike_runs_it_through_deploy_utm():
     assert "'ppl-spike' {" in ps1 and "spike-ppl-kd.py" in ps1
     utm = open(os.path.join(ROOT, "scripts", "deploy-utm.py"), encoding="utf-8").read()
     assert '"ppl-spike"' in utm and "spike-ppl-kd.py" in utm
+
+
+@pytest.mark.parametrize("posture", [{"secure_boot": True, "kernel_debug": False},
+                                     {"secure_boot": False, "kernel_debug": False},
+                                     {"secure_boot": None, "kernel_debug": True},
+                                     {"secure_boot": False, "kernel_debug": None}, {}])
+def test_a_box_not_in_the_posture_is_incomplete_and_kd_is_not_asked(posture):
+    """Measured on the box on 2026-12-15: the spike ran with Secure Boot on and said A - a verdict about a
+    posture, not about kd. Without Secure Boot off and kernel debugging on for this boot it measures nothing."""
+    result, grant, procs = run(posture=posture)
+    assert result["verdict"] == "incomplete"
+    assert [s["name"] for s in result["steps"]] == ["posture"] and result["steps"][0]["ok"] is False
+    assert run.opened == [] and procs == [] and grant.granted == []
+    assert "set-workbench-mode.ps1" in result["steps"][0]["detail"]

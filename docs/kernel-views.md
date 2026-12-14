@@ -124,7 +124,7 @@ The MakeMePPL route stays closed on arm64, but the byte it writes does not need 
 3. `install-debuggers.ps1`, `make symbols KERNEL=<the box's ntoskrnl.exe>`, `make deploy`.
 4. `make ppl-spike` (`.\make.ps1 ppl-spike` on Windows). It takes about eleven minutes.
 
-It measures in this order and stops at the first no:
+It reads the posture first, from the web UI's `/api/posture`: without Secure Boot off **and** kernel debugging on for this boot, kd refuses whatever TDC does, so the spike stops with `incomplete` and does not start kd at all. Then it measures in this order and stops at the first no:
 
 | Step | What it checks |
 |---|---|
@@ -135,11 +135,13 @@ It measures in this order and stops at the first no:
 | `read_msmpeng` | TDC's helper (`webui/ppl_helper.py`, started suspended, raised, resumed) reads `ntdll.dll` inside `MsMpEng.exe` |
 | `restored_and_stable` | every grant was cleared, and the box still answers ten minutes later |
 
-The verdict is `B` when all six passed: the inside view goes through kd. It is `A` when kd does not answer or the write does not take, and the MakeMePPL fork is next. It is `stop` when the byte is set and `MsMpEng.exe` still cannot be read; no driver would change that, because it writes the same byte. It is `incomplete` when the offset cannot be read or checked: load the symbols and run it again. The result, with every measured value, goes to `C:\tools\kd\ppl-spike.json`.
+The verdict is `B` when all six passed: the inside view goes through kd. It is `A` when kd does not answer or the write does not take, and the MakeMePPL fork is next. It is `stop` when the byte is set and `MsMpEng.exe` still cannot be read; no driver would change that, because it writes the same byte. It is `incomplete` when the posture is not the one needed, or the offset cannot be read or checked: switch the posture, or load the symbols, and run it again. The result, with every measured value, goes to `C:\tools\kd\ppl-spike.json`.
 
 What the spike writes, and what it never writes: only `0x31` and the byte read before (`0x00`), only into the `EPROCESS` of the two processes it started itself, and only after the offset was checked at the System process. Every grant is cleared in `finally`, and both processes are ended. The one way such a write reaches kd is `KdSessions.ask_fixed`, which takes the four command shapes of a grant and nothing else; the console's allowlist still refuses `eb`.
 
-**Measured:** not yet. The result of the first run goes here.
+**Measured** on the UTM box, build 26300.10251:
+
+- 2026-12-15, first run, **in the detonation posture** (Secure Boot on, kernel debugging off): kd refused with `The system does not support local kernel debugging … Local kernel debugging is disabled by default. You must run "bcdedit -debug on" and reboot to enable it. Debuggee initialization failed, HRESULT 0x80004001` (E_NOTIMPL). The spike, which did not read the posture then, called that `A`. That verdict was about the posture, not about kd; the spike now reads the posture first and says `incomplete`. Worth noting for the next run: the debugger on the box is `10.0.19041.685 ARM64`, the SDK of Windows 10 2004. If kd still answers E_NOTIMPL in the workbench posture, a current Debugging Tools for Windows (10.0.26100) is the next thing to try before the fork.
 
 ## The third way: an emulated x64 workbench
 

@@ -17,10 +17,14 @@ the kernel's symbols in the store), with the web UI's own Python:
                          MsMpEng.exe - the case the inside view exists for
   6 restored_and_stable  every grant was cleared, and the box still answers 10 minutes later
 
+Before the six, the posture: Secure Boot off and kernel debugging on for this boot, read from the web UI's
+/api/posture. Without both the spike stops with `incomplete` and does not start kd.
+
 The verdict: `B` when all six passed (the inside view goes through kd), `A` when kd does not answer
 or the write does not take (the MakeMePPL fork is next), `stop` when the byte is set and MsMpEng
-still cannot be read (no driver would change that), `incomplete` when steps 2 or 3 fail (load the
-symbols with `make symbols` and run it again). Every grant is cleared in `finally`, and both
+still cannot be read (no driver would change that), `incomplete` when the posture is not the one
+needed or steps 2 or 3 fail (switch the posture, or load the symbols with `make symbols`, and run it
+again). Every grant is cleared in `finally`, and both
 processes the spike started are ended. Nothing else is written.
 
 The result goes to C:\\tools\\kd\\ppl-spike.json and to stdout.
@@ -44,14 +48,23 @@ RESULT = r"C:\tools\kd\ppl-spike.json"
 STABLE_SECONDS = 600
 
 
-def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=time.sleep):
+POSTURE_STEP = ("Secure Boot has to be off and kernel debugging on for this boot: in UTM the TPM 2.0 device off, "
+                "then set-workbench-mode.ps1 -On -Reboot in the guest; the spike measured nothing")
+
+
+def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=time.sleep, posture=None):
     """The six steps and the verdict, with every effect on the box behind a parameter.
 
     `open_kd() -> grant` (a `ppl_grant.KdGrant` on an open session, which also has `raw_offset()`);
     `start(kind, target=None) -> process` with `pid`, `image`, `resume()`, `kill()`, started
     suspended (`kind` is "test" for notepad or "helper" for TDC's helper of `target`);
     `can_open(pid) -> bool`: whether this unprotected process can open `pid` for reading;
-    `ask_helper(process, line) -> dict`; `msmpeng_pid() -> int`; `still_alive() -> bool`."""
+    `ask_helper(process, line) -> dict`; `msmpeng_pid() -> int`; `still_alive() -> bool`;
+    `posture() -> {secure_boot, kernel_debug}` as /api/posture reads them.
+
+    The posture comes first: with Secure Boot on or kernel debugging off, kd refuses whatever TDC does,
+    and a verdict taken then is a verdict about the posture (measured on 2026-12-15, it said A). Only
+    `False` and `True` count - a posture nobody could read is not the one needed."""
     steps, grants, started = [], [], []
 
     def step(name, ok, detail=""):
@@ -60,6 +73,19 @@ def spike(open_kd, start, can_open, ask_helper, msmpeng_pid, still_alive, sleep=
 
     def result(verdict):
         return {"steps": steps, "verdict": verdict}
+
+    try:
+        held = posture() if posture is not None else {}
+    except Exception as exc:
+        held, why = {}, exc
+    else:
+        why = None
+    held = held if isinstance(held, dict) else {}
+    if held.get("secure_boot") is not False or held.get("kernel_debug") is not True:
+        step("posture", False, f"secure_boot={held.get('secure_boot')!r}, kernel_debug={held.get('kernel_debug')!r}"
+                               + (f" ({why})" if why else "") + ". " + POSTURE_STEP)
+        return result("incomplete")
+    step("posture", True, "Secure Boot off, kernel debugging on")
 
     try:
         grant = open_kd()
@@ -199,6 +225,13 @@ def _can_open(pid):
     return False
 
 
+def _posture():
+    """What the web UI on this box reads of its posture (/api/posture): the same reading the page shows."""
+    import urllib.request
+    with urllib.request.urlopen("http://127.0.0.1:9000/api/posture", timeout=30) as answer:
+        return json.load(answer)
+
+
 def _msmpeng_pid():
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq MsMpEng.exe", "/FO", "CSV", "/NH"],
                          capture_output=True, text=True).stdout
@@ -238,7 +271,7 @@ def main():
             return False
 
     try:
-        result = spike(open_kd, _start, _can_open, _ask_helper, _msmpeng_pid, still_alive)
+        result = spike(open_kd, _start, _can_open, _ask_helper, _msmpeng_pid, still_alive, posture=_posture)
     finally:
         if sessions is not None:
             sessions.close_all()
