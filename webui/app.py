@@ -67,6 +67,8 @@ import rizin_sessions
 import dashboards
 # The saved process tree of each submitted sample's run (Graph tab, days later).
 import run_trees
+# Service and process checks through the Windows API, without starting sc.exe or tasklist.exe.
+import win_procs
 # Tool update checks and installs (Tool Updates section of the dashboard).
 import tool_updates
 # LOGS tab: event store, source parsers and the search language.
@@ -1007,8 +1009,8 @@ _RUN_ALERT_FIELDS = ("pid", "name", "image", "command_line", "user", "parent_pid
 
 def _process_alive(pid, started_epoch):
     """Whether the process `pid` that started at `started_epoch` still runs: True, False, or None when it cannot
-    be told. Until the Windows API check exists it cannot be told, so every watch runs until its deadline."""
-    return None
+    be told (`win_procs.process_alive`)."""
+    return win_procs.process_alive(pid, started_epoch)
 
 
 def _run_local_iso(epoch):
@@ -2555,16 +2557,22 @@ def api_service_configs():
     return jsonify(result)
 
 
-# Cache for rustinel process check (avoid spawning powershell on every request)
+# How long the sc/tasklist answer of a status check below is kept, when the Windows API (win_procs) gives none
+_STATUS_FALLBACK_TTL = 60
+
+# Cache for rustinel process check (avoid spawning tasklist on every request)
 _rustinel_proc_cache = {"online": False, "checked_at": 0}
 
 
 def _is_rustinel_running():
-    """Fast check if Rustinel is running (cached for 5s).
-    Uses tasklist (native, instant) instead of PowerShell (4s+ cold start).
+    """Fast check if Rustinel is running: a process snapshot through the Windows API, or, when that gives no
+    answer, tasklist (cached for 60 s).
     """
+    running = win_procs.image_running("rustinel.exe")
+    if running is not None:
+        return running
     now = time.time()
-    if now - _rustinel_proc_cache["checked_at"] < 5:
+    if 0 <= now - _rustinel_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _rustinel_proc_cache["online"]
     try:
         result = _run_cmd(
@@ -2602,16 +2610,23 @@ def _get_rustinel_process():
 _sysmon_proc_cache = {"online": False, "checked_at": 0}
 
 
+_SYSMON_SERVICES = ("Sysmon64a", "Sysmon64")    # ARM64 first, then x86/x64
+
+
 def _is_sysmon_running():
-    """Fast check if Sysmon service is running (cached for 10s).
-    Uses 'sc query' (native, instant) instead of PowerShell (4s+ cold start).
-    Checks Sysmon64a (ARM64) first, then Sysmon64 (x86/x64).
+    """Fast check if the Sysmon service is running: its state through the Windows API, or, when that gives no
+    answer, 'sc query' (cached for 60 s).
     """
+    states = [win_procs.service_state(name) for name in _SYSMON_SERVICES]
+    if "running" in states:
+        return True
+    if None not in states:
+        return False
     now = time.time()
-    if now - _sysmon_proc_cache["checked_at"] < 10:
+    if 0 <= now - _sysmon_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _sysmon_proc_cache["online"]
     try:
-        for svc_name in ("Sysmon64a", "Sysmon64"):
+        for svc_name in _SYSMON_SERVICES:
             result = _run_cmd(
                 ["sc", "query", svc_name],
                 timeout=5
@@ -2634,11 +2649,16 @@ _fibratus_proc_cache = {"online": False, "checked_at": 0}
 
 
 def _is_fibratus_running():
-    """Check if Fibratus is running as a service or process (cached for 10s).
-    Uses 'sc query' + tasklist (native, instant) instead of PowerShell (4s+ cold start).
+    """Check if Fibratus is running as a service or process: through the Windows API, or, when that gives no
+    answer, 'sc query' + tasklist (cached for 60 s).
     """
+    if win_procs.service_state("fibratus") == "running":
+        return True
+    running = win_procs.image_running("fibratus.exe")
+    if running is not None:
+        return running
     now = time.time()
-    if now - _fibratus_proc_cache["checked_at"] < 10:
+    if 0 <= now - _fibratus_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _fibratus_proc_cache["online"]
     try:
         # First try service check (fast)
@@ -3021,28 +3041,49 @@ def _proc_max_severity(proc):
     return best
 
 
+_PROCESS_MAP_TTL = 5         # seconds a built process map is handed out again before Sysmon is read anew
+_process_map_lock = threading.Lock()
+_process_map_cache = {"at": None, "map": None, "events": None}
+
+
 def _build_full_process_map():
     """Merge the authoritative Sysmon EID-1 process tree with alert-derived
     enrichment into a single {pid(str): proc} map with a `children` list.
 
     Returns (proc_map, sysmon_events) where sysmon_events is the raw event list
     (all relevant EIDs) so the caller can attach scoped activity. If Sysmon is
-    unavailable locally, falls back to the alert-only process tree.
+    unavailable locally, falls back to the alert-only process tree. The result is
+    kept for 5 s (each read starts a wevtutil); every caller gets a copy of its own.
     """
-    sysmon_events = []
-
-    if _is_sysmon_running():
-        # One PowerShell call covering process-create + all activity EIDs we render.
-        sysmon_events = _read_sysmon_events(
-            max_events=4000,
-            event_ids=[1, 3, 8, 11, 12, 13, 14, 22],
-        )
-        if not isinstance(sysmon_events, list):
+    with _process_map_lock:
+        held = _process_map_cache
+        now = time.time()
+        if held["at"] is None or not 0 <= now - held["at"] < _PROCESS_MAP_TTL:
             sysmon_events = []
-        # Events with an "error" key mean the query failed — ignore them.
-        sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
+            if _is_sysmon_running():
+                # One query covering process-create + all activity EIDs we render.
+                sysmon_events = _read_sysmon_events(
+                    max_events=4000,
+                    event_ids=[1, 3, 8, 11, 12, 13, 14, 22],
+                )
+                if not isinstance(sysmon_events, list):
+                    sysmon_events = []
+                # Events with an "error" key mean the query failed — ignore them.
+                sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
+            held.update(at=now, map=_process_map_from(sysmon_events), events=sysmon_events)
+        return _process_map_copy(held["map"]), list(held["events"])
 
-    return _process_map_from(sysmon_events), sysmon_events
+
+def _process_map_copy(proc_map):
+    """A copy of `proc_map` whose nodes, with their children lists and activity counts, are the caller's own."""
+    out = {}
+    for key, node in proc_map.items():
+        node = dict(node)
+        for field in ("children", "activity", "detonation_sources"):
+            if isinstance(node.get(field), (list, dict)):
+                node[field] = copy.copy(node[field])
+        out[key] = node
+    return out
 
 
 def _process_map_from(sysmon_events, alert_procs=None):

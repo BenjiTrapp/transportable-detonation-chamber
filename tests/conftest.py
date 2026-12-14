@@ -55,6 +55,8 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "SUBMISSIONS_FILE", str(tmp_path / "submissions.json"))
     monkeypatch.setattr(m, "_load_scan_history", lambda: [])
     monkeypatch.setattr(m, "_is_sysmon_running", lambda: False)
+    # no process map of an earlier test is handed out again
+    monkeypatch.setattr(m, "_process_map_cache", {"at": None, "map": None, "events": None})
     monkeypatch.setattr(m, "VM_WEBUI_URL", "")
     monkeypatch.setattr(m, "_beacon_results_cache", m._ResultStore(str(tmp_path / "results")))
     monkeypatch.setattr(m, "_memory_baseline",

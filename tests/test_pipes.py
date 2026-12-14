@@ -434,6 +434,7 @@ def _scoped_setup(tdc, monkeypatch, procs, pipes):
         {"agent_pid": 4072, "timestamp": "2026-11-04T09:59:59", "sha256": "ab" * 32,
          "filename": "sample.exe"}])
     tdc._pipe_cache.clear()
+    tdc._process_map_cache["at"] = None
     return calls
 
 

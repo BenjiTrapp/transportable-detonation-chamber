@@ -98,6 +98,8 @@ def test_resolver_by_time_image_and_key(tdc):
 def _with_sysmon(tdc, monkeypatch, events):
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
     monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
+    # the process map built from the events stubbed before is not handed out again
+    tdc._process_map_cache["at"] = None
 
 
 def test_sysmon_tree_and_graph_scope_events_to_the_instance(tdc, client, monkeypatch):

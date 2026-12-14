@@ -127,12 +127,13 @@ def test_the_run_results_are_ignored_and_deployed():
         "make.ps1 deploy": ps1[ps1.index("'deploy' {"):ps1.index("'deploy-app' {")],
         "make.ps1 deploy-app": ps1[ps1.index("'deploy-app' {"):ps1.index("'restart' {")],
     }
-    assert '"webui/run_trees.py": r"C:\\DetonationChamberUI\\run_trees.py"' in utm
-    for where, text in places.items():
-        wanted = ("vagrant upload webui/run_trees.py C:\\\\DetonationChamberUI\\\\run_trees.py"
-                  if where.startswith("Makefile")
-                  else "'webui\\run_trees.py' -Destination 'C:\\DetonationChamberUI\\run_trees.py'")
-        assert wanted in text, where
+    for module in ("run_trees.py", "win_procs.py"):
+        assert f'"webui/{module}": r"C:\\DetonationChamberUI\\{module}"' in utm, module
+        for where, text in places.items():
+            wanted = (f"vagrant upload webui/{module} C:\\\\DetonationChamberUI\\\\{module}"
+                      if where.startswith("Makefile")
+                      else f"'webui\\{module}' -Destination 'C:\\DetonationChamberUI\\{module}'")
+            assert wanted in text, (module, where)
 
 
 # --- the watcher ---------------------------------------------------------------------------------
