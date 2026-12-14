@@ -273,6 +273,50 @@ def test_a_failed_read_marks_the_run_failed(tdc):
     assert record["state"] == "failed" and "timed out" in record["ended_reason"]
 
 
+def test_a_pass_that_no_longer_sees_an_alert_process_keeps_its_alerts(tdc):
+    read = _reader([_sample_run(), _child()])
+    tdc._store_alerts([make_alert(1, 4072, _ts(5), SAMPLE, ppid=2964, parent_name="DetonatorAgent.exe",
+                                  detonated=True)])
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+    with tdc.store_lock:
+        tdc.events_store["processes"] = {}               # a restart, before the alerts are loaded again
+    record = tdc._run_tree_step(record, S + 40, read=read, alive=lambda *a: True)
+    assert record["alerts"]["4072"]["detonated"] is True
+    assert [a["rule_name"] for a in record["alerts"]["4072"]["alerts"]] == ["rule 1"]
+
+
+def test_a_full_read_is_continued_from_its_newest_event(tdc):
+    full = [_sample_run()] + [
+        _ev(100 + i, {"event_id": 11, "pid": "4072", "timestamp": _ts(2 + i * 0.02), "target": rf"C:\x\{i}.txt"})
+        for i in range(tdc._RUN_TREE_READ_MAX - 1)]
+    newest = tdc._to_epoch(full[-1]["timestamp"])
+    record = tdc._run_tree_step(_watch_record(), S + 300, read=_reader(full), alive=lambda *a: False)
+    assert tdc._to_epoch(record["last_read"]) == newest
+    assert record["state"] == "watching"
+    read = _reader([])
+    tdc._run_tree_step(record, S + 330, read=read, alive=lambda *a: False)
+    assert tdc._to_epoch(read.calls[0]["since"]) == newest - 60
+
+
+def test_a_failed_watch_is_in_the_log(tdc, capsys):
+    tdc._run_tree_step(_watch_record(), S + 10, read=_reader([{"error": "Sysmon event query timed out"}]),
+                       alive=lambda *a: True)
+    assert "[runs] the watch of submission sub1 failed: Sysmon event query timed out" in capsys.readouterr().out
+
+    def read(**kw):
+        raise RuntimeError("the event log is gone")
+    tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+    assert "[runs] the watch of submission sub1 failed: the event log is gone" in capsys.readouterr().out
+
+
+def test_a_watch_whose_record_cannot_be_read_ends_in_the_log(tdc, monkeypatch, capsys):
+    def broken(submission_id):
+        raise OSError("the disk is gone")
+    monkeypatch.setattr(tdc._run_trees, "load", broken)
+    tdc._run_tree_watch("sub1")
+    assert "[runs] could not load the run of sub1: the disk is gone" in capsys.readouterr().out
+
+
 def test_a_failing_step_marks_the_run_failed(tdc):
     def read(**kw):
         raise RuntimeError("the event log is gone")

@@ -983,6 +983,7 @@ _RUN_TREE_OVERLAP = 60               # each read reaches this far behind the las
 _RUN_TREE_QUIET = 60                 # a tree with no live process ends its watch after this long without news
 _RUN_TREE_DEADLINE = 30 * 60         # every watch ends this long after its submission
 _RUN_TREE_ROOT_WINDOW = (-60, 600)   # when the sample may start, relative to its submission
+_RUN_TREE_READ_MAX = 5000            # events per read (_read_sysmon_events' own cap)
 _RUN_ALERT_FIELDS = ("pid", "name", "image", "command_line", "user", "parent_pid", "parent_name", "integrity",
                      "first_seen", "last_seen", "exit_time", "detonated")
 
@@ -1121,9 +1122,10 @@ def _run_tree_alive(proc_map, tree, alive):
 
 def _run_tree_step(record, now, read=None, alive=None):
     """One pass of a run's watch at `now` (epoch): reads the Sysmon events since the last pass, adds those of the
-    sample's tree to `record` and takes its alert processes anew. Ends the watch (`state` done) when no process of
-    the tree lives and nothing new came for 60 s, or 30 min after the submission; a failed read or any error ends
-    it as failed. `read` is `_read_sysmon_events`, `alive` `_process_alive`; returns `record`."""
+    sample's tree to `record` and refreshes its alert processes. A read that hits the event cap is continued from
+    its newest event on the next pass. Ends the watch (`state` done) when no process of the tree lives and nothing
+    new came for 60 s, or 30 min after the submission; a failed read or any error ends it as failed, in the record
+    and in the log. `read` is `_read_sysmon_events`, `alive` `_process_alive`; returns `record`."""
     read = read or _read_sysmon_events
     alive = alive or _process_alive
     try:
@@ -1132,11 +1134,18 @@ def _run_tree_step(record, now, read=None, alive=None):
             raise ValueError(f"the submission time {record.get('started_at')!r} is not a time")
         last = _to_epoch(record.get("last_read"))
         since = (last if last is not None else submitted) - _RUN_TREE_OVERLAP
-        fresh = read(max_events=5000, event_ids=list(run_trees.RUN_EIDS), since=_run_local_iso(since),
+        fresh = read(max_events=_RUN_TREE_READ_MAX, event_ids=list(run_trees.RUN_EIDS), since=_run_local_iso(since),
                      newest_first=False)
         error = _run_read_error(fresh)
         if error:
             return _run_tree_end(record, "failed", error)
+        # A full read ends before `now`: the next one goes on from its newest event, not from now
+        newest = max((t for t in (_to_epoch(e.get("timestamp")) for e in fresh) if t is not None), default=None)
+        full = len(fresh) >= _RUN_TREE_READ_MAX
+        capped = full and newest is not None and newest > since + _RUN_TREE_OVERLAP
+        if full and not capped:
+            print(f"[runs] the watch of submission {record.get('submission_id')} read {len(fresh)} events that do not "
+                  f"reach past its last read: it goes on from now, the events in between are not read")
         holders = record.setdefault("pid_holders", [])
         events = _run_unique(record["ancestors"], holders, record["events"], fresh)
         proc_map = _process_map_from(events, alert_procs={})
@@ -1153,11 +1162,13 @@ def _run_tree_step(record, now, read=None, alive=None):
             added = run_trees.merge_events(
                 record, run_trees.tree_events(events, root, _process_map_from, instances_from=_PidInstances))
             run_trees.merge_events({"events": holders}, _run_pid_holders(proc_map, tree, fresh))
-            record["alerts"] = _run_tree_alerts(proc_map, tree)
+            # the alert processes age out of events_store, and after a restart it is empty for a while:
+            # what a pass does not see again stays as the last pass saw it
+            record["alerts"] = {**record.get("alerts", {}), **_run_tree_alerts(proc_map, tree)}
         if added or record.get("quiet_since") is None:
             record["quiet_since"] = _run_local_iso(now)
-        record["last_read"] = _run_local_iso(now)
-        if (root is not None and now - _to_epoch(record["quiet_since"]) >= _RUN_TREE_QUIET
+        record["last_read"] = _run_local_iso(newest if capped else now)
+        if (root is not None and not capped and now - _to_epoch(record["quiet_since"]) >= _RUN_TREE_QUIET
                 and not _run_tree_alive(proc_map, tree, alive)):
             return _run_tree_end(record, "done", "exited")
         if now >= submitted + _RUN_TREE_DEADLINE:
@@ -1169,13 +1180,19 @@ def _run_tree_step(record, now, read=None, alive=None):
 
 def _run_tree_end(record, state, reason):
     record["state"], record["ended_reason"] = state, reason
+    if state == "failed":
+        print(f"[runs] the watch of submission {record.get('submission_id')} failed: {reason}")
     return record
 
 
 def _run_tree_watch(submission_id):
     """The watch of one run, in a thread of its own: a pass every 30 s, the record saved after each, until the
     pass ends it."""
-    record = _run_trees.load(submission_id)
+    try:
+        record = _run_trees.load(submission_id)
+    except Exception as e:
+        print(f"[runs] could not load the run of {submission_id}: {e}")
+        return
     while record is not None and record.get("state") == "watching":
         record = _run_tree_step(record, time.time())
         try:
