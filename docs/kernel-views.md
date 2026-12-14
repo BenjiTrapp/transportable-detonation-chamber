@@ -115,6 +115,32 @@ The certificate is not optional: without it in `LocalMachine\Root` **and** `Loca
 
 Two more things this page will not pretend about: the web UI never becomes PPL itself (a raised, short-lived helper answers for it, behind the `ProcessReader` seam the syscall map already uses), and a grant always clears again, whatever happened in between.
 
+## The PPL spike: a grant through kd on arm64
+
+The MakeMePPL route stays closed on arm64, but the byte it writes does not need a driver: a local kernel debugger may write writable kernel memory, and `EPROCESS.Protection` is such memory. Whether that carries on **this** box is measured, not assumed, by `scripts/spike-ppl-kd.py`. It runs in the VM with the web UI's Python, as Administrator, in the workbench posture:
+
+1. Know BitLocker's state (`manage-bde -status C:`), shut the VM down, take a snapshot (`qemu-img snapshot -c tdc-before-ppl-spike <disk>`).
+2. In UTM, turn the TPM 2.0 device off; start the VM; `set-workbench-mode.ps1 -Status` must report Secure Boot off; then `set-workbench-mode.ps1 -On -Reboot`.
+3. `install-debuggers.ps1`, `make symbols KERNEL=<the box's ntoskrnl.exe>`, `make deploy`.
+4. `make ppl-spike` (`.\make.ps1 ppl-spike` on Windows). It takes about eleven minutes.
+
+It measures in this order and stops at the first no:
+
+| Step | What it checks |
+|---|---|
+| `kd_works` | `kd -kl` opens and answers |
+| `offset_from_pdb` | `dt nt!_EPROCESS Protection` names the offset, from the kernel's symbols |
+| `offset_check` | the System process holds `0x72` at that offset; nothing is written before this |
+| `write_test_process` | a `notepad.exe` the spike started suspended is raised to `0x31`, and the spike itself (unprotected) can no longer open it for reading |
+| `read_msmpeng` | TDC's helper (`webui/ppl_helper.py`, started suspended, raised, resumed) reads `ntdll.dll` inside `MsMpEng.exe` |
+| `restored_and_stable` | every grant was cleared, and the box still answers ten minutes later |
+
+The verdict is `B` when all six passed: the inside view goes through kd. It is `A` when kd does not answer or the write does not take, and the MakeMePPL fork is next. It is `stop` when the byte is set and `MsMpEng.exe` still cannot be read; no driver would change that, because it writes the same byte. It is `incomplete` when the offset cannot be read or checked: load the symbols and run it again. The result, with every measured value, goes to `C:\tools\kd\ppl-spike.json`.
+
+What the spike writes, and what it never writes: only `0x31` and the byte read before (`0x00`), only into the `EPROCESS` of the two processes it started itself, and only after the offset was checked at the System process. Every grant is cleared in `finally`, and both processes are ended. The one way such a write reaches kd is `KdSessions.ask_fixed`, which takes the four command shapes of a grant and nothing else; the console's allowlist still refuses `eb`.
+
+**Measured:** not yet. The result of the first run goes here.
+
 ## The third way: an emulated x64 workbench
 
 The only route to the upstream MakeMePPL on an Apple Silicon host is to run x86_64 Windows, and x86_64 cannot be virtualised there. QEMU's TCG interpreter runs it instead:
@@ -131,7 +157,7 @@ What it costs, and what that makes it: the VM runs about an order of magnitude s
 
 ## What none of this does
 
-- Nothing writes to kernel memory — not through `kd` (the allowlist) and not through a driver of ours.
+- Nothing writes to kernel memory except the protection byte of a process TDC started itself, through `KdSessions.ask_fixed` (0x31, then the byte read before), and never through the console's allowlist or a driver of ours.
 - Nothing here changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's, switched only by `scripts/set-workbench-mode.ps1` in the guest and `make workbench-prep` on the host (see [Drivers](drivers.md#switching-to-the-workbench-posture)): the probe and the installers name the step and take it never.
 - No MCP tool reaches any of it: an agent does not drive a kernel debugger.
 - Minifilters and callbacks are read, never touched.

@@ -265,3 +265,24 @@ def test_the_console_still_refuses_eb():
 
 
 import kd_session  # noqa: E402
+
+
+def test_a_write_whose_read_back_is_wrong_is_taken_back():
+    """A process raised to PPL cannot be ended by TDC any more: a grant that did not read back as 0x31
+    writes the original back before it says so, so nothing is left half-raised."""
+    kd = FakeKd()
+    real = kd.__call__
+    reads = {"n": 0}
+
+    def wrong_read_back(command):
+        if command == ppl_kd.byte_command(HELPER_EP + OFF):
+            reads["n"] += 1
+            if reads["n"] == 2:                 # the read back after the write
+                return _db(HELPER_EP + OFF, 0x11)
+        return real(command)
+
+    with pytest.raises(ppl_grant.GrantRefused, match="did not take"):
+        ppl_grant.KdGrant(wrong_read_back).grant(HELPER_PID, "python.exe")
+    writes = [c for c in kd.asked if c.startswith("eb ")]
+    assert writes == [f"eb 0x{HELPER_EP + OFF:x} 31", f"eb 0x{HELPER_EP + OFF:x} 00"]
+    assert kd.bytes[HELPER_EP + OFF] == 0

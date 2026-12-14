@@ -205,7 +205,9 @@ class KdGrant:
             raise GrantRefused(f"process {pid} changed between the check and the write")
         self._text(ppl_kd.write_command(target, ppl_kd.PROTECTION_PPL_AM, original=original))
         if self._byte(target) != ppl_kd.PROTECTION_PPL_AM:
-            raise GrantRefused(f"the write to process {pid} did not take")
+            # whatever the byte is now, it goes back: a process left raised cannot be ended by TDC
+            self._text(ppl_kd.write_command(target, original, original=original))
+            raise GrantRefused(f"the write to process {pid} did not take; the original byte was written back")
         return {"pid": pid, "eprocess": eprocess, "offset": offset, "original": original}
 
     def clear(self, token, image="python.exe"):

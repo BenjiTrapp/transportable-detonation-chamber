@@ -11,6 +11,7 @@ Usage:
   python3 scripts/deploy-utm.py --action restart # restart only (no deploy)
   python3 scripts/deploy-utm.py --action logs
   python3 scripts/deploy-utm.py --action services
+  python3 scripts/deploy-utm.py --action ppl-spike  # the PPL spike in the VM (workbench posture)
   python3 scripts/deploy-utm.py --vm-ip 192.168.64.5 --vm-user me --vm-pass pw
 """
 import argparse
@@ -330,6 +331,32 @@ def do_install(sess, script, script_args="", push_prebuilt=True):
         stop(httpd)
 
 
+SPIKE_REMOTE = "C:\\tdc\\scripts\\spike-ppl-kd.py"
+SPIKE_PYTHON = "C:\\DetonationChamberUI\\venv\\Scripts\\python.exe"
+
+
+def do_ppl_spike(sess):
+    """Run scripts/spike-ppl-kd.py in the VM with the web UI's Python; its exit status.
+
+    The spike waits ten minutes before its last step, so this returns only then."""
+    httpd = serve()
+    try:
+        run_ps(sess, 'New-Item -ItemType Directory -Force -Path "C:\\tdc\\scripts" | Out-Null')
+        run_ps(sess, (
+            '$ErrorActionPreference="Stop";'
+            f'Invoke-WebRequest -Uri "http://{HOST_IP}:{PORT}/scripts/spike-ppl-kd.py" '
+            f'-OutFile "{SPIKE_REMOTE}" -UseBasicParsing'
+        ), label="spike-ppl-kd.py")
+        print("[*] Running the PPL spike in the VM (about 11 minutes) ...")
+        out, status = run_ps_status(sess, f'& "{SPIKE_PYTHON}" "{SPIKE_REMOTE}"; exit $LASTEXITCODE',
+                                    label="spike-ppl-kd.py")
+        for line in out.splitlines():
+            print(f"    {line}")
+        return status
+    finally:
+        stop(httpd)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vm-ip", default="192.168.64.4")
@@ -340,10 +367,11 @@ def main():
     ap.add_argument("--install", metavar="SCRIPT",
                     help="run scripts/SCRIPT in the VM (e.g. install-aether.ps1), "
                          "pushing prebuilt/ first")
-    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services", "sysmon-config"],
+    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services", "sysmon-config", "ppl-spike"],
                     default="deploy",
                     help="restart/logs/services skip the file deploy; sysmon-config re-applies the "
-                         "Sysmon config (install-sysmon.ps1 -ConfigOnly)")
+                         "Sysmon config (install-sysmon.ps1 -ConfigOnly); ppl-spike runs "
+                         "scripts/spike-ppl-kd.py in the VM")
     args = ap.parse_args()
 
     sess = make_session(args)
@@ -359,6 +387,14 @@ def main():
             print(f"[!] install-sysmon.ps1 -ConfigOnly failed (exit {status})")
             sys.exit(1)
         print("[+] Done.")
+        return
+
+    if args.action == "ppl-spike":
+        status = do_ppl_spike(sess)
+        if status != 0:
+            print(f"[!] the PPL spike did not finish with a verdict (exit {status})")
+            sys.exit(1)
+        print("[+] Done. The result is in C:\\tools\\kd\\ppl-spike.json")
         return
 
     if args.action == "restart":
