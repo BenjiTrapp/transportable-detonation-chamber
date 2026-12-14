@@ -57,6 +57,7 @@ webui/dashboards.json
 webui/dashboards.json.tmp
 # Saved process trees of detonated samples, one JSON per submission (written by the web UI)
 webui/run_results/
+webui/run_results/*.tmp
 
 # Subagent-driven development scratch (ledger, briefs, review packages)
 .superpowers/

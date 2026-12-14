@@ -7,7 +7,7 @@ and the PID resolver it needs are passed in.
 
 A record is written beside its file, flushed to the disk and only then put in its place, with ten attempts against
 the ``PermissionError`` another program holding the file for a moment raises on Windows (the pattern of
-``submissions.json``). Beyond ``limit`` records the oldest runs are deleted.
+``submissions.json``). Beyond ``limit`` records the least recently written ones are deleted.
 """
 
 import datetime
@@ -72,11 +72,25 @@ class RunTreeStore:
                 except OSError:
                     pass
                 raise
-            for old in self._records()[self.limit:]:
-                try:
-                    os.remove(self._path(old["submission_id"]))
-                except OSError:
-                    pass
+            self._prune()
+
+    def _prune(self):
+        """Delete the least recently written records beyond `limit`, judged by file time so no record is read."""
+        names = [n for n in os.listdir(self.directory) if n.endswith(".json")]
+        if len(names) <= self.limit:
+            return
+        dated = []
+        for name in names:
+            try:
+                dated.append((os.stat(os.path.join(self.directory, name)).st_mtime_ns, name))
+            except OSError:
+                pass
+        dated.sort(reverse=True)
+        for _, name in dated[self.limit:]:
+            try:
+                os.remove(os.path.join(self.directory, name))
+            except OSError:
+                pass
 
     def load(self, submission_id):
         path = self._path(submission_id)
