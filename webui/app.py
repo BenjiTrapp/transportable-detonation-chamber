@@ -1263,6 +1263,68 @@ def _submission_for(sha256, pid):
     return subs[i] if i is not None else None
 
 
+def _run_window(subs, submission):
+    """(since, until) in epoch seconds of the run of `submission`: its own time, and the time of the next run of the
+    same file as the same PID among `subs` (None when there is none). since is None when its time cannot be read."""
+    since = _to_epoch(submission.get("timestamp"))
+    if since is None:
+        return None, None
+    sha = str(submission.get("sha256") or "").lower()
+    pid = str(submission.get("agent_pid") or "")
+    later = [t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
+                         if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
+                         and str(sub.get("agent_pid") or "") == pid)
+             if t is not None and t > since]
+    return since, (min(later) if later else None)
+
+
+_MEMORY_RESULT_TOOLS = (("hsb", "hunt_sleeping_beacons"), ("beaconeye", "beaconeye"), ("aether", "aether"),
+                        ("syscalls", "syscalls"), ("processdump", "process_dump"), ("exitcapture", "exit_capture_result"))
+
+
+def _memory_results_for(pid, sha256, since=None, until=None):
+    """The live-memory scan results of the run of `sha256` as `pid`, under the names of /api/detonation/results,
+    only those that exist. With `since`/`until` (`_run_window`) those stored during that run, else the 6 h rule of
+    `_ResultStore.lookup`."""
+    out = {}
+    for tool, name in _MEMORY_RESULT_TOOLS:
+        hit = _beacon_results_cache.lookup(tool, pid, sha256, since=since, until=until)
+        if hit:
+            out[name] = hit
+    return out
+
+
+def _run_info(sub):
+    return {"submission_id": sub.get("id"), "submitted_at": sub.get("timestamp"), "filename": sub.get("filename"),
+            "sha256": sub.get("sha256"), "agent_pid": sub.get("agent_pid")}
+
+
+def _run_of(node, subs):
+    """The run of a submission among `subs` that the process `node` is, as `_run_info`, or None. A run is the
+    process with the submission's agent PID that started (an alert-only process: was first seen) inside
+    `_RUN_TREE_ROOT_WINDOW` of it, running the submitted file: its image SHA256, or, without hashes, its file name."""
+    started = _to_epoch(node.get("started") or node.get("first_seen"))
+    if started is None:
+        return None
+    pid = str(node.get("pid") or "")
+    sha = _extract_sha256(node.get("hashes"))
+    name = (_basename(node.get("image") or "") or node.get("name") or "").lower()
+    for sub in subs:
+        if not isinstance(sub, dict) or not sub.get("agent_pid") or str(sub["agent_pid"]) != pid:
+            continue
+        submitted = _to_epoch(sub.get("timestamp"))
+        if submitted is None or not (submitted + _RUN_TREE_ROOT_WINDOW[0] <= started
+                                     <= submitted + _RUN_TREE_ROOT_WINDOW[1]):
+            continue
+        if sha:
+            if sha != str(sub.get("sha256") or "").lower():
+                continue
+        elif not name or name != _basename(str(sub.get("filename") or "")).lower():
+            continue
+        return _run_info(sub)
+    return None
+
+
 def _store_submission_verdict(sha256, pid, verdict):
     """Keep a detonation's verdict (label and score) on its submission, for
     the verdict history of the Submit tab: on the submission of the run it
@@ -3192,11 +3254,16 @@ def api_process_graph():
         if record is None:
             return jsonify(_graph_not_found(root_pid, f"Saved run {run_id} not found")), 404
         events = record.get("ancestors", []) + record.get("events", [])
-        body, status = _graph_payload(_run_process_map(record), events, root_pid, down_depth, up_depth,
+        proc_map = _run_process_map(record)
+        body, status = _graph_payload(proc_map, events, root_pid, down_depth, up_depth,
                                       max_nodes, at=request.args.get("at"), pipe_events=events)
         if status == 200:
             body.update(source="saved run", run=run_id, saved_at=record.get("last_read"),
                         ended_reason=record.get("ended_reason"))
+            sample = body["processes"].get(_run_root_key(proc_map, record))
+            if sample is not None:
+                sample["run"] = _run_info(dict(record, id=record.get("submission_id"),
+                                               timestamp=record.get("started_at")))
         return jsonify(body), status
 
     proc_map, sysmon_events = _build_full_process_map()
@@ -3287,6 +3354,14 @@ def _graph_payload(proc_map, sysmon_events, root_pid, down_depth, up_depth, max_
     scan_by_sha, _ = _scan_index()
     for node in processes.values():
         node["scans"] = _scans_for_node(node, scan_by_sha)
+    # the run of a submission each process is, which is where its memory scans are found
+    try:
+        with submissions_lock:
+            subs = _load_submissions()
+    except Exception:
+        subs = []
+    for node in processes.values():
+        node["run"] = _run_of(node, subs)
 
     # Scope activity events to the selected process instances. Events carry a
     # PID and a time; the instance alive at that time owns the event, so a
@@ -5125,27 +5200,15 @@ def api_detonation_results():
     if info is not None:
         results["litterbox_info"] = info
 
-    # --- Memory scan results (from async cache) ---
-    _rs = _beacon_results_cache
-    hsb_result = _rs.lookup("hsb", pid, sha256)
-    beaconeye_result = _rs.lookup("beaconeye", pid, sha256)
-    aether_result = _rs.lookup("aether", pid, sha256)
-    syscalls_result = _rs.lookup("syscalls", pid, sha256)
-    processdump_result = _rs.lookup("processdump", pid, sha256)
-    exitcapture_result = _rs.lookup("exitcapture", pid, sha256)
-
-    if hsb_result:
-        results["hunt_sleeping_beacons"] = hsb_result
-    if beaconeye_result:
-        results["beaconeye"] = beaconeye_result
-    if aether_result:
-        results["aether"] = aether_result
-    if syscalls_result:
-        results["syscalls"] = syscalls_result
-    if processdump_result:
-        results["process_dump"] = processdump_result
-    if exitcapture_result:
-        results["exit_capture_result"] = exitcapture_result
+    # --- Memory scan results (from async cache), those of this run's submission when it has one ---
+    try:
+        with submissions_lock:
+            subs = _load_submissions()
+    except Exception:
+        subs = []
+    run_index = _submission_index(subs, sha256, pid) if pid else None
+    window = _run_window(subs, subs[run_index]) if run_index is not None else (None, None)
+    results.update(_memory_results_for(pid, sha256, *window))
 
     # --- The network report imported for this sample (stored masked, sent without its events) ---
     network_report = _net_report_for_sample(sha256)
@@ -5176,11 +5239,6 @@ def api_detonation_results():
     # its verdict.
     pid_window = None
     if pid:
-        try:
-            with submissions_lock:
-                subs = _load_submissions()
-        except Exception:
-            subs = []
         starts = sorted(
             t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
                         if str(sub.get("agent_pid")) == str(pid)
@@ -5317,6 +5375,20 @@ def api_detonation_results():
     results["submission_posture"] = posture if isinstance(posture, dict) else None
 
     return jsonify(results)
+
+
+@app.route("/api/detonation/memory")
+def api_detonation_memory():
+    """The live-memory scan results of one run, under the names of /api/detonation/results, without asking
+    LitterBox or the agent. Param: submission (id); 404 for an unknown one."""
+    submission_id = request.args.get("submission", "")
+    with submissions_lock:
+        subs = _load_submissions()
+    sub = next((s for s in subs if isinstance(s, dict) and submission_id and s.get("id") == submission_id), None)
+    if sub is None:
+        return jsonify({"error": f"submission {submission_id or '?'} not found"}), 404
+    return jsonify({"submission": submission_id,
+                    **_memory_results_for(sub.get("agent_pid"), sub.get("sha256"), *_run_window(subs, sub))})
 
 
 _net_beacon_cache = {}          # pid -> (fetched_at, result)
@@ -7826,7 +7898,7 @@ class _ResultStore:
         with self._lock:
             return key in self._mem or key in self._index
 
-    def lookup(self, tool, pid=None, sha256=None, max_pid_age=6 * 3600):
+    def lookup(self, tool, pid=None, sha256=None, max_pid_age=6 * 3600, since=None, until=None):
         """Newest matching result, or None.
 
         With a SHA256, a PID entry from a different sample is ignored, and a SHA256 entry of another PID likewise:
@@ -7842,9 +7914,17 @@ class _ResultStore:
         same, since recycled, PID was handed to the new run. Adding the hash made the lookup more permissive than
         leaving it out, which is the opposite of what this is for. Found in an adversarial review; Windows
         recycles PIDs freely, and /api/detonation/results is the route that asks with both.
+
+        `since` (epoch: the run's submission) replaces the age: an entry counts from `since - 60` on, and with
+        `until` (the next run of the same file as the same PID) only before `until - 60`, so a run of days ago
+        keeps its results and a later run does not lend it its own.
         """
         candidates = []
-        fresh = lambda meta: not pid or time.time() - meta.get("stored_at", 0) <= max_pid_age
+        if since is not None:
+            fresh = lambda meta: since - 60 <= meta.get("stored_at", 0) and (
+                until is None or meta.get("stored_at", 0) < until - 60)
+        else:
+            fresh = lambda meta: not pid or time.time() - meta.get("stored_at", 0) <= max_pid_age
         if sha256:
             hit = self._entry(f"{tool}_{sha256}")
             # no PID asked: take it. A PID asked: only when the entry is that run's, or belongs to no run at all

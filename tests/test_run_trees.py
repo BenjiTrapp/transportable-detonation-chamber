@@ -502,6 +502,7 @@ def test_graph_is_the_same_for_live_and_saved(tdc, client, monkeypatch):
               _ev(13, {"event_id": 11, "pid": "4072", "timestamp": _ts(5), "target": r"C:\Users\Public\drop.txt"}),
               _ev(14, {"event_id": 8, "pid": None, "timestamp": _ts(6), "source_pid": "5000", "target_pid": "4072",
                        "target_image": SAMPLE})]
+    _submitted(tdc, monkeypatch)                          # a saved run always has its submission
     tdc._store_alerts([make_alert(1, 4072, _ts(5), SAMPLE, detonated=True)])
     _with_sysmon(tdc, monkeypatch, events)
     live = client.get("/api/process-graph?pid=4072").get_json()
@@ -515,6 +516,7 @@ def test_graph_is_the_same_for_live_and_saved(tdc, client, monkeypatch):
     saved = client.get("/api/process-graph?run=sub1&pid=4072").get_json()
 
     assert live["processes"]["4072"]["detonated"] is True
+    assert live["processes"]["4072"]["run"]["submission_id"] == "sub1"
     for part in ("processes", "network", "files", "injections"):
         assert saved[part] == live[part], part
     assert len(live["injections"]) == 1 and len(live["files"]) == 1

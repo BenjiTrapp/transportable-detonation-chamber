@@ -319,3 +319,110 @@ def test_a_saved_run_card_and_its_breadcrumb_say_saved_run():
     assert "saved run" not in r["live"] and 'data-run=""' in r["live"] and "Open process tree (PID 5000)" in r["live"]
     assert r["pill"].startswith('<span class="gbc-saved"') and "SAVED RUN · " in r["pill"]
     assert r["pill"].endswith(" · watching</span>") and r["ended"].endswith(" · exited</span>")
+
+
+@needs_node
+def test_the_breadcrumb_says_saved_run_only_for_a_saved_run_on_screen():
+    prelude = _GRAPH_FOCUS_PRELUDE.replace("const document = { getElementById: () => null };", """
+        const bc = { innerHTML: '', classList: { add() {}, remove() {} }, querySelector: () => null,
+                     querySelectorAll: () => [] };
+        const document = { getElementById: (id) => (id === 'graph-breadcrumb' ? bc : null) };
+    """)
+    r = _run_node(["escapeHtml", "graphShowsSavedRun", "graphSavedRunPill", "renderBreadcrumb"], r"""
+        graphState.focusPid = '4072'; graphState.focusRun = 'sub1';
+        const seen = {};
+        const look = (name, data) => { graphState.data = data; renderBreadcrumb(); seen[name] = bc.innerHTML; };
+        look('loading', { processes: {}, root_pid: '900' });                   // the live tree before it
+        look('saved', { source: 'saved run', run: 'sub1', saved_at: '2026-12-14T08:30:00+00:00', ended_reason: 'exited' });
+        look('not found', null);                                              // a 404 leaves no data
+        look('another run', { source: 'saved run', run: 'sub0', saved_at: '2026-12-13T08:30:00+00:00' });
+        console.log(JSON.stringify(seen));
+    """, prelude)
+    assert "SAVED RUN" in r["saved"]
+    for name in ("loading", "not found", "another run"):
+        assert "SAVED RUN" not in r[name], name
+
+
+_GRAPH_DETAIL_PRELUDE = """
+    const graphState = { focusRun: null, data: null, nodes: [], edges: [] };
+    const panel = { classList: { add() {} } }, header = { textContent: '' };
+    const body = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+    let memory = null;
+    const document = { getElementById: (id) => ({ 'graph-detail-panel': panel, 'graph-detail-header': header,
+                                                  'graph-detail-body': body, 'gd-memory': memory })[id] || null };
+    const memoryLoads = [], opened = [];
+    function graphActivityMixHtml() { return ''; }
+    function renderGraphScans() { return ''; }
+    function buildChildrenTree() { return ''; }
+    function loadGraphSysmonSections() {}
+    function viewDetonationResult(...args) { opened.push(args); }
+    const RUN = { submission_id: 'sub1', submitted_at: '2026-12-14T09:00:00', filename: 'sample.exe',
+                  sha256: 'ab', agent_pid: 4072 };
+    const proc = (extra) => Object.assign({ type: 'process', id: 'proc_4072', key: '4072', pid: '4072',
+                                            label: 'sample.exe', image: 'C:\\\\x\\\\sample.exe', exited: false }, extra);
+"""
+
+
+@needs_node
+def test_a_process_of_a_saved_run_is_not_said_to_run():
+    r = _run_node(["escapeHtml", "graphShowsSavedRun", "showGraphDetail"], r"""
+        function loadGraphMemoryScans() {}
+        const status = () => body.innerHTML.match(/Status<\/span><span class="gd-value">(.*?)<\/span><\/div>/)[1];
+        const seen = {};
+        showGraphDetail(proc()); seen.live = status();
+        graphState.focusRun = 'sub1'; graphState.data = { source: 'saved run', run: 'sub1' };
+        showGraphDetail(proc()); seen.saved = status();
+        showGraphDetail(proc({ exited: true })); seen.exited = status();
+        console.log(JSON.stringify(seen));
+    """, _GRAPH_DETAIL_PRELUDE)
+    assert ">Running<" in r["live"] and "saved run" not in r["live"]
+    assert "Not running (saved run)" in r["saved"] and ">Running<" not in r["saved"]
+    assert ">Exited<" in r["exited"] and "saved run" in r["exited"]
+
+
+@needs_node
+def test_the_detail_panel_lists_memory_scans_of_a_run():
+    prelude = _GRAPH_DETAIL_PRELUDE + """
+        const answers = [];
+        const urls = [];
+        const fetch = async (url) => { urls.push(url); const a = answers.shift(); return { ok: true, json: async () => a }; };
+        let listener = null;
+        const newTarget = () => ({ dataset: { run: 'sub1' }, innerHTML: '',
+                                   querySelector: (sel) => (sel === '.gd-memory-full' ? { addEventListener: (ev, fn) => { listener = fn; } } : null) });
+    """
+    r = _run_node(["escapeHtml", "cssToken", "graphShowsSavedRun", "showGraphDetail", "loadGraphMemoryScans",
+                   "renderGraphMemoryScans", "graphMemoryRows"], r"""
+        (async () => {
+            showGraphDetail(proc());
+            const without = body.innerHTML;
+            answers.push({ submission: 'sub1', aether: { evidence: { label: 'MALICIOUS', score: 72 } },
+                           exit_capture_result: { captured: true, evidence: { label: 'CLEAN', score: 0 } } });
+            memory = newTarget();
+            showGraphDetail(proc({ run: RUN }));
+            const placeholder = body.innerHTML;
+            await new Promise(res => setImmediate(res));
+            const full = memory.innerHTML;
+            listener && listener();
+            answers.push({ submission: 'sub1' });
+            memory = newTarget();
+            await loadGraphMemoryScans(proc({ run: RUN }));
+            const empty = memory.innerHTML;
+            answers.push({ submission: 'sub1', aether: { error: '<img src=x onerror=alert(1)>' } });
+            memory = newTarget();
+            await loadGraphMemoryScans(proc({ run: RUN }));
+            console.log(JSON.stringify({ without, placeholder, full, empty, hostile: memory.innerHTML, urls, opened }));
+        })();
+    """, prelude)
+    assert "gd-memory" not in r["without"]
+    assert '<div id="gd-memory" data-run="sub1">' in r["placeholder"]
+    assert r["placeholder"].index("Digital Signature") < r["placeholder"].index("gd-memory")
+    assert r["urls"][0] == "/api/detonation/memory?submission=sub1"
+    full = r["full"]
+    assert "MEMORY SCANS" in full and "· run of " in full
+    assert full.count('class="gd-mem-row') == 2
+    assert '<div class="gd-mem-row tone-bad"><span class="gd-mem-tool">Aether</span>' in full and "score 72" in full
+    assert '<div class="gd-mem-row tone-ok"><span class="gd-mem-tool">Exit Capture</span>' in full
+    assert 'class="gd-memory-full">Full results &rarr;</button>' in full
+    assert r["opened"] == [[None, "ab", 4072, "sample.exe"]]
+    assert "No memory scans recorded for this run" in r["empty"] and "gd-mem-row" not in r["empty"]
+    assert "<img" not in r["hostile"] and "&lt;img" in r["hostile"]

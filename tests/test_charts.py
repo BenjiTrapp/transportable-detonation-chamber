@@ -7301,7 +7301,7 @@ def test_submission_verdict_card_has_info_and_table():
 # The donut of a process node's detail, and the parts of the detail and the charts it uses
 GRAPH_MIX_OWN = ["activityMix", "graphActivityMixHtml"]
 GRAPH_MIX_FUNCTIONS = list(dict.fromkeys(GRAPH_MIX_OWN + [
-    "showGraphDetail", "_alertsShareTableHtml", "severitySortValue", "escapeHtml", "jsArg", "cssToken",
+    "showGraphDetail", "graphShowsSavedRun", "_alertsShareTableHtml", "severitySortValue", "escapeHtml", "jsArg", "cssToken",
     "isTableView", "viewToggleHtml", "cardViewAttrs", "toggleCardView"] + CHART_FUNCTIONS))
 GRAPH_MIX_CONSTS = ["ACTIVITY_MIX_KINDS", "cardViewState"] + CHART_CONSTS
 GRAPH_KIND_COLOURS = {"network": "var(--graph-network)", "dns": "var(--graph-dns)", "file": "var(--graph-file)",

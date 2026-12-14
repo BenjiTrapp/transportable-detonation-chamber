@@ -11030,7 +11030,7 @@ function renderBreadcrumb() {
         html += `<span class="gbc-sep">&rsaquo;</span><span class="gbc-item" data-idx="${i}">PID ${escapeHtml(String(pid))}</span>`;
     });
     html += `<span class="gbc-sep">&rsaquo;</span><span class="gbc-current">${escapeHtml(rootLabel(graphState.focusPid))}</span>`;
-    if (graphState.focusRun) html += graphSavedRunPill(graphState.data);
+    if (graphShowsSavedRun()) html += graphSavedRunPill(graphState.data);
     if (graphState.data?.truncated) html += '<span class="gbc-trunc" title="Tree truncated at the node cap">&#9888; truncated</span>';
     if (document.getElementById('graph-show-pipes')?.checked) {
         if (graphState.data?.pipes_truncated) html += '<span class="gbc-trunc" title="Pipe events were capped; some pipes may be missing">&#9888; pipe events truncated</span>';
@@ -11053,6 +11053,13 @@ function renderBreadcrumb() {
             focusProcessGraph(pid, { push: false });
         });
     });
+}
+
+// Whether the tree on screen was read from the saved run asked for: not while
+// it loads over another tree, nor after the run was not found.
+function graphShowsSavedRun() {
+    const data = graphState.data;
+    return !!graphState.focusRun && data?.source === 'saved run' && String(data.run) === String(graphState.focusRun);
 }
 
 // The breadcrumb's mark of a tree read from a saved run: when the run was last
@@ -11110,6 +11117,7 @@ function buildGraph(payload) {
             alertsCount: proc.alerts_count || 0,
             scans: proc.scans || [],
             scanVerdict: _nodeVerdict(proc.scans || []),
+            run: proc.run || null,         // the submission whose run this process is (its memory scans)
             x: 0, y: 0, vx: 0, vy: 0,
             radius: proc.is_root ? 26 : Math.max(13, Math.min(26, 13 + threats * 2)),
         };
@@ -12422,6 +12430,89 @@ function renderGraphSysmonSections(pidStr, pidSysmonEvents, childEvents) {
     return html;
 }
 
+// The MEMORY SCANS section of a process that is a run: the results of that
+// run (/api/detonation/memory), one row per tool, and its full results.
+async function loadGraphMemoryScans(node) {
+    const run = node.run;
+    const id = String(run.submission_id);
+    const data = await fetch(`/api/detonation/memory?submission=${encodeURIComponent(id)}`)
+        .then(r => (r.ok ? r.json() : {}))
+        .catch(() => ({}));
+    const target = document.getElementById('gd-memory');
+    // The user may have selected another node while this was loading.
+    if (!target || target.dataset.run !== id) return;
+    target.innerHTML = renderGraphMemoryScans(run, data);
+    target.querySelector('.gd-memory-full')?.addEventListener('click',
+        () => viewDetonationResult(null, run.sha256, run.agent_pid, run.filename));
+}
+
+function renderGraphMemoryScans(run, data) {
+    const date = new Date(run?.submitted_at || NaN);
+    const when = Number.isNaN(date.getTime()) ? '--' : date.toLocaleString('en-GB', {
+        hour12: false, day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    let h = `<div class="gd-section">MEMORY SCANS <span class="gd-mem-when">· run of ${escapeHtml(when)}</span></div>`;
+    const rows = graphMemoryRows(data);
+    if (!rows.length) {
+        h += '<div class="gd-mem-empty">No memory scans recorded for this run</div>';
+    } else {
+        h += '<div class="gd-mem-list">';
+        rows.forEach(r => {
+            h += `<div class="gd-mem-row tone-${cssToken(r.tone)}"><span class="gd-mem-tool">${escapeHtml(r.tool)}</span>`
+                + `<span class="gd-mem-result" title="${escapeHtml(r.text)}">${escapeHtml(r.text)}</span></div>`;
+        });
+        h += '</div>';
+    }
+    return h + '<div class="gd-actions"><button class="gd-memory-full">Full results &rarr;</button></div>';
+}
+
+// Each memory tool's result in a line, read from the fields the Memory tab of
+// the detonation results reads (renderDetonationPanels and its blocks). Tone:
+// bad for a finding, warn for a tool that could not look, ok for clean.
+function graphMemoryRows(data) {
+    const d = data && typeof data === 'object' ? data : {};
+    const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const labelTone = label => ({ MALICIOUS: 'bad', SUSPICIOUS: 'warn', CLEAN: 'ok' }[label] || 'neutral');
+    const scored = ev => `${ev.label || '?'} · score ${ev.score ?? '?'}`;
+    const failed = r => (r.error ? String(r.error) : r.skipped ? `Skipped: ${r.skipped}` : null);
+    const rows = [];
+    const add = (tool, r, read) => {
+        if (!r || typeof r !== 'object') return;
+        rows.push({ tool, ...(failed(r) ? { tone: 'warn', text: failed(r) } : read(r)) });
+    };
+    add('Aether', d.aether, a => {
+        if (a.evidence && a.evidence.label) return { tone: labelTone(a.evidence.label), text: scored(a.evidence) };
+        const n = num(a.summary?.findings_total);
+        return n ? { tone: 'neutral', text: `${n} finding(s)` } : { tone: 'ok', text: 'No memory IOCs reported' };
+    });
+    add('Hunt-Sleeping-Beacons', d.hunt_sleeping_beacons, h => (num(h.suspicious_count)
+        ? { tone: 'bad', text: `${num(h.suspicious_count)} suspicious indicator(s)` }
+        : { tone: 'ok', text: 'No sleeping beacons detected' }));
+    add('BeaconEye', d.beaconeye, b => (num(b.beacons_found)
+        ? { tone: 'bad', text: `${num(b.beacons_found)} CobaltStrike beacon(s)` }
+        : { tone: 'ok', text: 'No CobaltStrike beacons detected' }));
+    add('Syscalls', d.syscalls, s => {
+        const c = s.counts && typeof s.counts === 'object' ? s.counts : {};
+        const bad = [num(c.patched) && `${num(c.patched)} patched`, num(s.renumbered) && `${num(s.renumbered)} renumbered`].filter(Boolean);
+        const warn = [num(c.hooked) && `${num(c.hooked)} hooked`, s.partial && 'partial'].filter(Boolean);
+        if (bad.length) return { tone: 'bad', text: bad.concat(warn).join(' · ') };
+        if (warn.length) return { tone: 'warn', text: warn.join(' · ') };
+        return { tone: 'ok', text: `${num(c.intact)} intact` };
+    });
+    add('Process Dump', d.process_dump, p => {
+        const odd = [num(p.hidden_modules) && `${num(p.hidden_modules)} hidden module(s)`,
+            num(p.code_chunks) && `${num(p.code_chunks)} loose code chunk(s)`].filter(Boolean);
+        if (odd.length) return { tone: 'bad', text: [`${num(p.dump_count)} dump(s)`].concat(odd).join(' · ') };
+        return num(p.dump_count) ? { tone: 'neutral', text: `${num(p.dump_count)} dump(s)` }
+            : { tone: 'ok', text: 'Nothing dumped' };
+    });
+    add('Exit Capture', d.exit_capture_result, e => {
+        if (!e.captured) return { tone: 'neutral', text: String(e.note || 'No exit dump') };
+        const ev = e.evidence || {};
+        return { tone: labelTone(ev.label), text: `Captured at exit · ${scored(ev)}` };
+    });
+    return rows;
+}
+
 // --- ACTIVITY MIX of a process node ---
 // The detail of a process node shows, under its Activity grid (its alerts by
 // category), what the process did by Sysmon in the graph data of
@@ -12504,7 +12595,12 @@ function showGraphDetail(node) {
         html += `<div class="gd-field"><span class="gd-label">Image</span><span class="gd-value">${escapeHtml(node.image)}</span></div>`;
         if (node.cmdline) html += `<div class="gd-field"><span class="gd-label">Cmdline</span><span class="gd-value gd-cmdline">${escapeHtml(node.cmdline)}</span></div>`;
         if (node.user) html += `<div class="gd-field"><span class="gd-label">User</span><span class="gd-value">${escapeHtml(node.user)}</span></div>`;
-        html += `<div class="gd-field"><span class="gd-label">Status</span><span class="gd-value">${node.exited ? '<span style="color:var(--text-secondary)">Exited</span>' : '<span style="color:var(--c-green-400)">Running</span>'}${graphState.focusRun ? ' · saved run' : ''}</span></div>`;
+        // A saved run's process without a known exit is not known to run: the run is over.
+        const savedRun = graphShowsSavedRun();
+        const status = node.exited ? `<span style="color:var(--text-secondary)">Exited</span>${savedRun ? ' · saved run' : ''}`
+            : savedRun ? '<span style="color:var(--text-secondary)">Not running (saved run)</span>'
+            : '<span style="color:var(--c-green-400)">Running</span>';
+        html += `<div class="gd-field"><span class="gd-label">Status</span><span class="gd-value">${status}</span></div>`;
         html += `<div class="gd-field"><span class="gd-label">First seen</span><span class="gd-value">${escapeHtml(node.firstSeen || '--')}</span></div>`;
         if (node.parentPid) {
             const parentNode = graphState.nodes.find(n => n.type === 'process' && String(n.key) === String(node.parentPid));
@@ -12539,6 +12635,11 @@ function showGraphDetail(node) {
         // Static-analysis verdicts matched to this image by SHA256
         if (node.scans && node.scans.length) {
             html += renderGraphScans(node.scans);
+        }
+
+        // Live-memory scans of the run this process is, found through its submission
+        if (node.run) {
+            html += `<div id="gd-memory" data-run="${escapeHtml(String(node.run.submission_id))}"><div class="gd-section">MEMORY SCANS <span class="gd-count">…</span></div></div>`;
         }
 
         // Connections from this node
@@ -12640,6 +12741,7 @@ function showGraphDetail(node) {
     header.textContent = headerText;
     body.innerHTML = html;
     if (node.type === 'process' && node.pid != null) loadGraphSysmonSections(node);
+    if (node.type === 'process' && node.run) loadGraphMemoryScans(node);
 
     const pipeBtn = body.querySelector('.gd-focus-btn[data-pipe-name]');
     if (pipeBtn) pipeBtn.addEventListener('click', () => pipesInterceptFrom(pipeBtn.dataset.pipeName));
