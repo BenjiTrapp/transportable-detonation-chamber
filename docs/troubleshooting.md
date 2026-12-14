@@ -178,7 +178,11 @@ the image is `wevtutil.exe`, `sc.exe` or `tasklist.exe` in `System32`, and the
 command line begins with a read-only query (`wevtutil qe`, `gli`, `gl`,
 `sc query`, `tasklist /FI`, `tasklist /fo`). It never hides log clearing
 (`wevtutil cl`), service changes (`sc stop`, `sc delete`, `sc config`),
-PowerShell, or any of these tools started by another parent, such as a sample.
+PowerShell, or any of these tools started by any other parent. The rule knows
+the web UI only by that parent, so a sample that starts
+`C:\Python312\python.exe app.py` with an `app.py` of its own has that python's
+read-only queries hidden as well; the start of that python stays in the
+sample's tree, and so does everything else it starts.
 A VM provisioned before the exclusion gets it without reinstalling Sysmon:
 `make sysmon-config` (`.\make.ps1 sysmon-config` on Windows) runs
 `install-sysmon.ps1 -ConfigOnly` in the running VM, which rewrites the config
