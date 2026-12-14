@@ -6999,7 +6999,7 @@ def test_submission_verdict_bar_opens_its_results():
     """A click on a bar (the bar, its tooltip or the empty part of its slot)
     opens its submission's results as its Results button in the list does:
     with LitterBox's hash when the sample went there (else the sample's), with
-    none when it did not. A click beside the bars does nothing, and a
+    none when it did not, and with the submission's id (the run it names). A click beside the bars does nothing, and a
     submission without a hash and a PID has no results. After a new
     submission each bar still opens its own."""
     r = _run_node(SUBMISSION_VERDICT_FUNCTIONS, _verdicts_script(r"""
@@ -7029,9 +7029,9 @@ def test_submission_verdict_bar_opens_its_results():
             console.log(JSON.stringify(r));
         })();
     """), _verdicts_js())
-    beacon = ["f" * 64, "b" * 64, "3376", "beaconsim.exe"]
-    inject = ["d" * 64, "d" * 64, "10392", "injectsim.exe"]
-    old = ["", "e" * 64, "9664", EVIL]
+    beacon = ["f" * 64, "b" * 64, "3376", "beaconsim.exe", "s3"]
+    inject = ["d" * 64, "d" * 64, "10392", "injectsim.exe", "s2"]
+    old = ["", "e" * 64, "9664", EVIL, "s1"]
     assert r["bars"] == [beacon, inject, old], "a bar opened other results than its submission's"
     assert r["beside"] == [], "a click beside the bars opened results"
     assert r["buttons"] == [beacon, inject, old], "the Results buttons of the list open other results than the bars"

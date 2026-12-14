@@ -1092,21 +1092,44 @@ def _run_tree_keys(proc_map, root_key):
     return tree
 
 
-def _run_ancestors(creates, events, record):
-    """The ProcessCreate events of the sample's ancestors among `creates`, its parent first."""
-    proc_map = _process_map_from(_run_unique(creates, events), alert_procs={})
+_RUN_ANCESTOR_DEPTH = 16          # parents read up from the sample at most (a loop of PIDs ends it as well)
+
+
+def _run_ancestor_chain(read, events, record):
+    """(the ProcessCreate events of the sample's ancestors, its parent first; an error text or None). Each parent is
+    asked for by its PID, among the starts before its child's: the agent started at boot, weeks before the run, is
+    long out of any window of the newest events. A holder of the PID that runs another program than the child's
+    ParentImage names is not the parent; one that started after the child cannot be."""
+    proc_map = _process_map_from(_run_unique(events), alert_procs={})
     root = _run_root_key(proc_map, record)
-    by_start = {(str(e.get("pid")), e.get("timestamp")): e for e in creates if e.get("event_id") == 1}
-    chain, seen = [], {root}
-    key = proc_map[root].get("parent_key") if root else None
-    while key and key in proc_map and key not in seen:
+    if root is None:
+        return [], None
+    node = proc_map[root]
+    child = next((e for e in events if e.get("event_id") == 1 and str(e.get("pid")) == str(node.get("pid"))
+                  and e.get("timestamp") == node.get("started")), None)
+    chain, seen = [], set()
+    while child is not None and len(chain) < _RUN_ANCESTOR_DEPTH:
+        ppid, born = str(child.get("parent_pid") or ""), _to_epoch(child.get("timestamp"))
+        if not ppid.isdigit() or int(ppid) <= 4 or born is None:
+            break
+        found = read(max_events=20, event_ids=[1], pid=int(ppid), until=born + 1)
+        error = _run_read_error(found)
+        if error:
+            return chain, error
+        want = _basename(child.get("parent_image") or "").lower()
+        parents = [e for e in found if isinstance(e, dict) and e.get("event_id") == 1 and str(e.get("pid")) == ppid
+                   and (_to_epoch(e.get("timestamp")) or float("inf")) <= born + 1
+                   and (not want or want == "-" or _basename(e.get("image") or "").lower() == want)]
+        if not parents:
+            break
+        parent = max(parents, key=lambda e: _to_epoch(e.get("timestamp")))
+        key = (ppid, parent.get("timestamp"))
+        if key in seen:
+            break
         seen.add(key)
-        node = proc_map[key]
-        ev = by_start.get((str(node.get("pid")), node.get("started")))
-        if ev:
-            chain.append(ev)
-        key = node.get("parent_key")
-    return chain
+        chain.append(parent)
+        child = parent
+    return chain, None
 
 
 def _run_pid_holders(proc_map, tree, events):
@@ -1200,11 +1223,10 @@ def _run_tree_step(record, now, read=None, alive=None):
         added, tree = 0, set()
         if root is not None:
             if not record["events"]:
-                creates = read(max_events=4000, event_ids=[1])
-                error = _run_read_error(creates)
+                ancestors, error = _run_ancestor_chain(read, events, record)
                 if error:
                     return _run_tree_end(record, "failed", error)
-                record["ancestors"] = _run_ancestors(creates, events, record)
+                record["ancestors"] = ancestors
             tree = _run_tree_keys(proc_map, root)
             added = run_trees.merge_events(
                 record, run_trees.tree_events(events, root, _process_map_from, instances_from=_PidInstances))
@@ -1273,23 +1295,30 @@ def _run_trees_resume(now=None):
             print(f"[runs] could not resume the run of {record.get('submission_id')}: {e}")
 
 
-def _submission_index(subs, sha256, pid):
+def _submission_index(subs, sha256, pid, submission_id=None):
     """The index in `subs` (newest first) of the submission of the run of `sha256` as `pid`: the newest one of the
-    sample that ran as this PID, or, without a PID, one of the sample that ran without; None when there is none."""
+    sample that ran as this PID, or, without a PID, one of the sample that ran without; None when there is none.
+    With `submission_id`, that submission when it is a run of this file as this PID (an earlier run of the same file
+    as the same PID is told apart from the newest only by its id)."""
     sha = str(sha256 or "").strip().lower()
     if not sha:
         return None
     run = str(pid or "").strip()
-    return next((i for i, sub in enumerate(subs)
-                 if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
-                 and str(sub.get("agent_pid") or "") == run), None)
+    runs = [i for i, sub in enumerate(subs)
+            if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
+            and str(sub.get("agent_pid") or "") == run]
+    if submission_id:
+        named = [i for i in runs if str(subs[i].get("id") or "") == str(submission_id)]
+        if named:
+            return named[0]
+    return runs[0] if runs else None
 
 
-def _submission_for(sha256, pid):
+def _submission_for(sha256, pid, submission_id=None):
     """The submission of the run of `sha256` as `pid` (see `_submission_index`), or None."""
     with submissions_lock:
         subs = _load_submissions()
-    i = _submission_index(subs, sha256, pid)
+    i = _submission_index(subs, sha256, pid, submission_id)
     return subs[i] if i is not None else None
 
 
@@ -1363,11 +1392,12 @@ def _run_of(node, subs):
     return None
 
 
-def _store_submission_verdict(sha256, pid, verdict):
+def _store_submission_verdict(sha256, pid, verdict, submission_id=None):
     """Keep a detonation's verdict (label and score) on its submission, for
     the verdict history of the Submit tab: on the submission of the run it
     was computed for, the sample run as this PID or, without a PID, one of
-    the sample that ran without (LitterBox only); the newest of them. A PID
+    the sample that ran without (LitterBox only); the newest of them, or the
+    one named by `submission_id`. A PID
     none of the sample's submissions ran as, or no PID for a sample that
     always ran with one, is no run of the history: the verdict is kept
     nowhere. A PID alone names no submission (PIDs are reused). Written only
@@ -1378,7 +1408,7 @@ def _store_submission_verdict(sha256, pid, verdict):
     kept = {"label": verdict.get("label"), "score": verdict.get("score")}
     with submissions_lock:
         subs = _load_submissions()
-        i = _submission_index(subs, sha, pid)
+        i = _submission_index(subs, sha, pid, submission_id)
         if i is None:
             return False
         if subs[i].get("verdict") == kept:
@@ -5226,6 +5256,8 @@ def api_detonation_results():
     pid = request.args.get("pid", "")
     filename = request.args.get("filename", "")
     lb_hash = request.args.get("litterbox_hash", "") or sha256
+    # Which run of the history: the newest of this file as this PID, unless the view names one
+    submission_id = request.args.get("submission", "")
 
     results = {"sha256": sha256, "pid": pid, "ready": {}}
 
@@ -5287,7 +5319,7 @@ def api_detonation_results():
             subs = _load_submissions()
     except Exception:
         subs = []
-    run_index = _submission_index(subs, sha256, pid) if pid else None
+    run_index = _submission_index(subs, sha256, pid, submission_id) if pid else None
     window = _run_window(subs, subs[run_index]) if run_index is not None else (None, None)
     results.update(_memory_results_for(pid, sha256, *window))
 
@@ -5320,16 +5352,18 @@ def api_detonation_results():
     # its verdict.
     pid_window = None
     if pid:
-        starts = sorted(
-            t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
-                        if str(sub.get("agent_pid")) == str(pid)
-                        and (not sha256 or sub.get("sha256") == sha256))
-            if t is not None)
-        if starts:
-            start = starts[-1] - 60
-            later = [t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
+        # The run: the named or newest submission of this file as this PID; its start is when the agent answered
+        # (the submission is written after LitterBox, minutes later). Its window ends at the next run as this PID.
+        run_sub = subs[run_index] if run_index is not None else None
+        if run_sub is None and not sha256:
+            runs = [sub for sub in subs if str(sub.get("agent_pid")) == str(pid) and _run_start(sub) is not None]
+            run_sub = max(runs, key=_run_start) if runs else None
+        if run_sub is not None and _run_start(run_sub) is not None:
+            begun = _run_start(run_sub)
+            start = begun - 60
+            later = [t for t in (_run_start(sub) for sub in subs
                                  if str(sub.get("agent_pid")) == str(pid))
-                     if t is not None and t > starts[-1]]
+                     if t is not None and t > begun]
             pid_window = (start, min([start + 60 + _AGENT_PID_WINDOW] + later))
 
     with store_lock:
@@ -5440,7 +5474,7 @@ def api_detonation_results():
     # Kept on the submission for the verdict history; the results do not
     # depend on it, so a file that cannot be written is only logged.
     try:
-        _store_submission_verdict(sha256, pid, results["verdict"])
+        _store_submission_verdict(sha256, pid, results["verdict"], submission_id)
     except Exception as e:
         print(f"[submissions] could not keep the verdict of {sha256[:12] or pid or '?'}: {e}")
 
@@ -5448,7 +5482,7 @@ def api_detonation_results():
     # submission and for one recorded before submissions carried their posture. A history that cannot be read
     # leaves the results as they are, as for the verdict.
     try:
-        submission = _submission_for(sha256, pid)
+        submission = _submission_for(sha256, pid, submission_id)
     except Exception as e:
         print(f"[submissions] could not read the posture of {sha256[:12] or pid or '?'}: {e}")
         submission = None
