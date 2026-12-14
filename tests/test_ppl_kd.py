@@ -286,3 +286,21 @@ def test_a_write_whose_read_back_is_wrong_is_taken_back():
     writes = [c for c in kd.asked if c.startswith("eb ")]
     assert writes == [f"eb 0x{HELPER_EP + OFF:x} 31", f"eb 0x{HELPER_EP + OFF:x} 00"]
     assert kd.bytes[HELPER_EP + OFF] == 0
+
+
+# kd's answers as the arm64 box gave them (2026-12-15, build 26300.10251): the first line carries the prompt
+REAL_PROCESS_4 = ("lkd> Searching for Process with Cid == 4\nPROCESS ffffb489446b2080\n"
+                  "    SessionId: none  Cid: 0004    Peb: 00000000  ParentCid: 0000\n"
+                  "    DirBase: 400aa000  ObjectTable: ffff8f00e3231080  HandleCount: 2353.\n    Image: System")
+REAL_DB = "lkd> ffffb489`446b273a  72                                               r"
+
+
+def test_the_answers_of_the_arm64_box_are_read():
+    assert ppl_kd.eprocess_of(REAL_PROCESS_4, 4) == 0xffffb489446b2080
+    assert ppl_kd.image_of(REAL_PROCESS_4) == "System"
+    assert ppl_kd.byte_at(REAL_DB, 0xffffb489446b2080 + 0x6ba) == 0x72
+    assert ppl_kd.byte_at("kd> " + BYTE, 0xffffb10c2a1e867a) == 0x72
+    assert ppl_kd.protection_offset("lkd>    +0x6ba Protection : _PS_PROTECTION") == 0x6ba
+    assert ppl_kd.eprocess_of("lkd> " + PROCESS_BLOCK, 0x1d08) == 0xffffb10c2a1e8080
+    # a prompt does not make a number out of something else
+    assert ppl_kd.byte_at("lkd> lkd> ffffb489`446b273a  72", 0xffffb489446b273a) is None

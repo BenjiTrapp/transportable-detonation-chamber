@@ -22,11 +22,12 @@ OFFSET_COMMAND = "dt nt!_EPROCESS Protection"
 
 _MAX_ADDR = 0xFFFFFFFFFFFFFFFF
 _ADDR = r"([0-9a-fA-F]{8}`?[0-9a-fA-F]{8})"
-_PROCESS = re.compile(r"^\s*PROCESS\s+" + _ADDR + r"\b", re.MULTILINE)
+_PROCESS = re.compile(r"^\s*(?:l?kd> )?PROCESS\s+" + _ADDR + r"\b", re.MULTILINE)
 _CID = re.compile(r"(?<![0-9A-Za-z_])Cid:\s*([0-9a-fA-F]+)\b")
 _IMAGE = re.compile(r"^\s*Image:\s*(\S.*?)\s*$", re.MULTILINE)
 _OFFSET = re.compile(r"\+0x([0-9a-fA-F]+)\s+Protection\s*:")
-_DB_LINE = re.compile(r"^\s*" + _ADDR + r"\s+(\S\S)(?!\S)", re.MULTILINE)
+# kd starts its answer with its prompt (`lkd> ` in a local session, measured on the arm64 box); one prompt is allowed
+_DB_LINE = re.compile(r"^\s*(?:l?kd> )?" + _ADDR + r"\s+(\S\S)(?!\S)", re.MULTILINE)
 
 
 def _is_int(value):
