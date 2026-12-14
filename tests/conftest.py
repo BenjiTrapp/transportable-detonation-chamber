@@ -62,6 +62,8 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "_net_reports", m._ResultStore(str(tmp_path / "net_results")))
     monkeypatch.setattr(m, "_net_baseline", m.net_baseline.NetBaseline(str(tmp_path / "net_baseline.json")))
     monkeypatch.setattr(m, "_net_upload_dir", lambda: str(tmp_path / "net_uploads"))
+    # the saved run trees of a test are its own, never webui/run_results
+    monkeypatch.setattr(m, "_run_trees", m.run_trees.RunTreeStore(str(tmp_path / "run_results")))
     # DRIVERS tab: the records of a test are its own, and so are the catalog and the policy
     # it reads - C:\tools\loldrivers is the box's, and a test must not find what is there
     monkeypatch.setattr(m, "DRIVER_RESULTS_DIR", str(tmp_path / "driver_results"))

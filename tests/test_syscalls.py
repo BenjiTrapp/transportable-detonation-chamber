@@ -4919,7 +4919,7 @@ def _submit(client, tdc, monkeypatch, installed=(), pid=4812, agent_path="C:\\Us
     monkeypatch.setattr(tdc.requests, "post", lambda *a, **kw: Agent())
     monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (False, "not armed in tests"))
     monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
-    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: None)
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: {})
     for name in ("HUNT_SLEEPING_BEACONS_EXE", "BEACONEYE_EXE", "AETHER_EXE", "PROCESSDUMP_EXE"):
         monkeypatch.setattr(tdc, name, dict(installed).get(name, "/nonexistent/" + name))
     return client.post("/api/submit", data={"file": (io.BytesIO(b"MZ"), "a.exe"), "target": "agent"},

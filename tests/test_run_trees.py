@@ -1,8 +1,9 @@
 """Saved run trees: the Sysmon events of a detonated sample's process tree, kept per submission."""
 
+import datetime
 import os
 
-from conftest import ROOT, make_sysmon_create
+from conftest import ROOT, make_alert, make_sysmon_create
 
 import run_trees
 
@@ -132,3 +133,269 @@ def test_the_run_results_are_ignored_and_deployed():
                   if where.startswith("Makefile")
                   else "'webui\\run_trees.py' -Destination 'C:\\DetonationChamberUI\\run_trees.py'")
         assert wanted in text, where
+
+
+# --- the watcher ---------------------------------------------------------------------------------
+
+SUBMITTED = datetime.datetime(2026, 12, 14, 9, 0, 0)          # naive local, as _record_submission writes it
+S = SUBMITTED.timestamp()
+SAMPLE = r"C:\Users\Public\sample.exe"
+AGENT = r"C:\DetonatorAgent\DetonatorAgent.exe"
+
+
+def _ts(seconds):
+    """A Sysmon timestamp `seconds` after the submission (local time with its offset, as _read_sysmon_events)."""
+    return datetime.datetime.fromtimestamp(S + seconds).astimezone().isoformat()
+
+
+def _ev(record_id, event):
+    return dict(event, record_id=record_id)
+
+
+def _submission(**extra):
+    return dict({"id": "sub1", "timestamp": SUBMITTED.isoformat(), "agent_pid": 4072, "sha256": "ab" * 32,
+                 "filename": "sample.exe"}, **extra)
+
+
+def _watch_record():
+    return run_trees.new_record(_submission(), S)
+
+
+def _reader(run_events, creates=()):
+    """A fake _read_sysmon_events: the ProcessCreate read of the ancestors gets `creates`, every other read
+    `run_events`; `calls` holds the arguments of each read."""
+    calls = []
+
+    def read(**kw):
+        calls.append(kw)
+        return [dict(e) for e in (creates if kw.get("event_ids") == [1] else run_events)]
+    read.calls = calls
+    return read
+
+
+def _agent():
+    return _ev(1, make_sysmon_create(2964, _ts(-86400), AGENT, 700, r"C:\Windows\explorer.exe"))
+
+
+def _sample_run():
+    return _ev(10, make_sysmon_create(4072, _ts(1), SAMPLE, 2964, AGENT))
+
+
+def _child():
+    return _ev(11, make_sysmon_create(5000, _ts(3), r"C:\Windows\System32\cmd.exe", 4072, SAMPLE))
+
+
+def test_a_step_saves_the_tree_and_its_alerts(tdc):
+    run = [_sample_run(), _child(),
+           _ev(12, {"event_id": 3, "pid": "5000", "timestamp": _ts(4), "dst_ip": "10.0.0.1", "dst_port": "443"}),
+           _ev(13, {"event_id": 3, "pid": "6000", "timestamp": _ts(5), "dst_ip": "10.9.9.9", "dst_port": "53"})]
+    tdc._store_alerts([make_alert(1, 4072, _ts(5), SAMPLE, ppid=2964, parent_name="DetonatorAgent.exe",
+                                  detonated=True)])
+    read = _reader(run, creates=[_agent(), _sample_run()])
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+
+    assert record["state"] == "watching"
+    assert sorted((e["event_id"], e["pid"]) for e in record["events"]) == [(1, "4072"), (1, "5000"), (3, "5000")]
+    assert [e["pid"] for e in record["ancestors"]] == ["2964"]
+    saved = record["alerts"]["4072"]
+    assert saved["detonated"] is True
+    assert saved["alerts"] == [{"severity": "high", "rule_name": "rule 1", "engine": "sigma", "timestamp": _ts(5)}]
+    assert set(record["alerts"]) == {"4072"}
+    first = read.calls[0]
+    assert {k: v for k, v in first.items() if k != "since"} == {
+        "max_events": 5000, "event_ids": list(run_trees.RUN_EIDS), "newest_first": False}
+    assert tdc._to_epoch(first["since"]) == S - 60
+    assert read.calls[1] == {"max_events": 4000, "event_ids": [1]}
+    # the saved alerts are what the process map takes as its alert tree
+    procs = tdc._process_map_from(record["ancestors"] + record["events"], alert_procs=record["alerts"])
+    assert procs["4072"]["detonated"] is True and procs["4072"]["alerts_count"] == 1
+    assert procs["4072"]["severity"] == "high"
+
+
+def test_the_next_step_reads_from_the_last_one_and_keeps_its_events(tdc):
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=_reader([_sample_run(), _child()]),
+                                alive=lambda *a: True)
+    later = _ev(20, {"event_id": 11, "pid": "5000", "timestamp": _ts(35), "target": r"C:\Users\Public\x.txt"})
+    read = _reader([_child(), later])
+    record = tdc._run_tree_step(record, S + 40, read=read, alive=lambda *a: True)
+    assert tdc._to_epoch(read.calls[0]["since"]) == S + 10 - 60
+    assert [c["event_ids"] for c in read.calls] == [list(run_trees.RUN_EIDS)]       # the ancestors are read once
+    assert sorted(e["record_id"] for e in record["events"]) == [10, 11, 20]
+
+
+def test_the_sample_is_the_agent_pid_started_with_its_submission(tdc):
+    hashed = _ev(10, dict(make_sysmon_create(4072, _ts(1), SAMPLE, 2964, AGENT), hashes="SHA256=" + "CD" * 32))
+    old = _ev(9, make_sysmon_create(4072, _ts(-3600), SAMPLE, 2964, AGENT))
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=_reader([old, hashed]), alive=lambda *a: True)
+    assert record["events"] == [] and record["state"] == "watching"
+    same = _ev(10, dict(make_sysmon_create(4072, _ts(1), SAMPLE, 2964, AGENT), hashes="SHA256=" + "AB" * 32))
+    record = tdc._run_tree_step(record, S + 40, read=_reader([same]), alive=lambda *a: True)
+    assert [e["record_id"] for e in record["events"]] == [10]
+
+
+def test_a_sample_not_seen_yet_keeps_the_watch_open(tdc):
+    record = tdc._run_tree_step(_watch_record(), S + 100, read=_reader([]), alive=lambda *a: False)
+    record = tdc._run_tree_step(record, S + 200, read=_reader([]), alive=lambda *a: False)
+    assert record["state"] == "watching"
+    record = tdc._run_tree_step(record, S + 300, read=_reader([_sample_run()]), alive=lambda *a: True)
+    assert [e["pid"] for e in record["events"]] == ["4072"]
+
+
+def test_the_watch_ends_when_the_tree_is_dead_and_quiet(tdc):
+    read = _reader([_sample_run(), _child()])
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: False)
+    assert record["state"] == "watching"
+    record = tdc._run_tree_step(record, S + 40, read=read, alive=lambda *a: False)
+    assert record["state"] == "watching"
+    record = tdc._run_tree_step(record, S + 71, read=read, alive=lambda *a: False)
+    assert (record["state"], record["ended_reason"]) == ("done", "exited")
+
+
+def test_a_tree_process_that_may_live_keeps_the_watch_open(tdc):
+    read = _reader([_sample_run(), _child()])
+    asked = []
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: False)
+    record = tdc._run_tree_step(record, S + 71, read=read,
+                                alive=lambda pid, started: asked.append((pid, started)) or None)
+    assert record["state"] == "watching"
+    assert asked[0] in {(4072, tdc._to_epoch(_ts(1))), (5000, tdc._to_epoch(_ts(3)))}
+
+
+def test_the_watch_ends_after_30_minutes(tdc):
+    record = tdc._run_tree_step(_watch_record(), S + 1801, read=_reader([_sample_run()]), alive=lambda *a: True)
+    assert (record["state"], record["ended_reason"]) == ("done", "timeout")
+    assert [e["pid"] for e in record["events"]] == ["4072"]                     # the last read is still kept
+
+
+def test_a_failed_read_marks_the_run_failed(tdc):
+    read = _reader([{"error": "Sysmon event query timed out"}])
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+    assert record["state"] == "failed" and "timed out" in record["ended_reason"]
+
+
+def test_a_failing_step_marks_the_run_failed(tdc):
+    def read(**kw):
+        raise RuntimeError("the event log is gone")
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+    assert (record["state"], record["ended_reason"]) == ("failed", "the event log is gone")
+
+
+def test_a_later_holder_of_a_tree_pid_read_later_is_not_saved(tdc):
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=_reader([_sample_run(), _child()]),
+                                alive=lambda *a: True)
+    holder = _ev(30, make_sysmon_create(5000, _ts(30), r"C:\Windows\System32\notepad.exe", 700,
+                                        r"C:\Windows\explorer.exe"))
+    record = tdc._run_tree_step(record, S + 40, read=_reader([holder]), alive=lambda *a: True)
+    # two reads on, the holder's ProcessCreate is out of the read window, its connection is not
+    net = _ev(31, {"event_id": 3, "pid": "5000", "timestamp": _ts(200), "dst_ip": "10.0.0.2", "dst_port": "80"})
+    record = tdc._run_tree_step(record, S + 210, read=_reader([net]), alive=lambda *a: True)
+    assert sorted(e["record_id"] for e in record["events"]) == [10, 11]
+
+
+class _Threads:
+    """threading.Thread, counted: `started` holds the (target, args) of every thread started, none of them runs."""
+
+    def __init__(self):
+        self.started = []
+        outer = self
+
+        class Thread:
+            def __init__(self, target=None, args=(), daemon=None, **kw):
+                self.target, self.args = target, args
+
+            def start(self):
+                outer.started.append((self.target, self.args))
+        self.Thread = Thread
+
+    def watches(self, tdc):
+        return [args for target, args in self.started if target is tdc._run_tree_watch]
+
+
+def test_resume_closes_a_watch_past_its_deadline(tdc, monkeypatch):
+    threads = _Threads()
+    monkeypatch.setattr(tdc.threading, "Thread", threads.Thread)
+    tdc._run_trees.save(_watch_record())
+    tdc._run_trees_resume(now=S + 1900)
+    assert threads.watches(tdc) == []
+    record = tdc._run_trees.load("sub1")
+    assert (record["state"], record["ended_reason"]) == ("done", "restart")
+
+
+def test_resume_continues_a_running_watch(tdc, monkeypatch):
+    threads = _Threads()
+    monkeypatch.setattr(tdc.threading, "Thread", threads.Thread)
+    tdc._run_trees.save(_watch_record())
+    done = run_trees.new_record(_submission(id="sub0"), S)
+    done.update(state="done", ended_reason="exited")
+    tdc._run_trees.save(done)
+    tdc._run_trees_resume(now=S + 100)
+    assert threads.watches(tdc) == [("sub1",)]
+    assert tdc._run_trees.load("sub1")["state"] == "watching"
+    assert tdc._run_trees.load("sub0")["ended_reason"] == "exited"
+
+
+def test_the_watch_saves_after_every_step_until_it_ends(tdc, monkeypatch):
+    tdc._run_trees.save(_watch_record())
+    monkeypatch.setattr(tdc, "_RUN_TREE_INTERVAL", 0)
+    steps = []
+
+    def step(record, now):
+        steps.append(now)
+        record = dict(record, events=record["events"] + [{"event_id": 1, "record_id": len(steps)}])
+        if len(steps) == 2:
+            record.update(state="done", ended_reason="exited")
+        assert tdc._run_trees.load("sub1")["events"] == record["events"][:-1]
+        return record
+    monkeypatch.setattr(tdc, "_run_tree_step", step)
+    tdc._run_tree_watch("sub1")
+    assert len(steps) == 2
+    saved = tdc._run_trees.load("sub1")
+    assert saved["state"] == "done" and len(saved["events"]) == 2
+
+
+class _Agent:
+    ok, status_code, text = True, 200, ""
+
+    def __init__(self, data):
+        self.data = data
+
+    def json(self):
+        return self.data
+
+
+def _submit(tdc, monkeypatch, agent_data):
+    threads = _Threads()
+    monkeypatch.setattr(tdc.threading, "Thread", threads.Thread)
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: _Agent(agent_data))
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (False, "not in the test"))
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    results, status = tdc._submit_run({}, "agent", "sample.exe", b"MZ", "ab" * 32, None, {})
+    assert status == 200
+    return threads.watches(tdc)
+
+
+def test_submit_starts_a_watch_only_with_an_agent_pid(tdc, monkeypatch):
+    started = _submit(tdc, monkeypatch, {"pid": 4072, "status": "ok"})
+    assert len(started) == 1
+    record = tdc._run_trees.load(started[0][0])
+    assert record["agent_pid"] == 4072 and record["state"] == "watching" and record["sha256"] == "ab" * 32
+    assert _submit(tdc, monkeypatch, {"status": "ok"}) == []
+
+
+def test_submit_does_not_fail_when_the_watch_cannot_start(tdc, monkeypatch):
+    def broken(*a, **kw):
+        raise RuntimeError("no more threads")
+    monkeypatch.setattr(tdc.threading, "Thread", broken)
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: _Agent({"pid": 4072}))
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (False, "not in the test"))
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    results, status = tdc._submit_run({}, "agent", "sample.exe", b"MZ", "ab" * 32, None, {})
+    assert status == 200 and results["agent"]["data"]["pid"] == 4072
+
+
+def test_the_run_results_of_a_test_are_its_own(tdc, tmp_path):
+    assert tdc._run_trees.directory == str(tmp_path / "run_results")

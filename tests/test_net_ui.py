@@ -1339,7 +1339,7 @@ def submit_world(tdc, machine, monkeypatch):  # noqa: F811
     monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: world.order.append("watch"))
     monkeypatch.setattr(tdc, "_exit_capture_disarm", lambda name: world.order.append("disarm"))
     monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: world.iocs.append(a) or {"status": "test"})
-    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: world.order.append("record"))
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: world.order.append("record") or {})
     monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
     world.machine = machine
     return world
@@ -1559,7 +1559,7 @@ def test_an_online_submission_never_makes_the_runner(client, tdc, monkeypatch):
     monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (True, None))
     monkeypatch.setattr(tdc, "_exit_capture_watch", lambda *a: None)
     monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
-    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: None)
+    monkeypatch.setattr(tdc, "_record_submission", lambda *a, **kw: {})
     monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
     assert _submit(client).status_code == 200
     assert tdc._net_runner is None

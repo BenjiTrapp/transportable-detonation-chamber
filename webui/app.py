@@ -65,6 +65,8 @@ import minidump_analysis
 import rizin_sessions
 # The own dashboards of the Dashboard tab (saved log searches as tiles).
 import dashboards
+# The saved process tree of each submitted sample's run (Graph tab, days later).
+import run_trees
 # Tool update checks and installs (Tool Updates section of the dashboard).
 import tool_updates
 # LOGS tab: event store, source parsers and the search language.
@@ -973,6 +975,238 @@ def _record_submission(filename, sha256, size, target, results, posture=None, po
     _net_note_recording_submission(entry)
 
     return entry
+
+
+_run_trees = run_trees.RunTreeStore(os.path.join(APP_DIR, "run_results"))
+_RUN_TREE_INTERVAL = 30              # seconds between two reads of a run's watch
+_RUN_TREE_OVERLAP = 60               # each read reaches this far behind the last one
+_RUN_TREE_QUIET = 60                 # a tree with no live process ends its watch after this long without news
+_RUN_TREE_DEADLINE = 30 * 60         # every watch ends this long after its submission
+_RUN_TREE_ROOT_WINDOW = (-60, 600)   # when the sample may start, relative to its submission
+_RUN_ALERT_FIELDS = ("pid", "name", "image", "command_line", "user", "parent_pid", "parent_name", "integrity",
+                     "first_seen", "last_seen", "exit_time", "detonated")
+
+
+def _process_alive(pid, started_epoch):
+    """Whether the process `pid` that started at `started_epoch` still runs: True, False, or None when it cannot
+    be told. Until the Windows API check exists it cannot be told, so every watch runs until its deadline."""
+    return None
+
+
+def _run_local_iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat()
+
+
+def _run_unique(*lists):
+    """The events of all lists in their order, each once (`run_trees.merge_events`' identity)."""
+    scratch = {"events": []}
+    for events in lists:
+        run_trees.merge_events(scratch, events)
+    return scratch["events"]
+
+
+def _run_read_error(events):
+    if not isinstance(events, list):
+        return "the Sysmon read returned no event list"
+    for ev in events:
+        if isinstance(ev, dict) and "error" in ev:
+            return str(ev["error"] or "the Sysmon read failed")
+    return None
+
+
+def _run_root_key(proc_map, record):
+    """The key of the sample's instance in `proc_map`: the process with the run's agent PID that started with its
+    submission and, where Sysmon gave its hashes, runs the submitted file. None while no read has shown it."""
+    submitted = _to_epoch(record.get("started_at"))
+    want = str(record.get("sha256") or "").lower()
+    if submitted is None or not record.get("agent_pid"):
+        return None
+    for key, node in proc_map.items():
+        if str(node.get("pid")) != str(record["agent_pid"]) or not node.get("started"):
+            continue
+        t = _to_epoch(node["started"])
+        if t is None or not (submitted + _RUN_TREE_ROOT_WINDOW[0] <= t <= submitted + _RUN_TREE_ROOT_WINDOW[1]):
+            continue
+        sha = _extract_sha256(node.get("hashes"))
+        if want and sha and sha != want:
+            continue
+        return key
+    return None
+
+
+def _run_tree_keys(proc_map, root_key):
+    tree, queue = {root_key}, [root_key]
+    while queue:
+        for child in proc_map[queue.pop()].get("children", []):
+            if child not in tree:
+                tree.add(child)
+                queue.append(child)
+    return tree
+
+
+def _run_ancestors(creates, events, record):
+    """The ProcessCreate events of the sample's ancestors among `creates`, its parent first."""
+    proc_map = _process_map_from(_run_unique(creates, events), alert_procs={})
+    root = _run_root_key(proc_map, record)
+    by_start = {(str(e.get("pid")), e.get("timestamp")): e for e in creates if e.get("event_id") == 1}
+    chain, seen = [], {root}
+    key = proc_map[root].get("parent_key") if root else None
+    while key and key in proc_map and key not in seen:
+        seen.add(key)
+        node = proc_map[key]
+        ev = by_start.get((str(node.get("pid")), node.get("started")))
+        if ev:
+            chain.append(ev)
+        key = node.get("parent_key")
+    return chain
+
+
+def _run_pid_holders(proc_map, tree, events):
+    """The ProcessCreate events among `events` of processes outside the tree that took a tree process's PID after
+    it started. A later read no longer holds them, and without them the PID of their events would name the tree
+    process."""
+    starts, members = {}, set()
+    for key in tree:
+        node = proc_map[key]
+        starts.setdefault(str(node.get("pid")), []).append(_to_epoch(node.get("started")))
+        members.add((str(node.get("pid")), node.get("started")))
+    holders = []
+    for ev in events:
+        pid = str(ev.get("pid"))
+        if ev.get("event_id") != 1 or pid not in starts or (pid, ev.get("timestamp")) in members:
+            continue
+        t = _to_epoch(ev.get("timestamp"))
+        if t is not None and any(s is not None and s < t for s in starts[pid]):
+            holders.append(ev)
+    return holders
+
+
+def _run_tree_alerts(proc_map, tree):
+    """{tree instance key: its process from events_store["processes"]}, trimmed, in the format
+    `_process_map_from` takes as `alert_procs`. An alert process belongs to the instance its PID named when it was
+    first seen, if that runs the same image (as in `_process_map_from`)."""
+    instances = _PidInstances(proc_map)
+    out = {}
+    with store_lock:
+        for akey, aproc in events_store.get("processes", {}).items():
+            skey = instances.resolve(str(aproc.get("pid", akey)), aproc.get("first_seen"))
+            if skey not in tree:
+                continue
+            a_img = (aproc.get("image") or "").lower()
+            s_img = (proc_map[skey].get("image") or "").lower()
+            if a_img and s_img and a_img != s_img:
+                continue
+            entry = {f: aproc[f] for f in _RUN_ALERT_FIELDS if aproc.get(f) is not None}
+            entry["activity"] = dict(aproc.get("activity") or {})
+            entry["detonation_sources"] = list(aproc.get("detonation_sources") or [])
+            entry["alerts"] = [{"severity": a.get("severity"), "rule_name": a.get("rule_name"),
+                                "engine": a.get("engine"), "timestamp": a.get("timestamp")}
+                               for a in aproc.get("alerts", []) if isinstance(a, dict)]
+            out[skey] = entry
+    return out
+
+
+def _run_tree_alive(proc_map, tree, alive):
+    """Whether a process of the tree may still run: one without a ProcessTerminate that `alive` does not call
+    dead (None, cannot tell, counts as alive)."""
+    for key in tree:
+        node = proc_map[key]
+        if node.get("exit_time"):
+            continue
+        pid = node.get("pid")
+        if alive(int(pid) if str(pid).isdigit() else pid, _to_epoch(node.get("started"))) is not False:
+            return True
+    return False
+
+
+def _run_tree_step(record, now, read=None, alive=None):
+    """One pass of a run's watch at `now` (epoch): reads the Sysmon events since the last pass, adds those of the
+    sample's tree to `record` and takes its alert processes anew. Ends the watch (`state` done) when no process of
+    the tree lives and nothing new came for 60 s, or 30 min after the submission; a failed read or any error ends
+    it as failed. `read` is `_read_sysmon_events`, `alive` `_process_alive`; returns `record`."""
+    read = read or _read_sysmon_events
+    alive = alive or _process_alive
+    try:
+        submitted = _to_epoch(record.get("started_at"))
+        if submitted is None:
+            raise ValueError(f"the submission time {record.get('started_at')!r} is not a time")
+        last = _to_epoch(record.get("last_read"))
+        since = (last if last is not None else submitted) - _RUN_TREE_OVERLAP
+        fresh = read(max_events=5000, event_ids=list(run_trees.RUN_EIDS), since=_run_local_iso(since),
+                     newest_first=False)
+        error = _run_read_error(fresh)
+        if error:
+            return _run_tree_end(record, "failed", error)
+        holders = record.setdefault("pid_holders", [])
+        events = _run_unique(record["ancestors"], holders, record["events"], fresh)
+        proc_map = _process_map_from(events, alert_procs={})
+        root = _run_root_key(proc_map, record)
+        added, tree = 0, set()
+        if root is not None:
+            if not record["events"]:
+                creates = read(max_events=4000, event_ids=[1])
+                error = _run_read_error(creates)
+                if error:
+                    return _run_tree_end(record, "failed", error)
+                record["ancestors"] = _run_ancestors(creates, events, record)
+            tree = _run_tree_keys(proc_map, root)
+            added = run_trees.merge_events(
+                record, run_trees.tree_events(events, root, _process_map_from, instances_from=_PidInstances))
+            run_trees.merge_events({"events": holders}, _run_pid_holders(proc_map, tree, fresh))
+            record["alerts"] = _run_tree_alerts(proc_map, tree)
+        if added or record.get("quiet_since") is None:
+            record["quiet_since"] = _run_local_iso(now)
+        record["last_read"] = _run_local_iso(now)
+        if (root is not None and now - _to_epoch(record["quiet_since"]) >= _RUN_TREE_QUIET
+                and not _run_tree_alive(proc_map, tree, alive)):
+            return _run_tree_end(record, "done", "exited")
+        if now >= submitted + _RUN_TREE_DEADLINE:
+            return _run_tree_end(record, "done", "timeout")
+    except Exception as e:
+        return _run_tree_end(record, "failed", str(e) or type(e).__name__)
+    return record
+
+
+def _run_tree_end(record, state, reason):
+    record["state"], record["ended_reason"] = state, reason
+    return record
+
+
+def _run_tree_watch(submission_id):
+    """The watch of one run, in a thread of its own: a pass every 30 s, the record saved after each, until the
+    pass ends it."""
+    record = _run_trees.load(submission_id)
+    while record is not None and record.get("state") == "watching":
+        record = _run_tree_step(record, time.time())
+        try:
+            _run_trees.save(record)
+        except Exception as e:
+            print(f"[runs] could not save the run of {submission_id}: {e}")
+        if record.get("state") == "watching":
+            time.sleep(_RUN_TREE_INTERVAL)
+
+
+def _run_tree_start(submission):
+    """Save a new run record for `submission` and start its watch. Nothing of it can fail the submission."""
+    try:
+        _run_trees.save(run_trees.new_record(submission, time.time()))
+        threading.Thread(target=_run_tree_watch, args=(submission["id"],), daemon=True).start()
+    except Exception as e:
+        print(f"[runs] could not start the watch of submission {submission.get('id')}: {e}")
+
+
+def _run_trees_resume(now=None):
+    """At start: a watch the last web UI left running goes on while its 30 minutes last, else it ends as restart."""
+    now = time.time() if now is None else now
+    for record in _run_trees.watching():
+        try:
+            submitted = _to_epoch(record.get("started_at"))
+            if submitted is not None and now < submitted + _RUN_TREE_DEADLINE:
+                threading.Thread(target=_run_tree_watch, args=(record["submission_id"],), daemon=True).start()
+            else:
+                _run_trees.save(_run_tree_end(record, "done", "restart"))
+        except Exception as e:
+            print(f"[runs] could not resume the run of {record.get('submission_id')}: {e}")
 
 
 def _submission_index(subs, sha256, pid):
@@ -4656,7 +4890,10 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
     }
 
     # Record submission in history
-    _record_submission(filename, file_sha256, len(file_bytes), target, results, **stamp)
+    entry = _record_submission(filename, file_sha256, len(file_bytes), target, results, **stamp)
+    # Keep the sample's process tree while it runs, where Sysmon sees it
+    if entry.get("agent_pid") and _is_sysmon_running():
+        _run_tree_start(entry)
 
     return results, 200
 
@@ -20490,6 +20727,7 @@ if __name__ == "__main__":
     print(f"    Agent API:       {DETONATOR_AGENT_API}")
     print(f"    LitterBox:       {LITTERBOX_API}")
     _fw_keep_call_log()
+    _run_trees_resume()
 
     # 0.0.0.0 keeps the UI reachable from the host over the VM network; set
     # WEBUI_HOST=127.0.0.1 to restrict it to the VM itself.
