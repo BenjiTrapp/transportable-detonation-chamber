@@ -129,7 +129,32 @@ def _apply_twice(tmp_path, name, config):
     proc = subprocess.run([_pwsh(), "-NoProfile", "-File", str(runner)], capture_output=True, text=True, timeout=120)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0 and "[!]" not in out and out.count("[+]") == 2, out
+    assert proc.stdout.split().count("True") == 2, out
     return ET.parse(str(path)).getroot()
+
+
+def test_a_config_it_cannot_rewrite_is_reported_as_failure(tmp_path):
+    path = tmp_path / "broken.xml"
+    path.write_text("<Sysmon><EventFiltering>", encoding="utf-8")
+    runner = tmp_path / "run-broken.ps1"
+    runner.write_text("Set-StrictMode -Version Latest\n" + _exclude_function()
+                      + "\n$ok = Set-ProcessCreateExcludes -Path '%s'\nWrite-Output \"RESULT=$ok\"\n" % path,
+                      encoding="utf-8")
+    proc = subprocess.run([_pwsh(), "-NoProfile", "-File", str(runner)], capture_output=True, text=True, timeout=120)
+    out = proc.stdout + proc.stderr
+    assert "RESULT=False" in out and "[!]" in out, out
+
+
+def test_config_only_fails_when_the_exclusion_or_sysmon_c_fails_and_shows_why():
+    script = _read("scripts", "install-sysmon.ps1")
+    branch = script[script.index("if ($ConfigOnly -or "):script.index("# Create directory")]
+    assert "$excludesOk = Set-ProcessCreateExcludes -Path $configPath" in branch
+    assert "if ($ConfigOnly -and -not $excludesOk) { $configExit = 1 }" in branch
+    assert branch.index("$configExit = $LASTEXITCODE") < branch.index("if ($ConfigOnly -and -not $excludesOk)") \
+        < branch.index("if ($ConfigOnly -and $configExit -ne 0) { exit 1 }")
+    # a config sysmon -c rejects says why: its stderr is shown, not discarded
+    apply = next(l for l in branch.splitlines() if "& $configExe -c $configPath" in l)
+    assert "2>$null" not in apply and "2>&1" in apply
 
 
 @pytest.mark.parametrize("name, config", [("upstream.xml", UPSTREAM), ("minimal.xml", MINIMAL),
@@ -196,3 +221,65 @@ def test_sysmon_config_target_exists_in_both_front_ends():
 
     utm = _read("scripts", "deploy-utm.py")
     assert '"sysmon-config"' in utm and '"-ConfigOnly"' in utm
+
+
+def test_the_vagrant_recipe_hands_powershell_the_exit_code():
+    """The command sits in a "..." string /bin/sh expands: an unescaped $LASTEXITCODE reaches PowerShell as a bare
+    `exit`, and a failed -ConfigOnly would end the target with success."""
+    proc = subprocess.run(["make", "-n", "sysmon-config", "DEPLOY_MODE=vagrant"], cwd=ROOT, capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    line = next(l for l in proc.stdout.splitlines() if "-ConfigOnly" in l)
+    winrm_cmd = re.search(r'vagrant winrm -c (".*?[^\\]")', line).group(1)
+    as_sh_passes_it = subprocess.run(["sh", "-c", "printf '%s' " + winrm_cmd], capture_output=True, text=True).stdout
+    assert as_sh_passes_it.endswith("-ConfigOnly; exit $LASTEXITCODE"), as_sh_passes_it
+
+
+class _Result:
+    def __init__(self, status_code, out=b"", err=b""):
+        self.status_code, self.std_out, self.std_err = status_code, out, err
+
+
+def _deploy_utm(monkeypatch, script_status):
+    """scripts/deploy-utm.py as a module, with a stand-in for pywinrm whose run of the installer ends with
+    `script_status`; every other command succeeds. Returns the module and the list of commands it ran."""
+    import importlib.util
+    import sys
+    import types
+    ran = []
+
+    class _Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_ps(self, ps):
+            ran.append(ps)
+            if "-ConfigOnly" in ps:
+                return _Result(script_status, b"[!] sysmon -c failed (exit 1)" if script_status else b"[+] ok")
+            return _Result(0, b"0")
+
+    monkeypatch.setitem(sys.modules, "winrm", types.SimpleNamespace(Session=_Session))
+    spec = importlib.util.spec_from_file_location("deploy_utm_under_test", os.path.join(ROOT, "scripts", "deploy-utm.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "serve", lambda: None)
+    monkeypatch.setattr(module, "stop", lambda httpd: None)
+    monkeypatch.setattr(sys, "argv", ["deploy-utm.py", "--action", "sysmon-config"])
+    return module, ran
+
+
+def test_the_utm_sysmon_config_action_fails_when_the_script_fails(monkeypatch, capsys):
+    module, ran = _deploy_utm(monkeypatch, 1)
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code not in (0, None)
+    run = [ps for ps in ran if "-ConfigOnly" in ps]
+    assert len(run) == 1 and "install-sysmon.ps1" in run[0] and run[0].rstrip().endswith("exit $LASTEXITCODE")
+    assert not any("prebuilt" in ps for ps in ran)
+    assert "[+] Done." not in capsys.readouterr().out
+
+
+def test_the_utm_sysmon_config_action_succeeds_when_the_script_does(monkeypatch, capsys):
+    module, _ = _deploy_utm(monkeypatch, 0)
+    module.main()
+    assert "[+] Done." in capsys.readouterr().out

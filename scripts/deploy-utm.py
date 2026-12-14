@@ -186,12 +186,17 @@ def make_session(args):
 
 
 def run_ps(sess, ps, label=""):
+    return run_ps_status(sess, ps, label)[0]
+
+
+def run_ps_status(sess, ps, label=""):
+    """run_ps, and the exit status of the remote command next to its output."""
     r = sess.run_ps(ps)
     out = r.std_out.decode(errors="replace").strip()
     err = r.std_err.decode(errors="replace").strip()
     if r.status_code != 0 and err:
         print(f"[!] {label} error: {err[:400]}")
-    return out
+    return out, r.status_code
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -268,11 +273,12 @@ def do_install(sess, script, script_args="", push_prebuilt=True):
 
     The VM pulls both from the host HTTP server, so this works the same way
     `do_deploy` does and stays clear of the WinRM command-length limit.
+    Returns the script's exit status (1 when there is no such script).
     """
     local_script = os.path.join(REPO, "scripts", script)
     if not os.path.isfile(local_script):
         print(f"[!] No such script: scripts/{script}")
-        return
+        return 1
 
     httpd = serve()
     try:
@@ -313,10 +319,11 @@ def do_install(sess, script, script_args="", push_prebuilt=True):
 
         # Installer scripts are chatty and can run for minutes; stream whatever
         # they printed once they finish.
-        out = run_ps(sess, f'& powershell -ExecutionPolicy Bypass -File "{remote_script}" {script_args}'.rstrip(),
-                     label=script)
+        command = f'& powershell -ExecutionPolicy Bypass -File "{remote_script}" {script_args}'.rstrip()
+        out, status = run_ps_status(sess, command + "; exit $LASTEXITCODE", label=script)
         for line in out.splitlines():
             print(f"    {line}")
+        return status
     finally:
         stop(httpd)
 
@@ -345,7 +352,10 @@ def main():
         return
 
     if args.action == "sysmon-config":
-        do_install(sess, "install-sysmon.ps1", "-ConfigOnly", push_prebuilt=False)
+        status = do_install(sess, "install-sysmon.ps1", "-ConfigOnly", push_prebuilt=False)
+        if status != 0:
+            print(f"[!] install-sysmon.ps1 -ConfigOnly failed (exit {status})")
+            sys.exit(1)
         print("[+] Done.")
         return
 

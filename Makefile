@@ -552,7 +552,7 @@ sysmon-config:
 		$(UTM_DEPLOY) --action sysmon-config; \
 	else \
 		vagrant upload scripts/install-sysmon.ps1 C:\\tdc\\scripts\\install-sysmon.ps1 && \
-		vagrant winrm -c "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\tdc\\scripts\\install-sysmon.ps1 -ConfigOnly; exit $$LASTEXITCODE"; \
+		vagrant winrm -c "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\tdc\\scripts\\install-sysmon.ps1 -ConfigOnly; exit \$$LASTEXITCODE"; \
 	fi
 
 # --- Interaction ---

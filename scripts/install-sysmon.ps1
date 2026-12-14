@@ -203,8 +203,10 @@ function Set-ProcessCreateExcludes {
         }
         $cfg.Save($Path)
         Write-Host "[+] ProcessCreate leaves out the web UI's own wevtutil, sc and tasklist queries" -ForegroundColor Green
+        return $true
     } catch {
         Write-Host "[!] ProcessCreate post-processing failed - the web UI's own queries stay in the Sysmon log: $_" -ForegroundColor Red
+        return $false
     }
 }
 
@@ -505,10 +507,10 @@ if ($ConfigOnly -or ($sysmonSvc -and $sysmonSvc.Status -eq "Running" -and -not $
         }
         Set-PipeEventExclude -Path $configPath
         Set-NetworkConnectIncludes -Path $configPath
-        Set-ProcessCreateExcludes -Path $configPath
+        $excludesOk = Set-ProcessCreateExcludes -Path $configPath
         $installedNow = Get-InstalledSysmon
         $configExe = if ($installedNow -and $installedNow.Exe) { $installedNow.Exe } else { $sysmonExe }
-        & $configExe -c $configPath 2>$null
+        & $configExe -c $configPath 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor Gray }
         $configExit = $LASTEXITCODE
         if (-not $ConfigOnly) { Set-SysmonLogSize }
         if ($configExit -ne 0) {
@@ -518,6 +520,7 @@ if ($ConfigOnly -or ($sysmonSvc -and $sysmonSvc.Status -eq "Running" -and -not $
             if ($null -ne $configEtag) { Save-SourceEtag -Key "config_etag" -Value $configEtag }
             Write-Host "[+] Sysmon config updated" -ForegroundColor Green
         }
+        if ($ConfigOnly -and -not $excludesOk) { $configExit = 1 }
     } catch {
         Write-Host "[!] Config update failed: $_" -ForegroundColor Yellow
     }
@@ -650,7 +653,7 @@ try {
 }
 Set-PipeEventExclude -Path $configPath
 Set-NetworkConnectIncludes -Path $configPath
-Set-ProcessCreateExcludes -Path $configPath
+[void](Set-ProcessCreateExcludes -Path $configPath)
 
 # Same or older version already running: keep it, only apply the new config
 $downloadedVersion = Get-BinaryVersion -Path $sysmonExe
