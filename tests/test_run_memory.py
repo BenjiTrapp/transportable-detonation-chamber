@@ -109,6 +109,23 @@ def test_the_run_rule_wants_the_file_and_the_window(tdc):
     assert tdc._run_of(node, [_submission(agent_pid=None)]) is None
 
 
+def test_the_run_of_a_late_stamped_submission_starts_with_its_agent(tdc):
+    late = _submission(timestamp=_local(S + 301), agent_started_at=_local(S))
+    node = {"pid": "4072", "started": _ts(1), "image": SAMPLE, "hashes": "SHA256=" + SHA}
+    assert tdc._run_of(node, [late])["submission_id"] == "sub1"
+    del late["agent_started_at"]
+    assert tdc._run_of(node, [late]) is None
+
+
+def test_the_run_window_starts_and_ends_with_the_agent_starts(tdc):
+    first = _submission(id="first", timestamp=_local(S + 300), agent_started_at=_local(S))
+    second = _submission(id="second", timestamp=_local(S + 1200), agent_started_at=_local(S + 900))
+    old = _submission(id="old", timestamp=_local(S - 3600))
+    subs = [second, first, old]
+    assert tdc._run_window(subs, first) == (S, S + 900)
+    assert tdc._run_window(subs, old) == (S - 3600, S)
+
+
 def test_a_saved_run_marks_its_sample_with_its_run(tdc, client):
     record = _saved_run(tdc, [make_sysmon_create(4072, _ts(1), SAMPLE, 2964, AGENT)])
     key = tdc._run_root_key(tdc._run_process_map(record), record)

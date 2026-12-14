@@ -918,14 +918,17 @@ def _sample_path_for(agent_path, pid, filename):
     return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
-def _record_submission(filename, sha256, size, target, results, posture=None, posture_acknowledged=False):
+def _record_submission(filename, sha256, size, target, results, posture=None, posture_acknowledged=False,
+                       agent_started_at=None):
     """Record a new submission in the history. `posture` is the box's posture as the submission read it, in
     `driver_posture.compact`'s form (None only for callers that read none); `posture_acknowledged` says whether the
-    submission acknowledged a workbench posture."""
+    submission acknowledged a workbench posture. `agent_started_at` is when the agent answered with the sample's
+    PID: its run starts then, while `timestamp` is written after LitterBox's calls, minutes later."""
     import datetime
     entry = {
         "id": hashlib.md5(f"{sha256}{time.time()}".encode()).hexdigest()[:12],
         "timestamp": datetime.datetime.now().isoformat(),
+        "agent_started_at": agent_started_at,
         "filename": filename,
         "sha256": sha256,
         "size": size,
@@ -1000,8 +1003,8 @@ _run_trees = run_trees.RunTreeStore(os.path.join(APP_DIR, "run_results"))
 _RUN_TREE_INTERVAL = 30              # seconds between two reads of a run's watch
 _RUN_TREE_OVERLAP = 60               # each read reaches this far behind the last one
 _RUN_TREE_QUIET = 60                 # a tree with no live process ends its watch after this long without news
-_RUN_TREE_DEADLINE = 30 * 60         # every watch ends this long after its submission
-_RUN_TREE_ROOT_WINDOW = (-60, 600)   # when the sample may start, relative to its submission
+_RUN_TREE_DEADLINE = 30 * 60         # every watch ends this long after its run started
+_RUN_TREE_ROOT_WINDOW = (-60, 600)   # when the sample may start, relative to the start of its run (_run_start)
 _RUN_TREE_READ_MAX = 5000            # events per read (_read_sysmon_events' own cap)
 _RUN_ALERT_FIELDS = ("pid", "name", "image", "command_line", "user", "parent_pid", "parent_name", "integrity",
                      "first_seen", "last_seen", "exit_time", "detonated")
@@ -1265,15 +1268,22 @@ def _submission_for(sha256, pid):
     return subs[i] if i is not None else None
 
 
+def _run_start(sub):
+    """When the run of the submission `sub` started (epoch): when its agent answered with the PID, else, for a
+    submission recorded before that was kept, its timestamp; None when neither is a time."""
+    return _to_epoch(sub.get("agent_started_at") or sub.get("timestamp"))
+
+
 def _run_window(subs, submission):
-    """(since, until) in epoch seconds of the run of `submission`: its own time, and the time of the next run of the
-    same file as the same PID among `subs` (None when there is none). since is None when its time cannot be read."""
-    since = _to_epoch(submission.get("timestamp"))
+    """(since, until) in epoch seconds of the run of `submission`: its start (`_run_start`), and the start of the
+    next run of the same file as the same PID among `subs` (None when there is none). since is None when its time
+    cannot be read."""
+    since = _run_start(submission)
     if since is None:
         return None, None
     sha = str(submission.get("sha256") or "").lower()
     pid = str(submission.get("agent_pid") or "")
-    later = [t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
+    later = [t for t in (_run_start(sub) for sub in subs
                          if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
                          and str(sub.get("agent_pid") or "") == pid)
              if t is not None and t > since]
@@ -1304,7 +1314,8 @@ def _run_info(sub):
 def _run_of(node, subs):
     """The run of a submission among `subs` that the process `node` is, as `_run_info`, or None. A run is the
     process with the submission's agent PID that started (an alert-only process: was first seen) inside
-    `_RUN_TREE_ROOT_WINDOW` of it, running the submitted file: its image SHA256, or, without hashes, its file name."""
+    `_RUN_TREE_ROOT_WINDOW` of its start (`_run_start`), running the submitted file: its image SHA256, or, without
+    hashes, its file name."""
     started = _to_epoch(node.get("started") or node.get("first_seen"))
     if started is None:
         return None
@@ -1314,7 +1325,7 @@ def _run_of(node, subs):
     for sub in subs:
         if not isinstance(sub, dict) or not sub.get("agent_pid") or str(sub["agent_pid"]) != pid:
             continue
-        submitted = _to_epoch(sub.get("timestamp"))
+        submitted = _run_start(sub)
         if submitted is None or not (submitted + _RUN_TREE_ROOT_WINDOW[0] <= started
                                      <= submitted + _RUN_TREE_ROOT_WINDOW[1]):
             continue
@@ -4963,6 +4974,7 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
 
     # Submit to DetonatorAgent
     agent_pid = None
+    agent_started_at = None
     agent_file_path = None
     exit_capture_armed_at = None
     agent_failed = False
@@ -4988,6 +5000,8 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
                 agent_data = r.json() if r.ok else {}
                 if isinstance(agent_data, dict):
                     agent_pid = agent_data.get("pid")
+                    if agent_pid:
+                        agent_started_at = datetime.datetime.now().isoformat()
                     agent_file_path = agent_data.get("file_path") or agent_data.get("path")
         except Exception as e:
             results["agent"] = {"status": 502, "error": str(e)}
@@ -5117,7 +5131,8 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
     }
 
     # Record submission in history
-    entry = _record_submission(filename, file_sha256, len(file_bytes), target, results, **stamp)
+    entry = _record_submission(filename, file_sha256, len(file_bytes), target, results,
+                               agent_started_at=agent_started_at, **stamp)
     # Keep the sample's process tree while it runs, where Sysmon sees it
     if entry.get("agent_pid") and _is_sysmon_running():
         _run_tree_start(entry)

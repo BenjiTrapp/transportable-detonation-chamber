@@ -1,6 +1,7 @@
 """Saved run trees: the Sysmon events of a detonated sample's process tree, kept per submission."""
 
 import datetime
+import json
 import os
 
 from conftest import ROOT, make_alert, make_sysmon_create
@@ -427,6 +428,63 @@ def test_submit_starts_a_watch_only_with_an_agent_pid(tdc, monkeypatch):
     record = tdc._run_trees.load(started[0][0])
     assert record["agent_pid"] == 4072 and record["state"] == "watching" and record["sha256"] == "ab" * 32
     assert _submit(tdc, monkeypatch, {"status": "ok"}) == []
+
+
+def _late_submission(**extra):
+    """A submission stamped after LitterBox finished, 5 min after its agent started the sample (at S + 1)."""
+    return _submission(timestamp=(SUBMITTED + datetime.timedelta(seconds=301)).isoformat(),
+                       agent_started_at=SUBMITTED.isoformat(), **extra)
+
+
+def test_the_run_starts_when_the_agent_started_the_sample(tdc):
+    record = run_trees.new_record(_late_submission(), S + 301)
+    assert record["started_at"] == SUBMITTED.isoformat()
+    read = _reader([_sample_run(), _child()])
+    record = tdc._run_tree_step(record, S + 310, read=read, alive=lambda *a: True)
+    assert tdc._to_epoch(read.calls[0]["since"]) == S - 60
+    assert sorted(e["record_id"] for e in record["events"]) == [10, 11]
+    tdc._run_trees.save(record)
+    assert tdc._saved_sample_run("sub1", "ab" * 32)[:2] == ("sub1", "4072")
+
+
+def test_a_submission_without_its_agent_start_keeps_its_timestamp(tdc):
+    late = _late_submission()
+    del late["agent_started_at"]
+    record = run_trees.new_record(late, S + 301)
+    assert record["started_at"] == late["timestamp"]
+    record = tdc._run_tree_step(record, S + 310, read=_reader([_sample_run(), _child()]), alive=lambda *a: True)
+    assert record["events"] == []
+
+
+def test_submit_records_when_the_agent_started_the_sample(tdc, monkeypatch):
+    threads = _Threads()
+    monkeypatch.setattr(tdc.threading, "Thread", threads.Thread)
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    monkeypatch.setattr(tdc, "_exit_capture_arm", lambda name: (False, "not in the test"))
+    monkeypatch.setattr(tdc, "_add_hash_to_ioc", lambda *a, **kw: {"status": "test"})
+    monkeypatch.setattr(tdc, "_run_memory_scans_async", lambda *a: None)
+    litterbox_at = []
+
+    class _Down:
+        ok, status_code, text = False, 503, "down"
+
+    def post(url, **kw):
+        if url.endswith("/api/execute/exec"):
+            return _Agent({"pid": 4072})
+        litterbox_at.append(datetime.datetime.now())
+        return _Down()
+    monkeypatch.setattr(tdc.requests, "post", post)
+    tdc._submit_run({}, "both", "sample.exe", b"MZ", "ab" * 32, None, {})
+    with open(tdc.SUBMISSIONS_FILE, encoding="utf-8") as f:
+        entry = json.load(f)[0]
+    started = datetime.datetime.fromisoformat(entry["agent_started_at"])
+    assert started <= litterbox_at[0] and started.tzinfo is None
+    assert tdc._run_trees.load(entry["id"])["started_at"] == entry["agent_started_at"]
+
+    monkeypatch.setattr(tdc.requests, "post", lambda url, **kw: _Agent({"status": "ok"}))
+    tdc._submit_run({}, "agent", "sample.exe", b"MZ", "ab" * 32, None, {})
+    with open(tdc.SUBMISSIONS_FILE, encoding="utf-8") as f:
+        assert json.load(f)[0]["agent_started_at"] is None
 
 
 def test_submit_does_not_fail_when_the_watch_cannot_start(tdc, monkeypatch):

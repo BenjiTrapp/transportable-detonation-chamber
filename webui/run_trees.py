@@ -127,7 +127,8 @@ class RunTreeStore:
 
 
 def new_record(submission, now):
-    started = submission.get("timestamp") or datetime.datetime.fromtimestamp(now).isoformat()
+    started = (submission.get("agent_started_at") or submission.get("timestamp")
+               or datetime.datetime.fromtimestamp(now).isoformat())
     return {
         "submission_id": submission.get("id"),
         "sha256": submission.get("sha256"),
