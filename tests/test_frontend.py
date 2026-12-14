@@ -30,7 +30,12 @@ def _function_source(name):
     """Source of a top-level `function name(...) {...}` (brace-matched)."""
     m = re.search(r"^(async )?function %s\(" % re.escape(name), SOURCE, re.M)
     assert m, f"{name} not found in app.js"
-    i = SOURCE.index("{", m.end())
+    # the body opens after the parameter list, which may hold a default such as `opts = {}`
+    depth, i = 1, m.end()
+    while depth:
+        depth += {"(": 1, ")": -1}.get(SOURCE[i], 0)
+        i += 1
+    i = SOURCE.index("{", i)
     depth = 0
     for j in range(i, len(SOURCE)):
         if SOURCE[j] == "{":
@@ -228,3 +233,89 @@ def test_pipe_names_are_canonicalised_like_the_backend():
         console.log(JSON.stringify([`\\\\.\\pipe\\MSSE-1-server`, 'MSSE-1-server', `\\MSSE-1-server`,
             `\\\\HOST\\PIPE\\x`, `  \\\\x  `].map(pipesCanonical)));""")
     assert r == ["\\MSSE-1-server", "\\MSSE-1-server", "\\MSSE-1-server", "\\x", "\\x"]
+
+
+_GRAPH_FOCUS_PRELUDE = """
+    const state = { activeTab: 'graph' };
+    const graphState = { focusPid: null, focusStack: [], focusRun: null, focusAt: '', isoCollapsed: new Set(),
+                         initialized: true, nodes: [], edges: [] };
+    const document = { getElementById: () => null };
+    const refreshed = [];
+    function hideGraphDetail() {}
+    function switchTab() {}
+    function graphRefresh() { refreshed.push(graphState.focusRun); }
+"""
+
+
+@needs_node
+def test_focus_keeps_the_run_inside_the_tree_and_drops_it_from_outside():
+    r = _run_node(["focusProcessGraph"], r"""
+        const seen = [];
+        const look = () => seen.push([graphState.focusPid, graphState.focusRun]);
+        focusProcessGraph('4072', { reset: true, run: 'sub1' }); look();         // the sample card of a saved run
+        focusProcessGraph('5000'); look();                                       // Focus this process, in the tree
+        focusProcessGraph('4072', { push: false }); look();                      // the breadcrumb
+        focusProcessGraph('900', { reset: true, at: '2026-12-14T08:00:00Z' }); look();   // an alert pivot
+        focusProcessGraph('4072', { reset: true, run: 'sub1' });
+        focusProcessGraph('4072', { reset: true, run: null }); look();           // a live sample card
+        console.log(JSON.stringify({ seen, refreshed }));
+    """, _GRAPH_FOCUS_PRELUDE)
+    assert r["seen"] == [["4072", "sub1"], ["5000", "sub1"], ["4072", "sub1"], ["900", None], ["4072", None]]
+    assert r["refreshed"] == ["sub1", "sub1", "sub1", None, "sub1", None]
+
+
+@needs_node
+def test_the_graph_and_its_sysmon_sections_ask_for_the_saved_run():
+    prelude = _GRAPH_FOCUS_PRELUDE.replace("function graphRefresh() { refreshed.push(graphState.focusRun); }", "") + """
+        const urls = [];
+        const fetch = async (url) => { urls.push(url); return { ok: false, json: async () => ({ error: 'gone' }) }; };
+        function initGraphCanvas() {} function hideGraphLanding() {} function showGraphLoading() {}
+        function hideGraphLoading() {} function renderGraph() {} function renderBreadcrumb() {}
+    """
+    r = _run_node(["graphRefresh", "loadGraphSysmonSections"], r"""
+        (async () => {
+            graphState.focusPid = '4072'; graphState.focusRun = 'sub1';
+            await graphRefresh();
+            await loadGraphSysmonSections({ pid: '4072', key: '4072', started: '2026-12-14T08:00:00Z' });
+            graphState.focusRun = null;
+            await graphRefresh();
+            await loadGraphSysmonSections({ pid: '4072', key: '4072' });
+            console.log(JSON.stringify(urls));
+        })();
+    """, prelude)
+    saved, live = r[:3], r[3:]
+    assert "&run=sub1" in saved[0]
+    assert all("run=sub1" in u and u.startswith("/api/sysmon?") for u in saved[1:])
+    assert not any("run=" in u for u in live)
+
+
+@needs_node
+def test_a_saved_run_card_and_its_breadcrumb_say_saved_run():
+    prelude = _GRAPH_FOCUS_PRELUDE.replace("const document = { getElementById: () => null };", """
+        const landing = { classList: { add() {} }, innerHTML: '', querySelectorAll: () => [] };
+        const document = { getElementById: (id) => (id === 'graph-landing' ? landing : null) };
+        const _VERDICT_META = { unknown: { cls: 'history-unknown', text: 'unknown' } };
+        function _histStatus() { return { cls: '', text: '' }; }
+        function formatSize(n) { return String(n); }
+        const samples = [
+            { filename: 'old.exe', sha256: 'ab', verdict: 'unknown', executed: true, run: 'sub1', pid: '4072',
+              os_pid: '4072', scans: [] },
+            { filename: 'new.exe', sha256: 'cd', verdict: 'unknown', executed: true, run: null, pid: '5000',
+              os_pid: '5000', scans: [] },
+        ];
+        const fetch = async (url) => ({ ok: true, json: async () => (url.includes('samples') ? { samples } : []) });
+    """)
+    r = _run_node(["escapeHtml", "cssToken", "renderGraphLanding", "graphSavedRunPill"], r"""
+        (async () => {
+            await renderGraphLanding();
+            const [saved, live] = landing.innerHTML.split('graph-sample-card v-').slice(1);
+            const pill = graphSavedRunPill({ run: 'sub1', saved_at: '2026-12-14T08:30:00+00:00', ended_reason: null });
+            const ended = graphSavedRunPill({ run: 'sub1', saved_at: '2026-12-14T08:30:00+00:00', ended_reason: 'exited' });
+            console.log(JSON.stringify({ saved, live, pill, ended }));
+        })();
+    """, prelude)
+    assert '<span class="glc-badge exec">executed</span><span class="glc-badge saved">saved run</span>' in r["saved"]
+    assert 'data-run="sub1"' in r["saved"] and "Open saved process tree (PID 4072)" in r["saved"]
+    assert "saved run" not in r["live"] and 'data-run=""' in r["live"] and "Open process tree (PID 5000)" in r["live"]
+    assert r["pill"].startswith('<span class="gbc-saved"') and "SAVED RUN · " in r["pill"]
+    assert r["pill"].endswith(" · watching</span>") and r["ended"].endswith(" · exited</span>")

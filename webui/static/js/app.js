@@ -10747,6 +10747,7 @@ const graphState = {
     initialized: false,
     focusPid: null,       // root PID of the current drilldown (null = landing picker)
     focusStack: [],       // breadcrumb lineage of previously-focused PIDs
+    focusRun: null,       // submission id of the saved run the tree is read from (null = live Sysmon)
     downDepth: 0,         // descendant depth (0 = all, capped server-side)
     data: null,           // last /api/process-graph payload
     emptyMessage: '',     // message shown on the canvas when there are no nodes
@@ -10760,9 +10761,13 @@ const graphState = {
 function focusProcessGraph(pid, opts = {}) {
     // `at`: a timestamp (alert/event time); with a plain PID the server picks
     // the process that had that PID then, not its newest holder.
-    const { push = true, reset = false, at = '' } = opts;
+    // `run`: read the tree from that saved run. A focus from outside the tree
+    // (`reset`) without one reads live Sysmon again; a move inside keeps it.
+    const { push = true, reset = false, at = '', run } = opts;
     pid = String(pid);
     graphState.focusAt = at || '';
+    if (run !== undefined) graphState.focusRun = run || null;
+    else if (reset) graphState.focusRun = null;
     if (reset) graphState.focusStack = [];
     else if (push && graphState.focusPid && graphState.focusPid !== pid) {
         graphState.focusStack.push(graphState.focusPid);
@@ -10807,7 +10812,8 @@ async function graphRefresh() {
     renderBreadcrumb();
     try {
         const atParam = graphState.focusAt ? `&at=${encodeURIComponent(graphState.focusAt)}` : '';
-        const resp = await fetch(`/api/process-graph?pid=${encodeURIComponent(graphState.focusPid)}&down_depth=${depth}&max_nodes=400${atParam}`);
+        const runParam = graphState.focusRun ? `&run=${encodeURIComponent(graphState.focusRun)}` : '';
+        const resp = await fetch(`/api/process-graph?pid=${encodeURIComponent(graphState.focusPid)}&down_depth=${depth}&max_nodes=400${atParam}${runParam}`);
         payload = await resp.json();
         // Pin the instance the server resolved, so refreshes keep showing it.
         if (resp.ok && payload.root_pid) {
@@ -10910,6 +10916,7 @@ async function renderGraphLanding() {
             const badges = [];
             if (s.executed) badges.push('<span class="glc-badge exec">executed</span>');
             else badges.push('<span class="glc-badge static">static-only</span>');
+            if (s.run) badges.push('<span class="glc-badge saved">saved run</span>');
             if (s.detonated) badges.push('<span class="glc-badge det">detonated</span>');
             if (s.target) badges.push(`<span class="glc-badge">${escapeHtml(String(s.target))}</span>`);
             let tools = '';
@@ -10917,7 +10924,9 @@ async function renderGraphLanding() {
                 const st = _histStatus(sc);
                 tools += `<span class="gsc-tool ${st.cls}">${escapeHtml(sc.tool || '?')} · ${escapeHtml(st.text)}</span>`;
             });
-            html += `<div class="graph-sample-card v-${escapeHtml(s.verdict)}" data-idx="${i}" data-pid="${s.executed ? escapeHtml(String(s.pid)) : ''}">
+            const foot = !s.executed ? '&#9656; Show scan details'
+                : `&#9673; Open ${s.run ? 'saved ' : ''}process tree (PID ${escapeHtml(String(s.os_pid ?? s.pid))})`;
+            html += `<div class="graph-sample-card v-${escapeHtml(s.verdict)}" data-idx="${i}" data-pid="${s.executed ? escapeHtml(String(s.pid)) : ''}" data-run="${s.executed && s.run ? escapeHtml(String(s.run)) : ''}">
                 <div class="gsc-head">
                     <span class="gsc-name" title="${escapeHtml(s.filename || '')}">${escapeHtml(s.filename || '--')}</span>
                     <span class="gsc-verdict ${vm.cls}">${escapeHtml(vm.text)}</span>
@@ -10926,7 +10935,7 @@ async function renderGraphLanding() {
                 <div class="gsc-badges">${badges.join('')}${s.size != null ? `<span class="glc-badge">${escapeHtml(formatSize(s.size))}</span>` : ''}</div>
                 ${tools ? `<div class="gsc-tools">${tools}</div>` : ''}
                 <div class="gsc-detail" style="display:none"></div>
-                <div class="gsc-foot">${s.executed ? '&#9673; Open process tree (PID ' + escapeHtml(String(s.os_pid ?? s.pid)) + ')' : '&#9656; Show scan details'}</div>
+                <div class="gsc-foot">${foot}</div>
             </div>`;
         });
         html += '</div>';
@@ -10968,7 +10977,7 @@ async function renderGraphLanding() {
             // Clicks inside an expanded detail drive its own row toggles.
             if (e.target.closest('.gsc-detail')) return;
             const pid = card.dataset.pid;
-            if (pid) { focusProcessGraph(pid, { reset: true }); return; }
+            if (pid) { focusProcessGraph(pid, { reset: true, run: card.dataset.run || null }); return; }
             const idx = parseInt(card.dataset.idx);
             const s = (graphState._landingSamples || [])[idx];
             const det = card.querySelector('.gsc-detail');
@@ -11021,6 +11030,7 @@ function renderBreadcrumb() {
         html += `<span class="gbc-sep">&rsaquo;</span><span class="gbc-item" data-idx="${i}">PID ${escapeHtml(String(pid))}</span>`;
     });
     html += `<span class="gbc-sep">&rsaquo;</span><span class="gbc-current">${escapeHtml(rootLabel(graphState.focusPid))}</span>`;
+    if (graphState.focusRun) html += graphSavedRunPill(graphState.data);
     if (graphState.data?.truncated) html += '<span class="gbc-trunc" title="Tree truncated at the node cap">&#9888; truncated</span>';
     if (document.getElementById('graph-show-pipes')?.checked) {
         if (graphState.data?.pipes_truncated) html += '<span class="gbc-trunc" title="Pipe events were capped; some pipes may be missing">&#9888; pipe events truncated</span>';
@@ -11043,6 +11053,17 @@ function renderBreadcrumb() {
             focusProcessGraph(pid, { push: false });
         });
     });
+}
+
+// The breadcrumb's mark of a tree read from a saved run: when the run was last
+// read, and why its watch ended (still "watching" while it runs).
+function graphSavedRunPill(data) {
+    const date = new Date(data?.saved_at || NaN);
+    const when = Number.isNaN(date.getTime()) ? '--' : date.toLocaleString('en-GB', {
+        hour12: false, day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    const why = data?.ended_reason || 'watching';
+    return `<span class="gbc-saved" title="Read from the tree saved during the run of submission ${escapeHtml(String(data?.run || ''))}">`
+        + `SAVED RUN · ${escapeHtml(when)} · ${escapeHtml(why)}</span>`;
 }
 
 function buildGraph(payload) {
@@ -12331,13 +12352,15 @@ async function loadGraphSysmonSections(node) {
     const start = node.started || (node.supersededAt ? node.firstSeen : '');
     if (start) since.since = start;
     if (node.supersededAt) since.until = node.supersededAt;
+    // A saved run's tree reads the events saved with it, not the live log.
+    const run = graphState.focusRun ? { run: graphState.focusRun } : {};
     const get = (params) => fetch(`/api/sysmon?${new URLSearchParams(params)}`)
         .then(r => (r.ok ? r.json() : []))
         .then(d => (Array.isArray(d) ? d.filter(e => e && !e.error) : []))
         .catch(() => []);
     const [own, children] = await Promise.all([
-        get({ pid: pidStr, max: 500, ...since }),
-        get({ parent_pid: pidStr, event_id: '1', max: 200, ...since }),
+        get({ pid: pidStr, max: 500, ...since, ...run }),
+        get({ parent_pid: pidStr, event_id: '1', max: 200, ...since, ...run }),
     ]);
     const target = document.getElementById('gd-sysmon-sections');
     // The user may have selected another node while this was loading.
@@ -12481,7 +12504,7 @@ function showGraphDetail(node) {
         html += `<div class="gd-field"><span class="gd-label">Image</span><span class="gd-value">${escapeHtml(node.image)}</span></div>`;
         if (node.cmdline) html += `<div class="gd-field"><span class="gd-label">Cmdline</span><span class="gd-value gd-cmdline">${escapeHtml(node.cmdline)}</span></div>`;
         if (node.user) html += `<div class="gd-field"><span class="gd-label">User</span><span class="gd-value">${escapeHtml(node.user)}</span></div>`;
-        html += `<div class="gd-field"><span class="gd-label">Status</span><span class="gd-value">${node.exited ? '<span style="color:var(--text-secondary)">Exited</span>' : '<span style="color:var(--c-green-400)">Running</span>'}</span></div>`;
+        html += `<div class="gd-field"><span class="gd-label">Status</span><span class="gd-value">${node.exited ? '<span style="color:var(--text-secondary)">Exited</span>' : '<span style="color:var(--c-green-400)">Running</span>'}${graphState.focusRun ? ' · saved run' : ''}</span></div>`;
         html += `<div class="gd-field"><span class="gd-label">First seen</span><span class="gd-value">${escapeHtml(node.firstSeen || '--')}</span></div>`;
         if (node.parentPid) {
             const parentNode = graphState.nodes.find(n => n.type === 'process' && String(n.key) === String(node.parentPid));

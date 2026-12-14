@@ -947,6 +947,8 @@ programs that mimic implant behaviour).
 > worth investigating — only processes attributed to a submission are marked
 > *detonated*.
 
+A sample whose run Sysmon no longer holds opens the tree saved during the run (*saved run*).
+
 ![Process tree with detail panel](../static/graph_tree.png)
 
 > Process tree around an `explorer.exe` instance

@@ -443,3 +443,147 @@ def test_submit_does_not_fail_when_the_watch_cannot_start(tdc, monkeypatch):
 
 def test_the_run_results_of_a_test_are_its_own(tdc, tmp_path):
     assert tdc._run_trees.directory == str(tmp_path / "run_results")
+
+
+# --- the graph reads the saved run -----------------------------------------------------------------
+
+def _saved_run(tdc, events, alerts=None, **fields):
+    record = _watch_record()
+    record.update(ancestors=[_agent()], events=events, alerts=alerts or {}, last_read=_ts(60), **fields)
+    tdc._run_trees.save(record)
+    return record
+
+
+def _alert_proc(**extra):
+    return dict({"pid": "4072", "name": "sample.exe", "image": SAMPLE, "parent_pid": "2964",
+                 "parent_name": "DetonatorAgent.exe", "first_seen": _ts(5), "detonated": True,
+                 "activity": {"threats": 1}, "detonation_sources": ["submission"],
+                 "alerts": [{"severity": "high", "rule_name": "rule 1", "engine": "sigma", "timestamp": _ts(5)}]},
+                **extra)
+
+
+def _pipe(record_id, pid, seconds, name=r"\msagent_42"):
+    return _ev(record_id, {"event_id": 17, "type": "PipeCreated", "pid": str(pid), "timestamp": _ts(seconds),
+                           "image": SAMPLE, "pipe": name})
+
+
+def test_graph_reads_a_saved_run_with_its_environment(tdc, client):
+    record = _saved_run(tdc, [
+        _sample_run(), _child(),
+        _ev(12, {"event_id": 3, "pid": "5000", "timestamp": _ts(4), "dst_ip": "10.0.0.1", "dst_port": "443"}),
+        _pipe(13, 4072, 6),
+    ], alerts={"4072": _alert_proc()})
+    key = next(k for k, p in tdc._run_process_map(record).items() if p.get("image") == SAMPLE)
+
+    r = client.get(f"/api/process-graph?run=sub1&pid={key}")
+    assert r.status_code == 200
+    d = r.get_json()
+    assert (d["source"], d["run"], d["saved_at"]) == ("saved run", "sub1", _ts(60))
+    by_name = {p["name"]: p for p in d["processes"].values()}
+    assert by_name["DetonatorAgent.exe"]["is_ancestor"] is True
+    assert by_name["cmd.exe"]["parent_key"] == key
+    sample = d["processes"][key]
+    assert sample["detonated"] is True and sample["severity"] == "high"
+    assert [n["dst_ip"] for n in d["network"]] == ["10.0.0.1"]
+    assert [(p["key"], p["pipe"], p["action"]) for p in d["pipes"]] == [(key, r"\msagent_42", "created")]
+
+
+def test_graph_of_an_unknown_run_is_not_found(tdc, client):
+    r = client.get("/api/process-graph?run=nosuchrun&pid=4072")
+    assert r.status_code == 404
+    assert r.get_json()["processes"] == {}
+
+
+def test_graph_is_the_same_for_live_and_saved(tdc, client, monkeypatch):
+    from test_process_instances import _with_sysmon
+    events = [_agent(), _sample_run(), _child(),
+              _ev(12, {"event_id": 3, "pid": "5000", "timestamp": _ts(4), "dst_ip": "10.0.0.1", "dst_port": "443",
+                       "dst_hostname": "", "protocol": "tcp"}),
+              _ev(13, {"event_id": 11, "pid": "4072", "timestamp": _ts(5), "target": r"C:\Users\Public\drop.txt"}),
+              _ev(14, {"event_id": 8, "pid": None, "timestamp": _ts(6), "source_pid": "5000", "target_pid": "4072",
+                       "target_image": SAMPLE})]
+    tdc._store_alerts([make_alert(1, 4072, _ts(5), SAMPLE, detonated=True)])
+    _with_sysmon(tdc, monkeypatch, events)
+    live = client.get("/api/process-graph?pid=4072").get_json()
+
+    proc_map = tdc._process_map_from(events)
+    alerts = tdc._run_tree_alerts(proc_map, tdc._run_tree_keys(proc_map, "4072"))
+    _saved_run(tdc, events[1:], alerts=alerts)
+    with tdc.store_lock:
+        tdc.events_store["processes"] = {}
+    monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [])
+    saved = client.get("/api/process-graph?run=sub1&pid=4072").get_json()
+
+    assert live["processes"]["4072"]["detonated"] is True
+    for part in ("processes", "network", "files", "injections"):
+        assert saved[part] == live[part], part
+    assert len(live["injections"]) == 1 and len(live["files"]) == 1
+
+
+def _submitted(tdc, monkeypatch):
+    sub = _submission(target="agent")
+    monkeypatch.setattr(tdc, "_load_submissions", lambda: [sub])
+    return sub
+
+
+def test_samples_open_the_saved_run_when_sysmon_forgot_it(tdc, client, monkeypatch):
+    _submitted(tdc, monkeypatch)
+    _saved_run(tdc, [_sample_run(), _child()])
+    s = client.get("/api/graph/samples").get_json()["samples"][0]
+    assert (s["executed"], s["run"], s["pid"], s["os_pid"]) == (True, "sub1", "4072", "4072")
+
+    from test_process_instances import _with_sysmon
+    live = dict(make_sysmon_create(4072, _ts(1), SAMPLE, 2964, AGENT), hashes="SHA256=" + "AB" * 32)
+    _with_sysmon(tdc, monkeypatch, [live])
+    s = client.get("/api/graph/samples").get_json()["samples"][0]
+    assert (s["executed"], s["run"], s["pid"]) == (True, None, "4072")
+
+
+def test_samples_without_a_saved_tree_stay_static(tdc, client, monkeypatch):
+    _submitted(tdc, monkeypatch)
+    _saved_run(tdc, [])
+    s = client.get("/api/graph/samples").get_json()["samples"][0]
+    assert (s["executed"], s["run"], s["pid"]) == (False, None, None)
+
+
+def test_sysmon_list_filters_a_saved_run(tdc, client, monkeypatch):
+    def no_wevtutil(**kw):
+        raise AssertionError("a saved run is not read from the event log")
+    monkeypatch.setattr(tdc, "_read_sysmon_events", no_wevtutil)
+    monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
+    net = _ev(12, {"event_id": 3, "pid": "5000", "timestamp": _ts(4), "dst_ip": "10.0.0.1", "dst_port": "443"})
+    _saved_run(tdc, [_sample_run(), _child(), net])
+
+    children = client.get("/api/sysmon?run=sub1&parent_pid=4072&event_id=1").get_json()
+    assert [(e["event_id"], e["pid"]) for e in children] == [(1, "5000")]
+    own = client.get("/api/sysmon?run=sub1&pid=5000").get_json()
+    assert [e["record_id"] for e in own] == [12, 11]                        # newest first
+    assert client.get("/api/sysmon", query_string={"run": "sub1", "pid": 5000, "since": _ts(4)}).get_json() == [net]
+    until = client.get("/api/sysmon", query_string={"run": "sub1", "until": _ts(3)}).get_json()
+    assert [e["record_id"] for e in until] == [10]
+    assert len(client.get("/api/sysmon?run=sub1&max=1").get_json()) == 1
+    assert client.get("/api/sysmon?run=nosuchrun").status_code == 404
+
+
+def test_a_saved_run_is_served_here_and_an_unknown_one_asks_the_vm(tdc, client, monkeypatch):
+    asked = []
+
+    class Answer:
+        status_code = 200
+
+        def json(self):
+            return {"from": "vm"}
+
+    def vm_get(path, **kw):
+        asked.append((path, dict(kw.get("params") or {})))
+        return Answer()
+    monkeypatch.setattr(tdc, "VM_WEBUI_URL", "http://vm")
+    monkeypatch.setattr(tdc, "_vm_get", vm_get)
+    _saved_run(tdc, [_sample_run(), _child()])
+
+    assert client.get("/api/process-graph?run=sub1&pid=4072").get_json()["source"] == "saved run"
+    assert [e["pid"] for e in client.get("/api/sysmon?run=sub1&event_id=1").get_json()] == ["5000", "4072"]
+    assert asked == []
+    assert client.get("/api/process-graph?run=other&pid=4072").get_json() == {"from": "vm"}
+    assert client.get("/api/sysmon?run=other").get_json() == {"from": "vm"}
+    assert [(p, q.get("run")) for p, q in asked] == [("/api/process-graph", "other"), ("/api/sysmon", "other")]

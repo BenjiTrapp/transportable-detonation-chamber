@@ -33,9 +33,9 @@ Responses are JSON.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/process-graph` | Ancestors + descendants of a process with network, DNS, file, registry, injection and named pipe (`pipes`, `pipes_truncated`, `pipes_error`) events. Params: `pid` (PID or instance key), `at` (ISO time: the process that had the PID then), `down_depth` (0 = all), `up_depth`, `max_nodes` |
+| GET | `/api/process-graph` | Ancestors + descendants of a process with network, DNS, file, registry, injection and named pipe (`pipes`, `pipes_truncated`, `pipes_error`) events. Params: `pid` (PID or instance key), `at` (ISO time: the process that had the PID then), `down_depth` (0 = all), `up_depth`, `max_nodes`, `run` (submission ID: the tree saved during that run, with `source`, `saved_at` and `ended_reason`) |
 | GET | `/api/process-graph/roots` | Candidate focus processes (detonated / most alerts) |
-| GET | `/api/graph/samples` | Submitted and scanned files with their scan verdicts |
+| GET | `/api/graph/samples` | Submitted and scanned files with their scan verdicts; a sample Sysmon no longer holds carries the `run` its tree was saved in |
 | GET | `/api/pipes` | Sysmon named pipe events (EID 17/18) with catalog family. Params: `pid`, `key` (process instance key; window defaults to its lifetime), `since` (default: one hour ago), `until`, `name` (case-insensitive substring; a leading `\` anchors it at the start of the pipe name), `max` |
 
 ## Named Pipe Interception
@@ -75,7 +75,7 @@ own page: [API Reference — Rizin](api-rizin.md).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/sysmon` | Sysmon events. Params: `max`, `event_id`, `pid`, `parent_pid`, `since`, `until` |
+| GET | `/api/sysmon` | Sysmon events. Params: `max`, `event_id`, `pid`, `parent_pid`, `since`, `until`, `run` (the events saved during that submission's run) |
 | GET | `/api/sysmon/stats` | Sysmon statistics and diagnostics |
 
 ## ETW Browser

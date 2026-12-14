@@ -742,7 +742,7 @@ def _build_samples(proc_map, by_sha, by_name):
         s = samples.get(key)
         if s is None:
             s = {"sha256": sha, "filename": disp or nm or "--", "size": None,
-                 "target": None, "submitted_at": None, "agent_pid": None,
+                 "target": None, "submitted_at": None, "agent_pid": None, "submission_id": None,
                  "scan_map": {}, "sources": set()}
             samples[key] = s
         return s
@@ -756,6 +756,7 @@ def _build_samples(proc_map, by_sha, by_name):
             s["submitted_at"] = sub.get("timestamp")
             s["target"] = sub.get("target")
             s["agent_pid"] = sub.get("agent_pid")
+            s["submission_id"] = sub.get("id")
         if s["size"] is None and sub.get("size") is not None:
             s["size"] = sub.get("size")
 
@@ -788,7 +789,9 @@ def _build_samples(proc_map, by_sha, by_name):
     for s in samples.values():
         scans = list(s["scan_map"].values())
         pid = sha2pid.get(s["sha256"]) if s["sha256"] else None
-        detonated = bool(proc_map.get(pid, {}).get("detonated")) if pid else False
+        node, run = (proc_map.get(pid) or {}), None
+        if pid is None and s["sha256"] and s["submission_id"]:
+            run, pid, node = _saved_sample_run(s["submission_id"], s["sha256"])
         out.append({
             "sha256": s["sha256"],
             "filename": s["filename"],
@@ -797,9 +800,10 @@ def _build_samples(proc_map, by_sha, by_name):
             "submitted_at": s["submitted_at"],
             "agent_pid": s["agent_pid"],
             "pid": pid,                      # instance key, used to focus
-            "os_pid": proc_map[pid].get("pid") if pid else None,
+            "os_pid": node.get("pid") if pid else None,
+            "run": run,                      # the saved run the tree is read from, None when live
             "executed": pid is not None,
-            "detonated": detonated,
+            "detonated": bool(node.get("detonated")) if pid else False,
             "verdict": _overall_verdict(scans),
             "scans": scans,
             "sources": sorted(s["sources"]),
@@ -813,6 +817,19 @@ def _build_samples(proc_map, by_sha, by_name):
 
     out.sort(key=_sort_ts, reverse=True)
     return out
+
+
+def _saved_sample_run(submission_id, sha256):
+    """(run id, the sample's instance key, its process) in the saved run of `submission_id` when that run holds
+    the sample's tree, else (None, None, {})."""
+    record = _run_trees.load(submission_id)
+    if not record or not record.get("events") or str(record.get("sha256") or "").lower() != sha256:
+        return None, None, {}
+    proc_map = _run_process_map(record)
+    key = _run_root_key(proc_map, record)
+    if key is None:
+        return None, None, {}
+    return submission_id, key, proc_map[key]
 
 
 # --- Submissions History ---
@@ -3145,6 +3162,7 @@ def api_process_graph():
         down_depth: descendant depth to expand (default 0 = unlimited)
         up_depth: ancestor levels to include (default 0 = all the way to root)
         max_nodes: safety cap on total process nodes (default 400)
+        run: submission id: the tree saved during that run instead of the live log
 
     Returns the root's ancestor chain + descendant subtree plus the network,
     DNS, file, registry, injection and named pipe activity scoped to that
@@ -3157,9 +3175,11 @@ def api_process_graph():
     down_depth = request.args.get("down_depth", 0, type=int)
     up_depth = request.args.get("up_depth", 0, type=int)
     max_nodes = request.args.get("max_nodes", 400, type=int)
+    run_id = request.args.get("run") or None
+    record = _run_trees.load(run_id) if run_id else None
 
     # If Sysmon is offline locally, proxy to the VM (same codebase there).
-    if not _is_sysmon_running() and VM_WEBUI_URL:
+    if record is None and not _is_sysmon_running() and VM_WEBUI_URL:
         try:
             r = _vm_get("/api/process-graph",
                              params=request.args, timeout=15)
@@ -3168,24 +3188,52 @@ def api_process_graph():
         except Exception:
             pass
 
-    proc_map, sysmon_events = _build_full_process_map()
+    if run_id:
+        if record is None:
+            return jsonify(_graph_not_found(root_pid, f"Saved run {run_id} not found")), 404
+        events = record.get("ancestors", []) + record.get("events", [])
+        body, status = _graph_payload(_run_process_map(record), events, root_pid, down_depth, up_depth,
+                                      max_nodes, at=request.args.get("at"), pipe_events=events)
+        if status == 200:
+            body.update(source="saved run", run=run_id, saved_at=record.get("last_read"),
+                        ended_reason=record.get("ended_reason"))
+        return jsonify(body), status
 
+    proc_map, sysmon_events = _build_full_process_map()
+    body, status = _graph_payload(proc_map, sysmon_events, root_pid, down_depth, up_depth, max_nodes,
+                                  at=request.args.get("at"))
+    return jsonify(body), status
+
+
+def _run_process_map(record):
+    """The process map of a saved run: its ancestors and events, enriched with the alert processes it saved."""
+    return _process_map_from(record.get("ancestors", []) + record.get("events", []),
+                             alert_procs=dict(record.get("alerts") or {}))
+
+
+def _graph_not_found(root_pid, error):
+    return {
+        "error": error,
+        "root_pid": root_pid,
+        "processes": {}, "network": [], "dns": [],
+        "files": [], "registry": [], "injections": [], "pipes": [],
+    }
+
+
+def _graph_payload(proc_map, sysmon_events, root_pid, down_depth, up_depth, max_nodes, at=None, pipe_events=None):
+    """The /api/process-graph body around `root_pid` in `proc_map`, and its status: (body, 200), or (body, 404)
+    when no process is found. The activity comes from `sysmon_events`; the named pipes from the EID 17/18 among
+    `pipe_events`, or, without them, from a query of the live log (`_graph_pipes`)."""
     # "pid" may be an instance key ("1234@1789...") or a plain PID. With `at`
     # (e.g. an alert's timestamp) a plain PID resolves to the process that
     # had it at that moment rather than its newest holder.
-    at = request.args.get("at")
     if at or root_pid not in proc_map:
         resolved = _PidInstances(proc_map).resolve_key(root_pid, at)
         if resolved:
             root_pid = resolved
 
     if root_pid not in proc_map:
-        return jsonify({
-            "error": f"Process {root_pid} not found",
-            "root_pid": root_pid,
-            "processes": {}, "network": [], "dns": [],
-            "files": [], "registry": [], "injections": [], "pipes": [],
-        }), 404
+        return _graph_not_found(root_pid, f"Process {root_pid} not found"), 404
 
     selected = {}  # pid -> role metadata
 
@@ -3277,8 +3325,11 @@ def api_process_graph():
                                    "target_image": ev.get("target_image", ""),
                                    "timestamp": ts})
 
-    pipes, pipes_truncated, pipes_error = _graph_pipes(proc_map, selected, instances)
-    return jsonify({
+    if pipe_events is None:
+        pipes, pipes_truncated, pipes_error = _graph_pipes(proc_map, selected, instances)
+    else:
+        pipes, pipes_truncated, pipes_error = _graph_pipes_of(pipe_events, selected, instances)
+    return {
         "root_pid": root_pid,
         "truncated": truncated,
         "node_count": len(processes),
@@ -3291,7 +3342,7 @@ def api_process_graph():
         "pipes": pipes,
         "pipes_truncated": pipes_truncated,
         **({"pipes_error": pipes_error} if pipes_error else {}),
-    })
+    }, 200
 
 
 _GRAPH_PIPE_MAX_PIDS = 50
@@ -3362,29 +3413,46 @@ def _graph_pipes(proc_map, selected, instances):
         raw = raw if isinstance(raw, list) else []
         if len(raw) >= _GRAPH_PIPE_MAX_EVENTS:
             truncated = True
-        for ev in raw:
-            if isinstance(ev, dict) and "error" in ev:
-                errors.append(str(ev["error"]))
-                continue
-            if not isinstance(ev, dict) or \
-                    ev.get("type") not in ("PipeCreated", "PipeConnected") or \
-                    pipe_analysis.is_ignored(ev, self_pid):
-                continue
-            ts = ev.get("timestamp", "")
-            key = instances.resolve(ev.get("pid"), ts)
-            if key not in selected:
-                continue
-            name = pipe_analysis.canonical_name(ev.get("pipe") or "")
-            action = "created" if ev["type"] == "PipeCreated" else "connected"
-            if (key, name, action, ts) in seen:
-                continue
-            seen.add((key, name, action, ts))
-            hit = pipe_analysis.match_signature(name, sigs)
-            out.append({"key": key, "pid": str(ev.get("pid")), "pipe": name,
-                        "action": action, "family": hit["family"] if hit else None,
-                        "timestamp": ts})
+        errors += _graph_pipe_rows(raw, selected, instances, sigs, self_pid, seen, out)
     out.sort(key=lambda p: _to_epoch(p["timestamp"]) or 0.0)
     return out, truncated, (errors[0] if errors and not out else None)
+
+
+def _graph_pipes_of(events, selected, instances):
+    """`_graph_pipes` from the EID 17/18 among `events` (a saved run) instead of a query of the live log."""
+    out = []
+    _graph_pipe_rows([e for e in events if isinstance(e, dict) and e.get("event_id") in (17, 18)], selected,
+                     instances, pipe_analysis.default_signatures(), None, set(), out)
+    out.sort(key=lambda p: _to_epoch(p["timestamp"]) or 0.0)
+    return out, False, None
+
+
+def _graph_pipe_rows(raw, selected, instances, sigs, self_pid, seen, out):
+    """Append to `out` the graph's pipe entry of each pipe event in `raw` that a selected instance made, once per
+    (instance, pipe, action, time) in `seen`; returns the errors among `raw`."""
+    errors = []
+    for ev in raw:
+        if isinstance(ev, dict) and "error" in ev:
+            errors.append(str(ev["error"]))
+            continue
+        if not isinstance(ev, dict) or \
+                ev.get("type") not in ("PipeCreated", "PipeConnected") or \
+                pipe_analysis.is_ignored(ev, self_pid):
+            continue
+        ts = ev.get("timestamp", "")
+        key = instances.resolve(ev.get("pid"), ts)
+        if key not in selected:
+            continue
+        name = pipe_analysis.canonical_name(ev.get("pipe") or "")
+        action = "created" if ev["type"] == "PipeCreated" else "connected"
+        if (key, name, action, ts) in seen:
+            continue
+        seen.add((key, name, action, ts))
+        hit = pipe_analysis.match_signature(name, sigs)
+        out.append({"key": key, "pid": str(ev.get("pid")), "pipe": name,
+                    "action": action, "family": hit["family"] if hit else None,
+                    "timestamp": ts})
+    return errors
 
 
 @app.route("/api/pipes")
@@ -3662,7 +3730,7 @@ def api_graph_samples():
 
 @app.route("/api/sysmon")
 def api_sysmon():
-    """Get recent Sysmon events from Windows Event Log."""
+    """Get recent Sysmon events from Windows Event Log; with `run`, the events saved during that submission's run."""
     max_events = request.args.get("max", 100, type=int)
     since = request.args.get("since")
     pid = request.args.get("pid", type=int)
@@ -3672,23 +3740,49 @@ def api_sysmon():
     # Support comma-separated event IDs (e.g. "1,3,11")
     event_ids = [int(x) for x in event_id_raw.split(",") if x.strip().isdigit()] if event_id_raw else []
     event_id = event_ids[0] if len(event_ids) == 1 else None
+    run_id = request.args.get("run") or None
+    record = _run_trees.load(run_id) if run_id else None
+    if record is not None:
+        return jsonify(_run_sysmon_events(record, max_events=max_events, since=since, until=until, pid=pid,
+                                          parent_pid=parent_pid, event_ids=event_ids))
 
     # If Sysmon not available locally, proxy from VM
     if not _is_sysmon_running():
         try:
             params = {k: v for k, v in {"max": max_events, "since": since, "pid": pid,
                                         "parent_pid": parent_pid, "until": until,
-                                        "event_id": event_id_raw or None}.items() if v is not None}
+                                        "event_id": event_id_raw or None, "run": run_id}.items() if v is not None}
             r = _vm_get("/api/sysmon", params=params, timeout=10)
             if r.status_code == 200:
                 return jsonify(r.json())
         except Exception:
             pass
         return jsonify([{"error": f"Sysmon not available locally and VM ({VM_IP}) unreachable."}])
+    if run_id:
+        return jsonify([{"error": f"Saved run {run_id} not found"}]), 404
 
     events = _read_sysmon_events(max_events=max_events, since=since, pid=pid, event_id=event_id,
                                  event_ids=event_ids, parent_pid=parent_pid, until=until)
     return jsonify(events)
+
+
+def _run_sysmon_events(record, max_events=100, since=None, until=None, pid=None, parent_pid=None, event_ids=()):
+    """The events of a saved run that `_read_sysmon_events` would select with these filters, newest first."""
+    lo, hi = _to_epoch(since) if since else None, _to_epoch(until) if until else None
+    out = []
+    for ev in record.get("events", []):
+        t = _to_epoch(ev.get("timestamp"))
+        if event_ids and ev.get("event_id") not in event_ids:
+            continue
+        if pid and str(ev.get("pid")) != str(pid):
+            continue
+        if parent_pid and str(ev.get("parent_pid")) != str(parent_pid):
+            continue
+        if (lo is not None and (t is None or t < lo)) or (hi is not None and (t is None or t >= hi)):
+            continue
+        out.append(ev)
+    out.sort(key=lambda e: _to_epoch(e.get("timestamp")) or 0.0, reverse=True)
+    return out[:max(1, min(int(max_events or 100), 5000))]
 
 
 # --- ETW Browser ---

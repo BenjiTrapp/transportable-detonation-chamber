@@ -3830,6 +3830,7 @@ body.hex-resizing {
 .glc-badge.threat { background: rgba(var(--accent-red-rgb), 0.18); color: var(--c-red-400); }
 .glc-badge.exec { background: rgba(var(--c-sky-400-rgb), 0.18); color: var(--c-sky-400); }
 .glc-badge.static { background: rgba(var(--text-secondary-rgb), 0.18); color: var(--text-secondary); }
+.glc-badge.saved { background: rgba(var(--accent-pink-rgb), 0.18); color: var(--accent-pink); }
 
 /* --- Process graph landing: sample cards --- */
 .graph-sample-list {
@@ -3948,6 +3949,14 @@ body.hex-resizing {
     margin-left: 10px;
     color: var(--c-amber-400);
     font-size: 11px;
+}
+.gbc-saved {
+    margin-left: 10px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    background: rgba(var(--accent-pink-rgb), 0.18);
+    color: var(--accent-pink);
 }
 
 /* --- Focus-this-process action in the detail panel --- */
