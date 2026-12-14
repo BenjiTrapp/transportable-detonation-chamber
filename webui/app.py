@@ -825,17 +825,38 @@ def _build_samples(proc_map, by_sha, by_name):
     return out
 
 
+_saved_sample_runs = {}          # (submission id, record st_mtime_ns) -> _saved_sample_run's reading of the record
+_SAVED_SAMPLE_RUNS_MAX = 200
+_saved_sample_runs_lock = threading.Lock()
+
+
 def _saved_sample_run(submission_id, sha256):
-    """(run id, the sample's instance key, its process) in the saved run of `submission_id` when that run holds
-    the sample's tree, else (None, None, {})."""
-    record = _run_trees.load(submission_id)
-    if not record or not record.get("events") or str(record.get("sha256") or "").lower() != sha256:
+    """(run id, the sample's instance key, its process: pid and detonated) in the saved run of `submission_id` when
+    that run holds the sample's tree, else (None, None, {}). A record is read and its map built once per write: the
+    landing asks for every sample on each keystroke of its filter."""
+    mtime = _run_trees.mtime_ns(submission_id)
+    if mtime is None:
         return None, None, {}
-    proc_map = _run_process_map(record)
-    key = _run_root_key(proc_map, record)
-    if key is None:
+    with _saved_sample_runs_lock:
+        found = _saved_sample_runs.get((submission_id, mtime))
+    if found is None:
+        found = (None, None, {})
+        record = _run_trees.load(submission_id)
+        if record and record.get("events"):
+            proc_map = _run_process_map(record)
+            key = _run_root_key(proc_map, record)
+            if key is not None:
+                node = proc_map[key]
+                found = (str(record.get("sha256") or "").lower(), key,
+                         {"pid": node.get("pid"), "detonated": node.get("detonated")})
+        with _saved_sample_runs_lock:
+            _saved_sample_runs[(submission_id, mtime)] = found
+            for old in list(_saved_sample_runs)[:-_SAVED_SAMPLE_RUNS_MAX]:
+                del _saved_sample_runs[old]
+    sha, key, node = found
+    if key is None or sha != sha256:
         return None, None, {}
-    return submission_id, key, proc_map[key]
+    return submission_id, key, dict(node)
 
 
 # --- Submissions History ---

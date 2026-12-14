@@ -113,6 +113,7 @@ def test_an_unknown_root_keeps_nothing(tdc):
 def test_an_id_that_is_not_a_file_name_is_not_loaded(tmp_path):
     store = run_trees.RunTreeStore(str(tmp_path / "runs"))
     assert store.load("../submissions") is None
+    assert store.mtime_ns("../submissions") is None and store.mtime_ns("nosuch") is None
     assert store.all() == []
 
 
@@ -615,6 +616,31 @@ def test_samples_open_an_older_run_when_the_newest_has_no_tree(tdc, client, monk
     s = client.get("/api/graph/samples").get_json()["samples"][0]
     assert (s["executed"], s["run"], s["pid"]) == (True, "sub1", "4072")
     assert s["submitted_at"] == newest["timestamp"]
+
+
+def test_samples_read_an_unchanged_saved_run_once(tdc, client, monkeypatch):
+    _submitted(tdc, monkeypatch)
+    record = _saved_run(tdc, [_sample_run(), _child()])
+    real_load, loads = tdc._run_trees.load, []
+    monkeypatch.setattr(tdc._run_trees, "load", lambda sid: loads.append(sid) or real_load(sid))
+    for _ in range(2):
+        s = client.get("/api/graph/samples").get_json()["samples"][0]
+        assert (s["run"], s["pid"], s["os_pid"]) == ("sub1", "4072", "4072")
+    assert loads == ["sub1"]
+
+    record["events"] = []
+    tdc._run_trees.save(record)
+    os.utime(tdc._run_trees._path("sub1"), ns=(1, tdc._run_trees.mtime_ns("sub1") + 10 ** 9))
+    s = client.get("/api/graph/samples").get_json()["samples"][0]
+    assert loads == ["sub1", "sub1"] and (s["run"], s["pid"]) == (None, None)
+
+
+def test_the_saved_runs_read_for_the_samples_are_bounded(tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_SAVED_SAMPLE_RUNS_MAX", 2)
+    for i in range(3):
+        tdc._run_trees.save(run_trees.new_record(_submission(id=f"sub{i}"), S))
+        tdc._saved_sample_run(f"sub{i}", "ab" * 32)
+    assert [sid for sid, _ in tdc._saved_sample_runs] == ["sub1", "sub2"]
 
 
 def test_sysmon_list_filters_a_saved_run(tdc, client, monkeypatch):

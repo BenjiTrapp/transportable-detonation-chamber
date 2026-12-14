@@ -103,6 +103,16 @@ class RunTreeStore:
             return None
         return record if isinstance(record, dict) else None
 
+    def mtime_ns(self, submission_id):
+        """When the record of `submission_id` was last written (st_mtime_ns), None when there is none."""
+        path = self._path(submission_id)
+        if path is None:
+            return None
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+
     def _records(self):
         """Every readable record, newest submission first."""
         try:
