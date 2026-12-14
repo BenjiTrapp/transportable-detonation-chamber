@@ -208,11 +208,42 @@ def test_a_step_saves_the_tree_and_its_alerts(tdc):
     assert {k: v for k, v in first.items() if k != "since"} == {
         "max_events": 5000, "event_ids": list(run_trees.RUN_EIDS), "newest_first": False}
     assert tdc._to_epoch(first["since"]) == S - 60
-    assert read.calls[1] == {"max_events": 4000, "event_ids": [1]}
+    assert read.calls[1] == {"max_events": 20, "event_ids": [1], "pid": 2964,
+                             "until": tdc._to_epoch(_sample_run()["timestamp"]) + 1}, "the parent is asked by its PID"
     # the saved alerts are what the process map takes as its alert tree
     procs = tdc._process_map_from(record["ancestors"] + record["events"], alert_procs=record["alerts"])
     assert procs["4072"]["detonated"] is True and procs["4072"]["alerts_count"] == 1
     assert procs["4072"]["severity"] == "high"
+
+
+def test_the_ancestors_are_walked_up_by_their_pids_however_old(tdc):
+    """The agent started at boot, weeks before: its start is not among the newest ProcessCreate events. The chain is
+    read parent by parent (its PID, before the child started), so it reaches back to explorer.exe; a later holder of
+    a parent's PID (started after the child) and one running another program are not taken."""
+    explorer = _ev(2, make_sysmon_create(700, _ts(-30 * 86400 - 60), r"C:\Windows\explorer.exe", 650,
+                                         r"C:\Windows\System32\userinit.exe"))
+    agent = _ev(1, make_sysmon_create(2964, _ts(-30 * 86400), AGENT, 700, r"C:\Windows\explorer.exe"))
+    later_2964 = _ev(3, make_sysmon_create(2964, _ts(30), r"C:\x\other.exe", 1))
+    wrong_700 = _ev(4, make_sysmon_create(700, _ts(-40 * 86400), r"C:\x\notexplorer.exe", 1))
+    creates = [explorer, agent, later_2964, wrong_700]
+    calls = []
+
+    def read(**kw):
+        calls.append(kw)
+        if kw.get("event_ids") != [1]:
+            return [dict(e) for e in [_sample_run(), _child()]]
+        if kw.get("pid") is None:
+            return []                                   # the newest starts: neither the agent nor explorer
+        until = tdc._to_epoch(kw.get("until")) if kw.get("until") is not None else None
+        return [dict(e) for e in creates if str(e["pid"]) == str(kw["pid"])
+                and (until is None or tdc._to_epoch(e["timestamp"]) < until)]
+
+    record = tdc._run_tree_step(_watch_record(), S + 10, read=read, alive=lambda *a: True)
+    assert [(e["pid"], e["image"]) for e in record["ancestors"]] == [("2964", AGENT), ("700", r"C:\Windows\explorer.exe")]
+    assert all(c.get("pid") is not None for c in calls if c.get("event_ids") == [1]), "the ancestors are asked by PID"
+    procs = tdc._process_map_from(record["ancestors"] + record["events"], alert_procs={})
+    root = tdc._run_root_key(procs, record)
+    assert procs[procs[procs[root]["parent_key"]]["parent_key"]]["name"] == "explorer.exe"
 
 
 def test_the_next_step_reads_from_the_last_one_and_keeps_its_events(tdc):

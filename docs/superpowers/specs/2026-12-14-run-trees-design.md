@@ -108,7 +108,10 @@ allein senkt die Zahl nur, statt sie zu beseitigen.
   (der Zeitpunkt der Submission), `state` (`watching` | `done` | `failed`),
   `ended_reason` (`exited` | `timeout` | `restart` | Fehlertext), `ancestors`
   (die EID-1-Ereignisse der Vorfahren des Sample-Prozesses, einmal zu Beginn
-  gelesen) und `events` (die rohen Ereignisse aus `_read_sysmon_events`, so wie
+  gelesen: Elternprozess für Elternprozess über seine PID, unter den Starts vor
+  dem Kind und mit dem Programm, das Sysmon als ParentImage nennt, höchstens 16
+  Stufen; der beim Booten gestartete Agent steht in keinem Fenster der neuesten
+  Ereignisse) und `events` (die rohen Ereignisse aus `_read_sysmon_events`, so wie
   sie heute in `_process_map_from` gehen), dazu `alerts`: pro Instanzschlüssel
   des Baums das, was `_process_map_from` heute aus `events_store` übernimmt
   (Schweregrad, Bedrohungen, `detonated`, `detonation_sources`, die

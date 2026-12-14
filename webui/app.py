@@ -1092,21 +1092,44 @@ def _run_tree_keys(proc_map, root_key):
     return tree
 
 
-def _run_ancestors(creates, events, record):
-    """The ProcessCreate events of the sample's ancestors among `creates`, its parent first."""
-    proc_map = _process_map_from(_run_unique(creates, events), alert_procs={})
+_RUN_ANCESTOR_DEPTH = 16          # parents read up from the sample at most (a loop of PIDs ends it as well)
+
+
+def _run_ancestor_chain(read, events, record):
+    """(the ProcessCreate events of the sample's ancestors, its parent first; an error text or None). Each parent is
+    asked for by its PID, among the starts before its child's: the agent started at boot, weeks before the run, is
+    long out of any window of the newest events. A holder of the PID that runs another program than the child's
+    ParentImage names is not the parent; one that started after the child cannot be."""
+    proc_map = _process_map_from(_run_unique(events), alert_procs={})
     root = _run_root_key(proc_map, record)
-    by_start = {(str(e.get("pid")), e.get("timestamp")): e for e in creates if e.get("event_id") == 1}
-    chain, seen = [], {root}
-    key = proc_map[root].get("parent_key") if root else None
-    while key and key in proc_map and key not in seen:
+    if root is None:
+        return [], None
+    node = proc_map[root]
+    child = next((e for e in events if e.get("event_id") == 1 and str(e.get("pid")) == str(node.get("pid"))
+                  and e.get("timestamp") == node.get("started")), None)
+    chain, seen = [], set()
+    while child is not None and len(chain) < _RUN_ANCESTOR_DEPTH:
+        ppid, born = str(child.get("parent_pid") or ""), _to_epoch(child.get("timestamp"))
+        if not ppid.isdigit() or int(ppid) <= 4 or born is None:
+            break
+        found = read(max_events=20, event_ids=[1], pid=int(ppid), until=born + 1)
+        error = _run_read_error(found)
+        if error:
+            return chain, error
+        want = _basename(child.get("parent_image") or "").lower()
+        parents = [e for e in found if isinstance(e, dict) and e.get("event_id") == 1 and str(e.get("pid")) == ppid
+                   and (_to_epoch(e.get("timestamp")) or float("inf")) <= born + 1
+                   and (not want or want == "-" or _basename(e.get("image") or "").lower() == want)]
+        if not parents:
+            break
+        parent = max(parents, key=lambda e: _to_epoch(e.get("timestamp")))
+        key = (ppid, parent.get("timestamp"))
+        if key in seen:
+            break
         seen.add(key)
-        node = proc_map[key]
-        ev = by_start.get((str(node.get("pid")), node.get("started")))
-        if ev:
-            chain.append(ev)
-        key = node.get("parent_key")
-    return chain
+        chain.append(parent)
+        child = parent
+    return chain, None
 
 
 def _run_pid_holders(proc_map, tree, events):
@@ -1200,11 +1223,10 @@ def _run_tree_step(record, now, read=None, alive=None):
         added, tree = 0, set()
         if root is not None:
             if not record["events"]:
-                creates = read(max_events=4000, event_ids=[1])
-                error = _run_read_error(creates)
+                ancestors, error = _run_ancestor_chain(read, events, record)
                 if error:
                     return _run_tree_end(record, "failed", error)
-                record["ancestors"] = _run_ancestors(creates, events, record)
+                record["ancestors"] = ancestors
             tree = _run_tree_keys(proc_map, root)
             added = run_trees.merge_events(
                 record, run_trees.tree_events(events, root, _process_map_from, instances_from=_PidInstances))
