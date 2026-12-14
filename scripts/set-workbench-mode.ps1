@@ -19,7 +19,8 @@
 #
 # -On refuses, with exit 1 and before it writes anything, while Secure Boot is on: Secure Boot will not start a kernel
 # with test signing, so the box would not come up as the posture says. Turn Secure Boot off from the host with
-# `make workbench-prep`. A Secure Boot this script cannot read is refused as well: unread is never off.
+# `make workbench-prep`. A Secure Boot this script cannot read is refused as well: unread is never off. The one missing
+# key that is off is a UEFI firmware without a SecureBoot variable at all (see Get-SecureBootState).
 # -Off does not need Secure Boot to be off. Any change that fails stops the run with exit 1; what was changed before it
 # stays changed, and the output says which.
 #
@@ -60,13 +61,29 @@ function Read-RegistrySwitch([string]$Path, [string]$Name) {
     }
 }
 
+# Secure Boot as the box is: the registry value, and - only where the key is not there at all - the firmware itself.
+# A UEFI firmware that has no SecureBoot variable (Confirm-SecureBootUEFI: 0xC0000100, STATUS_VARIABLE_NOT_FOUND) has
+# no Secure Boot to be on; measured on the UTM box with the TPM off, which boots edk2-aarch64-code.fd and where
+# Windows writes no SecureBoot\State key. That is off, and says why. Anything else that is missing or unreadable stays
+# unread: a BIOS box, a firmware type nobody could read, a variable the firmware would not answer for.
 function Get-SecureBootState {
-    return Read-RegistrySwitch -Path $SecureBootKey -Name "UEFISecureBootEnabled"
+    $switch = Read-RegistrySwitch -Path $SecureBootKey -Name "UEFISecureBootEnabled"
+    if ($null -ne $switch.Enabled -or -not $switch.Missing -or $env:firmware_type -ne "UEFI") { return $switch }
+    try {
+        [void](Confirm-SecureBootUEFI -ErrorAction Stop)
+    } catch {
+        if ("$($_.Exception.Message)" -match "0xC0000100") {
+            return [pscustomobject]@{ Enabled = $false; Error = $null; Missing = $false
+                                      Source = "the UEFI firmware has no Secure Boot (the SecureBoot variable is not defined: 0xC0000100)" }
+        }
+    }
+    return $switch
 }
 
 function Format-Switch($Switch, [string]$OnText, [string]$OffText) {
     if ($null -eq $Switch.Enabled) { return "unread ($($Switch.Error))" }
     if ($Switch.Enabled) { return $OnText }
+    if ($Switch.PSObject.Properties["Source"]) { return "$OffText ($($Switch.Source))" }
     return $OffText
 }
 

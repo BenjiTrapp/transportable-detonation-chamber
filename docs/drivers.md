@@ -326,7 +326,13 @@ what is to be done by hand:
 3. In UTM, with the VM still shut down: Edit, QEMU, turn "TPM 2.0 Device" off.
 4. Start the VM and run `set-workbench-mode.ps1 -Status` in it. It must report
    Secure Boot off; if it does not, the TPM was not the reason and `-On` still
-   refuses.
+   refuses. Measured on 2026-12-15: with the TPM off UTM boots
+   `edk2-aarch64-code.fd`, a firmware without Secure Boot, and Windows writes no
+   `SecureBoot\State` key at all. `-Status` then says `off (the UEFI firmware has
+   no Secure Boot …)`: the firmware answers that its SecureBoot variable is not
+   defined (0xC0000100). Only that answer turns a missing key into off; a missing
+   key on any other box stays unread, and `-On` refuses it. UTM reads the changed
+   setting only when it starts the VM from a fresh launch of UTM.
 5. Run `set-workbench-mode.ps1 -On`, then restart the guest.
 
 A bundle without a TPM setting gets the same steps and says that the TPM is not

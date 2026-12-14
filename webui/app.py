@@ -18217,9 +18217,7 @@ def _read_posture():
         return _posture_answer({}, {field: POSTURE_WINDOWS_ONLY for field in POSTURE_FIELDS})
     integrity = _posture_field(_posture_code_integrity, "the code integrity options")
     answers = {
-        "secure_boot": _posture_field(
-            lambda: _posture_registry(SECURE_BOOT_KEY, "UEFISecureBootEnabled"),
-            "the Secure Boot state"),
+        "secure_boot": _posture_field(_posture_secure_boot, "the Secure Boot state"),
         "blocklist": _posture_field(
             lambda: _posture_registry(CI_CONFIG_KEY, "VulnerableDriverBlocklistEnable"),
             "the vulnerable driver blocklist"),
@@ -18248,6 +18246,67 @@ def _posture_field(read, what):
         return read()
     except Exception as exc:
         return None, f"{what} could not be read: {type(exc).__name__}: {exc}"
+
+
+def _posture_secure_boot(read_registry=None, firmware=None):
+    """`(whether Secure Boot is on, what was read)`: the registry value, and - only where its key is not there at
+    all - the firmware. A UEFI firmware without a SecureBoot variable (GetFirmwareEnvironmentVariable fails with
+    203, ERROR_ENVVAR_NOT_FOUND) has no Secure Boot to be on. Measured on the UTM box with the TPM off: it boots
+    edk2-aarch64-code.fd, Windows writes no SecureBoot\\State key, and the variable is not defined. Every other
+    missing or unreadable answer is raised as it came, so the switch stays unread."""
+    read_registry = read_registry or (lambda: _posture_registry(SECURE_BOOT_KEY, "UEFISecureBootEnabled"))
+    try:
+        return read_registry()
+    except FileNotFoundError:
+        kind, error = (firmware or _firmware_secure_boot_variable)()
+        if kind == "uefi" and error == 203:
+            return False, ("the UEFI firmware has no Secure Boot: HKLM\\" + SECURE_BOOT_KEY + " is not there, and "
+                           "GetFirmwareEnvironmentVariable(SecureBoot) answers 203, the variable is not defined")
+        raise
+
+
+def _firmware_secure_boot_variable():
+    """`(firmware type, error)`: "uefi", "bios" or None, and the error GetFirmwareEnvironmentVariableW gave for
+    the SecureBoot variable of the EFI global namespace - None when it answered, or when it was not asked."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kind = wintypes.DWORD(0)
+    kernel32.GetFirmwareType.argtypes = [ctypes.POINTER(wintypes.DWORD)]
+    if not kernel32.GetFirmwareType(ctypes.byref(kind)):
+        return None, None
+    firmware = {1: "bios", 2: "uefi"}.get(kind.value)
+    if firmware != "uefi":
+        return firmware, None
+
+    class _Luid(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _Privileges(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Luid", _Luid), ("Attributes", wintypes.DWORD)]
+
+    # SeSystemEnvironmentPrivilege: without it every variable answers 1314, which is no answer about Secure Boot
+    token = wintypes.HANDLE()
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    if advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(token)):
+        try:
+            privileges = _Privileges(1, _Luid(), 0x2)
+            advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_Luid)]
+            if advapi32.LookupPrivilegeValueW(None, "SeSystemEnvironmentPrivilege", ctypes.byref(privileges.Luid)):
+                advapi32.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p,
+                                                           wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+                advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(privileges), 0, None, None)
+        finally:
+            kernel32.CloseHandle(token)
+    buffer = ctypes.create_string_buffer(4)
+    kernel32.GetFirmwareEnvironmentVariableW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                                         wintypes.DWORD]
+    kernel32.GetFirmwareEnvironmentVariableW.restype = wintypes.DWORD
+    got = kernel32.GetFirmwareEnvironmentVariableW("SecureBoot", "{8be4df61-93ca-11d2-aa0d-00e098032b8c}",
+                                                   buffer, 4)
+    return "uefi", (None if got else ctypes.get_last_error())
 
 
 def _posture_registry(key, name):

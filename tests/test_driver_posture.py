@@ -157,3 +157,35 @@ def test_a_passthrough_refusal_promises_no_record_it_never_writes():
                          "posture; this acknowledgement is noted in the LOGS source drivers, which keeps it only until the "
                          "ring ages it out or the web UI restarts.")
     assert text.startswith("This box stands in the workbench posture: test signing is on")
+
+
+# --- Secure Boot on a firmware that has none (measured on the UTM box, 2026-12-15) ---------------
+
+def _missing():
+    raise FileNotFoundError(2, "Das System kann die angegebene Datei nicht finden")
+
+
+def test_a_uefi_firmware_without_a_secure_boot_variable_is_off(tdc):
+    value, detail = tdc._posture_secure_boot(read_registry=_missing, firmware=lambda: ("uefi", 203))
+    assert value is False and "no Secure Boot" in detail and "203" in detail
+
+
+@pytest.mark.parametrize("firmware", [lambda: ("uefi", None), lambda: ("uefi", 1314), lambda: ("bios", 203),
+                                      lambda: (None, None)])
+def test_a_missing_key_stays_unread_unless_the_firmware_has_no_variable(tdc, firmware):
+    with pytest.raises(FileNotFoundError):
+        tdc._posture_secure_boot(read_registry=_missing, firmware=firmware)
+
+
+def test_the_registry_answer_wins_and_the_firmware_is_not_asked(tdc):
+    asked = []
+    value, _ = tdc._posture_secure_boot(read_registry=lambda: (True, "HKLM\\...\\UEFISecureBootEnabled is 1"),
+                                        firmware=lambda: asked.append(1) or ("uefi", 203))
+    assert value is True and asked == []
+
+
+def test_an_unreadable_key_is_not_asked_of_the_firmware(tdc):
+    def denied():
+        raise PermissionError(5, "Zugriff verweigert")
+    with pytest.raises(PermissionError):
+        tdc._posture_secure_boot(read_registry=denied, firmware=lambda: ("uefi", 203))
