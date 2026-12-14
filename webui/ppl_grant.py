@@ -26,6 +26,7 @@ testable without a driver.
 import json
 import os
 
+import ppl_kd
 import syscall_scan
 
 # The three files `install-makemeppl.ps1` expects, in the order a reader checks them.
@@ -128,6 +129,92 @@ def verify_protection(answer):
         if token.startswith("0x") and token[2:] == wanted:
             return True
     return False
+
+
+class GrantRefused(Exception):
+    """A grant that was not made, with the reason. Nothing was written when this is raised."""
+
+
+class KdGrant:
+    """PPL-Antimalware for TDC's own helper through the local kernel debugger: one byte, and back.
+
+    `ask(command) -> str` hangs on an open kd session (`KdSessions.ask_fixed`); a test brings a
+    function. Every rule that keeps this write to the one byte it is for is checked here, before
+    `eb` is built, and a failed check raises `GrantRefused` with nothing written:
+
+      * the offset of `Protection` comes from the kernel's own PDB (`dt`), and at that offset the
+        System process holds 0x72 - otherwise the offset is not this kernel's;
+      * the process is the one asked for, by PID and image, and is still the same EPROCESS right
+        before the write (a PID that changed hands in between is not written to);
+      * it is not protected already (a byte other than 0x00 is left alone);
+      * the write took: read back, the byte is 0x31.
+
+    `clear` writes back the byte read before the grant, to the same EPROCESS only. A helper that is
+    gone, or a PID that now names another process, has nothing left to clear: True, nothing written.
+    """
+
+    def __init__(self, ask):
+        self._ask = ask
+        self._offset = None
+
+    def _text(self, command):
+        answer = self._ask(command)
+        return answer if isinstance(answer, str) else ""
+
+    def offset(self):
+        if self._offset is not None:
+            return self._offset
+        offset = ppl_kd.protection_offset(self._text(ppl_kd.OFFSET_COMMAND))
+        if offset is None:
+            raise GrantRefused("the offset of EPROCESS.Protection could not be read: are the kernel's symbols loaded?")
+        system = ppl_kd.eprocess_of(self._text(ppl_kd.process_command(ppl_kd.SYSTEM_PID)), ppl_kd.SYSTEM_PID)
+        if system is None:
+            raise GrantRefused("offset check failed: the System process was not found")
+        found = ppl_kd.byte_at(self._text(ppl_kd.byte_command(system + offset)), system + offset)
+        if found != ppl_kd.SYSTEM_PROTECTION:
+            raise GrantRefused(f"offset check failed: the System process holds {found!r} at +{offset:#x}, "
+                               f"not {ppl_kd.SYSTEM_PROTECTION:#04x}")
+        self._offset = offset
+        return offset
+
+    def _eprocess(self, pid, image):
+        answer = self._text(ppl_kd.process_command(pid))
+        eprocess = ppl_kd.eprocess_of(answer, pid)
+        if eprocess is None:
+            return None
+        found = ppl_kd.image_of(answer)
+        if not isinstance(found, str) or found.casefold() != str(image).casefold():
+            return None
+        return eprocess
+
+    def _byte(self, addr):
+        return ppl_kd.byte_at(self._text(ppl_kd.byte_command(addr)), addr)
+
+    def grant(self, pid, image):
+        offset = self.offset()
+        eprocess = self._eprocess(pid, image)
+        if eprocess is None:
+            raise GrantRefused(f"process {pid} is not {image}")
+        target = eprocess + offset
+        original = self._byte(target)
+        if original is None:
+            raise GrantRefused(f"the protection byte of process {pid} could not be read")
+        if original != 0:
+            raise GrantRefused(f"process {pid} is already protected ({original:#04x})")
+        if self._eprocess(pid, image) != eprocess:
+            raise GrantRefused(f"process {pid} changed between the check and the write")
+        self._text(ppl_kd.write_command(target, ppl_kd.PROTECTION_PPL_AM, original=original))
+        if self._byte(target) != ppl_kd.PROTECTION_PPL_AM:
+            raise GrantRefused(f"the write to process {pid} did not take")
+        return {"pid": pid, "eprocess": eprocess, "offset": offset, "original": original}
+
+    def clear(self, token, image="python.exe"):
+        pid, eprocess = token["pid"], token["eprocess"]
+        target = eprocess + token["offset"]
+        if self._eprocess(pid, image) != eprocess:
+            return True
+        self._text(ppl_kd.write_command(target, token["original"], original=token["original"]))
+        return self._byte(target) == token["original"]
 
 
 class HelperReader(syscall_scan.ProcessReader):

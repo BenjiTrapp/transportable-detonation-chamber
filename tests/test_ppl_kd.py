@@ -102,3 +102,166 @@ def test_unreadable_answers_give_none(output):
     assert ppl_kd.image_of(output) is None
     assert ppl_kd.protection_offset(output) is None
     assert ppl_kd.byte_at(output, 0xffffb10c2a1e867a) is None
+
+
+# --- KdGrant: the fixed sequence of a grant and its clear -------------------------------------
+
+import ppl_grant  # noqa: E402
+
+SYSTEM_EP = 0xffffb10c00001040
+HELPER_EP = 0xffffb10c2a1e8080
+HELPER_PID = 0x1d08
+OFF = 0x5fa
+
+
+def _process(eprocess, pid, image):
+    return (f"PROCESS {eprocess:016x}\n    SessionId: 1  Cid: {pid:04x}    Peb: 7ff6d000  ParentCid: 0004\n"
+            f"    Image: {image}\n")
+
+
+def _db(addr, value):
+    return f"{addr >> 32:08x}`{addr & 0xffffffff:08x}  {value:02x}                                               .\n"
+
+
+class FakeKd:
+    """kd's answers to the grant's commands, and every command asked, in order."""
+
+    def __init__(self, system_byte=0x72, helper_byte=0x00, helper_image="python.exe", second=None,
+                 offset_answer=OFFSET):
+        self.asked = []
+        self.bytes = {SYSTEM_EP + OFF: system_byte, HELPER_EP + OFF: helper_byte}
+        self.helper = (HELPER_EP, helper_image)
+        self.second = second            # what the second !process of the helper answers instead
+        self.offset_answer = offset_answer
+        self.helper_asks = 0
+
+    def __call__(self, command):
+        self.asked.append(command)
+        if command == ppl_kd.OFFSET_COMMAND:
+            return self.offset_answer
+        if command == ppl_kd.process_command(4):
+            return _process(SYSTEM_EP, 4, "System")
+        if command == ppl_kd.process_command(HELPER_PID):
+            self.helper_asks += 1
+            if self.helper_asks >= 2 and self.second is not None:
+                return self.second
+            return _process(self.helper[0], HELPER_PID, self.helper[1])
+        if command.startswith("db "):
+            addr = int(command.split()[1], 16)
+            return _db(addr, self.bytes.get(addr, 0)) if addr in self.bytes else "??"
+        if command.startswith("eb "):
+            _, addr, value = command.split()
+            self.bytes[int(addr, 16)] = int(value, 16)
+            return ""
+        return "unknown command"
+
+
+def test_a_grant_writes_31_and_clear_writes_the_original():
+    kd = FakeKd()
+    grant = ppl_grant.KdGrant(kd)
+    token = grant.grant(HELPER_PID, "python.exe")
+    assert token == {"pid": HELPER_PID, "eprocess": HELPER_EP, "offset": OFF, "original": 0}
+    assert kd.asked == [ppl_kd.OFFSET_COMMAND, ppl_kd.process_command(4), ppl_kd.byte_command(SYSTEM_EP + OFF),
+                        ppl_kd.process_command(HELPER_PID), ppl_kd.byte_command(HELPER_EP + OFF),
+                        ppl_kd.process_command(HELPER_PID), f"eb 0x{HELPER_EP + OFF:x} 31",
+                        ppl_kd.byte_command(HELPER_EP + OFF)]
+    assert kd.bytes[HELPER_EP + OFF] == 0x31 and kd.bytes[SYSTEM_EP + OFF] == 0x72
+    kd.asked.clear()
+    assert grant.clear(token) is True
+    assert kd.asked == [ppl_kd.process_command(HELPER_PID), f"eb 0x{HELPER_EP + OFF:x} 00",
+                        ppl_kd.byte_command(HELPER_EP + OFF)]
+    assert kd.bytes[HELPER_EP + OFF] == 0
+
+
+def _no_write(kd):
+    return not any(c.startswith("eb ") for c in kd.asked)
+
+
+def test_no_write_when_the_offset_check_fails():
+    kd = FakeKd(system_byte=0x00)
+    with pytest.raises(ppl_grant.GrantRefused, match="offset check failed"):
+        ppl_grant.KdGrant(kd).grant(HELPER_PID, "python.exe")
+    assert _no_write(kd)
+
+
+def test_no_write_without_symbols():
+    kd = FakeKd(offset_answer="Symbol nt!_EPROCESS not found.")
+    with pytest.raises(ppl_grant.GrantRefused):
+        ppl_grant.KdGrant(kd).grant(HELPER_PID, "python.exe")
+    assert _no_write(kd)
+
+
+@pytest.mark.parametrize("second", [_process(HELPER_EP + 0x1000, HELPER_PID, "python.exe"),
+                                    _process(HELPER_EP, HELPER_PID, "notepad.exe"), ""])
+def test_the_write_is_refused_when_the_process_changed(second):
+    kd = FakeKd(second=second)
+    with pytest.raises(ppl_grant.GrantRefused):
+        ppl_grant.KdGrant(kd).grant(HELPER_PID, "python.exe")
+    assert _no_write(kd)
+
+
+def test_another_image_is_not_granted():
+    kd = FakeKd(helper_image="notepad.exe")
+    with pytest.raises(ppl_grant.GrantRefused):
+        ppl_grant.KdGrant(kd).grant(HELPER_PID, "python.exe")
+    assert _no_write(kd)
+
+
+def test_an_already_protected_process_is_not_touched():
+    kd = FakeKd(helper_byte=0x41)
+    with pytest.raises(ppl_grant.GrantRefused, match="already protected"):
+        ppl_grant.KdGrant(kd).grant(HELPER_PID, "python.exe")
+    assert _no_write(kd)
+
+
+def test_a_write_that_did_not_take_is_refused():
+    kd = FakeKd()
+    real = kd.__call__
+
+    def ignore_writes(command):
+        return "" if command.startswith("eb ") else real(command)
+
+    with pytest.raises(ppl_grant.GrantRefused):
+        ppl_grant.KdGrant(ignore_writes).grant(HELPER_PID, "python.exe")
+
+
+def test_clear_of_a_process_that_is_gone_is_done():
+    kd = FakeKd()
+    grant = ppl_grant.KdGrant(kd)
+    token = grant.grant(HELPER_PID, "python.exe")
+    kd.helper_asks = 0
+    kd.second = None
+    kd.helper = (HELPER_EP, "python.exe")
+    gone = lambda command: "" if command == ppl_kd.process_command(HELPER_PID) else kd(command)
+    assert ppl_grant.KdGrant(gone).clear(token) is True
+    assert kd.bytes[HELPER_EP + OFF] == 0x31, "a process that is gone is not written to"
+    other = lambda command: (_process(HELPER_EP + 0x2000, HELPER_PID, "python.exe")
+                             if command == ppl_kd.process_command(HELPER_PID) else kd(command))
+    assert ppl_grant.KdGrant(other).clear(token) is True
+    assert not any(c.startswith("eb ") and int(c.split()[1], 16) != HELPER_EP + OFF for c in kd.asked)
+
+
+@pytest.mark.parametrize("command", ["eb 0x1 72", "ed 0xffffb10c2a1e867a 31", "!process 0 0; eb 0x1 31",
+                                     "eb 0x1 31\n", "db 0x1 L100", "!process 0n4 7", "dt nt!_KPROCESS"])
+def test_ask_fixed_refuses_other_commands(command):
+    manager = kd_session.KdSessions(exe=["unused"])
+    with pytest.raises(ValueError):
+        manager.ask_fixed("no-session", command)
+
+
+def test_ask_fixed_takes_the_grant_commands(monkeypatch):
+    manager = kd_session.KdSessions(exe=["unused"])
+    seen = []
+    monkeypatch.setattr(manager, "_ask", lambda sid, command, timeout: seen.append((sid, command)) or "ok")
+    for command in (ppl_kd.OFFSET_COMMAND, ppl_kd.process_command(7432), ppl_kd.byte_command(0xffffb10c2a1e867a),
+                    "eb 0xffffb10c2a1e867a 31", "eb 0xffffb10c2a1e867a 00"):
+        assert manager.ask_fixed("s1", command) == "ok"
+    assert [c for _, c in seen][-1] == "eb 0xffffb10c2a1e867a 00"
+
+
+def test_the_console_still_refuses_eb():
+    with pytest.raises(kd_session.KdRefused):
+        kd_session.check_command("eb 0x1 31")
+
+
+import kd_session  # noqa: E402
