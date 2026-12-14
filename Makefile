@@ -131,6 +131,7 @@ help:
 	@echo "    make deploy-restart  Deploy files then restart (combo)"
 	@echo "    make open            Open Web UI in browser"
 	@echo "    make logs            Show recent Web UI logs"
+	@echo "    make sysmon-config   Re-apply the Sysmon config in the running VM (sysmon -c, no reinstall)"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
 	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
 	@echo "    make workbench-prep  The host's step before the workbench posture (UTM: steps by hand; Hyper-V: make.ps1)"
@@ -538,6 +539,20 @@ logs:
 		$(UTM_DEPLOY) --action logs; \
 	else \
 		vagrant winrm -c "if (Test-Path C:\\DetonationChamberUI\\webui.log) { Get-Content C:\\DetonationChamberUI\\webui.log -Tail 50 } else { Write-Host 'No log file'; Get-ScheduledTask -TaskName DetonationChamberUI | Format-List State,LastRunTime,LastTaskResult }"; \
+	fi
+
+# The TDC post-processing of the Sysmon config (pipe events, the FIREWALL tab's
+# connections, the web UI's own queries left out of ProcessCreate) for a VM that
+# runs already: install-sysmon.ps1 -ConfigOnly rewrites the config in place and
+# applies it with sysmon -c, without reinstalling Sysmon or provisioning again.
+.PHONY: sysmon-config
+sysmon-config:
+	@mode=$$( $(DETECT_MODE) ); echo "[sysmon-config] mode=$$mode"; \
+	if [ "$$mode" = "utm" ]; then \
+		$(UTM_DEPLOY) --action sysmon-config; \
+	else \
+		vagrant upload scripts/install-sysmon.ps1 C:\\tdc\\scripts\\install-sysmon.ps1 && \
+		vagrant winrm -c "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\tdc\\scripts\\install-sysmon.ps1 -ConfigOnly; exit $$LASTEXITCODE"; \
 	fi
 
 # --- Interaction ---

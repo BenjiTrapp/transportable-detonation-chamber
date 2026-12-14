@@ -26,7 +26,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers','workbench-prep','symbols','workbench-vm',
+        'site','site-serve','submit','loldrivers','workbench-prep','symbols','workbench-vm','sysmon-config',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -140,6 +140,7 @@ switch ($Target) {
         Write-Host "    .\make.ps1 deploy-restart  Deploy files then restart (combo)"
         Write-Host "    .\make.ps1 open            Open Web UI in browser"
         Write-Host "    .\make.ps1 logs            Show recent Web UI logs"
+        Write-Host "    .\make.ps1 sysmon-config   Re-apply the Sysmon config on the VM (sysmon -c, no reinstall)"
         Write-Host ""
         Write-Host "  Interaction:" -ForegroundColor Yellow
         Write-Host "    .\make.ps1 ssh             SSH into the VM"
@@ -763,6 +764,27 @@ switch ($Target) {
                 Write-Host "No log file found. Task info:"
                 Get-ScheduledTask -TaskName 'DetonationChamberUI' | Format-List State, LastRunTime, LastTaskResult
             }
+        }
+    }
+
+    # The TDC post-processing of the Sysmon config for a VM that runs already:
+    # install-sysmon.ps1 -ConfigOnly rewrites the config and applies it with sysmon -c.
+    'sysmon-config' {
+        Write-Host "[sysmon-config] Applying the Sysmon config on the VM at $VMIp..." -ForegroundColor Cyan
+        $s = Get-VMSession
+        try {
+            Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\tdc\scripts' -Force | Out-Null }
+            Copy-Item 'scripts\install-sysmon.ps1' -Destination 'C:\tdc\scripts\install-sysmon.ps1' -ToSession $s -Force
+            $code = Invoke-Command -Session $s -ScriptBlock {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\tdc\scripts\install-sysmon.ps1' -ConfigOnly | Out-Host
+                $LASTEXITCODE
+            }
+        } finally {
+            Remove-PSSession $s
+        }
+        if ($code -ne 0) {
+            Write-Host "[sysmon-config] install-sysmon.ps1 -ConfigOnly failed (exit $code)" -ForegroundColor Red
+            exit 1
         }
     }
 

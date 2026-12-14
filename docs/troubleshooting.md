@@ -165,6 +165,25 @@ to stop in, and the exploration view and the figures say the counts it affects a
 **files skipped** are PE files that could not be read, listed under the figure
 *skipped*.
 
+## The Sysmon log is full of wevtutil, sc and tasklist
+
+Those are the web UI's own status checks and log reads. Measured on
+2026-12-14, the newest 4000 Sysmon events reached back just under four hours;
+3786 of them were ProcessCreate, and the web UI had started 3564 of those
+itself, which pushed a sample's events out of the window the Graph tab reads.
+`scripts/install-sysmon.ps1` leaves them out of ProcessCreate (EID 1), and only
+them: a rule matches only when the parent is the web UI's Python
+(`C:\Python312\python.exe`, command line `"C:\Python312\python.exe" app.py `),
+the image is `wevtutil.exe`, `sc.exe` or `tasklist.exe` in `System32`, and the
+command line begins with a read-only query (`wevtutil qe`, `gli`, `gl`,
+`sc query`, `tasklist /FI`, `tasklist /fo`). It never hides log clearing
+(`wevtutil cl`), service changes (`sc stop`, `sc delete`, `sc config`),
+PowerShell, or any of these tools started by another parent, such as a sample.
+A VM provisioned before the exclusion gets it without reinstalling Sysmon:
+`make sysmon-config` (`.\make.ps1 sysmon-config` on Windows) runs
+`install-sysmon.ps1 -ConfigOnly` in the running VM, which rewrites the config
+in place and applies it with `sysmon -c`.
+
 ## Local install fails
 
 ```bash
@@ -556,7 +575,7 @@ transportable-detonation-chamber/
 │
 ├── scripts/                        # Provisioning scripts
 │   ├── install-prerequisites.ps1  # .NET 8, Python 3.12, Git, 7-Zip
-│   ├── install-sysmon.ps1         # Sysmon (ARM64-aware; PipeEvent in exclude mode, 512 MB log)
+│   ├── install-sysmon.ps1         # Sysmon (ARM64-aware; PipeEvent in exclude mode, the web UI's own queries out of ProcessCreate, 512 MB log; -ConfigOnly for make sysmon-config)
 │   ├── install-fibratus.ps1       # Fibratus v3.0.0
 │   ├── install-rustinel.ps1       # Rustinel v1.1.1
 │   ├── install-detection-rules.ps1 # Sigma + YARA rules

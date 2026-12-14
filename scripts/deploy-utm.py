@@ -263,13 +263,12 @@ def do_deploy(sess, args):
         stop(httpd)
 
 
-def do_install(sess, args):
+def do_install(sess, script, script_args="", push_prebuilt=True):
     """Push prebuilt artifacts, then run an installer script inside the VM.
 
     The VM pulls both from the host HTTP server, so this works the same way
     `do_deploy` does and stays clear of the WinRM command-length limit.
     """
-    script = args.install
     local_script = os.path.join(REPO, "scripts", script)
     if not os.path.isfile(local_script):
         print(f"[!] No such script: scripts/{script}")
@@ -280,7 +279,7 @@ def do_install(sess, args):
         # Host-built binaries first: install-aether.ps1 prefers them over
         # building inside the VM.
         prebuilt_dir = os.path.join(REPO, "prebuilt")
-        if os.path.isdir(prebuilt_dir):
+        if push_prebuilt and os.path.isdir(prebuilt_dir):
             print("[*] Pushing prebuilt/ ...")
             # Every folder under prebuilt/, not only rules/: the DRIVERS tab's
             # catalog and blocklist sit in prebuilt/loldrivers, and
@@ -314,7 +313,7 @@ def do_install(sess, args):
 
         # Installer scripts are chatty and can run for minutes; stream whatever
         # they printed once they finish.
-        out = run_ps(sess, f'& powershell -ExecutionPolicy Bypass -File "{remote_script}"',
+        out = run_ps(sess, f'& powershell -ExecutionPolicy Bypass -File "{remote_script}" {script_args}'.rstrip(),
                      label=script)
         for line in out.splitlines():
             print(f"    {line}")
@@ -332,15 +331,21 @@ def main():
     ap.add_argument("--install", metavar="SCRIPT",
                     help="run scripts/SCRIPT in the VM (e.g. install-aether.ps1), "
                          "pushing prebuilt/ first")
-    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services"],
+    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services", "sysmon-config"],
                     default="deploy",
-                    help="restart/logs/services skip the file deploy")
+                    help="restart/logs/services skip the file deploy; sysmon-config re-applies the "
+                         "Sysmon config (install-sysmon.ps1 -ConfigOnly)")
     args = ap.parse_args()
 
     sess = make_session(args)
 
     if args.install:
-        do_install(sess, args)
+        do_install(sess, args.install)
+        print("[+] Done.")
+        return
+
+    if args.action == "sysmon-config":
+        do_install(sess, "install-sysmon.ps1", "-ConfigOnly", push_prebuilt=False)
         print("[+] Done.")
         return
 
