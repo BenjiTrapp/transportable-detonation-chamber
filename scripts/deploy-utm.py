@@ -82,6 +82,8 @@ FILES = {
     "webui/log_search.py": r"C:\DetonationChamberUI\log_search.py",
     "webui/log_store.py": r"C:\DetonationChamberUI\log_store.py",
     "webui/dashboards.py": r"C:\DetonationChamberUI\dashboards.py",
+    "webui/run_trees.py": r"C:\DetonationChamberUI\run_trees.py",
+    "webui/win_procs.py": r"C:\DetonationChamberUI\win_procs.py",
     "webui/rizin_sessions.py": r"C:\DetonationChamberUI\rizin_sessions.py",
     "webui/rizin_emulation.py": r"C:\DetonationChamberUI\rizin_emulation.py",
     "webui/tool_updates.py": r"C:\DetonationChamberUI\tool_updates.py",
@@ -184,12 +186,17 @@ def make_session(args):
 
 
 def run_ps(sess, ps, label=""):
+    return run_ps_status(sess, ps, label)[0]
+
+
+def run_ps_status(sess, ps, label=""):
+    """run_ps, and the exit status of the remote command next to its output."""
     r = sess.run_ps(ps)
     out = r.std_out.decode(errors="replace").strip()
     err = r.std_err.decode(errors="replace").strip()
     if r.status_code != 0 and err:
         print(f"[!] {label} error: {err[:400]}")
-    return out
+    return out, r.status_code
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -261,24 +268,24 @@ def do_deploy(sess, args):
         stop(httpd)
 
 
-def do_install(sess, args):
+def do_install(sess, script, script_args="", push_prebuilt=True):
     """Push prebuilt artifacts, then run an installer script inside the VM.
 
     The VM pulls both from the host HTTP server, so this works the same way
     `do_deploy` does and stays clear of the WinRM command-length limit.
+    Returns the script's exit status (1 when there is no such script).
     """
-    script = args.install
     local_script = os.path.join(REPO, "scripts", script)
     if not os.path.isfile(local_script):
         print(f"[!] No such script: scripts/{script}")
-        return
+        return 1
 
     httpd = serve()
     try:
         # Host-built binaries first: install-aether.ps1 prefers them over
         # building inside the VM.
         prebuilt_dir = os.path.join(REPO, "prebuilt")
-        if os.path.isdir(prebuilt_dir):
+        if push_prebuilt and os.path.isdir(prebuilt_dir):
             print("[*] Pushing prebuilt/ ...")
             # Every folder under prebuilt/, not only rules/: the DRIVERS tab's
             # catalog and blocklist sit in prebuilt/loldrivers, and
@@ -312,10 +319,11 @@ def do_install(sess, args):
 
         # Installer scripts are chatty and can run for minutes; stream whatever
         # they printed once they finish.
-        out = run_ps(sess, f'& powershell -ExecutionPolicy Bypass -File "{remote_script}"',
-                     label=script)
+        command = f'& powershell -ExecutionPolicy Bypass -File "{remote_script}" {script_args}'.rstrip()
+        out, status = run_ps_status(sess, command + "; exit $LASTEXITCODE", label=script)
         for line in out.splitlines():
             print(f"    {line}")
+        return status
     finally:
         stop(httpd)
 
@@ -330,15 +338,24 @@ def main():
     ap.add_argument("--install", metavar="SCRIPT",
                     help="run scripts/SCRIPT in the VM (e.g. install-aether.ps1), "
                          "pushing prebuilt/ first")
-    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services"],
+    ap.add_argument("--action", choices=["deploy", "restart", "logs", "services", "sysmon-config"],
                     default="deploy",
-                    help="restart/logs/services skip the file deploy")
+                    help="restart/logs/services skip the file deploy; sysmon-config re-applies the "
+                         "Sysmon config (install-sysmon.ps1 -ConfigOnly)")
     args = ap.parse_args()
 
     sess = make_session(args)
 
     if args.install:
-        do_install(sess, args)
+        do_install(sess, args.install)
+        print("[+] Done.")
+        return
+
+    if args.action == "sysmon-config":
+        status = do_install(sess, "install-sysmon.ps1", "-ConfigOnly", push_prebuilt=False)
+        if status != 0:
+            print(f"[!] install-sysmon.ps1 -ConfigOnly failed (exit {status})")
+            sys.exit(1)
         print("[+] Done.")
         return
 

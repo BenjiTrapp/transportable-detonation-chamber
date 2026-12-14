@@ -3830,6 +3830,7 @@ body.hex-resizing {
 .glc-badge.threat { background: rgba(var(--accent-red-rgb), 0.18); color: var(--c-red-400); }
 .glc-badge.exec { background: rgba(var(--c-sky-400-rgb), 0.18); color: var(--c-sky-400); }
 .glc-badge.static { background: rgba(var(--text-secondary-rgb), 0.18); color: var(--text-secondary); }
+.glc-badge.saved { background: rgba(var(--accent-pink-rgb), 0.18); color: var(--accent-pink); }
 
 /* --- Process graph landing: sample cards --- */
 .graph-sample-list {
@@ -3915,6 +3916,40 @@ body.hex-resizing {
 /* Scan list inside the graph detail panel */
 .gd-scan-list { margin-top: 6px; }
 
+/* MEMORY SCANS of a run in the graph detail panel, one row per tool */
+.graph-detail-body .gd-section .gd-mem-when { font-weight: 400; text-transform: none; color: var(--text-muted); }
+.gd-mem-list { margin: 6px 0 8px; display: flex; flex-direction: column; gap: 2px; }
+.gd-mem-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 5px 10px;
+    font-size: 11px;
+    border-radius: 3px;
+    border-left: 3px solid rgba(var(--text-secondary-rgb), 0.25);
+}
+.gd-mem-tool { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
+.gd-mem-result { font-weight: 600; font-size: 10px; text-align: right; color: var(--text-secondary);
+                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gd-mem-row.tone-bad { border-left-color: var(--accent-red); background: rgba(var(--accent-red-rgb), 0.03); }
+.gd-mem-row.tone-bad .gd-mem-result { color: var(--accent-red); }
+.gd-mem-row.tone-warn { border-left-color: var(--c-amber-400); }
+.gd-mem-row.tone-warn .gd-mem-result { color: var(--c-amber-400); }
+.gd-mem-row.tone-ok { border-left-color: var(--accent-green); }
+.gd-mem-row.tone-ok .gd-mem-result { color: var(--accent-green); }
+.gd-mem-empty { color: var(--text-muted); font-size: 11px; padding: 6px 10px; font-style: italic; }
+.gd-memory-full {
+    padding: 6px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius);
+    cursor: pointer;
+}
+.gd-memory-full:hover { border-color: var(--c-sky-400); color: var(--c-sky-400); }
+
 /* --- Process graph breadcrumb --- */
 .graph-breadcrumb {
     display: none;
@@ -3948,6 +3983,14 @@ body.hex-resizing {
     margin-left: 10px;
     color: var(--c-amber-400);
     font-size: 11px;
+}
+.gbc-saved {
+    margin-left: 10px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    background: rgba(var(--accent-pink-rgb), 0.18);
+    color: var(--accent-pink);
 }
 
 /* --- Focus-this-process action in the detail panel --- */

@@ -917,6 +917,8 @@ programs that mimic implant behaviour).
 > rhythm corroborates the in-memory signature hits from Aether (3 of 3 samples)
 > and the exit dump.
 
+The memory scans of a run are found through its submission: the results of a run of days ago still show them, and a later run of the same file under the same PID does not lend it its own.
+
 ---
 
 ### Tracing Console & Alert Detail
@@ -946,6 +948,11 @@ programs that mimic implant behaviour).
 > scan verdicts (executed samples open their process tree) and the processes
 > worth investigating — only processes attributed to a submission are marked
 > *detonated*.
+
+A sample whose run Sysmon no longer holds opens the tree saved during the run (*saved run*).
+A run is saved only when the agent gave its sample's PID while Sysmon runs on the box, and only where the web UI runs on the VM;
+it is watched for at most 30 minutes from the start of the run, and the newest 200 saved runs are kept.
+The process of a run shows the memory scans of that run (MEMORY SCANS in its detail panel), with a button to its full results.
 
 ![Process tree with detail panel](../static/graph_tree.png)
 

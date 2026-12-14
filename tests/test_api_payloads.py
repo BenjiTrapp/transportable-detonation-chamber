@@ -173,9 +173,24 @@ def _results_without_the_vm(tdc, monkeypatch):
 
 
 def test_the_tests_keep_away_from_the_submissions_of_the_repository(tdc, tmp_path):
-    """webui/submissions.json is in the repository: a test that stores a
-    verdict must write a file of its own."""
+    """webui/submissions.json beside the web UI is the analyst's own: a test
+    that stores a verdict must write a file of its own."""
     assert os.path.dirname(tdc.SUBMISSIONS_FILE) == str(tmp_path)
+
+
+def test_the_submission_history_is_kept_out_of_git():
+    """The history names every submitted file (a CV, an invoice) with its hash
+    and path: git ignores it and does not track it."""
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, ".gitignore")) as f:
+        lines = [line.strip() for line in f]
+    assert "webui/submissions.json" in lines and "webui/submissions.json.tmp" in lines
+    tracked = subprocess.run(["git", "ls-files", "--", "webui/submissions.json"],
+                             cwd=root, capture_output=True, text=True)
+    if tracked.returncode != 0:
+        pytest.skip("not a git checkout")
+    assert tracked.stdout.strip() == ""
 
 
 def test_detonation_results_store_the_verdict_on_the_submission(tdc, client, monkeypatch):

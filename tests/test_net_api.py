@@ -1622,17 +1622,17 @@ def _iso(ts):
 
 
 def _tree_events(start):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
     return [
-        _sysmon_create(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", 1),
-        _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\DetonatorAgent\DetonatorAgent.exe"),
-        _sysmon_create(4100, _iso(start + 7), r"C:\Windows\System32\rundll32.exe", 4072, r"C:\Users\Public\x.exe"),
-        _sysmon_create(5000, _iso(start - 7200), r"C:\Windows\explorer.exe", 1),
-        _sysmon_create(6000, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", 1),
-        _sysmon_create(4072, _iso(start - 9000), r"C:\Windows\System32\notepad.exe", 1),   # an earlier holder of 4072
+        make_sysmon_create(2964, _iso(start - 3600), r"C:\DetonatorAgent\DetonatorAgent.exe", 1),
+        make_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\DetonatorAgent\DetonatorAgent.exe"),
+        make_sysmon_create(4100, _iso(start + 7), r"C:\Windows\System32\rundll32.exe", 4072, r"C:\Users\Public\x.exe"),
+        make_sysmon_create(5000, _iso(start - 7200), r"C:\Windows\explorer.exe", 1),
+        make_sysmon_create(6000, _iso(start - 7200), r"C:\Windows\System32\svchost.exe", 1),
+        make_sysmon_create(4072, _iso(start - 9000), r"C:\Windows\System32\notepad.exe", 1),   # an earlier holder of 4072
         {"event_id": 8, "pid": "4100", "source_pid": "4100", "target_pid": "5000", "timestamp": _iso(start + 9),
          "target_image": r"C:\Windows\explorer.exe"},
-        _sysmon_create(5100, _iso(start + 12), r"C:\Windows\System32\cmd.exe", 5000, r"C:\Windows\explorer.exe"),
+        make_sysmon_create(5100, _iso(start + 12), r"C:\Windows\System32\cmd.exe", 5000, r"C:\Windows\explorer.exe"),
         {"event_id": 8, "pid": "6000", "source_pid": "6000", "target_pid": "4072", "timestamp": _iso(start + 10),
          "target_image": r"C:\Users\Public\x.exe"},
     ]
@@ -1677,16 +1677,16 @@ def test_a_tree_read_that_reaches_its_cap_names_the_cap_and_is_not_complete(tdc,
 
 def test_a_copy_of_the_sample_is_found_by_its_hash_under_any_name_and_a_namesake_is_not(tdc, monkeypatch):
     # Ruling 168: by the hash Sysmon logged, matched exactly; never by the name
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
     start = 1795773600.0
     sha = "ab" * 32
-    sample = _sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\svchost.exe", 2964, r"C:\A\DetonatorAgent.exe")
+    sample = make_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\svchost.exe", 2964, r"C:\A\DetonatorAgent.exe")
     sample["hashes"] = "SHA1=00,MD5=11,SHA256=%s,IMPHASH=22" % sha.upper()
-    copy = _sysmon_create(4300, _iso(start + 20), r"C:\ProgramData\upd.exe", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe")
+    copy = make_sysmon_create(4300, _iso(start + 20), r"C:\ProgramData\upd.exe", 3300, r"C:\Windows\System32\wbem\WmiPrvSE.exe")
     copy["hashes"] = "SHA256=%s" % sha.upper()
-    namesake = _sysmon_create(4400, _iso(start + 21), r"C:\Windows\System32\svchost.exe", 700, r"C:\W\services.exe")
+    namesake = make_sysmon_create(4400, _iso(start + 21), r"C:\Windows\System32\svchost.exe", 700, r"C:\W\services.exe")
     namesake["hashes"] = "SHA256=%s" % ("cd" * 32)
-    longer = _sysmon_create(4500, _iso(start + 22), r"C:\x\y.exe", 700, r"C:\W\services.exe")
+    longer = make_sysmon_create(4500, _iso(start + 22), r"C:\x\y.exe", 700, r"C:\W\services.exe")
     longer["hashes"] = "SHA256=%s00" % sha.upper()              # holds the sample's hash as a substring
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
     monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: [sample, copy, namesake, longer])
@@ -1696,10 +1696,10 @@ def test_a_copy_of_the_sample_is_found_by_its_hash_under_any_name_and_a_namesake
 
 
 def test_without_a_hash_the_root_is_the_agents_child_and_not_a_process_of_the_samples_name(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
     start = 1795773600.0
-    events = [_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\A\DetonatorAgent.exe"),
-              _sysmon_create(4300, _iso(start + 6), r"C:\Other\x.exe", 800, r"C:\Windows\explorer.exe")]
+    events = [make_sysmon_create(4072, _iso(start + 5), r"C:\Users\Public\x.exe", 2964, r"C:\A\DetonatorAgent.exe"),
+              make_sysmon_create(4300, _iso(start + 6), r"C:\Other\x.exe", 800, r"C:\Windows\explorer.exe")]
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
     monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
     tree = tdc._net_sample_tree("x.exe", "ab" * 32, start, start + 60, agent_pids=[2964])

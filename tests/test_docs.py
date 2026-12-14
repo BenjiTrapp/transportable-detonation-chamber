@@ -217,6 +217,27 @@ def test_troubleshooting_names_the_fallbacks_of_the_final_review():
         assert part in web, part
 
 
+def test_troubleshooting_says_which_starts_of_the_tools_the_sysmon_exclusion_hides():
+    """Final review of the run trees, Minor 4: a sample can start the same python as `app.py` of its own; the exclusion
+    then hides that python's read-only queries too, while the python's own start stays in the sample's tree."""
+    page = " ".join(_h2_section(_doc("troubleshooting.md"), "## The Sysmon log is full of wevtutil, sc and tasklist")
+                    .split())
+    assert "any of these tools started by another parent, such as a sample" not in page
+    for part in ("started by any other parent", "`C:\\Python312\\python.exe app.py`", "an `app.py` of its own",
+                 "read-only queries", "the start of that python stays in the sample's tree"):
+        assert part in page, part
+
+
+def test_web_ui_says_what_a_saved_run_keeps():
+    """Final review of the run trees, Minor 5: the limits of the saved run, as the code sets them."""
+    import run_trees
+    assert re.search(r"^_RUN_TREE_DEADLINE = 30 \* 60\b", APP, re.M)
+    assert inspect.signature(run_trees.RunTreeStore).parameters["limit"].default == 200
+    graph = " ".join(_doc("web-ui.md").split("### Process Graph", 1)[1].split("\n---", 1)[0].split())
+    for part in ("the agent gave its sample's PID", "Sysmon runs", "30 minutes", "web UI runs on the VM", "newest 200"):
+        assert part in graph, part
+
+
 def test_the_api_page_names_every_step_the_recovery_reports():
     """Final review M6: `proxy` was missing from the recovery's steps in docs/api.md."""
     import inspect

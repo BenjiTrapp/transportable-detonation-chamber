@@ -21,13 +21,17 @@
 #   -Force   reinstall the Sysmon binary even if the service runs (used by the
 #            tool updates): Sysmon64[a].exe -u force, then -accepteula -i <config>.
 #            Without -Force and with Sysmon running, only the config is refreshed.
+#   -ConfigOnly  only rewrite and apply the config of a running Sysmon (make sysmon-config): the config in
+#            place gets the TDC post-processing (downloaded only when there is none) and sysmon -c; no
+#            install, no log size, no service change.
 #
 # The ETag of every download (Sysmon.zip, the SwiftOnSecurity config) is kept
 # in C:\tools\sysmon\tdc-source.json as {"binary_etag": "...", "config_etag": "..."},
 # so the tool updates can tell whether Sysinternals or the config changed.
 
 param(
-    [switch]$Force
+    [switch]$Force,
+    [switch]$ConfigOnly
 )
 
 $ErrorActionPreference = "Continue"
@@ -143,6 +147,66 @@ function Set-NetworkConnectIncludes {
         }
     } catch {
         Write-Host "[!] NetworkConnect post-processing failed - curl and BITS downloads may never become a FIREWALL finding: $_" -ForegroundColor Red
+    }
+}
+
+# The web UI starts wevtutil, sc and tasklist for its own status checks and log reads; measured on 2026-12-14
+# they were 3564 of the 3786 ProcessCreate events among the newest 4000 Sysmon events and pushed the samples'
+# events out of the window the Graph tab reads. Each rule needs the web UI's python as parent with its exact
+# command line, the System32 image and a read-only sub-command, so log clearing (wevtutil cl), service changes
+# (sc stop/delete/config), PowerShell and the same tools from any other parent stay logged.
+# Sysmon loads one exclude filter per event type, so the rules join the config's own ProcessCreate exclude
+# (SwiftOnSecurity has one); a config without one gets a group of its own.
+function Set-ProcessCreateExcludes {
+    param([string]$Path)
+    $name = 'TDC web UI queries'
+    $parentImage = 'C:\Python312\python.exe'
+    $parentCommandLine = '"C:\Python312\python.exe" app.py '
+    $queries = @(
+        @{ Image = 'C:\Windows\System32\wevtutil.exe'; Prefix = 'wevtutil qe ' },
+        @{ Image = 'C:\Windows\System32\wevtutil.exe'; Prefix = 'wevtutil gli ' },
+        @{ Image = 'C:\Windows\System32\wevtutil.exe'; Prefix = 'wevtutil gl ' },
+        @{ Image = 'C:\Windows\System32\sc.exe'; Prefix = 'sc query ' },
+        @{ Image = 'C:\Windows\System32\tasklist.exe'; Prefix = 'tasklist /FI ' },
+        @{ Image = 'C:\Windows\System32\tasklist.exe'; Prefix = 'tasklist /fo ' }
+    )
+    try {
+        [xml]$cfg = Get-Content -Path $Path -Raw
+        foreach ($old in @($cfg.SelectNodes("//ProcessCreate[@onmatch='exclude']/Rule[@name='$name']"))) {
+            [void]$old.ParentNode.RemoveChild($old)
+        }
+        $exclude = $cfg.SelectSingleNode("//ProcessCreate[@onmatch='exclude']")
+        if ($null -eq $exclude) {
+            $group = $cfg.CreateElement('RuleGroup')
+            $group.SetAttribute('name', $name)
+            $group.SetAttribute('groupRelation', 'or')
+            $exclude = $cfg.CreateElement('ProcessCreate')
+            $exclude.SetAttribute('onmatch', 'exclude')
+            [void]$group.AppendChild($exclude)
+            [void]$cfg.SelectSingleNode("/Sysmon/EventFiltering").AppendChild($group)
+        }
+        foreach ($q in $queries) {
+            $rule = $cfg.CreateElement('Rule')
+            $rule.SetAttribute('name', $name)
+            $rule.SetAttribute('groupRelation', 'and')
+            foreach ($field in @(
+                    @('ParentImage', 'is', $parentImage),
+                    @('ParentCommandLine', 'is', $parentCommandLine),
+                    @('Image', 'is', $q.Image),
+                    @('CommandLine', 'begin with', $q.Prefix))) {
+                $element = $cfg.CreateElement($field[0])
+                $element.SetAttribute('condition', $field[1])
+                $element.InnerText = $field[2]
+                [void]$rule.AppendChild($element)
+            }
+            [void]$exclude.AppendChild($rule)
+        }
+        $cfg.Save($Path)
+        Write-Host "[+] ProcessCreate leaves out the web UI's own wevtutil, sc and tasklist queries" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "[!] ProcessCreate post-processing failed - the web UI's own queries stay in the Sysmon log: $_" -ForegroundColor Red
+        return $false
     }
 }
 
@@ -416,35 +480,52 @@ if (-not $sysmonSvc) {
     # Also check alternate service name (ARM64 may register as Sysmon64)
     $sysmonSvc = Get-Service -Name "Sysmon64" -ErrorAction SilentlyContinue
 }
-if ($sysmonSvc -and $sysmonSvc.Status -eq "Running" -and -not $Force) {
-    Write-Host "[+] Sysmon already installed and running" -ForegroundColor Green
-    Write-Host "[*] Updating configuration..." -ForegroundColor Yellow
+if ($ConfigOnly -and -not (Test-SysmonRunning)) {
+    Write-Host "[!] Sysmon is not running - -ConfigOnly only rewrites the config of a running Sysmon; run the script without it to install" -ForegroundColor Red
+    exit 1
+}
+if ($ConfigOnly -or ($sysmonSvc -and $sysmonSvc.Status -eq "Running" -and -not $Force)) {
+    if ($ConfigOnly) {
+        Write-Host "[*] Applying the configuration only..." -ForegroundColor Yellow
+    } else {
+        Write-Host "[+] Sysmon already installed and running" -ForegroundColor Green
+        Write-Host "[*] Updating configuration..." -ForegroundColor Yellow
+    }
     # Re-download config to get latest updates (to a temp file first, so a
-    # failed download never leaves a half-written config behind)
+    # failed download never leaves a half-written config behind); -ConfigOnly
+    # keeps the config in place and downloads one only when there is none
     $configUrl = "https://raw.githubusercontent.com/SwiftOnSecurity/sysmon-config/master/sysmonconfig-export.xml"
     $configTmp = "$env:TEMP\sysmonconfig.xml.download"
+    $configEtag = $null
+    $configExit = 1
     try {
-        $response = Invoke-WebRequest -Uri $configUrl -OutFile $configTmp -UseBasicParsing -PassThru
-        $configEtag = Get-ETag $response
-        Move-Item -Path $configTmp -Destination $configPath -Force -ErrorAction Stop
+        if (-not $ConfigOnly -or -not (Test-Path $configPath)) {
+            New-Item -ItemType Directory -Path $sysmonDir -Force | Out-Null
+            $response = Invoke-WebRequest -Uri $configUrl -OutFile $configTmp -UseBasicParsing -PassThru
+            $configEtag = Get-ETag $response
+            Move-Item -Path $configTmp -Destination $configPath -Force -ErrorAction Stop
+        }
         Set-PipeEventExclude -Path $configPath
         Set-NetworkConnectIncludes -Path $configPath
+        $excludesOk = Set-ProcessCreateExcludes -Path $configPath
         $installedNow = Get-InstalledSysmon
         $configExe = if ($installedNow -and $installedNow.Exe) { $installedNow.Exe } else { $sysmonExe }
-        & $configExe -c $configPath 2>$null
+        & $configExe -c $configPath 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor Gray }
         $configExit = $LASTEXITCODE
-        Set-SysmonLogSize
+        if (-not $ConfigOnly) { Set-SysmonLogSize }
         if ($configExit -ne 0) {
             # The marker keeps the old ETag, so the next check still offers the update
             Write-Host "[!] sysmon -c failed (exit $configExit) - config not applied" -ForegroundColor Yellow
         } else {
-            Save-SourceEtag -Key "config_etag" -Value $configEtag
+            if ($null -ne $configEtag) { Save-SourceEtag -Key "config_etag" -Value $configEtag }
             Write-Host "[+] Sysmon config updated" -ForegroundColor Green
         }
+        if ($ConfigOnly -and -not $excludesOk) { $configExit = 1 }
     } catch {
         Write-Host "[!] Config update failed: $_" -ForegroundColor Yellow
     }
     Remove-Item $configTmp -Force -ErrorAction SilentlyContinue
+    if ($ConfigOnly -and $configExit -ne 0) { exit 1 }
     exit 0
 }
 
@@ -572,6 +653,7 @@ try {
 }
 Set-PipeEventExclude -Path $configPath
 Set-NetworkConnectIncludes -Path $configPath
+[void](Set-ProcessCreateExcludes -Path $configPath)
 
 # Same or older version already running: keep it, only apply the new config
 $downloadedVersion = Get-BinaryVersion -Path $sysmonExe

@@ -48,11 +48,16 @@ webui/driver_code/
 # The own agents of the EDR HUNTING tab, and the .agents-*.tmp a write leaves if it did not finish
 webui/edr_results/
 webui/rizin_projects/
-# A write of submissions.json that did not finish (the file itself is in the repository)
+# The submission history (file names, hashes and paths of every submitted sample, written by the web UI), and a
+# write of it that did not finish
+webui/submissions.json
 webui/submissions.json.tmp
 # Own dashboards of the Dashboard tab (saved per lab, written by the web UI)
 webui/dashboards.json
 webui/dashboards.json.tmp
+# Saved process trees of detonated samples, one JSON per submission (written by the web UI)
+webui/run_results/
+webui/run_results/*.tmp
 
 # Subagent-driven development scratch (ledger, briefs, review packages)
 .superpowers/

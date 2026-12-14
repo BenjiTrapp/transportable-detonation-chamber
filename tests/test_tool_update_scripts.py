@@ -160,7 +160,7 @@ def test_sysmon_force_failure_is_not_an_update():
 
 def test_sysmon_config_refresh_checks_the_exit_code():
     script = _script("sysmon")
-    branch = script[script.index("-not $Force) {"):script.index("# Create directory")]
+    branch = script[script.index("if ($ConfigOnly -or "):script.index("# Create directory")]
     apply_at = branch.index("& $configExe -c $configPath")
     assert apply_at < branch.index("$LASTEXITCODE") < branch.index('Save-SourceEtag -Key "config_etag"')
     assert re.search(r"if \(\$configExit -ne 0\)", branch)

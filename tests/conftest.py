@@ -55,6 +55,8 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "SUBMISSIONS_FILE", str(tmp_path / "submissions.json"))
     monkeypatch.setattr(m, "_load_scan_history", lambda: [])
     monkeypatch.setattr(m, "_is_sysmon_running", lambda: False)
+    # no process map of an earlier test is handed out again
+    monkeypatch.setattr(m, "_process_map_cache", {"at": None, "map": None, "events": None})
     monkeypatch.setattr(m, "VM_WEBUI_URL", "")
     monkeypatch.setattr(m, "_beacon_results_cache", m._ResultStore(str(tmp_path / "results")))
     monkeypatch.setattr(m, "_memory_baseline",
@@ -62,6 +64,9 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "_net_reports", m._ResultStore(str(tmp_path / "net_results")))
     monkeypatch.setattr(m, "_net_baseline", m.net_baseline.NetBaseline(str(tmp_path / "net_baseline.json")))
     monkeypatch.setattr(m, "_net_upload_dir", lambda: str(tmp_path / "net_uploads"))
+    # the saved run trees of a test are its own, never webui/run_results
+    monkeypatch.setattr(m, "_run_trees", m.run_trees.RunTreeStore(str(tmp_path / "run_results")))
+    monkeypatch.setattr(m, "_saved_sample_runs", {})
     # DRIVERS tab: the records of a test are its own, and so are the catalog and the policy
     # it reads - C:\tools\loldrivers is the box's, and a test must not find what is there
     monkeypatch.setattr(m, "DRIVER_RESULTS_DIR", str(tmp_path / "driver_results"))
@@ -168,6 +173,13 @@ def make_alert(i, pid, ts, image, ppid=None, parent_name="", engine="sigma",
     }
     alert.update(extra)
     return alert
+
+
+def make_sysmon_create(pid, ts, image, ppid, parent_image="-"):
+    """A Sysmon ProcessCreate (EID 1) as returned by _read_sysmon_events."""
+    return {"event_id": 1, "pid": str(pid), "timestamp": ts, "image": image,
+            "commandline": image, "parent_pid": str(ppid), "parent_image": parent_image,
+            "user": "SYSTEM", "integrity": "System", "hashes": ""}
 
 
 def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",

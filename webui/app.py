@@ -65,6 +65,10 @@ import minidump_analysis
 import rizin_sessions
 # The own dashboards of the Dashboard tab (saved log searches as tiles).
 import dashboards
+# The saved process tree of each submitted sample's run (Graph tab, days later).
+import run_trees
+# Service and process checks through the Windows API, without starting sc.exe or tasklist.exe.
+import win_procs
 # Tool update checks and installs (Tool Updates section of the dashboard).
 import tool_updates
 # LOGS tab: event store, source parsers and the search language.
@@ -740,7 +744,7 @@ def _build_samples(proc_map, by_sha, by_name):
         s = samples.get(key)
         if s is None:
             s = {"sha256": sha, "filename": disp or nm or "--", "size": None,
-                 "target": None, "submitted_at": None, "agent_pid": None,
+                 "target": None, "submitted_at": None, "agent_pid": None, "submission_ids": [],
                  "scan_map": {}, "sources": set()}
             samples[key] = s
         return s
@@ -754,6 +758,8 @@ def _build_samples(proc_map, by_sha, by_name):
             s["submitted_at"] = sub.get("timestamp")
             s["target"] = sub.get("target")
             s["agent_pid"] = sub.get("agent_pid")
+        if sub.get("id"):
+            s["submission_ids"].append(sub["id"])      # newest first: the first one with a saved tree is opened
         if s["size"] is None and sub.get("size") is not None:
             s["size"] = sub.get("size")
 
@@ -786,7 +792,12 @@ def _build_samples(proc_map, by_sha, by_name):
     for s in samples.values():
         scans = list(s["scan_map"].values())
         pid = sha2pid.get(s["sha256"]) if s["sha256"] else None
-        detonated = bool(proc_map.get(pid, {}).get("detonated")) if pid else False
+        node, run = (proc_map.get(pid) or {}), None
+        if pid is None and s["sha256"]:
+            for submission_id in s["submission_ids"]:
+                run, pid, node = _saved_sample_run(submission_id, s["sha256"])
+                if run:
+                    break
         out.append({
             "sha256": s["sha256"],
             "filename": s["filename"],
@@ -795,9 +806,10 @@ def _build_samples(proc_map, by_sha, by_name):
             "submitted_at": s["submitted_at"],
             "agent_pid": s["agent_pid"],
             "pid": pid,                      # instance key, used to focus
-            "os_pid": proc_map[pid].get("pid") if pid else None,
+            "os_pid": node.get("pid") if pid else None,
+            "run": run,                      # the saved run the tree is read from, None when live
             "executed": pid is not None,
-            "detonated": detonated,
+            "detonated": bool(node.get("detonated")) if pid else False,
             "verdict": _overall_verdict(scans),
             "scans": scans,
             "sources": sorted(s["sources"]),
@@ -811,6 +823,40 @@ def _build_samples(proc_map, by_sha, by_name):
 
     out.sort(key=_sort_ts, reverse=True)
     return out
+
+
+_saved_sample_runs = {}          # (submission id, record st_mtime_ns) -> _saved_sample_run's reading of the record
+_SAVED_SAMPLE_RUNS_MAX = 200
+_saved_sample_runs_lock = threading.Lock()
+
+
+def _saved_sample_run(submission_id, sha256):
+    """(run id, the sample's instance key, its process: pid and detonated) in the saved run of `submission_id` when
+    that run holds the sample's tree, else (None, None, {}). A record is read and its map built once per write: the
+    landing asks for every sample on each keystroke of its filter."""
+    mtime = _run_trees.mtime_ns(submission_id)
+    if mtime is None:
+        return None, None, {}
+    with _saved_sample_runs_lock:
+        found = _saved_sample_runs.get((submission_id, mtime))
+    if found is None:
+        found = (None, None, {})
+        record = _run_trees.load(submission_id)
+        if record and record.get("events"):
+            proc_map = _run_process_map(record)
+            key = _run_root_key(proc_map, record)
+            if key is not None:
+                node = proc_map[key]
+                found = (str(record.get("sha256") or "").lower(), key,
+                         {"pid": node.get("pid"), "detonated": node.get("detonated")})
+        with _saved_sample_runs_lock:
+            _saved_sample_runs[(submission_id, mtime)] = found
+            for old in list(_saved_sample_runs)[:-_SAVED_SAMPLE_RUNS_MAX]:
+                del _saved_sample_runs[old]
+    sha, key, node = found
+    if key is None or sha != sha256:
+        return None, None, {}
+    return submission_id, key, dict(node)
 
 
 # --- Submissions History ---
@@ -897,14 +943,17 @@ def _sample_path_for(agent_path, pid, filename):
     return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
-def _record_submission(filename, sha256, size, target, results, posture=None, posture_acknowledged=False):
+def _record_submission(filename, sha256, size, target, results, posture=None, posture_acknowledged=False,
+                       agent_started_at=None):
     """Record a new submission in the history. `posture` is the box's posture as the submission read it, in
     `driver_posture.compact`'s form (None only for callers that read none); `posture_acknowledged` says whether the
-    submission acknowledged a workbench posture."""
+    submission acknowledged a workbench posture. `agent_started_at` is when the agent answered with the sample's
+    PID: its run starts then, while `timestamp` is written after LitterBox's calls, minutes later."""
     import datetime
     entry = {
         "id": hashlib.md5(f"{sha256}{time.time()}".encode()).hexdigest()[:12],
         "timestamp": datetime.datetime.now().isoformat(),
+        "agent_started_at": agent_started_at,
         "filename": filename,
         "sha256": sha256,
         "size": size,
@@ -975,6 +1024,255 @@ def _record_submission(filename, sha256, size, target, results, posture=None, po
     return entry
 
 
+_run_trees = run_trees.RunTreeStore(os.path.join(APP_DIR, "run_results"))
+_RUN_TREE_INTERVAL = 30              # seconds between two reads of a run's watch
+_RUN_TREE_OVERLAP = 60               # each read reaches this far behind the last one
+_RUN_TREE_QUIET = 60                 # a tree with no live process ends its watch after this long without news
+_RUN_TREE_DEADLINE = 30 * 60         # every watch ends this long after its run started
+_RUN_TREE_ROOT_WINDOW = (-60, 600)   # when the sample may start, relative to the start of its run (_run_start)
+_RUN_TREE_READ_MAX = 5000            # events per read (_read_sysmon_events' own cap)
+_RUN_ALERT_FIELDS = ("pid", "name", "image", "command_line", "user", "parent_pid", "parent_name", "integrity",
+                     "first_seen", "last_seen", "exit_time", "detonated")
+
+
+def _process_alive(pid, started_epoch):
+    """Whether the process `pid` that started at `started_epoch` still runs: True, False, or None when it cannot
+    be told (`win_procs.process_alive`)."""
+    return win_procs.process_alive(pid, started_epoch)
+
+
+def _run_local_iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat()
+
+
+def _run_unique(*lists):
+    """The events of all lists in their order, each once (`run_trees.merge_events`' identity)."""
+    scratch = {"events": []}
+    for events in lists:
+        run_trees.merge_events(scratch, events)
+    return scratch["events"]
+
+
+def _run_read_error(events):
+    if not isinstance(events, list):
+        return "the Sysmon read returned no event list"
+    for ev in events:
+        if isinstance(ev, dict) and "error" in ev:
+            return str(ev["error"] or "the Sysmon read failed")
+    return None
+
+
+def _run_root_key(proc_map, record):
+    """The key of the sample's instance in `proc_map`: the process with the run's agent PID that started with its
+    submission and, where Sysmon gave its hashes, runs the submitted file. None while no read has shown it."""
+    submitted = _to_epoch(record.get("started_at"))
+    want = str(record.get("sha256") or "").lower()
+    if submitted is None or not record.get("agent_pid"):
+        return None
+    for key, node in proc_map.items():
+        if str(node.get("pid")) != str(record["agent_pid"]) or not node.get("started"):
+            continue
+        t = _to_epoch(node["started"])
+        if t is None or not (submitted + _RUN_TREE_ROOT_WINDOW[0] <= t <= submitted + _RUN_TREE_ROOT_WINDOW[1]):
+            continue
+        sha = _extract_sha256(node.get("hashes"))
+        if want and sha and sha != want:
+            continue
+        return key
+    return None
+
+
+def _run_tree_keys(proc_map, root_key):
+    tree, queue = {root_key}, [root_key]
+    while queue:
+        for child in proc_map[queue.pop()].get("children", []):
+            if child not in tree:
+                tree.add(child)
+                queue.append(child)
+    return tree
+
+
+def _run_ancestors(creates, events, record):
+    """The ProcessCreate events of the sample's ancestors among `creates`, its parent first."""
+    proc_map = _process_map_from(_run_unique(creates, events), alert_procs={})
+    root = _run_root_key(proc_map, record)
+    by_start = {(str(e.get("pid")), e.get("timestamp")): e for e in creates if e.get("event_id") == 1}
+    chain, seen = [], {root}
+    key = proc_map[root].get("parent_key") if root else None
+    while key and key in proc_map and key not in seen:
+        seen.add(key)
+        node = proc_map[key]
+        ev = by_start.get((str(node.get("pid")), node.get("started")))
+        if ev:
+            chain.append(ev)
+        key = node.get("parent_key")
+    return chain
+
+
+def _run_pid_holders(proc_map, tree, events):
+    """The ProcessCreate events among `events` of processes outside the tree that took a tree process's PID after
+    it started. A later read no longer holds them, and without them the PID of their events would name the tree
+    process."""
+    starts, members = {}, set()
+    for key in tree:
+        node = proc_map[key]
+        starts.setdefault(str(node.get("pid")), []).append(_to_epoch(node.get("started")))
+        members.add((str(node.get("pid")), node.get("started")))
+    holders = []
+    for ev in events:
+        pid = str(ev.get("pid"))
+        if ev.get("event_id") != 1 or pid not in starts or (pid, ev.get("timestamp")) in members:
+            continue
+        t = _to_epoch(ev.get("timestamp"))
+        if t is not None and any(s is not None and s < t for s in starts[pid]):
+            holders.append(ev)
+    return holders
+
+
+def _run_tree_alerts(proc_map, tree):
+    """{tree instance key: its process from events_store["processes"]}, trimmed, in the format
+    `_process_map_from` takes as `alert_procs`. An alert process belongs to the instance its PID named when it was
+    first seen, if that runs the same image (as in `_process_map_from`)."""
+    instances = _PidInstances(proc_map)
+    out = {}
+    with store_lock:
+        for akey, aproc in events_store.get("processes", {}).items():
+            skey = instances.resolve(str(aproc.get("pid", akey)), aproc.get("first_seen"))
+            if skey not in tree:
+                continue
+            a_img = (aproc.get("image") or "").lower()
+            s_img = (proc_map[skey].get("image") or "").lower()
+            if a_img and s_img and a_img != s_img:
+                continue
+            entry = {f: aproc[f] for f in _RUN_ALERT_FIELDS if aproc.get(f) is not None}
+            entry["activity"] = dict(aproc.get("activity") or {})
+            entry["detonation_sources"] = list(aproc.get("detonation_sources") or [])
+            entry["alerts"] = [{"severity": a.get("severity"), "rule_name": a.get("rule_name"),
+                                "engine": a.get("engine"), "timestamp": a.get("timestamp")}
+                               for a in aproc.get("alerts", []) if isinstance(a, dict)]
+            out[skey] = entry
+    return out
+
+
+def _run_tree_alive(proc_map, tree, alive):
+    """Whether a process of the tree may still run: one without a ProcessTerminate that `alive` does not call
+    dead (None, cannot tell, counts as alive)."""
+    for key in tree:
+        node = proc_map[key]
+        if node.get("exit_time"):
+            continue
+        pid = node.get("pid")
+        if alive(int(pid) if str(pid).isdigit() else pid, _to_epoch(node.get("started"))) is not False:
+            return True
+    return False
+
+
+def _run_tree_step(record, now, read=None, alive=None):
+    """One pass of a run's watch at `now` (epoch): reads the Sysmon events since the last pass, adds those of the
+    sample's tree to `record` and refreshes its alert processes. A read that hits the event cap is continued from
+    its newest event on the next pass. Ends the watch (`state` done) when no process of the tree lives and nothing
+    new came for 60 s, or 30 min after the submission; a failed read or any error ends it as failed, in the record
+    and in the log. `read` is `_read_sysmon_events`, `alive` `_process_alive`; returns `record`."""
+    read = read or _read_sysmon_events
+    alive = alive or _process_alive
+    try:
+        submitted = _to_epoch(record.get("started_at"))
+        if submitted is None:
+            raise ValueError(f"the submission time {record.get('started_at')!r} is not a time")
+        last = _to_epoch(record.get("last_read"))
+        since = (last if last is not None else submitted) - _RUN_TREE_OVERLAP
+        fresh = read(max_events=_RUN_TREE_READ_MAX, event_ids=list(run_trees.RUN_EIDS), since=_run_local_iso(since),
+                     newest_first=False)
+        error = _run_read_error(fresh)
+        if error:
+            return _run_tree_end(record, "failed", error)
+        # A full read ends before `now`: the next one goes on from its newest event, not from now
+        newest = max((t for t in (_to_epoch(e.get("timestamp")) for e in fresh) if t is not None), default=None)
+        full = len(fresh) >= _RUN_TREE_READ_MAX
+        capped = full and newest is not None and newest > since + _RUN_TREE_OVERLAP
+        if full and not capped:
+            print(f"[runs] the watch of submission {record.get('submission_id')} read {len(fresh)} events that do not "
+                  f"reach past its last read: it goes on from now, the events in between are not read")
+        holders = record.setdefault("pid_holders", [])
+        events = _run_unique(record["ancestors"], holders, record["events"], fresh)
+        proc_map = _process_map_from(events, alert_procs={})
+        root = _run_root_key(proc_map, record)
+        added, tree = 0, set()
+        if root is not None:
+            if not record["events"]:
+                creates = read(max_events=4000, event_ids=[1])
+                error = _run_read_error(creates)
+                if error:
+                    return _run_tree_end(record, "failed", error)
+                record["ancestors"] = _run_ancestors(creates, events, record)
+            tree = _run_tree_keys(proc_map, root)
+            added = run_trees.merge_events(
+                record, run_trees.tree_events(events, root, _process_map_from, instances_from=_PidInstances))
+            run_trees.merge_events({"events": holders}, _run_pid_holders(proc_map, tree, fresh))
+            # the alert processes age out of events_store, and after a restart it is empty for a while:
+            # what a pass does not see again stays as the last pass saw it
+            record["alerts"] = {**record.get("alerts", {}), **_run_tree_alerts(proc_map, tree)}
+        if added or record.get("quiet_since") is None:
+            record["quiet_since"] = _run_local_iso(now)
+        record["last_read"] = _run_local_iso(newest if capped else now)
+        if (root is not None and not capped and now - _to_epoch(record["quiet_since"]) >= _RUN_TREE_QUIET
+                and not _run_tree_alive(proc_map, tree, alive)):
+            return _run_tree_end(record, "done", "exited")
+        if now >= submitted + _RUN_TREE_DEADLINE:
+            return _run_tree_end(record, "done", "timeout")
+    except Exception as e:
+        return _run_tree_end(record, "failed", str(e) or type(e).__name__)
+    return record
+
+
+def _run_tree_end(record, state, reason):
+    record["state"], record["ended_reason"] = state, reason
+    if state == "failed":
+        print(f"[runs] the watch of submission {record.get('submission_id')} failed: {reason}")
+    return record
+
+
+def _run_tree_watch(submission_id):
+    """The watch of one run, in a thread of its own: a pass every 30 s, the record saved after each, until the
+    pass ends it."""
+    try:
+        record = _run_trees.load(submission_id)
+    except Exception as e:
+        print(f"[runs] could not load the run of {submission_id}: {e}")
+        return
+    while record is not None and record.get("state") == "watching":
+        record = _run_tree_step(record, time.time())
+        try:
+            _run_trees.save(record)
+        except Exception as e:
+            print(f"[runs] could not save the run of {submission_id}: {e}")
+        if record.get("state") == "watching":
+            time.sleep(_RUN_TREE_INTERVAL)
+
+
+def _run_tree_start(submission):
+    """Save a new run record for `submission` and start its watch. Nothing of it can fail the submission."""
+    try:
+        _run_trees.save(run_trees.new_record(submission, time.time()))
+        threading.Thread(target=_run_tree_watch, args=(submission["id"],), daemon=True).start()
+    except Exception as e:
+        print(f"[runs] could not start the watch of submission {submission.get('id')}: {e}")
+
+
+def _run_trees_resume(now=None):
+    """At start: a watch the last web UI left running goes on while its 30 minutes last, else it ends as restart."""
+    now = time.time() if now is None else now
+    for record in _run_trees.watching():
+        try:
+            submitted = _to_epoch(record.get("started_at"))
+            if submitted is not None and now < submitted + _RUN_TREE_DEADLINE:
+                threading.Thread(target=_run_tree_watch, args=(record["submission_id"],), daemon=True).start()
+            else:
+                _run_trees.save(_run_tree_end(record, "done", "restart"))
+        except Exception as e:
+            print(f"[runs] could not resume the run of {record.get('submission_id')}: {e}")
+
+
 def _submission_index(subs, sha256, pid):
     """The index in `subs` (newest first) of the submission of the run of `sha256` as `pid`: the newest one of the
     sample that ran as this PID, or, without a PID, one of the sample that ran without; None when there is none."""
@@ -993,6 +1291,76 @@ def _submission_for(sha256, pid):
         subs = _load_submissions()
     i = _submission_index(subs, sha256, pid)
     return subs[i] if i is not None else None
+
+
+def _run_start(sub):
+    """When the run of the submission `sub` started (epoch): when its agent answered with the PID, else, for a
+    submission recorded before that was kept, its timestamp; None when neither is a time."""
+    return _to_epoch(sub.get("agent_started_at") or sub.get("timestamp"))
+
+
+def _run_window(subs, submission):
+    """(since, until) in epoch seconds of the run of `submission`: its start (`_run_start`), and the start of the
+    next run of the same file as the same PID among `subs` (None when there is none). since is None when its time
+    cannot be read."""
+    since = _run_start(submission)
+    if since is None:
+        return None, None
+    sha = str(submission.get("sha256") or "").lower()
+    pid = str(submission.get("agent_pid") or "")
+    later = [t for t in (_run_start(sub) for sub in subs
+                         if isinstance(sub, dict) and str(sub.get("sha256") or "").lower() == sha
+                         and str(sub.get("agent_pid") or "") == pid)
+             if t is not None and t > since]
+    return since, (min(later) if later else None)
+
+
+_MEMORY_RESULT_TOOLS = (("hsb", "hunt_sleeping_beacons"), ("beaconeye", "beaconeye"), ("aether", "aether"),
+                        ("syscalls", "syscalls"), ("processdump", "process_dump"), ("exitcapture", "exit_capture_result"))
+
+
+def _memory_results_for(pid, sha256, since=None, until=None):
+    """The live-memory scan results of the run of `sha256` as `pid`, under the names of /api/detonation/results,
+    only those that exist. With `since`/`until` (`_run_window`) those stored during that run, else the 6 h rule of
+    `_ResultStore.lookup`."""
+    out = {}
+    for tool, name in _MEMORY_RESULT_TOOLS:
+        hit = _beacon_results_cache.lookup(tool, pid, sha256, since=since, until=until)
+        if hit:
+            out[name] = hit
+    return out
+
+
+def _run_info(sub):
+    return {"submission_id": sub.get("id"), "submitted_at": sub.get("timestamp"), "filename": sub.get("filename"),
+            "sha256": sub.get("sha256"), "agent_pid": sub.get("agent_pid")}
+
+
+def _run_of(node, subs):
+    """The run of a submission among `subs` that the process `node` is, as `_run_info`, or None. A run is the
+    process with the submission's agent PID that started (an alert-only process: was first seen) inside
+    `_RUN_TREE_ROOT_WINDOW` of its start (`_run_start`), running the submitted file: its image SHA256, or, without
+    hashes, its file name."""
+    started = _to_epoch(node.get("started") or node.get("first_seen"))
+    if started is None:
+        return None
+    pid = str(node.get("pid") or "")
+    sha = _extract_sha256(node.get("hashes"))
+    name = (_basename(node.get("image") or "") or node.get("name") or "").lower()
+    for sub in subs:
+        if not isinstance(sub, dict) or not sub.get("agent_pid") or str(sub["agent_pid"]) != pid:
+            continue
+        submitted = _run_start(sub)
+        if submitted is None or not (submitted + _RUN_TREE_ROOT_WINDOW[0] <= started
+                                     <= submitted + _RUN_TREE_ROOT_WINDOW[1]):
+            continue
+        if sha:
+            if sha != str(sub.get("sha256") or "").lower():
+                continue
+        elif not name or name != _basename(str(sub.get("filename") or "")).lower():
+            continue
+        return _run_info(sub)
+    return None
 
 
 def _store_submission_verdict(sha256, pid, verdict):
@@ -2225,16 +2593,22 @@ def api_service_configs():
     return jsonify(result)
 
 
-# Cache for rustinel process check (avoid spawning powershell on every request)
+# How long the sc/tasklist answer of a status check below is kept, when the Windows API (win_procs) gives none
+_STATUS_FALLBACK_TTL = 60
+
+# Cache for rustinel process check (avoid spawning tasklist on every request)
 _rustinel_proc_cache = {"online": False, "checked_at": 0}
 
 
 def _is_rustinel_running():
-    """Fast check if Rustinel is running (cached for 5s).
-    Uses tasklist (native, instant) instead of PowerShell (4s+ cold start).
+    """Fast check if Rustinel is running: a process snapshot through the Windows API, or, when that gives no
+    answer, tasklist (cached for 60 s).
     """
+    running = win_procs.image_running("rustinel.exe")
+    if running is not None:
+        return running
     now = time.time()
-    if now - _rustinel_proc_cache["checked_at"] < 5:
+    if 0 <= now - _rustinel_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _rustinel_proc_cache["online"]
     try:
         result = _run_cmd(
@@ -2272,16 +2646,23 @@ def _get_rustinel_process():
 _sysmon_proc_cache = {"online": False, "checked_at": 0}
 
 
+_SYSMON_SERVICES = ("Sysmon64a", "Sysmon64")    # ARM64 first, then x86/x64
+
+
 def _is_sysmon_running():
-    """Fast check if Sysmon service is running (cached for 10s).
-    Uses 'sc query' (native, instant) instead of PowerShell (4s+ cold start).
-    Checks Sysmon64a (ARM64) first, then Sysmon64 (x86/x64).
+    """Fast check if the Sysmon service is running: its state through the Windows API, or, when that gives no
+    answer, 'sc query' (cached for 60 s).
     """
+    states = [win_procs.service_state(name) for name in _SYSMON_SERVICES]
+    if "running" in states:
+        return True
+    if None not in states:
+        return False
     now = time.time()
-    if now - _sysmon_proc_cache["checked_at"] < 10:
+    if 0 <= now - _sysmon_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _sysmon_proc_cache["online"]
     try:
-        for svc_name in ("Sysmon64a", "Sysmon64"):
+        for svc_name in _SYSMON_SERVICES:
             result = _run_cmd(
                 ["sc", "query", svc_name],
                 timeout=5
@@ -2304,11 +2685,16 @@ _fibratus_proc_cache = {"online": False, "checked_at": 0}
 
 
 def _is_fibratus_running():
-    """Check if Fibratus is running as a service or process (cached for 10s).
-    Uses 'sc query' + tasklist (native, instant) instead of PowerShell (4s+ cold start).
+    """Check if Fibratus is running as a service or process: through the Windows API, or, when that gives no
+    answer, 'sc query' + tasklist (cached for 60 s).
     """
+    if win_procs.service_state("fibratus") == "running":
+        return True
+    running = win_procs.image_running("fibratus.exe")
+    if running is not None:
+        return running
     now = time.time()
-    if now - _fibratus_proc_cache["checked_at"] < 10:
+    if 0 <= now - _fibratus_proc_cache["checked_at"] < _STATUS_FALLBACK_TTL:
         return _fibratus_proc_cache["online"]
     try:
         # First try service check (fast)
@@ -2691,33 +3077,55 @@ def _proc_max_severity(proc):
     return best
 
 
+_PROCESS_MAP_TTL = 5         # seconds a built process map is handed out again before Sysmon is read anew
+_process_map_lock = threading.Lock()
+_process_map_cache = {"at": None, "map": None, "events": None}
+
+
 def _build_full_process_map():
     """Merge the authoritative Sysmon EID-1 process tree with alert-derived
     enrichment into a single {pid(str): proc} map with a `children` list.
 
     Returns (proc_map, sysmon_events) where sysmon_events is the raw event list
     (all relevant EIDs) so the caller can attach scoped activity. If Sysmon is
-    unavailable locally, falls back to the alert-only process tree.
+    unavailable locally, falls back to the alert-only process tree. The result is
+    kept for 5 s (each read starts a wevtutil); every caller gets a copy of its own.
     """
-    sysmon_events = []
-
-    if _is_sysmon_running():
-        # One PowerShell call covering process-create + all activity EIDs we render.
-        sysmon_events = _read_sysmon_events(
-            max_events=4000,
-            event_ids=[1, 3, 8, 11, 12, 13, 14, 22],
-        )
-        if not isinstance(sysmon_events, list):
+    with _process_map_lock:
+        held = _process_map_cache
+        now = time.time()
+        if held["at"] is None or not 0 <= now - held["at"] < _PROCESS_MAP_TTL:
             sysmon_events = []
-        # Events with an "error" key mean the query failed — ignore them.
-        sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
+            if _is_sysmon_running():
+                # One query covering process-create + all activity EIDs we render.
+                sysmon_events = _read_sysmon_events(
+                    max_events=4000,
+                    event_ids=[1, 3, 8, 11, 12, 13, 14, 22],
+                )
+                if not isinstance(sysmon_events, list):
+                    sysmon_events = []
+                # Events with an "error" key mean the query failed — ignore them.
+                sysmon_events = [e for e in sysmon_events if isinstance(e, dict) and "error" not in e]
+            held.update(at=now, map=_process_map_from(sysmon_events), events=sysmon_events)
+        return _process_map_copy(held["map"]), list(held["events"])
 
-    return _process_map_from(sysmon_events), sysmon_events
+
+def _process_map_copy(proc_map):
+    """A copy of `proc_map` whose nodes, with their children lists and activity counts, are the caller's own."""
+    out = {}
+    for key, node in proc_map.items():
+        node = dict(node)
+        for field in ("children", "activity", "detonation_sources"):
+            if isinstance(node.get(field), (list, dict)):
+                node[field] = copy.copy(node[field])
+        out[key] = node
+    return out
 
 
-def _process_map_from(sysmon_events):
+def _process_map_from(sysmon_events, alert_procs=None):
     """The {key: proc} map with `children` links of `_build_full_process_map`, from the Sysmon events given
-    (their ProcessCreate and ProcessTerminate records) merged with the alert tree."""
+    (their ProcessCreate and ProcessTerminate records) merged with the alert tree. `alert_procs` is that
+    {key: proc} tree; without it the live one in `events_store` is used."""
     proc_map = {}
     if sysmon_events:
         # One node per ProcessCreate (EID 1): each is a distinct process,
@@ -2768,8 +3176,9 @@ def _process_map_from(sysmon_events):
                     proc_map[k]["exit_time"] = ev.get("timestamp")
 
     # Merge alert-derived enrichment (threats, severity, detonation, activity).
-    with store_lock:
-        alert_procs = dict(events_store.get("processes", {}))
+    if alert_procs is None:
+        with store_lock:
+            alert_procs = dict(events_store.get("processes", {}))
 
     sysmon_instances = _PidInstances(proc_map)
     for akey, aproc in alert_procs.items():
@@ -2892,6 +3301,7 @@ def api_process_graph():
         down_depth: descendant depth to expand (default 0 = unlimited)
         up_depth: ancestor levels to include (default 0 = all the way to root)
         max_nodes: safety cap on total process nodes (default 400)
+        run: submission id: the tree saved during that run instead of the live log
 
     Returns the root's ancestor chain + descendant subtree plus the network,
     DNS, file, registry, injection and named pipe activity scoped to that
@@ -2904,9 +3314,11 @@ def api_process_graph():
     down_depth = request.args.get("down_depth", 0, type=int)
     up_depth = request.args.get("up_depth", 0, type=int)
     max_nodes = request.args.get("max_nodes", 400, type=int)
+    run_id = request.args.get("run") or None
+    record = _run_trees.load(run_id) if run_id else None
 
     # If Sysmon is offline locally, proxy to the VM (same codebase there).
-    if not _is_sysmon_running() and VM_WEBUI_URL:
+    if record is None and not _is_sysmon_running() and VM_WEBUI_URL:
         try:
             r = _vm_get("/api/process-graph",
                              params=request.args, timeout=15)
@@ -2915,24 +3327,57 @@ def api_process_graph():
         except Exception:
             pass
 
-    proc_map, sysmon_events = _build_full_process_map()
+    if run_id:
+        if record is None:
+            return jsonify(_graph_not_found(root_pid, f"Saved run {run_id} not found")), 404
+        events = record.get("ancestors", []) + record.get("events", [])
+        proc_map = _run_process_map(record)
+        body, status = _graph_payload(proc_map, events, root_pid, down_depth, up_depth,
+                                      max_nodes, at=request.args.get("at"), pipe_events=events)
+        if status == 200:
+            body.update(source="saved run", run=run_id, saved_at=record.get("last_read"),
+                        ended_reason=record.get("ended_reason"))
+            sample = body["processes"].get(_run_root_key(proc_map, record))
+            if sample is not None:
+                sample["run"] = _run_info(dict(record, id=record.get("submission_id"),
+                                               timestamp=record.get("started_at")))
+        return jsonify(body), status
 
+    proc_map, sysmon_events = _build_full_process_map()
+    body, status = _graph_payload(proc_map, sysmon_events, root_pid, down_depth, up_depth, max_nodes,
+                                  at=request.args.get("at"))
+    return jsonify(body), status
+
+
+def _run_process_map(record):
+    """The process map of a saved run: its ancestors and events, enriched with the alert processes it saved."""
+    return _process_map_from(record.get("ancestors", []) + record.get("events", []),
+                             alert_procs=dict(record.get("alerts") or {}))
+
+
+def _graph_not_found(root_pid, error):
+    return {
+        "error": error,
+        "root_pid": root_pid,
+        "processes": {}, "network": [], "dns": [],
+        "files": [], "registry": [], "injections": [], "pipes": [],
+    }
+
+
+def _graph_payload(proc_map, sysmon_events, root_pid, down_depth, up_depth, max_nodes, at=None, pipe_events=None):
+    """The /api/process-graph body around `root_pid` in `proc_map`, and its status: (body, 200), or (body, 404)
+    when no process is found. The activity comes from `sysmon_events`; the named pipes from the EID 17/18 among
+    `pipe_events`, or, without them, from a query of the live log (`_graph_pipes`)."""
     # "pid" may be an instance key ("1234@1789...") or a plain PID. With `at`
     # (e.g. an alert's timestamp) a plain PID resolves to the process that
     # had it at that moment rather than its newest holder.
-    at = request.args.get("at")
     if at or root_pid not in proc_map:
         resolved = _PidInstances(proc_map).resolve_key(root_pid, at)
         if resolved:
             root_pid = resolved
 
     if root_pid not in proc_map:
-        return jsonify({
-            "error": f"Process {root_pid} not found",
-            "root_pid": root_pid,
-            "processes": {}, "network": [], "dns": [],
-            "files": [], "registry": [], "injections": [], "pipes": [],
-        }), 404
+        return _graph_not_found(root_pid, f"Process {root_pid} not found"), 404
 
     selected = {}  # pid -> role metadata
 
@@ -2986,6 +3431,14 @@ def api_process_graph():
     scan_by_sha, _ = _scan_index()
     for node in processes.values():
         node["scans"] = _scans_for_node(node, scan_by_sha)
+    # the run of a submission each process is, which is where its memory scans are found
+    try:
+        with submissions_lock:
+            subs = _load_submissions()
+    except Exception:
+        subs = []
+    for node in processes.values():
+        node["run"] = _run_of(node, subs)
 
     # Scope activity events to the selected process instances. Events carry a
     # PID and a time; the instance alive at that time owns the event, so a
@@ -3024,8 +3477,11 @@ def api_process_graph():
                                    "target_image": ev.get("target_image", ""),
                                    "timestamp": ts})
 
-    pipes, pipes_truncated, pipes_error = _graph_pipes(proc_map, selected, instances)
-    return jsonify({
+    if pipe_events is None:
+        pipes, pipes_truncated, pipes_error = _graph_pipes(proc_map, selected, instances)
+    else:
+        pipes, pipes_truncated, pipes_error = _graph_pipes_of(pipe_events, selected, instances)
+    return {
         "root_pid": root_pid,
         "truncated": truncated,
         "node_count": len(processes),
@@ -3038,7 +3494,7 @@ def api_process_graph():
         "pipes": pipes,
         "pipes_truncated": pipes_truncated,
         **({"pipes_error": pipes_error} if pipes_error else {}),
-    })
+    }, 200
 
 
 _GRAPH_PIPE_MAX_PIDS = 50
@@ -3109,29 +3565,46 @@ def _graph_pipes(proc_map, selected, instances):
         raw = raw if isinstance(raw, list) else []
         if len(raw) >= _GRAPH_PIPE_MAX_EVENTS:
             truncated = True
-        for ev in raw:
-            if isinstance(ev, dict) and "error" in ev:
-                errors.append(str(ev["error"]))
-                continue
-            if not isinstance(ev, dict) or \
-                    ev.get("type") not in ("PipeCreated", "PipeConnected") or \
-                    pipe_analysis.is_ignored(ev, self_pid):
-                continue
-            ts = ev.get("timestamp", "")
-            key = instances.resolve(ev.get("pid"), ts)
-            if key not in selected:
-                continue
-            name = pipe_analysis.canonical_name(ev.get("pipe") or "")
-            action = "created" if ev["type"] == "PipeCreated" else "connected"
-            if (key, name, action, ts) in seen:
-                continue
-            seen.add((key, name, action, ts))
-            hit = pipe_analysis.match_signature(name, sigs)
-            out.append({"key": key, "pid": str(ev.get("pid")), "pipe": name,
-                        "action": action, "family": hit["family"] if hit else None,
-                        "timestamp": ts})
+        errors += _graph_pipe_rows(raw, selected, instances, sigs, self_pid, seen, out)
     out.sort(key=lambda p: _to_epoch(p["timestamp"]) or 0.0)
     return out, truncated, (errors[0] if errors and not out else None)
+
+
+def _graph_pipes_of(events, selected, instances):
+    """`_graph_pipes` from the EID 17/18 among `events` (a saved run) instead of a query of the live log."""
+    out = []
+    _graph_pipe_rows([e for e in events if isinstance(e, dict) and e.get("event_id") in (17, 18)], selected,
+                     instances, pipe_analysis.default_signatures(), None, set(), out)
+    out.sort(key=lambda p: _to_epoch(p["timestamp"]) or 0.0)
+    return out, False, None
+
+
+def _graph_pipe_rows(raw, selected, instances, sigs, self_pid, seen, out):
+    """Append to `out` the graph's pipe entry of each pipe event in `raw` that a selected instance made, once per
+    (instance, pipe, action, time) in `seen`; returns the errors among `raw`."""
+    errors = []
+    for ev in raw:
+        if isinstance(ev, dict) and "error" in ev:
+            errors.append(str(ev["error"]))
+            continue
+        if not isinstance(ev, dict) or \
+                ev.get("type") not in ("PipeCreated", "PipeConnected") or \
+                pipe_analysis.is_ignored(ev, self_pid):
+            continue
+        ts = ev.get("timestamp", "")
+        key = instances.resolve(ev.get("pid"), ts)
+        if key not in selected:
+            continue
+        name = pipe_analysis.canonical_name(ev.get("pipe") or "")
+        action = "created" if ev["type"] == "PipeCreated" else "connected"
+        if (key, name, action, ts) in seen:
+            continue
+        seen.add((key, name, action, ts))
+        hit = pipe_analysis.match_signature(name, sigs)
+        out.append({"key": key, "pid": str(ev.get("pid")), "pipe": name,
+                    "action": action, "family": hit["family"] if hit else None,
+                    "timestamp": ts})
+    return errors
 
 
 @app.route("/api/pipes")
@@ -3409,7 +3882,7 @@ def api_graph_samples():
 
 @app.route("/api/sysmon")
 def api_sysmon():
-    """Get recent Sysmon events from Windows Event Log."""
+    """Get recent Sysmon events from Windows Event Log; with `run`, the events saved during that submission's run."""
     max_events = request.args.get("max", 100, type=int)
     since = request.args.get("since")
     pid = request.args.get("pid", type=int)
@@ -3419,23 +3892,49 @@ def api_sysmon():
     # Support comma-separated event IDs (e.g. "1,3,11")
     event_ids = [int(x) for x in event_id_raw.split(",") if x.strip().isdigit()] if event_id_raw else []
     event_id = event_ids[0] if len(event_ids) == 1 else None
+    run_id = request.args.get("run") or None
+    record = _run_trees.load(run_id) if run_id else None
+    if record is not None:
+        return jsonify(_run_sysmon_events(record, max_events=max_events, since=since, until=until, pid=pid,
+                                          parent_pid=parent_pid, event_ids=event_ids))
 
     # If Sysmon not available locally, proxy from VM
     if not _is_sysmon_running():
         try:
             params = {k: v for k, v in {"max": max_events, "since": since, "pid": pid,
                                         "parent_pid": parent_pid, "until": until,
-                                        "event_id": event_id_raw or None}.items() if v is not None}
+                                        "event_id": event_id_raw or None, "run": run_id}.items() if v is not None}
             r = _vm_get("/api/sysmon", params=params, timeout=10)
             if r.status_code == 200:
                 return jsonify(r.json())
         except Exception:
             pass
         return jsonify([{"error": f"Sysmon not available locally and VM ({VM_IP}) unreachable."}])
+    if run_id:
+        return jsonify([{"error": f"Saved run {run_id} not found"}]), 404
 
     events = _read_sysmon_events(max_events=max_events, since=since, pid=pid, event_id=event_id,
                                  event_ids=event_ids, parent_pid=parent_pid, until=until)
     return jsonify(events)
+
+
+def _run_sysmon_events(record, max_events=100, since=None, until=None, pid=None, parent_pid=None, event_ids=()):
+    """The events of a saved run that `_read_sysmon_events` would select with these filters, newest first."""
+    lo, hi = _to_epoch(since) if since else None, _to_epoch(until) if until else None
+    out = []
+    for ev in record.get("events", []):
+        t = _to_epoch(ev.get("timestamp"))
+        if event_ids and ev.get("event_id") not in event_ids:
+            continue
+        if pid and str(ev.get("pid")) != str(pid):
+            continue
+        if parent_pid and str(ev.get("parent_pid")) != str(parent_pid):
+            continue
+        if (lo is not None and (t is None or t < lo)) or (hi is not None and (t is None or t >= hi)):
+            continue
+        out.append(ev)
+    out.sort(key=lambda e: _to_epoch(e.get("timestamp")) or 0.0, reverse=True)
+    return out[:max(1, min(int(max_events or 100), 5000))]
 
 
 # --- ETW Browser ---
@@ -3866,6 +4365,11 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
             item["_EventId"] = int(eid.text) if eid is not None else 0
         except (TypeError, ValueError):
             item["_EventId"] = 0
+        rid = ev.find(f"{ns}System/{ns}EventRecordID")
+        try:
+            item["_RecordId"] = int(rid.text) if rid is not None else None
+        except (TypeError, ValueError):
+            item["_RecordId"] = None
         # SystemTime is UTC with 7 fractional digits; callers (and the
         # previous PowerShell path) use local time with an offset.
         st = tc.get("SystemTime", "") if tc is not None else ""
@@ -3885,6 +4389,7 @@ def _read_sysmon_events(max_events=100, since=None, pid=None, event_id=None, eve
         event = {
             "timestamp": item.get("_TimeCreated", ""),
             "event_id": eid,
+            "record_id": item.get("_RecordId"),
             "pid": item.get("ProcessId"),
             "image": item.get("Image", ""),
             "user": item.get("User", ""),
@@ -4494,6 +4999,7 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
 
     # Submit to DetonatorAgent
     agent_pid = None
+    agent_started_at = None
     agent_file_path = None
     exit_capture_armed_at = None
     agent_failed = False
@@ -4519,6 +5025,8 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
                 agent_data = r.json() if r.ok else {}
                 if isinstance(agent_data, dict):
                     agent_pid = agent_data.get("pid")
+                    if agent_pid:
+                        agent_started_at = datetime.datetime.now().isoformat()
                     agent_file_path = agent_data.get("file_path") or agent_data.get("path")
         except Exception as e:
             results["agent"] = {"status": 502, "error": str(e)}
@@ -4648,7 +5156,11 @@ def _submit_run(results, target, filename, file_bytes, file_sha256, network_sess
     }
 
     # Record submission in history
-    _record_submission(filename, file_sha256, len(file_bytes), target, results, **stamp)
+    entry = _record_submission(filename, file_sha256, len(file_bytes), target, results,
+                               agent_started_at=agent_started_at, **stamp)
+    # Keep the sample's process tree while it runs, where Sysmon sees it
+    if entry.get("agent_pid") and _is_sysmon_running():
+        _run_tree_start(entry)
 
     return results, 200
 
@@ -4769,27 +5281,15 @@ def api_detonation_results():
     if info is not None:
         results["litterbox_info"] = info
 
-    # --- Memory scan results (from async cache) ---
-    _rs = _beacon_results_cache
-    hsb_result = _rs.lookup("hsb", pid, sha256)
-    beaconeye_result = _rs.lookup("beaconeye", pid, sha256)
-    aether_result = _rs.lookup("aether", pid, sha256)
-    syscalls_result = _rs.lookup("syscalls", pid, sha256)
-    processdump_result = _rs.lookup("processdump", pid, sha256)
-    exitcapture_result = _rs.lookup("exitcapture", pid, sha256)
-
-    if hsb_result:
-        results["hunt_sleeping_beacons"] = hsb_result
-    if beaconeye_result:
-        results["beaconeye"] = beaconeye_result
-    if aether_result:
-        results["aether"] = aether_result
-    if syscalls_result:
-        results["syscalls"] = syscalls_result
-    if processdump_result:
-        results["process_dump"] = processdump_result
-    if exitcapture_result:
-        results["exit_capture_result"] = exitcapture_result
+    # --- Memory scan results (from async cache), those of this run's submission when it has one ---
+    try:
+        with submissions_lock:
+            subs = _load_submissions()
+    except Exception:
+        subs = []
+    run_index = _submission_index(subs, sha256, pid) if pid else None
+    window = _run_window(subs, subs[run_index]) if run_index is not None else (None, None)
+    results.update(_memory_results_for(pid, sha256, *window))
 
     # --- The network report imported for this sample (stored masked, sent without its events) ---
     network_report = _net_report_for_sample(sha256)
@@ -4820,11 +5320,6 @@ def api_detonation_results():
     # its verdict.
     pid_window = None
     if pid:
-        try:
-            with submissions_lock:
-                subs = _load_submissions()
-        except Exception:
-            subs = []
         starts = sorted(
             t for t in (_to_epoch(sub.get("timestamp")) for sub in subs
                         if str(sub.get("agent_pid")) == str(pid)
@@ -4961,6 +5456,20 @@ def api_detonation_results():
     results["submission_posture"] = posture if isinstance(posture, dict) else None
 
     return jsonify(results)
+
+
+@app.route("/api/detonation/memory")
+def api_detonation_memory():
+    """The live-memory scan results of one run, under the names of /api/detonation/results, without asking
+    LitterBox or the agent. Param: submission (id); 404 for an unknown one."""
+    submission_id = request.args.get("submission", "")
+    with submissions_lock:
+        subs = _load_submissions()
+    sub = next((s for s in subs if isinstance(s, dict) and submission_id and s.get("id") == submission_id), None)
+    if sub is None:
+        return jsonify({"error": f"submission {submission_id or '?'} not found"}), 404
+    return jsonify({"submission": submission_id,
+                    **_memory_results_for(sub.get("agent_pid"), sub.get("sha256"), *_run_window(subs, sub))})
 
 
 _net_beacon_cache = {}          # pid -> (fetched_at, result)
@@ -7470,7 +7979,7 @@ class _ResultStore:
         with self._lock:
             return key in self._mem or key in self._index
 
-    def lookup(self, tool, pid=None, sha256=None, max_pid_age=6 * 3600):
+    def lookup(self, tool, pid=None, sha256=None, max_pid_age=6 * 3600, since=None, until=None):
         """Newest matching result, or None.
 
         With a SHA256, a PID entry from a different sample is ignored, and a SHA256 entry of another PID likewise:
@@ -7486,9 +7995,17 @@ class _ResultStore:
         same, since recycled, PID was handed to the new run. Adding the hash made the lookup more permissive than
         leaving it out, which is the opposite of what this is for. Found in an adversarial review; Windows
         recycles PIDs freely, and /api/detonation/results is the route that asks with both.
+
+        `since` (epoch: the run's submission) replaces the age: an entry counts from `since - 60` on, and with
+        `until` (the next run of the same file as the same PID) only before `until - 60`, so a run of days ago
+        keeps its results and a later run does not lend it its own.
         """
         candidates = []
-        fresh = lambda meta: not pid or time.time() - meta.get("stored_at", 0) <= max_pid_age
+        if since is not None:
+            fresh = lambda meta: since - 60 <= meta.get("stored_at", 0) and (
+                until is None or meta.get("stored_at", 0) < until - 60)
+        else:
+            fresh = lambda meta: not pid or time.time() - meta.get("stored_at", 0) <= max_pid_age
         if sha256:
             hit = self._entry(f"{tool}_{sha256}")
             # no PID asked: take it. A PID asked: only when the entry is that run's, or belongs to no run at all
@@ -20482,6 +20999,7 @@ if __name__ == "__main__":
     print(f"    Agent API:       {DETONATOR_AGENT_API}")
     print(f"    LitterBox:       {LITTERBOX_API}")
     _fw_keep_call_log()
+    _run_trees_resume()
 
     # 0.0.0.0 keeps the UI reachable from the host over the VM network; set
     # WEBUI_HOST=127.0.0.1 to restrict it to the VM itself.
