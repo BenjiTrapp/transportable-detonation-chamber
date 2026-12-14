@@ -25,7 +25,7 @@ _ERROR_INVALID_PARAMETER = 87                # what OpenProcess says for a PID n
 _STILL_ACTIVE = 259
 _FILETIME_UNIX_OFFSET = 11644473600          # seconds from 1601-01-01 to 1970-01-01
 
-_START_SLACK = 2                             # seconds a process's start may differ from the one asked for
+_START_SLACK = 2                             # seconds a process may start after the start asked for and still be it
 
 
 class _SERVICE_STATUS_PROCESS(ctypes.Structure):
@@ -70,8 +70,9 @@ def image_running(image_name):
 
 def process_alive(pid, started_epoch):
     """Whether the process `pid` that started at `started_epoch` (Unix epoch, None: any start) still runs: False
-    when no process has the PID or the one that has it started more than 2 s apart (it is another process); None
-    off Windows or when Windows cannot tell."""
+    when no process has the PID or the one that has it started more than 2 s after `started_epoch` (it is another
+    process that got the PID again). An earlier start is the same process: `started_epoch` is Sysmon's TimeCreated,
+    written after the real start, at times seconds after. None off Windows or when Windows cannot tell."""
     if not _WINDOWS:
         return None
     try:
@@ -80,7 +81,7 @@ def process_alive(pid, started_epoch):
         return None
     if started is None:
         return False
-    return started_epoch is None or abs(started - started_epoch) <= _START_SLACK
+    return started_epoch is None or started - started_epoch <= _START_SLACK
 
 
 _dlls = {}

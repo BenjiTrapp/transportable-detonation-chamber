@@ -23,6 +23,8 @@ def test_process_alive_rejects_a_reused_pid(monkeypatch):
     assert win_procs.process_alive(4072, None) is True
     # the PID belongs to a process that started later: the one asked for has gone
     assert win_procs.process_alive(4072, 990.0) is False
+    # Sysmon's TimeCreated comes after the real start, at times by seconds: an earlier real start is the same process
+    assert win_procs.process_alive(4072, 1010.0) is True
     monkeypatch.setattr(win_procs, "_start_time", lambda pid: None)
     assert win_procs.process_alive(4072, 1000.0) is False
 
