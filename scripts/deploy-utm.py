@@ -84,6 +84,7 @@ FILES = {
     "webui/dashboards.py": r"C:\DetonationChamberUI\dashboards.py",
     "webui/run_trees.py": r"C:\DetonationChamberUI\run_trees.py",
     "webui/win_procs.py": r"C:\DetonationChamberUI\win_procs.py",
+    "webui/ppl_kd.py": r"C:\DetonationChamberUI\ppl_kd.py",
     "webui/rizin_sessions.py": r"C:\DetonationChamberUI\rizin_sessions.py",
     "webui/rizin_emulation.py": r"C:\DetonationChamberUI\rizin_emulation.py",
     "webui/tool_updates.py": r"C:\DetonationChamberUI\tool_updates.py",
