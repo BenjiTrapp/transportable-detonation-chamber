@@ -8008,7 +8008,7 @@ async function openAgentDetail() {
             if (executed.length > 0) {
                 let recent = '<div class="detail-section"><div class="detail-section-title">RECENT DETONATIONS</div><div class="det-recent-list">';
                 executed.slice(0, 8).forEach(s => {
-                    const args = [s.litterbox_hash, s.sha256, s.agent_pid, s.filename].map(jsArg).join(', ');
+                    const args = [s.litterbox_hash, s.sha256, s.agent_pid, s.filename, s.id].map(jsArg).join(', ');
                     const ts = s.timestamp ? new Date(s.timestamp).toLocaleString('en-GB', {hour12:false}) : '';
                     const vlabel = s.verdict && s.verdict.label ? s.verdict.label : '';
                     const vcls = vlabel === 'MALICIOUS' ? 'malicious' : (vlabel === 'SUSPICIOUS' ? 'suspicious' : 'clean');
@@ -8155,7 +8155,7 @@ async function viewLitterboxResult(hash) {
     setDetailBody(html);
 }
 
-async function viewDetonationResult(lbHash, sha256, pid, filename) {
+async function viewDetonationResult(lbHash, sha256, pid, filename, submissionId) {
     const displayHash = sha256 || lbHash || 'unknown';
     pushDetailHistory('detonation-result', displayHash);
     setDetailHeader('Analysis', 'background:rgba(var(--accent-purple-rgb), 0.15);color:var(--accent-purple)', 'Detonation Results', (filename || displayHash.substring(0, 12) + '...'));
@@ -8177,6 +8177,8 @@ async function viewDetonationResult(lbHash, sha256, pid, filename) {
         if (pid) params.set('pid', pid);
         if (lbHash) params.set('litterbox_hash', lbHash);
         if (filename) params.set('filename', filename);
+        // The run it was opened for: an earlier run of the same file as the same PID is not the newest
+        if (submissionId) params.set('submission', submissionId);
         const resp = await fetch(`/api/detonation/results?${params}`);
         if (resp.ok) {
             const data = await resp.json();
@@ -10550,9 +10552,9 @@ function submissionResultArgs(sub) {
     const text = value => (value === null || value === undefined ? '' : String(value));
     const lbHash = sub.litterbox_hash || sub.sha256;
     if (lbHash && (sub.target === 'litterbox' || sub.target === 'both' || sub.litterbox_status === 'success')) {
-        return [lbHash, sub.sha256, sub.agent_pid, sub.filename].map(text);
+        return [lbHash, sub.sha256, sub.agent_pid, sub.filename, sub.id].map(text);
     }
-    return sub.sha256 || sub.agent_pid ? ['', sub.sha256, sub.agent_pid, sub.filename].map(text) : null;
+    return sub.sha256 || sub.agent_pid ? ['', sub.sha256, sub.agent_pid, sub.filename, sub.id].map(text) : null;
 }
 
 // --- VERDICT HISTORY of the Submit tab ---
@@ -12443,7 +12445,7 @@ async function loadGraphMemoryScans(node) {
     if (!target || target.dataset.run !== id) return;
     target.innerHTML = renderGraphMemoryScans(run, data);
     target.querySelector('.gd-memory-full')?.addEventListener('click',
-        () => viewDetonationResult(null, run.sha256, run.agent_pid, run.filename));
+        () => viewDetonationResult(null, run.sha256, run.agent_pid, run.filename, run.submission_id));
 }
 
 function renderGraphMemoryScans(run, data) {

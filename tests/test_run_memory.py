@@ -58,6 +58,37 @@ def test_memory_of_a_later_run_is_not_shown_for_the_earlier(tdc, client, monkeyp
     assert client.get("/api/detonation/memory?submission=nosuch").status_code == 404
 
 
+def test_the_results_of_a_named_submission_are_that_runs(tdc, client, monkeypatch):
+    """Full results of the earlier of two runs of the same file as the same PID: its memory window, its alerts and
+    its verdict, not those of the newest run."""
+    _offline(tdc, monkeypatch)
+    now = datetime.datetime.now().timestamp()
+    first = _submission(id="first", timestamp=_local(now - 3600))
+    second = _submission(id="second", timestamp=_local(now - 600))
+    subs = [second, first]
+    monkeypatch.setattr(tdc, "_load_submissions", lambda: [dict(s) for s in subs])
+    kept = {}
+    monkeypatch.setattr(tdc, "_save_submissions", lambda new: kept.update({s["id"]: s.get("verdict") for s in new}))
+    _put_at(tdc, monkeypatch, now - 300, "aether", AETHER, 4072, SHA)
+    with tdc.store_lock:
+        tdc.events_store["alerts"] = [
+            dict(make_alert(1, 4072, _local(now - 3500), r"C:\x\sample.exe"), timestamp=_local(now - 3500)),
+            dict(make_alert(2, 4072, _local(now - 500), r"C:\x\sample.exe"), timestamp=_local(now - 500)),
+        ]
+
+    earlier = client.get(f"/api/detonation/results?sha256={SHA}&pid=4072&submission=first").get_json()
+    assert "aether" not in earlier, "the later run's scan is not the earlier run's"
+    assert [a["id"] for a in earlier["fibratus_alerts"]] == [tdc.events_store["alerts"][0]["id"]]
+    assert kept["first"] and kept["second"] is None, "the verdict is kept on the run it was computed for"
+
+    newest = client.get(f"/api/detonation/results?sha256={SHA}&pid=4072").get_json()
+    assert newest["aether"]["evidence"]["score"] == 72
+    assert [a["id"] for a in newest["fibratus_alerts"]] == [tdc.events_store["alerts"][1]["id"]]
+
+    other = client.get(f"/api/detonation/results?sha256={'cd' * 32}&pid=4072&submission=first").get_json()
+    assert "aether" not in other, "a submission of another file is not taken"
+
+
 def test_the_run_window_ends_at_the_next_run_of_the_same_file_as_the_same_pid(tdc):
     first = _submission(id="first", timestamp=_local(S))
     other_pid = _submission(id="other_pid", timestamp=_local(S + 100), agent_pid=5000)

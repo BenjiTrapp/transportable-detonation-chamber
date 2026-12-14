@@ -423,6 +423,23 @@ def test_the_detail_panel_lists_memory_scans_of_a_run():
     assert '<div class="gd-mem-row tone-bad"><span class="gd-mem-tool">Aether</span>' in full and "score 72" in full
     assert '<div class="gd-mem-row tone-ok"><span class="gd-mem-tool">Exit Capture</span>' in full
     assert 'class="gd-memory-full">Full results &rarr;</button>' in full
-    assert r["opened"] == [[None, "ab", 4072, "sample.exe"]]
+    assert r["opened"] == [[None, "ab", 4072, "sample.exe", "sub1"]], "Full results open this run, not the newest"
     assert "No memory scans recorded for this run" in r["empty"] and "gd-mem-row" not in r["empty"]
     assert "<img" not in r["hostile"] and "&lt;img" in r["hostile"]
+
+
+@needs_node
+def test_the_results_view_asks_for_the_run_it_was_opened_for():
+    r = _run_node(["viewDetonationResult"], r"""
+        const urls = [];
+        globalThis.fetch = async (url) => { urls.push(String(url)); throw new Error('stop'); };
+        globalThis.pushDetailHistory = () => {}; globalThis.setDetailHeader = () => {};
+        globalThis.setDetailBody = () => {}; globalThis.showDetail = () => {};
+        (async () => {
+            try { await viewDetonationResult('', 'ab', '4072', 'sample.exe', 'sub1'); } catch (e) {}
+            try { await viewDetonationResult('', 'ab', '4072', 'sample.exe'); } catch (e) {}
+            console.log(JSON.stringify(urls.filter(u => u.startsWith('/api/detonation/results'))));
+        })();
+    """)
+    assert r[0] == "/api/detonation/results?sha256=ab&pid=4072&filename=sample.exe&submission=sub1"
+    assert "submission=" not in r[1]
