@@ -363,13 +363,13 @@ def _local(h, m=0, s=0):
 
 
 def test_pipe_activity_for_scopes_to_sample_subtree(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964,
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964,
                        r"C:\DetonatorAgent\DetonatorAgent.exe"),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
-        _sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
     ]
     pipes = [
         _pipe_ev("create", 4100, r"\msagent_5b", _local(10, 0, 4)),
@@ -438,12 +438,12 @@ def _scoped_setup(tdc, monkeypatch, procs, pipes):
 
 
 def test_pipe_activity_queries_subtree_first_despite_unrelated_noise(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
-        _sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
     ]
     noise = [_pipe_ev("create", 7000 + i % 50, rf"\noise{i}", _local(10, 1 + i // 100, i % 60))
              for i in range(2500)]
@@ -471,9 +471,9 @@ def test_pipe_activity_queries_subtree_first_despite_unrelated_noise(tdc, monkey
 
 
 def test_pipe_activity_name_query_is_capped(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
-    procs = [_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964)]
+    procs = [make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964)]
     pipes = [_pipe_ev("create", 4072, rf"\p{i:02d}", _local(10, 0, i)) for i in range(30)]
     calls = _scoped_setup(tdc, monkeypatch, procs, pipes)
     res = tdc._pipe_activity_for(4072)
@@ -484,11 +484,11 @@ def test_pipe_activity_name_query_is_capped(tdc, monkeypatch):
 
 
 def test_pipe_activity_until_is_bounded_by_subtree_exit(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
         {"event_id": 5, "pid": "4072", "timestamp": _local(10, 2, 0)},
         {"event_id": 5, "pid": "4100", "timestamp": _local(10, 5, 0)},
     ]
@@ -538,11 +538,11 @@ def _pipe_activity_setup(tdc, monkeypatch, procs, pipes, sub_ts="2026-11-04T09:5
 
 
 def test_pid_reuse_main_path_excludes_later_holder(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
     ]
     pipes = [
         _pipe_ev("create", 4072, r"\msagent_aa", _local(10, 0, 5)),
@@ -555,10 +555,10 @@ def test_pid_reuse_main_path_excludes_later_holder(tdc, monkeypatch):
 
 
 def test_pid_reuse_fallback_excludes_later_holder(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     # The sample's ProcessCreate fell out of the map; a later holder of the PID is in it.
-    procs = [_sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700)]
+    procs = [make_sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700)]
     pipes = [
         _pipe_ev("create", 4072, r"\msagent_aa", _local(10, 0, 5)),
         _pipe_ev("create", 4072, r"\msagent_bb", _local(11, 0, 5)),
@@ -569,12 +569,12 @@ def test_pid_reuse_fallback_excludes_later_holder(tdc, monkeypatch):
 
 
 def test_fallback_rejects_older_holder_and_its_subtree(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     # Only an older holder of the PID (and its child) is in the map.
     procs = [
-        _sysmon_create(4072, _local(8, 0, 0), r"C:\Windows\System32\svchost.exe", 600),
-        _sysmon_create(4500, _local(8, 0, 1), r"C:\Windows\System32\conhost.exe", 4072),
+        make_sysmon_create(4072, _local(8, 0, 0), r"C:\Windows\System32\svchost.exe", 600),
+        make_sysmon_create(4500, _local(8, 0, 1), r"C:\Windows\System32\conhost.exe", 4072),
     ]
     pipes = [
         _pipe_ev("create", 4500, r"\msagent_old", _local(10, 0, 2)),
@@ -586,10 +586,10 @@ def test_fallback_rejects_older_holder_and_its_subtree(tdc, monkeypatch):
 
 
 def test_cache_distinguishes_submissions_and_reports_truncation(tdc, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
-    procs = [_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-             _sysmon_create(4072, _local(12, 0, 0), r"C:\Users\Public\other.exe", 2964)]
+    procs = [make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+             make_sysmon_create(4072, _local(12, 0, 0), r"C:\Users\Public\other.exe", 2964)]
     pipes = [_pipe_ev("create", 4072, r"\msagent_aa", _local(10, 0, 5))] + \
         [_pipe_ev("create", 4072, r"\msagent_bb", _local(12, 0, 5))] * 1999
     _pipe_activity_setup(tdc, monkeypatch, procs, pipes)
@@ -841,11 +841,11 @@ def test_api_pipes_name_filter(tdc, client, monkeypatch):
 
 
 def test_api_pipes_key_scopes_to_instance(tdc, client, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
     ]
     _pipes_api_setup(tdc, monkeypatch, procs, [
         _pipe_ev("create", 4072, r"\msagent_aa", _local(10, 0, 5)),
@@ -858,14 +858,14 @@ def test_api_pipes_key_scopes_to_instance(tdc, client, monkeypatch):
 
 
 def test_graph_includes_pipes_of_subtree_only(tdc, client, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
-        _sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(6000, _local(9, 0, 0), r"C:\Windows\System32\svchost.exe", 1),
         # An earlier holder of the sample's PID.
-        _sysmon_create(4072, _local(8, 0, 0), r"C:\Windows\System32\conhost.exe", 1),
+        make_sysmon_create(4072, _local(8, 0, 0), r"C:\Windows\System32\conhost.exe", 1),
     ]
     pipes = [
         _pipe_ev("create", 4100, r"\msagent_5b", _local(10, 0, 4)),
@@ -902,15 +902,15 @@ def test_sysmon_xpath_accepts_pid_list(tdc):
 
 
 def test_graph_queries_ancestors_apart_with_their_own_window(tdc, client, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     me = tdc.os.getpid()
     procs = [
-        _sysmon_create(me, _local(5, 0, 0), r"C:\Python\python.exe", 1),
-        _sysmon_create(3000, _local(6, 0, 0), r"C:\Windows\explorer.exe", me),
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 3000,
+        make_sysmon_create(me, _local(5, 0, 0), r"C:\Python\python.exe", 1),
+        make_sysmon_create(3000, _local(6, 0, 0), r"C:\Windows\explorer.exe", me),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 3000,
                        r"C:\Windows\explorer.exe"),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
     ]
     pipes = [
         _pipe_ev("create", 3000, r"\explorer_pipe", _local(9, 0, 0)),
@@ -927,11 +927,11 @@ def test_graph_queries_ancestors_apart_with_their_own_window(tdc, client, monkey
 
 
 def test_graph_pipes_truncated_and_error(tdc, client, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4100, _local(10, 0, 3), r"C:\Windows\System32\rundll32.exe", 4072),
     ]
     _pipes_api_setup(tdc, monkeypatch, procs, [{"error": "query failed"}])
     body = client.get("/api/process-graph?pid=4072").get_json()
@@ -956,11 +956,11 @@ def test_api_pipes_rejects_invalid_input(tdc, client, monkeypatch):
 
 
 def test_api_pipes_key_defaults_to_instance_lifetime(tdc, client, monkeypatch):
-    from test_process_instances import _sysmon_create
+    from conftest import make_sysmon_create
 
     procs = [
-        _sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
-        _sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
+        make_sysmon_create(4072, _local(10, 0, 0), r"C:\Users\Public\sample.exe", 2964),
+        make_sysmon_create(4072, _local(11, 0, 0), r"C:\Windows\System32\notepad.exe", 700),
     ]
     calls = _pipes_api_setup(tdc, monkeypatch, procs, [])
     old = next(k for k in tdc._build_full_process_map()[0] if k.startswith("4072@"))

@@ -8,7 +8,7 @@ Regressions covered:
   * Sysmon's "-" for an unknown parent became a nameless stub
 """
 
-from conftest import make_alert
+from conftest import make_alert, make_sysmon_create
 
 
 SEPT = "2026-09-14T08:01:01Z"
@@ -95,12 +95,6 @@ def test_resolver_by_time_image_and_key(tdc):
     assert r.resolve_key("7", at="1970-01-01T00:05:00Z") == "7@100"
 
 
-def _sysmon_create(pid, ts, image, ppid, parent_image="-"):
-    return {"event_id": 1, "pid": str(pid), "timestamp": ts, "image": image,
-            "commandline": image, "parent_pid": str(ppid), "parent_image": parent_image,
-            "user": "SYSTEM", "integrity": "System", "hashes": ""}
-
-
 def _with_sysmon(tdc, monkeypatch, events):
     monkeypatch.setattr(tdc, "_is_sysmon_running", lambda: True)
     monkeypatch.setattr(tdc, "_read_sysmon_events", lambda **kw: list(events))
@@ -108,9 +102,9 @@ def _with_sysmon(tdc, monkeypatch, events):
 
 def test_sysmon_tree_and_graph_scope_events_to_the_instance(tdc, client, monkeypatch):
     events = [
-        _sysmon_create(4072, "2026-10-20T10:00:00+00:00", r"C:\Windows\System32\wevtutil.exe", 4548),
-        _sysmon_create(4548, "2026-10-20T09:00:00+00:00", r"C:\Python\python.exe", 1),
-        _sysmon_create(4072, "2026-10-20T08:00:00+00:00", r"C:\Users\Public\Downloads\injectsim.exe",
+        make_sysmon_create(4072, "2026-10-20T10:00:00+00:00", r"C:\Windows\System32\wevtutil.exe", 4548),
+        make_sysmon_create(4548, "2026-10-20T09:00:00+00:00", r"C:\Python\python.exe", 1),
+        make_sysmon_create(4072, "2026-10-20T08:00:00+00:00", r"C:\Users\Public\Downloads\injectsim.exe",
                        2964, r"C:\DetonatorAgent\DetonatorAgent.exe"),
         {"event_id": 3, "pid": "4072", "timestamp": "2026-10-20T08:00:05+00:00",
          "dst_ip": "10.0.0.1", "dst_port": "443", "protocol": "tcp"},
@@ -138,7 +132,7 @@ def test_sysmon_tree_and_graph_scope_events_to_the_instance(tdc, client, monkeyp
 
 def test_unknown_sysmon_parent_is_not_a_nameless_stub(tdc, monkeypatch):
     _with_sysmon(tdc, monkeypatch, [
-        _sysmon_create(4072, "2026-10-20T10:00:00+00:00", r"C:\x\wevtutil.exe", 4548, "-"),
+        make_sysmon_create(4072, "2026-10-20T10:00:00+00:00", r"C:\x\wevtutil.exe", 4548, "-"),
     ])
     proc_map, _ = tdc._build_full_process_map()
     assert all(p.get("name") not in ("", "-") for p in proc_map.values())
@@ -146,7 +140,7 @@ def test_unknown_sysmon_parent_is_not_a_nameless_stub(tdc, monkeypatch):
 
 
 def test_process_map_takes_the_alert_processes_it_is_given(tdc):
-    ev = [_sysmon_create(4072, "2026-10-20T08:00:00+00:00", r"C:\x\injectsim.exe", 2964, r"C:\A\DetonatorAgent.exe")]
+    ev = [make_sysmon_create(4072, "2026-10-20T08:00:00+00:00", r"C:\x\injectsim.exe", 2964, r"C:\A\DetonatorAgent.exe")]
     alert = {"4072": {"pid": 4072, "name": "injectsim.exe", "image": r"C:\x\injectsim.exe",
                       "first_seen": "2026-10-20T08:00:01Z", "activity": {"threats": 2}, "alerts": [{}, {}],
                       "detonated": True}}

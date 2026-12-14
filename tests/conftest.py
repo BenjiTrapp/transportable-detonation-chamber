@@ -170,6 +170,13 @@ def make_alert(i, pid, ts, image, ppid=None, parent_name="", engine="sigma",
     return alert
 
 
+def make_sysmon_create(pid, ts, image, ppid, parent_image="-"):
+    """A Sysmon ProcessCreate (EID 1) as returned by _read_sysmon_events."""
+    return {"event_id": 1, "pid": str(pid), "timestamp": ts, "image": image,
+            "commandline": image, "parent_pid": str(ppid), "parent_image": parent_image,
+            "user": "SYSTEM", "integrity": "System", "hashes": ""}
+
+
 def make_pe(*, imports=(), delay=(), exports=(), forwarders=(), code=b"",
             export_rva=None, machine=0x8664, sections=(), nameless=(), ordinal_base=1, dll=False,
             subsystem=3, entry=0, executable=False) -> bytes:

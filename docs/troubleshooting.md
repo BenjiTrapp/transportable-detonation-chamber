@@ -481,6 +481,8 @@ transportable-detonation-chamber/
 │   ├── logs/                      # Persisted access and MCP logs, JSONL (git-ignored)
 │   ├── dashboards.py              # LOGS tab: the dashboards of your own and their tiles
 │   ├── dashboards.json            # Saved dashboards and tiles (git-ignored)
+│   ├── run_trees.py               # Graph tab: a detonated sample's process tree and its Sysmon events, saved per submission
+│   ├── run_results/               # Saved run trees, <submission id>.json (git-ignored)
 │   ├── rizin_sessions.py          # RIZIN tab: rizin processes, console allowlist, analysis steps, projects
 │   ├── rizin_emulation.py         # RIZIN tab: the emulation's pure logic (registers, stack words, hints)
 │   ├── rizin_projects/            # Renames, comments, breakpoints and hand patches per file, <sha256>.rzdb (git-ignored)

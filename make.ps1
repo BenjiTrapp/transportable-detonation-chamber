@@ -591,6 +591,7 @@ switch ($Target) {
             Copy-Item 'webui\log_search.py' -Destination 'C:\DetonationChamberUI\log_search.py' -ToSession $s -Force
             Copy-Item 'webui\log_store.py' -Destination 'C:\DetonationChamberUI\log_store.py' -ToSession $s -Force
             Copy-Item 'webui\dashboards.py' -Destination 'C:\DetonationChamberUI\dashboards.py' -ToSession $s -Force
+            Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force
@@ -695,6 +696,7 @@ switch ($Target) {
             Copy-Item 'webui\log_search.py' -Destination 'C:\DetonationChamberUI\log_search.py' -ToSession $s -Force
             Copy-Item 'webui\log_store.py' -Destination 'C:\DetonationChamberUI\log_store.py' -ToSession $s -Force
             Copy-Item 'webui\dashboards.py' -Destination 'C:\DetonationChamberUI\dashboards.py' -ToSession $s -Force
+            Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force

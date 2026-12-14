@@ -393,6 +393,7 @@ deploy:
 		vagrant upload webui/log_search.py C:\\DetonationChamberUI\\log_search.py; \
 		vagrant upload webui/log_store.py C:\\DetonationChamberUI\\log_store.py; \
 		vagrant upload webui/dashboards.py C:\\DetonationChamberUI\\dashboards.py; \
+		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \
@@ -482,6 +483,7 @@ deploy-app:
 		vagrant upload webui/log_search.py C:\\DetonationChamberUI\\log_search.py; \
 		vagrant upload webui/log_store.py C:\\DetonationChamberUI\\log_store.py; \
 		vagrant upload webui/dashboards.py C:\\DetonationChamberUI\\dashboards.py; \
+		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \

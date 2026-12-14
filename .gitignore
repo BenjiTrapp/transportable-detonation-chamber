@@ -55,6 +55,8 @@ webui/submissions.json.tmp
 # Own dashboards of the Dashboard tab (saved per lab, written by the web UI)
 webui/dashboards.json
 webui/dashboards.json.tmp
+# Saved process trees of detonated samples, one JSON per submission (written by the web UI)
+webui/run_results/
 
 # Subagent-driven development scratch (ledger, briefs, review packages)
 .superpowers/
