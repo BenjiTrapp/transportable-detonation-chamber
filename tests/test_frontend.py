@@ -145,6 +145,16 @@ def test_isometric_layout_links_children_by_instance_key():
     assert r == {"1112@100": ["836"], "836": [], "1112": ["9000"], "9000": []}
 
 
+def test_the_graph_opens_in_the_isometric_layout():
+    """The isometric view is the default: the layout picker selects it, and
+    the state and the fallback of a missing picker agree."""
+    html = open(os.path.join(ROOT, "webui", "templates", "index.html"), encoding="utf-8").read()
+    picker = re.search(r'<select id="graph-layout"[^>]*>(.*?)</select>', html, re.S).group(1)
+    assert re.findall(r'<option value="(\w+)" selected>', picker) == ["iso"]
+    assert re.search(r"layoutMode: 'iso',", SOURCE)
+    assert "document.getElementById('graph-layout')?.value || 'iso'" in SOURCE
+
+
 def test_asset_versions_are_bumped_with_the_frontend():
     """index.html must reference app.js/style.css with a version query, so a
     deploy is not hidden behind the browser cache."""

@@ -10751,7 +10751,7 @@ const graphState = {
     data: null,           // last /api/process-graph payload
     emptyMessage: '',     // message shown on the canvas when there are no nodes
     isLoading: false,     // true while /api/process-graph is being fetched
-    layoutMode: 'tree',   // 'tree' | 'force' | 'iso'
+    layoutMode: 'iso',    // 'tree' | 'force' | 'iso'
     isoCollapsed: new Set(),  // PIDs whose subtree is folded in the isometric view
     pipesDefaultFor: null,    // focus root the Pipes toggle default was last applied to
 };
@@ -11055,7 +11055,7 @@ function buildGraph(payload) {
     const showFiles = document.getElementById('graph-show-files')?.checked;
     const showRegistry = document.getElementById('graph-show-registry')?.checked;
     const showPipes = document.getElementById('graph-show-pipes')?.checked;
-    const layout = document.getElementById('graph-layout')?.value || 'tree';
+    const layout = document.getElementById('graph-layout')?.value || 'iso';
 
     const procs = payload.processes || {};
 
