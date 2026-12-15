@@ -143,3 +143,9 @@ def test_a_refused_grant_is_409_and_leaves_no_session(inside, tdc, client, monke
     assert answer.status_code == 409 and "offset check failed" in answer.get_json()["error"]
     monkeypatch.setattr(tdc, "_ppl_new_session", lambda target, via: FakeSession(target))
     assert _open(client).status_code == 200, "a refused grant does not hold the one session"
+
+
+def test_a_makemeppl_grant_is_501_until_it_is_wired(inside, client):
+    inside["grant"] = {"via": "makemeppl", "ready": True, "reason": None}
+    answer = _open(client)
+    assert answer.status_code == 501 and inside["made"] == []

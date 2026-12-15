@@ -21034,8 +21034,6 @@ class _PplHelperProcess:
 
 def _ppl_new_session(target, via):
     """The GrantSession of `via` for the protected process `target`."""
-    if via != "kd":
-        raise _SyscallRouteError("a grant through MakeMePPL is not wired here yet: only kd is", 501)
     view, _ = _syscall_target(target)
     build = _current_os_build()
     return ppl_grant.GrantSession(target, _PplKdGrant(), lambda pid: _PplHelperProcess(pid, view, build),
@@ -21112,6 +21110,9 @@ def api_ppl_inside_open():
                         "closed": edr_agents.closed_sections(posture, artifact, grant)["inside"]}), 409
     if not _ppl_agent_process(agent, pid):
         return jsonify({"error": f"process {pid} is not a running process of the agent `{agent}`"}), 400
+    if grant.get("via") != "kd":
+        return jsonify({"error": "a grant through the MakeMePPL artifact is not wired to the inside view yet; "
+                                 "on this box only the local kernel debugger is", "via": grant.get("via")}), 501
     with _ppl_lock:
         if _ppl_session is not None:
             return jsonify({"error": "an inside session is open; close it first", "busy": True}), 409
