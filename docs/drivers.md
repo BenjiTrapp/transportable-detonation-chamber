@@ -332,6 +332,12 @@ and its reason while a submission, a network session or an INSIDE session
 (PPL) runs, keeps the Host and Origin rules of every route, and refuses the
 MCP server with `403`: no MCP tool switches the posture.
 
+![The DASHBOARD of the arm64 box in the workbench posture: the BOX POSTURE card over the tiles says workbench in red, with the chips Secure Boot off, HVCI off and MS driver blocklist off in violet, Test signing on and Kernel debugging on in red and MakeMePPL not loaded; under them what works now - PPL through kd ready, the KERNEL views not, because the kd probe refused the old debugger, test-signed drivers can load, and submissions need acknowledge_posture - and on the right the button LEAVE THE WORKBENCH POSTURE](../static/dashboard_posture.png)
+
+![The one warning of a press in the workbench posture: LEAVE THE WORKBENCH POSTURE AND RESTART THE BOX? says that the box restarts at once and open sessions end, lists Test signing on to off, Kernel debugging on to off and MS driver blocklist off to on, under STOPS WORKING PPL through kd and test-signed drivers, under STARTS WORKING submissions without acknowledge_posture, and under SECURE BOOT AND TPM that both are the host's step, stay untouched, and that the box stands capable until the TPM is switched back on in UTM; CANCEL and SWITCH AND RESTART](../static/dashboard_posture_warning.png)
+
+![The DASHBOARD after the restart with -Off on the box without a TPM: the toast THE BOX IS BACK says it stands in the capable posture now, the card says capable in violet with Secure Boot off and HVCI off, the blocklist on and test signing and kernel debugging off, PPL through kd, the KERNEL views and test-signed drivers do not work, submissions run without acknowledge_posture, and the button reads SWITCH TO THE WORKBENCH POSTURE](../static/dashboard_posture_capable.png)
+
 The order is: snapshot, `make workbench-prep`, `-Status`, `-On -Reboot` (or the
 button of the DASHBOARD), then look at the banner. On UTM the BitLocker check comes before the snapshot, while
 the guest still runs (the steps below). `-Off` does not need Secure Boot to be off.
