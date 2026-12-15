@@ -33443,10 +33443,31 @@ function driversPostureHtml(posture, error) {
         `<span class="drivers-posture-chip" data-stance="${cssToken(chip.stance)}" title="${escapeHtml(chip.detail)}">`
         + `<span class="drivers-posture-name">${escapeHtml(chip.label)}</span>`
         + `<span class="drivers-posture-word">${escapeHtml(chip.word)}</span></span>`).join('');
+    // How PPL would be granted (/api/posture `ppl`): on arm64 through the local kernel debugger, so the
+    // MakeMePPL chip's "not loaded" is no word about PPL. A grant lets the box do more and a sample does not
+    // see it: the colour of a `capable` switch; one that is not ready is grey, with its reason as the title.
+    const grant = posture.ppl && typeof posture.ppl === 'object' ? posture.ppl : null;
+    const way = grant && grant.via === 'makemeppl' ? 'MakeMePPL' : 'kd';
+    const pplChip = grant
+        ? `<span class="drivers-posture-chip" data-stance="${grant.ready ? 'capable' : 'detonation'}" data-kind="ppl" `
+            + `title="${escapeHtml(grant.ready ? 'INSIDE of EDR HUNTING can open a protected process' : String(grant.reason || ''))}">`
+            + `<span class="drivers-posture-name">PPL</span>`
+            + `<span class="drivers-posture-word">${grant.ready ? `through ${escapeHtml(way)}: ready` : 'not ready'}</span></span>`
+        : '';
+    // What the colours say, where colours are shown: red and violet are not "bad" and "good", but how far a
+    // switch is from a detonation chamber, and whether a sample sees it.
+    // Only the colours the chips show are named.
+    const shown = read.map(chip => chip.stance).concat(grant && grant.ready ? ['capable'] : []);
+    const parts = [];
+    if (shown.includes('workbench')) parts.push('<span class="drivers-posture-legend-red">red</span>: a sample sees this switch');
+    if (shown.includes('capable')) parts.push('<span class="drivers-posture-legend-violet">violet</span>: it only lets the box load more, a sample sees nothing');
+    const legend = stance === 'workbench' || stance === 'capable'
+        ? `<div class="drivers-posture-legend">${parts.concat(['grey: as in a detonation chamber']).join(' · ')}</div>`
+        : '';
     const when = posture.read_at ? ` <span class="drivers-muted">read ${escapeHtml(formatAlertTime(posture.read_at))}</span>` : '';
     return `<div class="drivers-posture-box" data-stance="${cssToken(stance)}">`
         + `<span class="drivers-posture-said">${escapeHtml(said)}</span>${when}`
-        + `<div class="drivers-posture-chips">${chips}</div></div>`;
+        + `<div class="drivers-posture-chips">${chips}${pplChip}</div>${legend}</div>`;
 }
 
 // --- The three words, and what each of them rests on --------------------------

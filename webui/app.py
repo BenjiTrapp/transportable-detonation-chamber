@@ -19866,7 +19866,13 @@ def api_posture():
     more), `unread` (nothing could read them).
     """
     posture = _posture()
-    return jsonify(posture | driver_posture.stance(posture))
+    answer = posture | driver_posture.stance(posture)
+    # how PPL would be granted on this box: on arm64 through kd, so "MakeMePPL not loaded" says nothing about PPL
+    try:
+        answer["ppl"] = _ppl_grant_route()
+    except Exception as exc:
+        answer["ppl"] = {"via": None, "ready": False, "reason": f"the grant's way could not be read: {exc}"}
+    return jsonify(answer)
 
 
 @app.route("/api/drivers")

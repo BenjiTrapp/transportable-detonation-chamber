@@ -14643,6 +14643,19 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-posture-name {
     color: inherit;
 }
+/* What the colours of the chips say: how far a switch is from a detonation chamber, not good and bad */
+.drivers-posture-legend {
+    margin-top: 6px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-muted);
+}
+.drivers-posture-legend-red {
+    color: var(--severity-critical);
+}
+.drivers-posture-legend-violet {
+    color: var(--drivers-posture-capable);
+}
 .drivers-posture-word {
     color: var(--text-muted);
 }

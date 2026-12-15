@@ -107,3 +107,12 @@ def test_the_stance_is_worked_out_from_the_switches_as_api_posture_does(pplbox, 
                                                   "detail": {}, "read_at": "x"})
     assert client.get("/api/posture").get_json()["stance"] == "workbench"
     assert client.get("/api/ppl/status").get_json()["grant"] == {"via": "kd", "ready": True, "reason": None}
+
+
+def test_the_posture_carries_how_ppl_would_be_granted(pplbox, tdc, client, monkeypatch):
+    """The banner says "MakeMePPL not loaded", which on the arm64 box is no word about PPL: the grant goes through
+    kd there. /api/posture carries the grant's way beside the switches, so the banner can say it."""
+    monkeypatch.setattr(tdc, "_ppl_grant_route", lambda artifact=None, posture=None: {"via": "kd", "ready": True,
+                                                                                    "reason": None})
+    d = client.get("/api/posture").get_json()
+    assert d["ppl"] == {"via": "kd", "ready": True, "reason": None}
