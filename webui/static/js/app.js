@@ -23517,6 +23517,11 @@ const RIZIN_GRAPH = {
 };
 // From this many blocks the graph is an overview without the instructions
 const RIZIN_GRAPH_OVERVIEW = 200;
+// GRAPH's minimap: at most maxW × maxH px and a share of the view's width and
+// height, at least minW × minH (a narrow graph in its middle) so it can be hit,
+// none in a view smaller than viewMin; whether MAP is on is kept under key
+const RIZIN_GRAPH_MAP = { maxW: 180, maxH: 120, minW: 72, minH: 48, share: 0.3, viewMin: [280, 200], stroke: 0.6,
+                          key: 'tdc-rizin-graph-map' };
 // Below this window width the code views and the graph are tabs of one area
 const RIZIN_NARROW_PX = 1400;
 // The 16 colours of the console. rizin's own theme writes them in 24 bits (scr.color=3) with these
@@ -23667,6 +23672,10 @@ const rizinState = {
     graphDrag: null,    // a drag that moves the graph
     graphDragged: false,    // the click that ends a drag does not jump
     graphSettleTimer: null,
+    graphMap: true,     // MAP: the minimap shows while a part of the graph is out of sight
+    graphMapShown: '',  // what the minimap shows: session, graph, size
+    graphMapSize: null, // the minimap's w, h and scale as last drawn
+    graphMapDrag: null, // a press or drag in the minimap that moves the view
     layout: { narrow: false, narrowGraph: false, max: '', split: null, dock: null, dockFolded: false },   // tabs below 1400 px, ⇱, the line between the halves, the dock's height and ▾
     splitDrag: null,    // the line between the halves is being dragged
     dockDrag: null,     // the dock's ═ is being dragged
@@ -25478,6 +25487,39 @@ function rizinGraphStartView(layout, w, h, box, big) {
     return rizinGraphRevealView({ scale: 1, x: 0, y: 0 }, box || layout.boxes[0], w, h, layout, true);
 }
 
+// Whether a part of the graph lies beyond the view (with a graph px of slack)
+function rizinGraphOutOfSight(view, layout, w, h) {
+    if (!view || !layout || !(view.scale > 0)) return false;
+    const seen = rizinGraphVisible(view, w, h);
+    return seen.x > 1 || seen.y > 1 || seen.x + seen.w < layout.width - 1 || seen.y + seen.h < layout.height - 1;
+}
+
+// The minimap's size for a view w × h and where the graph lies in it (ox, oy):
+// the graph's shape, never larger than the graph, a narrow one in the middle
+// of the least size; null in a view too small for one
+function rizinGraphMinimapSize(layout, w, h) {
+    const m = RIZIN_GRAPH_MAP;
+    if (!layout || !(layout.width > 0) || !(layout.height > 0) || !(w >= m.viewMin[0]) || !(h >= m.viewMin[1])) return null;
+    const scale = Math.min(1, m.maxW / layout.width, m.maxH / layout.height, w * m.share / layout.width, h * m.share / layout.height);
+    const gw = layout.width * scale, gh = layout.height * scale;
+    const mw = Math.max(gw, Math.min(m.minW, m.maxW)), mh = Math.max(gh, Math.min(m.minH, m.maxH));
+    return { w: mw, h: mh, scale, ox: (mw - gw) / 2, oy: (mh - gh) / 2 };
+}
+
+// The part in sight as the minimap's frame (its px), cut at the minimap's edges
+function rizinGraphMinimapFrame(view, layout, w, h, map) {
+    const seen = rizinGraphVisible(view, w, h), s = map.scale, ox = map.ox || 0, oy = map.oy || 0;
+    const x0 = Math.max(0, ox + seen.x * s), y0 = Math.max(0, oy + seen.y * s);
+    const x1 = Math.min(map.w, ox + (seen.x + seen.w) * s), y1 = Math.min(map.h, oy + (seen.y + seen.h) * s);
+    return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
+}
+
+// The view with the point (mx, my) of the minimap in its middle, at the same zoom
+function rizinGraphMinimapView(view, layout, w, h, map, mx, my) {
+    const gx = (mx - (map.ox || 0)) / map.scale, gy = (my - (map.oy || 0)) / map.scale;
+    return rizinGraphClampView({ scale: view.scale, x: w / 2 - gx * view.scale, y: h / 2 - gy * view.scale }, layout, w, h, false);
+}
+
 function rizinGraphPane() {
     return document.getElementById('rizin-graph');
 }
@@ -25575,6 +25617,7 @@ function rizinRenderGraph(problem) {
         if (title) title.textContent = 'GRAPH';
         if (info) info.textContent = '';
         Object.assign(rizinState, { graphShown: '', graphMode: '', graphSection: null });
+        rizinGraphMinimapUpdate();
         return;
     }
     if (title) title.textContent = graph.function ? `GRAPH · ${graph.function}` : 'GRAPH';
@@ -25623,6 +25666,8 @@ function rizinRenderGraph(problem) {
     rizinState.graphMode = mode;
     rizinState.graphSection = section;
     rizinGraphApplyView();
+    const minimap = rizinGraphMinimap();
+    if (minimap && rizinState.graphMapShown) rizinGraphMark(minimap, box, pcBox);
     if (info) {
         const n = layout.boxes.length;
         const blocks = `${n} block${n === 1 ? '' : 's'}`;
@@ -25654,6 +25699,117 @@ function rizinGraphApplyView() {
     if (!svg || !view) return;
     svg.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
     if (typeof svg.style.setProperty === 'function') svg.style.setProperty('--rizin-stroke', String(Math.max(1, 1 / view.scale)));
+    rizinGraphMinimapUpdate();
+}
+
+function rizinGraphMinimap() {
+    return document.getElementById('rizin-graph-minimap');
+}
+
+// Whether MAP is on: unless it was switched off in this browser
+function rizinGraphMinimapStored() {
+    try {
+        return localStorage.getItem(RIZIN_GRAPH_MAP.key) !== 'off';
+    } catch (e) {
+        return true;
+    }
+}
+
+// The minimap over the graph's top right corner: shown while MAP is on and a
+// part of the graph is out of sight (or a drag in it goes on), drawn again for
+// a new graph or size only; its frame is the part in sight
+function rizinGraphMinimapUpdate() {
+    const el = rizinGraphMinimap(), pane = rizinGraphPane();
+    if (!el) return;
+    const graph = rizinState.graph, view = rizinState.graphView;
+    const w = pane ? Number(pane.clientWidth) || 0 : 0, h = pane ? Number(pane.clientHeight) || 0 : 0;
+    const holds = !!rizinState.session && !!rizinState.seek && !!view && rizinGraphHolds(graph) && graph.layout.boxes.length > 0;
+    const wanted = holds && rizinState.graphMap && (!!rizinState.graphMapDrag || rizinGraphOutOfSight(view, graph.layout, w, h));
+    const map = wanted ? rizinGraphMinimapSize(graph.layout, w, h) : null;
+    el.hidden = !map;
+    if (!map) return;
+    const shown = JSON.stringify([graph.session, graph.gen, map.w, map.h]);
+    if (shown !== rizinState.graphMapShown) {
+        el.innerHTML = rizinGraphSvg(graph.layout, graph, { current: rizinState.seek, pc: rizinEmuPc(), overview: true })
+            + '<div class="rizin-graph-minimap-frame"></div>';
+        rizinState.graphMapShown = shown;
+        const svg = el.querySelector('svg');
+        if (svg) {
+            Object.assign(svg.style, { left: `${map.ox}px`, top: `${map.oy}px`,
+                                       width: `${map.w - 2 * map.ox}px`, height: `${map.h - 2 * map.oy}px` });
+            if (typeof svg.style.setProperty === 'function') svg.style.setProperty('--rizin-stroke', String(RIZIN_GRAPH_MAP.stroke / map.scale));
+        }
+    }
+    el.style.width = `${Math.round(map.w)}px`;
+    el.style.height = `${Math.round(map.h)}px`;
+    rizinState.graphMapSize = map;
+    const frame = el.querySelector('.rizin-graph-minimap-frame'), f = rizinGraphMinimapFrame(view, graph.layout, w, h, map);
+    if (frame) Object.assign(frame.style, { left: `${f.x}px`, top: `${f.y}px`, width: `${f.w}px`, height: `${f.h}px` });
+}
+
+// A press in the minimap: in the frame it grabs the frame where it was
+// pressed, elsewhere the view goes there at once; the graph below does not drag
+function rizinOnGraphMinimapDown(event) {
+    if (event.button !== undefined && event.button !== 0) return;
+    const el = rizinGraphMinimap(), pane = rizinGraphPane(), graph = rizinState.graph, view = rizinState.graphView;
+    const map = rizinState.graphMapSize;
+    if (!el || el.hidden || !pane || !view || !map || !rizinGraphHolds(graph)) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const rect = el.getBoundingClientRect();
+    const left = rect.left + (Number(el.clientLeft) || 0), top = rect.top + (Number(el.clientTop) || 0);
+    const mx = event.clientX - left, my = event.clientY - top;
+    const w = Number(pane.clientWidth) || 0, h = Number(pane.clientHeight) || 0;
+    const seen = rizinGraphVisible(view, w, h), f = rizinGraphMinimapFrame(view, graph.layout, w, h, map);
+    const inFrame = mx >= f.x && mx <= f.x + f.w && my >= f.y && my <= f.y + f.h;
+    const dx = inFrame ? map.ox + (seen.x + seen.w / 2) * map.scale - mx : 0;
+    const dy = inFrame ? map.oy + (seen.y + seen.h / 2) * map.scale - my : 0;
+    rizinState.graphMapDrag = { left, top, dx, dy, id: event.pointerId };
+    el.classList.add('rizin-panning');
+    if (typeof el.setPointerCapture === 'function' && event.pointerId !== undefined) {
+        try {
+            el.setPointerCapture(event.pointerId);
+        } catch (e) {
+            // The pointer is gone already: the drag ends with it
+        }
+    }
+    if (!inFrame) {
+        rizinState.graphView = rizinGraphMinimapView(view, graph.layout, w, h, map, mx, my);
+        rizinGraphApplyView();
+    }
+}
+
+function rizinOnGraphMinimapMove(event) {
+    const drag = rizinState.graphMapDrag, pane = rizinGraphPane(), graph = rizinState.graph, map = rizinState.graphMapSize;
+    if (!drag || !pane || !map || !rizinState.graphView || !rizinGraphHolds(graph)) return;
+    if (event.buttons === 0) {
+        rizinOnGraphMinimapUp();
+        return;
+    }
+    const w = Number(pane.clientWidth) || 0, h = Number(pane.clientHeight) || 0;
+    rizinState.graphView = rizinGraphMinimapView(rizinState.graphView, graph.layout, w, h, map,
+                                                 event.clientX - drag.left + drag.dx, event.clientY - drag.top + drag.dy);
+    rizinGraphApplyView();
+}
+
+function rizinOnGraphMinimapUp() {
+    if (!rizinState.graphMapDrag) return;
+    rizinState.graphMapDrag = null;
+    rizinGraphMinimap()?.classList.remove('rizin-panning');
+    rizinGraphSettle();
+    rizinGraphMinimapUpdate();
+}
+
+// MAP: the minimap on or off, kept in this browser
+function rizinToggleGraphMinimap() {
+    rizinState.graphMap = !rizinState.graphMap;
+    try {
+        localStorage.setItem(RIZIN_GRAPH_MAP.key, rizinState.graphMap ? 'on' : 'off');
+    } catch (e) {
+        // Storage blocked: kept for this page
+    }
+    document.getElementById('rizin-graph-map')?.setAttribute('aria-pressed', String(rizinState.graphMap));
+    rizinGraphMinimapUpdate();
 }
 
 // After a drag or a zoom: a big graph drawn again when its mode or the part
@@ -29038,6 +29194,15 @@ function initRizinTab() {
         graph.addEventListener('pointercancel', rizinOnGraphPointerUp);
         graph.addEventListener('wheel', rizinOnGraphWheel, { passive: false });
         if (typeof ResizeObserver === 'function') new ResizeObserver(() => rizinGraphResized()).observe(graph);
+    }
+    rizinState.graphMap = rizinGraphMinimapStored();
+    document.getElementById('rizin-graph-map')?.setAttribute('aria-pressed', String(rizinState.graphMap));
+    const minimap = document.getElementById('rizin-graph-minimap');
+    if (minimap) {
+        minimap.addEventListener('pointerdown', rizinOnGraphMinimapDown);
+        minimap.addEventListener('pointermove', rizinOnGraphMinimapMove);
+        minimap.addEventListener('pointerup', rizinOnGraphMinimapUp);
+        minimap.addEventListener('pointercancel', rizinOnGraphMinimapUp);
     }
     const split = document.getElementById('rizin-split');
     if (split) {

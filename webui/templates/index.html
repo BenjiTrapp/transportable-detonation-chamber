@@ -19,8 +19,8 @@
             document.documentElement.dataset.theme = 'cyberpunk';
         }
     </script>
-    <link rel="stylesheet" href="/static/css/style.css?v=119">
-    <link rel="stylesheet" href="/static/css/theme-layout.css?v=14">
+    <link rel="stylesheet" href="/static/css/style.css?v=120">
+    <link rel="stylesheet" href="/static/css/theme-layout.css?v=15">
     <link rel="stylesheet" href="/static/css/theme-cyberpunk.css?v=46">
 </head>
 <body>
@@ -1258,10 +1258,14 @@
                                         <button type="button" class="rizin-tool" id="rizin-graph-out" title="Zoom out" aria-label="Zoom out" onclick="rizinGraphZoomBy(0.8)">−</button>
                                         <button type="button" class="rizin-tool" id="rizin-graph-in" title="Zoom in" aria-label="Zoom in" onclick="rizinGraphZoomBy(1.25)">+</button>
                                         <button type="button" class="rizin-tool" id="rizin-graph-fit" title="Show the whole graph" aria-label="Show the whole graph" onclick="rizinGraphFit()">FIT</button>
+                                        <button type="button" class="rizin-tool" id="rizin-graph-map" title="Show the minimap while a part of the graph is out of sight" aria-label="Minimap" aria-pressed="true" onclick="rizinToggleGraphMinimap()">MAP</button>
                                         <button type="button" class="rizin-tool rizin-max-btn" id="rizin-graph-max" title="Give the graph the whole width" aria-label="Give the graph the whole width" aria-pressed="false" onclick="rizinToggleMax('graph')">⇱</button>
                                     </div>
                                 </div>
-                                <div class="rizin-view rizin-graph-view" id="rizin-graph" role="tabpanel" onclick="rizinOnGraphClick(event)" oncontextmenu="rizinOnContextMenu(event, 'graph')"></div>
+                                <div class="rizin-graph-stage">
+                                    <div class="rizin-view rizin-graph-view" id="rizin-graph" role="tabpanel" onclick="rizinOnGraphClick(event)" oncontextmenu="rizinOnContextMenu(event, 'graph')"></div>
+                                    <div class="rizin-graph-minimap" id="rizin-graph-minimap" title="The whole graph: click or drag to move the view" aria-hidden="true" hidden></div>
+                                </div>
                                 <div class="rizin-graph-info" id="rizin-graph-info"></div>
                             </div>
                         </section>
@@ -2272,6 +2276,6 @@ C:\Users\Public\Downloads\        Samples written by DetonatorAgent</pre>
         <div id="decision-toasts" class="decision-stack" role="region" aria-label="Firewall decisions"></div>
     </div>
 
-    <script src="/static/js/app.js?v=204"></script>
+    <script src="/static/js/app.js?v=206"></script>
 </body>
 </html>

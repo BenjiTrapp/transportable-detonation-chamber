@@ -2261,6 +2261,14 @@
 [data-theme] .rizin-graph-overview .rizin-block.current .rizin-block-box {
     fill: var(--cp-magenta);
 }
+[data-theme] .rizin-graph-minimap {
+    background: var(--cp-card);
+    border-color: rgba(var(--cp-violet-rgb), .45);
+}
+[data-theme] .rizin-graph-minimap-frame {
+    background: rgba(var(--cp-magenta-rgb), .1);
+    border-color: var(--cp-magenta);
+}
 [data-theme] .rizin-graph-info {
     font-family: var(--cp-font-label);
     color: var(--cp-text-dim);

@@ -117,6 +117,10 @@ RIZIN_FUNCTIONS = [
     "rizinOnGraphPointerMove", "rizinOnGraphPointerUp", "rizinOnGraphWheel", "rizinGraphZoomBy", "rizinGraphFit",
     "rizinToggleMax", "rizinApplyCenterLayout", "rizinSplitColumns", "rizinSetSplit", "rizinOnSplitDown",
     "rizinOnSplitMove", "rizinOnSplitUp", "rizinOnSplitKey",
+    # The graph's minimap
+    "rizinGraphOutOfSight", "rizinGraphMinimapSize", "rizinGraphMinimapFrame", "rizinGraphMinimapView",
+    "rizinGraphMinimap", "rizinGraphMinimapUpdate", "rizinOnGraphMinimapDown",
+    "rizinOnGraphMinimapMove", "rizinOnGraphMinimapUp", "rizinToggleGraphMinimap", "rizinGraphMinimapStored",
     # The console, the dock and the right-click menu (Task 6)
     "rizinAnsiColor", "rizinAnsi256", "rizinAnsiSgr", "rizinAnsiClass", "rizinAnsiHtml", "rizinVisibleText",
     "rizinConsolePrompt", "rizinRenderPrompt", "rizinConsoleEntry", "rizinConsoleFill", "rizinConsoleNote",
@@ -167,7 +171,7 @@ RIZIN_FUNCTIONS = [
     "rizinLoadDriverFindings", "rizinDriverFindingsHtml", "rizinRenderDriverFindings", "rizinOnDriverFindingClick",
 ]
 RIZIN_CONSTS = ["rizinState", "RIZIN_POLL_MS", "RIZIN_HISTORY_MAX", "RIZIN_TAB_KEY", "RIZIN_VIEWS", "RIZIN_GRAPH",
-                "RIZIN_GRAPH_OVERVIEW", "RIZIN_NARROW_PX", "RIZIN_ANSI", "RIZIN_CONSOLE", "RIZIN_CONSOLE_COMMANDS",
+                "RIZIN_GRAPH_OVERVIEW", "RIZIN_GRAPH_MAP", "RIZIN_NARROW_PX", "RIZIN_ANSI", "RIZIN_CONSOLE", "RIZIN_CONSOLE_COMMANDS",
                 "RIZIN_PAGE", "RIZIN_FILTER_MS", "RIZIN_DOCK", "RIZIN_HEX_LEN", "RIZIN_MORE", "RIZIN_C_WORDS", "RIZIN_EMU", "RIZIN_EMU_PANE",
                 "RIZIN_PATCH"]
 RIZIN_LETS = []
@@ -2819,7 +2823,7 @@ def test_rizin_graph_layout_and_themes():
     assert 'onclick="rizinOnGraphClick(event)"' in tab, "clicks in the graph go to one delegated handler"
     head = tab[tab.index('id="rizin-graph-half"'):tab.index('id="rizin-graph"')]
     assert re.search(r'<h3 class="rizin-panel-title" data-info="[^"]+"><span id="rizin-graph-title">GRAPH</span></h3>', head)
-    assert [re.sub(r"\s+", " ", t) for t in re.findall(r'class="rizin-tool[^"]*"[^>]*>([^<]+)<', head)] == ["−", "+", "FIT", "⇱"]
+    assert [re.sub(r"\s+", " ", t) for t in re.findall(r'class="rizin-tool[^"]*"[^>]*>([^<]+)<', head)] == ["−", "+", "FIT", "MAP", "⇱"]
     assert re.search(r'id="rizin-split"[^>]*tabindex="0"', tab), "the line between the halves takes the keyboard"
 
     classic, cyberpunk = _rules(STYLE_CSS), _rules(THEME_CSS)

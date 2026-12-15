@@ -59,7 +59,11 @@ The same project opened again shows its first view after about 1 s.
 - **GRAPH** beside them shows the control flow graph with the block of the
   current address marked: green edges are taken jumps, red ones the
   fall-through, dim ones unconditional. Drag, the wheel and − + FIT move and
-  zoom it; from 200 blocks it starts as an overview. ⇱ gives one half the
+  zoom it; from 200 blocks it starts as an overview. While a part of the graph
+  is out of sight a **minimap** over its top right corner shows the whole
+  graph with the part in sight framed: a click there moves the view to that
+  place, dragging the frame moves it along, the zoom stays. **MAP** switches
+  the minimap off and on (kept in the browser). ⇱ gives one half the
   whole width, the line between the halves can be dragged, and below 1400 px
   window width DISASSEMBLY, DECOMPILER, HEX and GRAPH are tabs.
 - Below them **CONSOLE**, **XREFS** (references to the current address and
