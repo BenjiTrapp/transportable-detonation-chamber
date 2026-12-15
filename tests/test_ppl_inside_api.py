@@ -49,7 +49,7 @@ def inside(tdc, monkeypatch):
         made.append((session, via))
         return session
 
-    state = {"posture": {"stance": "workbench"}, "grant": {"via": "kd", "ready": True, "reason": None},
+    state = {"posture": {"secure_boot": False, "testsigning": True, "hvci": False, "blocklist": False, "kernel_debug": True, "makemeppl": False}, "grant": {"via": "kd", "ready": True, "reason": None},
              "agent_pids": {4224}}
     monkeypatch.setattr(tdc, "_posture", lambda: dict(state["posture"]))
     monkeypatch.setattr(tdc, "_ppl_grant_route", lambda artifact=None, posture=None: dict(state["grant"]))
@@ -81,7 +81,7 @@ def test_open_read_dump_and_close(inside, client):
 
 
 def test_outside_the_workbench_posture_nothing_is_started(inside, client):
-    inside["posture"] = {"stance": "capable"}
+    inside["posture"] = {"secure_boot": True, "testsigning": False, "hvci": False, "blocklist": True, "kernel_debug": False, "makemeppl": False}
     answer = _open(client)
     assert answer.status_code == 409 and answer.get_json()["stance"] == "capable"
     assert inside["made"] == []

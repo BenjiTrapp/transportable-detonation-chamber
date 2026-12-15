@@ -20931,9 +20931,16 @@ def _ppl_artifact():
     present = {}
     for name in ppl_grant.ARTIFACT_FILES:
         present[name] = bool(directory) and os.path.isfile(os.path.join(directory, name))
-    posture = _posture()
+    posture = _ppl_posture()
     state = ppl_grant.artifact_state(arch, present, posture.get("makemeppl"), _kd_build())
     return state, posture
+
+
+def _ppl_posture():
+    """The posture with its stance, as /api/posture answers it: `_posture()` carries the switches only, and the
+    stance is driver_posture's to work out (a grant read `stance` off the switches once and saw None)."""
+    posture = _posture()
+    return posture | driver_posture.stance(posture)
 
 
 @app.route("/api/ppl/status")
@@ -21099,7 +21106,7 @@ def api_ppl_inside_open():
     if not isinstance(agent, str) or not _EDR_ID_RE.fullmatch(agent) or isinstance(pid, bool) \
             or not isinstance(pid, int) or pid <= 0:
         return jsonify({"error": "an inside session needs `agent` (its id) and `pid` (a number)"}), 400
-    posture = _posture()
+    posture = _ppl_posture()
     if posture.get("stance") != "workbench":
         return jsonify({"error": "PPL is granted only in the workbench posture (set-workbench-mode.ps1 -On)",
                         "stance": posture.get("stance")}), 409

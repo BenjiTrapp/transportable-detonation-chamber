@@ -83,7 +83,7 @@ def test_the_route_reads_no_other_architecture_s_directory(pplbox, client):
 def test_the_status_says_how_a_grant_would_go_and_whether_it_is_ready(pplbox, tdc, client, monkeypatch, tmp_path):
     spike = tmp_path / "ppl-spike.json"
     monkeypatch.setattr(tdc, "PPL_SPIKE_FILE", str(spike))
-    monkeypatch.setattr(tdc, "_posture", lambda: {"stance": "workbench", "secure_boot": False, "testsigning": True,
+    monkeypatch.setattr(tdc, "_posture", lambda: {"secure_boot": False, "testsigning": True, "blocklist": False,
                                                   "hvci": False, "makemeppl": False, "kernel_debug": True})
     out = client.get("/api/ppl/status").get_json()
     assert out["grant"]["via"] == "kd" and out["grant"]["ready"] is False and "make ppl-spike" in out["grant"]["reason"]
@@ -94,3 +94,16 @@ def test_the_status_says_how_a_grant_would_go_and_whether_it_is_ready(pplbox, td
     assert client.get("/api/ppl/status").get_json()["grant"]["ready"] is False
     spike.write_text("not json")
     assert client.get("/api/ppl/status").get_json()["grant"]["ready"] is False
+
+
+def test_the_stance_is_worked_out_from_the_switches_as_api_posture_does(pplbox, tdc, client, monkeypatch, tmp_path):
+    """Measured on the box on 2026-12-15: `_posture()` carries the switches only, the stance is driver_posture's.
+    A grant route that read `stance` off `_posture()` saw None and called a workbench box the detonation posture."""
+    spike = tmp_path / "ppl-spike.json"
+    spike.write_text('{"verdict": "B", "build": 26300, "steps": []}')
+    monkeypatch.setattr(tdc, "PPL_SPIKE_FILE", str(spike))
+    monkeypatch.setattr(tdc, "_posture", lambda: {"secure_boot": False, "testsigning": True, "hvci": False,
+                                                  "blocklist": False, "kernel_debug": True, "makemeppl": False,
+                                                  "detail": {}, "read_at": "x"})
+    assert client.get("/api/posture").get_json()["stance"] == "workbench"
+    assert client.get("/api/ppl/status").get_json()["grant"] == {"via": "kd", "ready": True, "reason": None}
