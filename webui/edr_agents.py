@@ -583,7 +583,7 @@ def summary(parts):
             "loudest": loudest, "matched": matched}
 
 
-def closed_sections(posture, artifact=None):
+def closed_sections(posture, artifact=None, grant=None):
     """Why INSIDE and KERNEL are closed, in sentences.
 
     Two things are always true - the inside view needs PPL granted through a MakeMePPL
@@ -598,6 +598,13 @@ def closed_sections(posture, artifact=None):
     inside = ["The inside view (memory, modules, a dump) needs PPL, granted through a MakeMePPL artifact. "
               + (str(reason) if isinstance(reason, str) and reason.strip()
                  else "What of that artifact this box has is at /api/ppl/status.")]
+    # `grant` is ppl_grant.grant_route's answer: where PPL goes through the local kernel debugger, that is the
+    # way of this box and its reason replaces the artifact's; a grant that is ready leaves INSIDE nothing to say
+    if isinstance(grant, dict) and grant.get("ready"):
+        inside = []
+    elif isinstance(grant, dict) and grant.get("via") == "kd":
+        inside = ["The inside view (memory, modules, a dump) needs PPL, granted on this box through the local "
+                  "kernel debugger: " + str(grant.get("reason") or "it is not ready") + "."]
     kernel = ["The kernel view (callbacks, the driver's dispatch table) needs a local kernel debugger. "
               "Whether this box can be asked at all is measured, and the KD panel of DRIVERS says what it "
               "measured."]
@@ -609,6 +616,7 @@ def closed_sections(posture, artifact=None):
     else:
         extra = None
     if extra:
-        inside.append(extra)
+        if inside:
+            inside.append(extra)
         kernel.append(extra)
     return {"inside": inside, "kernel": kernel}

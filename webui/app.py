@@ -18217,9 +18217,7 @@ def _read_posture():
         return _posture_answer({}, {field: POSTURE_WINDOWS_ONLY for field in POSTURE_FIELDS})
     integrity = _posture_field(_posture_code_integrity, "the code integrity options")
     answers = {
-        "secure_boot": _posture_field(
-            lambda: _posture_registry(SECURE_BOOT_KEY, "UEFISecureBootEnabled"),
-            "the Secure Boot state"),
+        "secure_boot": _posture_field(_posture_secure_boot, "the Secure Boot state"),
         "blocklist": _posture_field(
             lambda: _posture_registry(CI_CONFIG_KEY, "VulnerableDriverBlocklistEnable"),
             "the vulnerable driver blocklist"),
@@ -18248,6 +18246,67 @@ def _posture_field(read, what):
         return read()
     except Exception as exc:
         return None, f"{what} could not be read: {type(exc).__name__}: {exc}"
+
+
+def _posture_secure_boot(read_registry=None, firmware=None):
+    """`(whether Secure Boot is on, what was read)`: the registry value, and - only where its key is not there at
+    all - the firmware. A UEFI firmware without a SecureBoot variable (GetFirmwareEnvironmentVariable fails with
+    203, ERROR_ENVVAR_NOT_FOUND) has no Secure Boot to be on. Measured on the UTM box with the TPM off: it boots
+    edk2-aarch64-code.fd, Windows writes no SecureBoot\\State key, and the variable is not defined. Every other
+    missing or unreadable answer is raised as it came, so the switch stays unread."""
+    read_registry = read_registry or (lambda: _posture_registry(SECURE_BOOT_KEY, "UEFISecureBootEnabled"))
+    try:
+        return read_registry()
+    except FileNotFoundError:
+        kind, error = (firmware or _firmware_secure_boot_variable)()
+        if kind == "uefi" and error == 203:
+            return False, ("the UEFI firmware has no Secure Boot: HKLM\\" + SECURE_BOOT_KEY + " is not there, and "
+                           "GetFirmwareEnvironmentVariable(SecureBoot) answers 203, the variable is not defined")
+        raise
+
+
+def _firmware_secure_boot_variable():
+    """`(firmware type, error)`: "uefi", "bios" or None, and the error GetFirmwareEnvironmentVariableW gave for
+    the SecureBoot variable of the EFI global namespace - None when it answered, or when it was not asked."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kind = wintypes.DWORD(0)
+    kernel32.GetFirmwareType.argtypes = [ctypes.POINTER(wintypes.DWORD)]
+    if not kernel32.GetFirmwareType(ctypes.byref(kind)):
+        return None, None
+    firmware = {1: "bios", 2: "uefi"}.get(kind.value)
+    if firmware != "uefi":
+        return firmware, None
+
+    class _Luid(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _Privileges(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Luid", _Luid), ("Attributes", wintypes.DWORD)]
+
+    # SeSystemEnvironmentPrivilege: without it every variable answers 1314, which is no answer about Secure Boot
+    token = wintypes.HANDLE()
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    if advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(token)):
+        try:
+            privileges = _Privileges(1, _Luid(), 0x2)
+            advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_Luid)]
+            if advapi32.LookupPrivilegeValueW(None, "SeSystemEnvironmentPrivilege", ctypes.byref(privileges.Luid)):
+                advapi32.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p,
+                                                           wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+                advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(privileges), 0, None, None)
+        finally:
+            kernel32.CloseHandle(token)
+    buffer = ctypes.create_string_buffer(4)
+    kernel32.GetFirmwareEnvironmentVariableW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                                         wintypes.DWORD]
+    kernel32.GetFirmwareEnvironmentVariableW.restype = wintypes.DWORD
+    got = kernel32.GetFirmwareEnvironmentVariableW("SecureBoot", "{8be4df61-93ca-11d2-aa0d-00e098032b8c}",
+                                                   buffer, 4)
+    return "uefi", (None if got else ctypes.get_last_error())
 
 
 def _posture_registry(key, name):
@@ -19807,7 +19866,13 @@ def api_posture():
     more), `unread` (nothing could read them).
     """
     posture = _posture()
-    return jsonify(posture | driver_posture.stance(posture))
+    answer = posture | driver_posture.stance(posture)
+    # how PPL would be granted on this box: on arm64 through kd, so "MakeMePPL not loaded" says nothing about PPL
+    try:
+        answer["ppl"] = _ppl_grant_route()
+    except Exception as exc:
+        answer["ppl"] = {"via": None, "ready": False, "reason": f"the grant's way could not be read: {exc}"}
+    return jsonify(answer)
 
 
 @app.route("/api/drivers")
@@ -20436,6 +20501,11 @@ def _edr_resolve(definitions, snapshot, records, records_error):
     return out, reason
 
 
+def _edr_closed():
+    artifact, posture = _ppl_artifact()
+    return edr_agents.closed_sections(posture, artifact, _ppl_grant_route(artifact, posture))
+
+
 def _edr_dossier(definition):
     """Everything the tab says about one agent, with what each sentence rests on."""
     snapshot = _edr_snapshot()
@@ -20443,7 +20513,7 @@ def _edr_dossier(definition):
     [(definition, parts)], reason = _edr_resolve([definition], snapshot, records, records_error)
     return {"agent": definition, "parts": parts, "summary": edr_agents.summary(parts),
             "hooks": edr_agents.hooks(definition, _edr_measurements()),
-            "closed": edr_agents.closed_sections(_posture(), _ppl_artifact()[0]),
+            "closed": _edr_closed(),
             "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error),
             "signature_error": reason}
 
@@ -20576,6 +20646,8 @@ def api_edr_agent_delete(agent_id):
 
 KD_DIR = r"C:\tools\kd"
 KD_PROBE_FILE = KD_DIR + r"\probe.json"
+# What `make ppl-spike` measured on this box (scripts/spike-ppl-kd.py)
+PPL_SPIKE_FILE = KD_DIR + r"\ppl-spike.json"
 # Where `make symbols` lands: the deploy paths carry the repo's prebuilt\ into the VM, and the
 # store goes with it. `C:\tools\kd\symbols` is read as well, so a box that copied it there by
 # hand works too - the first of the two that has a store.json wins.
@@ -20865,9 +20937,16 @@ def _ppl_artifact():
     present = {}
     for name in ppl_grant.ARTIFACT_FILES:
         present[name] = bool(directory) and os.path.isfile(os.path.join(directory, name))
-    posture = _posture()
+    posture = _ppl_posture()
     state = ppl_grant.artifact_state(arch, present, posture.get("makemeppl"), _kd_build())
     return state, posture
+
+
+def _ppl_posture():
+    """The posture with its stance, as /api/posture answers it: `_posture()` carries the switches only, and the
+    stance is driver_posture's to work out (a grant read `stance` off the switches once and saw None)."""
+    posture = _posture()
+    return posture | driver_posture.stance(posture)
 
 
 @app.route("/api/ppl/status")
@@ -20880,11 +20959,249 @@ def api_ppl_status():
     test-signed driver could start at all).
     """
     artifact, posture = _ppl_artifact()
-    closed = edr_agents.closed_sections(posture, artifact)
+    grant = _ppl_grant_route(artifact, posture)
+    closed = edr_agents.closed_sections(posture, artifact, grant)
     return jsonify({"artifact": artifact,
                     "posture": {field: posture.get(field)
                                 for field in ("secure_boot", "testsigning", "hvci", "makemeppl")},
+                    "grant": grant,
                     "closed": closed["inside"]})
+
+
+# --- One inside session (EDR HUNTING > INSIDE) --------------------------------------------------
+# One raised helper at a time, for one process of an agent, at most ppl_grant.SESSION_LIMIT seconds, and only
+# in the workbench posture. The routes are the web UI's: no MCP tool names them (docs/kernel-views.md).
+PPL_DIR = r"C:\tools\ppl"
+PPL_SESSION_FILE = PPL_DIR + r"\session.json"
+PPL_DUMP_DIR = PPL_DIR + r"\dumps"
+PPL_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppl_helper.py")
+_ppl_lock = threading.Lock()
+_ppl_session = None              # (sid, session, via, agent) of the one open session, or None
+
+
+def _ppl_agent_process(agent_id, pid):
+    """Whether `pid` is a running process of the agent `agent_id`, as its dossier finds it."""
+    agents, _ = _edr_agents_all()
+    definition = next((a for a in agents if a["id"] == agent_id), None)
+    if definition is None:
+        return False
+    parts = _edr_dossier(definition)["parts"]
+    return any(p.get("kind") == "process" and str(p.get("pid")) == str(pid) for p in parts)
+
+
+class _PplKdGrant:
+    """A KdGrant on the one local kd session: the console's when one is open, else one of its own for the
+    grant or the clear, closed again after it."""
+
+    def _run(self, work):
+        manager = _kd_manager()
+        held = manager.describe()["session"]
+        sid = held or manager.open()["session"]
+        try:
+            return work(ppl_grant.KdGrant(lambda command: manager.ask_fixed(sid, command)))
+        finally:
+            if not held:
+                manager.close(sid)
+
+    def grant(self, pid, image):
+        return self._run(lambda grant: grant.grant(pid, image))
+
+    def clear(self, token, image=ppl_grant.HELPER_IMAGE):
+        return self._run(lambda grant: grant.clear(token, image))
+
+
+class _PplHelperProcess:
+    """`ppl_helper.py` for one protected process, started suspended with pipes (Windows only)."""
+
+    CREATE_SUSPENDED = 0x00000004
+
+    def __init__(self, target, view, build):
+        # the base interpreter, not the venv's launcher, which would start the real python.exe as a child
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(PPL_HELPER))
+        self.popen = subprocess.Popen([python, PPL_HELPER, "--pid", str(target), "--view", str(view),
+                                       "--build", str(build)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True, creationflags=self.CREATE_SUSPENDED, env=env)
+        self.pid = self.popen.pid
+
+    def write_line(self, line):
+        self.popen.stdin.write(line + "\n")
+        self.popen.stdin.flush()
+
+    def read_line(self):
+        return self.popen.stdout.readline()
+
+    def resume(self):
+        import ctypes
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        status = ntdll.NtResumeProcess(ctypes.c_void_p(int(self.popen._handle)))
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed: {status:#x}")
+
+    def kill(self):
+        if self.popen.poll() is None:
+            self.popen.kill()
+            self.popen.wait(timeout=10)
+
+
+def _ppl_new_session(target, via):
+    """The GrantSession of `via` for the protected process `target`."""
+    # the view of the process for the helper, not a baseline: that one is the measurement's (_ppl_inside_view)
+    view = _syscall_view_for_pid(target) or binary_graph.host_arch()
+    build = _current_os_build()
+    return ppl_grant.GrantSession(target, _PplKdGrant(), lambda pid: _PplHelperProcess(pid, view, build),
+                                  PPL_SESSION_FILE)
+
+
+def _ppl_inside_view(session):
+    """What INSIDE shows of the process behind `session`: its modules and the syscall measurement of ntdll."""
+    reader = session.reader()
+    answer = {"modules": reader.modules(), "measurement": None, "measurement_error": None}
+    try:
+        view, baseline = _syscall_target(session.target)
+    except _SyscallRouteError as exc:
+        answer["measurement_error"] = str(exc)
+        return answer
+    build = _current_os_build()
+    answer["measurement"] = syscall_scan.measure(baseline, reader, view, build, ("ntdll.dll",), _get_hook_allowlist())
+    return answer
+
+
+def _ppl_held(sid):
+    with _ppl_lock:
+        held = _ppl_session
+    return held if held is not None and held[0] == sid else None
+
+
+def _ppl_reap():
+    """Close the open session once it has expired and is not answering: a dump of MsMpEng took 16 minutes on the
+    box, and a session closed under it lost its helper with the grant still on. A clear that fails keeps the
+    session, says so, and is tried again on the next round (and the web UI's start clears it as well)."""
+    global _ppl_session
+    with _ppl_lock:
+        held = _ppl_session
+    if held is None or not held[1].expired() or held[1].busy():
+        return
+    if not held[1].close():
+        print(f"[ppl] the inside session {held[0]} has expired but could not be cleared: tried again in a moment")
+        return
+    with _ppl_lock:
+        if _ppl_session is held:
+            _ppl_session = None
+
+
+def _ppl_reaper():
+    while True:
+        time.sleep(15)
+        try:
+            _ppl_reap()
+        except Exception as exc:
+            print(f"[ppl] the reaper could not close an expired inside session: {exc}")
+
+
+def _ppl_clear_left_open():
+    """At start: the grant of a session a web UI that died left open, cleared, and its helper ended."""
+    if os.name != "nt":
+        return
+    import signal
+    try:
+        done = ppl_grant.clear_left_open(PPL_SESSION_FILE, _PplKdGrant(),
+                                         end=lambda pid: os.kill(int(pid), signal.SIGTERM))
+    except Exception as exc:
+        print(f"[ppl] the inside session left open could not be cleared: {exc}")
+        return
+    if done is False:
+        print(f"[ppl] the inside session left open in {PPL_SESSION_FILE} could not be cleared: its helper stays PPL")
+
+
+@app.route("/api/ppl/inside", methods=["POST"])
+def api_ppl_inside_open():
+    """Open the one inside session for a process of an agent: `{agent, pid}` -> `{session, via, expires_at}`."""
+    global _ppl_session
+    body = request.get_json(silent=True) or {}
+    agent, pid = body.get("agent"), body.get("pid")
+    if not isinstance(agent, str) or not _EDR_ID_RE.fullmatch(agent) or isinstance(pid, bool) \
+            or not isinstance(pid, int) or pid <= 0:
+        return jsonify({"error": "an inside session needs `agent` (its id) and `pid` (a number)"}), 400
+    posture = _ppl_posture()
+    if posture.get("stance") != "workbench":
+        return jsonify({"error": "PPL is granted only in the workbench posture (set-workbench-mode.ps1 -On)",
+                        "stance": posture.get("stance")}), 409
+    artifact, _ = _ppl_artifact()
+    grant = _ppl_grant_route(artifact, posture)
+    if not grant.get("ready"):
+        return jsonify({"error": "no grant is ready on this box",
+                        "closed": edr_agents.closed_sections(posture, artifact, grant)["inside"]}), 409
+    if not _ppl_agent_process(agent, pid):
+        return jsonify({"error": f"process {pid} is not a running process of the agent `{agent}`"}), 400
+    if grant.get("via") != "kd":
+        return jsonify({"error": "a grant through the MakeMePPL artifact is not wired to the inside view yet; "
+                                 "on this box only the local kernel debugger is", "via": grant.get("via")}), 501
+    with _ppl_lock:
+        if _ppl_session is not None:
+            return jsonify({"error": "an inside session is open; close it first", "busy": True}), 409
+        session = _ppl_new_session(pid, grant["via"])
+        try:
+            opened = session.open()
+        except ppl_grant.GrantRefused as exc:
+            return jsonify({"error": f"the grant was refused: {exc}"}), 409
+        sid = uuid.uuid4().hex[:12]
+        _ppl_session = (sid, session, grant["via"], agent)
+    return jsonify({"session": sid, "via": grant["via"], "expires_at": opened["expires_at"]})
+
+
+@app.route("/api/ppl/inside/<sid>", methods=["GET"])
+def api_ppl_inside_read(sid):
+    held = _ppl_held(sid)
+    if held is None:
+        return jsonify({"error": f"no inside session `{sid}`"}), 404
+    try:
+        return jsonify(_ppl_inside_view(held[1]))
+    except (OSError, RuntimeError, syscall_scan.ScanRefused) as exc:
+        return jsonify({"error": f"the inside view could not be read: {exc}"}), 502
+
+
+@app.route("/api/ppl/inside/<sid>/dump", methods=["POST"])
+def api_ppl_inside_dump(sid):
+    held = _ppl_held(sid)
+    if held is None:
+        return jsonify({"error": f"no inside session `{sid}`"}), 404
+    path = PPL_DUMP_DIR + "\\" + f"{held[3]}-{held[1].target}-{time.strftime('%Y%m%d-%H%M%S')}.dmp"
+    try:
+        return jsonify(held[1].dump(path))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return jsonify({"error": f"the dump could not be written: {exc}"}), 502
+
+
+@app.route("/api/ppl/inside/<sid>", methods=["DELETE"])
+def api_ppl_inside_close(sid):
+    global _ppl_session
+    with _ppl_lock:
+        held = _ppl_session
+        if held is None or held[0] != sid:
+            return jsonify({"error": f"no inside session `{sid}`"}), 404
+        _ppl_session = None
+    return jsonify({"cleared": bool(held[1].close())})
+
+
+def _ppl_spike():
+    r"""What the spike measured on this box, or None: no file, a file that is not JSON, or one off Windows that
+    is not a test's own (C:\tools\kd\ppl-spike.json would be a file of that literal name here)."""
+    if os.name != "nt" and PPL_SPIKE_FILE == KD_DIR + r"\ppl-spike.json":
+        return None
+    try:
+        with open(PPL_SPIKE_FILE, "r", encoding="utf-8") as handle:
+            spike = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return spike if isinstance(spike, dict) else None
+
+
+def _ppl_grant_route(artifact=None, posture=None):
+    if artifact is None or posture is None:
+        artifact, posture = _ppl_artifact()
+    return ppl_grant.grant_route(artifact, posture, _ppl_spike())
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------
@@ -21033,6 +21350,8 @@ if __name__ == "__main__":
     print(f"    Agent API:       {DETONATOR_AGENT_API}")
     print(f"    LitterBox:       {LITTERBOX_API}")
     _fw_keep_call_log()
+    _ppl_clear_left_open()
+    threading.Thread(target=_ppl_reaper, daemon=True, name="ppl-reaper").start()
     _run_trees_resume()
 
     # 0.0.0.0 keeps the UI reachable from the host over the VM network; set

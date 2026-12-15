@@ -238,6 +238,21 @@ change the stance. Only `workbench` is red, because a banner that is red on a
 box in its normal state teaches nobody to look at it: a box in its normal state
 (Secure Boot on, the blocklist on, HVCI off) is `capable`, not `workbench`.
 
+The chips under the banner use the same colours, and a legend under them says
+so where colours are shown: **red** is a switch a sample sees (test signing *on*
+and kernel debugging *on* are red because *on* is what a sample notices),
+**violet** one that only lets the box load more (Secure Boot, HVCI and the
+blocklist *off*), and grey one as in a detonation chamber. Red and violet are
+not "bad" and "good": they say how far the box is from a detonation chamber,
+and nothing here is painted in a success colour.
+
+A seventh chip says how **PPL** would be granted: `PPL through kd: ready` on
+the arm64 box once the spike said `B` (see
+[Kernel views](kernel-views.md#the-ppl-spike-a-grant-through-kd-on-arm64)),
+violet like the switches that only let the box do more, or `PPL not ready`, grey,
+with the reason as its tooltip. *MakeMePPL not loaded* is then no word about
+PPL: the grant through kd loads no driver and lasts one inside session.
+
 That matters because a sample detonated in the workbench posture behaves
 differently, and because a BYOVD finding is only readable in the posture it was
 taken in: every record keeps its own copy of it, and the dossier shows which
@@ -326,7 +341,13 @@ what is to be done by hand:
 3. In UTM, with the VM still shut down: Edit, QEMU, turn "TPM 2.0 Device" off.
 4. Start the VM and run `set-workbench-mode.ps1 -Status` in it. It must report
    Secure Boot off; if it does not, the TPM was not the reason and `-On` still
-   refuses.
+   refuses. Measured on 2026-12-15: with the TPM off UTM boots
+   `edk2-aarch64-code.fd`, a firmware without Secure Boot, and Windows writes no
+   `SecureBoot\State` key at all. `-Status` then says `off (the UEFI firmware has
+   no Secure Boot …)`: the firmware answers that its SecureBoot variable is not
+   defined (0xC0000100). Only that answer turns a missing key into off; a missing
+   key on any other box stays unread, and `-On` refuses it. UTM reads the changed
+   setting only when it starts the VM from a fresh launch of UTM.
 5. Run `set-workbench-mode.ps1 -On`, then restart the guest.
 
 A bundle without a TPM setting gets the same steps and says that the TPM is not

@@ -25,7 +25,10 @@ testable without a driver.
 
 import json
 import os
+import threading
+import time
 
+import ppl_kd
 import syscall_scan
 
 # The three files `install-makemeppl.ps1` expects, in the order a reader checks them.
@@ -128,6 +131,94 @@ def verify_protection(answer):
         if token.startswith("0x") and token[2:] == wanted:
             return True
     return False
+
+
+class GrantRefused(Exception):
+    """A grant that was not made, with the reason. Nothing was written when this is raised."""
+
+
+class KdGrant:
+    """PPL-Antimalware for TDC's own helper through the local kernel debugger: one byte, and back.
+
+    `ask(command) -> str` hangs on an open kd session (`KdSessions.ask_fixed`); a test brings a
+    function. Every rule that keeps this write to the one byte it is for is checked here, before
+    `eb` is built, and a failed check raises `GrantRefused` with nothing written:
+
+      * the offset of `Protection` comes from the kernel's own PDB (`dt`), and at that offset the
+        System process holds 0x72 - otherwise the offset is not this kernel's;
+      * the process is the one asked for, by PID and image, and is still the same EPROCESS right
+        before the write (a PID that changed hands in between is not written to);
+      * it is not protected already (a byte other than 0x00 is left alone);
+      * the write took: read back, the byte is 0x31.
+
+    `clear` writes back the byte read before the grant, to the same EPROCESS only. A helper that is
+    gone, or a PID that now names another process, has nothing left to clear: True, nothing written.
+    """
+
+    def __init__(self, ask):
+        self._ask = ask
+        self._offset = None
+
+    def _text(self, command):
+        answer = self._ask(command)
+        return answer if isinstance(answer, str) else ""
+
+    def offset(self):
+        if self._offset is not None:
+            return self._offset
+        offset = ppl_kd.protection_offset(self._text(ppl_kd.OFFSET_COMMAND))
+        if offset is None:
+            raise GrantRefused("the offset of EPROCESS.Protection could not be read: are the kernel's symbols loaded?")
+        system = ppl_kd.eprocess_of(self._text(ppl_kd.process_command(ppl_kd.SYSTEM_PID)), ppl_kd.SYSTEM_PID)
+        if system is None:
+            raise GrantRefused("offset check failed: the System process was not found")
+        found = ppl_kd.byte_at(self._text(ppl_kd.byte_command(system + offset)), system + offset)
+        if found != ppl_kd.SYSTEM_PROTECTION:
+            raise GrantRefused(f"offset check failed: the System process holds {found!r} at +{offset:#x}, "
+                               f"not {ppl_kd.SYSTEM_PROTECTION:#04x}")
+        self._offset = offset
+        return offset
+
+    def _eprocess(self, pid, image):
+        answer = self._text(ppl_kd.process_command(pid))
+        eprocess = ppl_kd.eprocess_of(answer, pid)
+        if eprocess is None:
+            return None
+        found = ppl_kd.image_of(answer)
+        if not isinstance(found, str) or found.casefold() != str(image).casefold():
+            return None
+        return eprocess
+
+    def _byte(self, addr):
+        return ppl_kd.byte_at(self._text(ppl_kd.byte_command(addr)), addr)
+
+    def grant(self, pid, image):
+        offset = self.offset()
+        eprocess = self._eprocess(pid, image)
+        if eprocess is None:
+            raise GrantRefused(f"process {pid} is not {image}")
+        target = eprocess + offset
+        original = self._byte(target)
+        if original is None:
+            raise GrantRefused(f"the protection byte of process {pid} could not be read")
+        if original != 0:
+            raise GrantRefused(f"process {pid} is already protected ({original:#04x})")
+        if self._eprocess(pid, image) != eprocess:
+            raise GrantRefused(f"process {pid} changed between the check and the write")
+        self._text(ppl_kd.write_command(target, ppl_kd.PROTECTION_PPL_AM, original=original))
+        if self._byte(target) != ppl_kd.PROTECTION_PPL_AM:
+            # whatever the byte is now, it goes back: a process left raised cannot be ended by TDC
+            self._text(ppl_kd.write_command(target, original, original=original))
+            raise GrantRefused(f"the write to process {pid} did not take; the original byte was written back")
+        return {"pid": pid, "eprocess": eprocess, "offset": offset, "original": original}
+
+    def clear(self, token, image="python.exe"):
+        pid, eprocess = token["pid"], token["eprocess"]
+        target = eprocess + token["offset"]
+        if self._eprocess(pid, image) != eprocess:
+            return True
+        self._text(ppl_kd.write_command(target, token["original"], original=token["original"]))
+        return self._byte(target) == token["original"]
 
 
 class HelperReader(syscall_scan.ProcessReader):
@@ -233,3 +324,154 @@ def _as_int(value):
         except ValueError:
             return None
     return None
+
+
+SESSION_LIMIT = 300
+HELPER_IMAGE = "python.exe"
+
+
+class GrantSession:
+    """One inside session: one helper, raised once, asked everything, cleared at the end.
+
+    `grant` is a `KdGrant` (or what grants through the MakeMePPL artifact), `start_helper(target)` starts
+    `ppl_helper.py` for the protected process `target`, suspended, and returns an object with `pid`,
+    `write_line(text)`, `read_line() -> str`, `resume()` and `kill()`. The session writes its grant to
+    `store_path` while it is open, so a web UI that dies with a helper raised can clear it at the next
+    start (`clear_left_open`).
+
+    The order is the point. `open`: start (suspended), grant, write the file, resume - a refused grant ends
+    the helper without it ever running. `close`: clear first, then end the helper. A process that is still
+    PPL cannot be ended by TDC, so a failed clear leaves the helper and the file for the start-up clear,
+    rather than calling a raised process ended. After `limit` seconds the reader answers nothing more.
+    """
+
+    def __init__(self, target_pid, grant, start_helper, store_path, now=time.time, limit=SESSION_LIMIT,
+                 image=HELPER_IMAGE):
+        self.target = target_pid
+        self._grant, self._start, self._path = grant, start_helper, store_path
+        self._now, self.limit, self._image = now, limit, image
+        self._helper = self._token = None
+        self.started_at = None
+        self._lock = threading.Lock()
+
+    def open(self):
+        helper = self._start(self.target)
+        try:
+            token = self._grant.grant(helper.pid, self._image)
+        except BaseException:
+            helper.kill()
+            raise
+        self._helper, self._token, self.started_at = helper, token, self._now()
+        _write_json(self._path, {"target": self.target, "helper": helper.pid, "started_at": self.started_at,
+                                 "token": token})
+        helper.resume()
+        return {"helper": helper.pid, "expires_at": self.started_at + self.limit}
+
+    def expired(self):
+        return self.started_at is not None and self._now() - self.started_at >= self.limit
+
+    def busy(self):
+        """Whether the helper is answering a question now (a dump of a protected process takes minutes)."""
+        return self._lock.locked()
+
+    def _ask(self, line):
+        if self._helper is None or self.expired():
+            raise RuntimeError("the inside session is closed or has expired")
+        with self._lock:
+            self._helper.write_line(line)
+            return self._helper.read_line()
+
+    def reader(self):
+        return HelperReader(lambda args: self._ask(" ".join(str(a) for a in args)))
+
+    def dump(self, path):
+        answer = json.loads(self._ask(f"dump {path}"))
+        if "dump" not in answer:
+            raise RuntimeError(answer.get("error") or "the helper wrote no dump")
+        return answer["dump"]
+
+    def close(self):
+        """True when nothing of the session is left raised. Idempotent."""
+        if self._helper is None:
+            return True
+        try:
+            cleared = bool(self._grant.clear(self._token, self._image))
+        except Exception:
+            cleared = False
+        if not cleared:
+            return False
+        try:
+            self._helper.kill()
+        finally:
+            self._helper = self._token = None
+            _remove(self._path)
+        return True
+
+
+def clear_left_open(store_path, grant, end, image=HELPER_IMAGE):
+    """At the web UI's start: clear the grant of a session that was never closed, then end its helper.
+
+    None when there is no such session, True when it was cleared and ended, False when the clear failed -
+    then the file stays, and so does the helper, because a raised process cannot be ended by TDC."""
+    try:
+        with open(store_path, "r", encoding="utf-8") as handle:
+            kept = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        _remove(store_path)
+        return None
+    try:
+        cleared = bool(grant.clear(kept["token"], image))
+    except Exception:
+        cleared = False
+    if not cleared:
+        return False
+    try:
+        end(kept["helper"])
+    except Exception:
+        pass
+    _remove(store_path)
+    return True
+
+
+def grant_route(artifact, posture, spike):
+    """`{via, ready, reason}`: how PPL would be granted on this box, and whether it can be now.
+
+    A complete MakeMePPL artifact comes first (a driver call per grant). Without one, the local kernel
+    debugger: only after `make ppl-spike` measured on this box that it carries (verdict B). Either way only
+    in the workbench posture - the detonation posture never grants."""
+    workbench = isinstance(posture, dict) and posture.get("stance") == "workbench"
+    no_posture = ("the box is not in the workbench posture (set-workbench-mode.ps1 -On), and the detonation "
+                  "posture never grants PPL")
+    if isinstance(artifact, dict) and artifact.get("state") == "ready":
+        return {"via": "makemeppl", "ready": workbench, "reason": None if workbench else no_posture}
+    verdict = spike.get("verdict") if isinstance(spike, dict) else None
+    if not workbench:
+        reason = no_posture
+    elif verdict is None:
+        reason = ("whether a grant through the local kernel debugger carries on this box has not been measured: "
+                  "make ppl-spike")
+    elif verdict != "B":
+        reason = (f"the spike said {verdict} (C:\\tools\\kd\\ppl-spike.json): a grant through the local kernel "
+                  "debugger does not carry on this box")
+    else:
+        reason = None
+    return {"via": "kd", "ready": reason is None, "reason": reason}
+
+
+def _write_json(path, value):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(value, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass

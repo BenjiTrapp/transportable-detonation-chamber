@@ -633,3 +633,14 @@ def test_one_rule_says_what_an_unexpanded_variable_is():
     import app as tdc_app
     import edr_agents as ea
     assert tdc_app._unexpanded_variable is ea.unexpanded_variable
+
+
+def test_a_grant_through_kd_names_its_own_reason_and_opens_inside_when_ready():
+    waiting = {"via": "kd", "ready": False, "reason": "the spike said A (C:\\tools\\kd\\ppl-spike.json)"}
+    c = closed_sections({"secure_boot": False}, {"state": "unsupported_arch", "reason": "x64-only upstream"},
+                        grant=waiting)
+    assert any("local kernel debugger" in r and "said A" in r for r in c["inside"])
+    assert not any("x64-only upstream" in r for r in c["inside"])
+    ready = closed_sections({"secure_boot": False}, {"state": "unsupported_arch"},
+                            grant={"via": "kd", "ready": True, "reason": None})
+    assert ready["inside"] == [] and ready["kernel"], "INSIDE opens; KERNEL keeps its own reasons"

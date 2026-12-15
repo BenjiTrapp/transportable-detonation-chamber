@@ -198,6 +198,14 @@ QUERIES = {
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ADDRESS_RE = re.compile(r"^0x[0-9A-Fa-f]{1,16}$")
+# The four commands of a PPL grant (ppl_kd builds them); `ask_fixed` takes these and nothing else.
+_GRANT_SHAPES = (
+    re.compile(r"dt nt!_EPROCESS Protection"),
+    re.compile(r"!process 0n[0-9]{1,10} 0"),
+    re.compile(r"db 0x[0-9a-f]{1,16} L1"),
+    # a grant writes 0x31, and its clear the byte it read before - which a grant requires to be 0x00
+    re.compile(r"eb 0x[0-9a-f]{1,16} (?:31|00)"),
+)
 # Everything a terminal or a second statement could be smuggled through.
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -548,6 +556,17 @@ class KdSessions:
         """One named query: `{name, command, output}`."""
         command = build_query(name, argument)
         return {"name": name, "command": command, "output": self._ask(sid, command, self.query_timeout)}
+
+    def ask_fixed(self, sid, command):
+        """One command of a PPL grant, as `ppl_kd` builds them, and nothing else. The answer as text.
+
+        This is the only way a write reaches kd, and it is not the console's: `check_command` keeps
+        refusing `eb`. A command passes only in one of the four exact shapes of a grant - the offset
+        from the PDB, one process by decimal PID, one byte read, one byte written (0x31, or 0x00 back) - so no other
+        address range, no second statement and no other value can come through here."""
+        if not isinstance(command, str) or not any(shape.fullmatch(command) for shape in _GRANT_SHAPES):
+            raise ValueError(f"{command!r} is not a command of a PPL grant")
+        return self._ask(sid, command, self.query_timeout)
 
     def _ask(self, sid, command, timeout):
         session = self._held(sid)

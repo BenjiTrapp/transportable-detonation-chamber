@@ -115,6 +115,36 @@ The certificate is not optional: without it in `LocalMachine\Root` **and** `Loca
 
 Two more things this page will not pretend about: the web UI never becomes PPL itself (a raised, short-lived helper answers for it, behind the `ProcessReader` seam the syscall map already uses), and a grant always clears again, whatever happened in between.
 
+## The PPL spike: a grant through kd on arm64
+
+The MakeMePPL route stays closed on arm64, but the byte it writes does not need a driver: a local kernel debugger may write writable kernel memory, and `EPROCESS.Protection` is such memory. Whether that carries on **this** box is measured, not assumed, by `scripts/spike-ppl-kd.py`. It runs in the VM with the web UI's Python, as Administrator, in the workbench posture:
+
+1. Know BitLocker's state (`manage-bde -status C:`), shut the VM down, take a snapshot (`qemu-img snapshot -c tdc-before-ppl-spike <disk>`).
+2. In UTM, turn the TPM 2.0 device off; start the VM; `set-workbench-mode.ps1 -Status` must report Secure Boot off; then `set-workbench-mode.ps1 -On -Reboot`.
+3. `install-debuggers.ps1`, `make symbols KERNEL=<the box's ntoskrnl.exe>`, `make deploy`.
+4. `make ppl-spike` (`.\make.ps1 ppl-spike` on Windows). It takes about eleven minutes.
+
+It reads the posture first, from the web UI's `/api/posture`: without Secure Boot off **and** kernel debugging on for this boot, kd refuses whatever TDC does, so the spike stops with `incomplete` and does not start kd at all. Then it measures in this order and stops at the first no:
+
+| Step | What it checks |
+|---|---|
+| `kd_works` | `kd -kl` opens and answers |
+| `offset_from_pdb` | `dt nt!_EPROCESS Protection` names the offset, from the kernel's symbols |
+| `offset_check` | the System process holds `0x72` at that offset; nothing is written before this |
+| `write_test_process` | a `notepad.exe` the spike started suspended is raised to `0x31`, and the spike itself (unprotected) can no longer open it for reading |
+| `read_msmpeng` | TDC's helper (`webui/ppl_helper.py`, started suspended, raised, resumed) reads `ntdll.dll` inside `MsMpEng.exe` |
+| `restored_and_stable` | every grant was cleared, and the box still answers ten minutes later |
+
+The verdict is `B` when all six passed: the inside view goes through kd. It is `A` when kd does not answer or the write does not take, and the MakeMePPL fork is next. It is `stop` when the byte is set and `MsMpEng.exe` still cannot be read; no driver would change that, because it writes the same byte. It is `incomplete` when the posture is not the one needed, or the offset cannot be read or checked: switch the posture, or load the symbols, and run it again. The result, with every measured value, goes to `C:\tools\kd\ppl-spike.json`.
+
+What the spike writes, and what it never writes: only `0x31` and the byte read before (`0x00`), only into the `EPROCESS` of the two processes it started itself, and only after the offset was checked at the System process. Every grant is cleared in `finally`, and both processes are ended. The one way such a write reaches kd is `KdSessions.ask_fixed`, which takes the four command shapes of a grant and nothing else; the console's allowlist still refuses `eb`.
+
+**Measured** on the UTM box, build 26300.10251:
+
+- 2026-12-15, first run, **in the detonation posture** (Secure Boot on, kernel debugging off): kd refused with `The system does not support local kernel debugging … Local kernel debugging is disabled by default. You must run "bcdedit -debug on" and reboot to enable it. Debuggee initialization failed, HRESULT 0x80004001` (E_NOTIMPL). The spike, which did not read the posture then, called that `A`. That verdict was about the posture, not about kd; the spike now reads the posture first and says `incomplete`. Worth noting for the next run: the debugger on the box is `10.0.19041.685 ARM64`, the SDK of Windows 10 2004. If kd still answers E_NOTIMPL in the workbench posture, a current Debugging Tools for Windows (10.0.26100) is the next thing to try before the fork.
+- 2026-12-15, **in the workbench posture** (TPM off, so UTM boots `edk2-aarch64-code.fd`; Secure Boot off as the firmware reports it; test signing and kernel debugging on), with the same `10.0.19041.685 ARM64` kd: **verdict `B`**. `kd -kl` answered; the offset of `EPROCESS.Protection` from the kernel's PDB is **`+0x6ba`**; the System process holds `0x72` there; a `notepad.exe` started suspended was raised to `0x31` and the unprotected spike could no longer open it; TDC's helper, raised the same way, read 16 bytes of `ntdll.dll` at `0x7ffe488a0000` inside `MsMpEng.exe`; both grants were cleared, and the box answered ten minutes later. Two things this run taught: kd prefixes its answers with its prompt (`lkd> `), which the readers now allow; and in this posture the box had stopped by itself three times before, 5 to 8 minutes after boot, without a bug check, a dump or a WER report (Kernel-Power 41 on the next boot). It did not stop during this run. Why it did is not known; the spike now writes each step to its result file as it is taken.
+- 2026-12-15, the inside view itself, through the routes of the web UI: a session for `MsMpEng.exe` (PID 4224, PPL Antimalware) opened through kd, read 105 modules and measured 490 stubs of `ntdll.dll`, all intact (Defender hooks nothing in its own process); **Dump** wrote `defender-4224-….dmp`, 749 MB, and took **16 minutes** on this box. The reaper had closed that first session at its five minutes, in the middle of the dump; it now waits for a question that is being answered, and keeps a session whose clear failed. Close answered `cleared: true`, and no helper and no session file were left.
+
 ## The third way: an emulated x64 workbench
 
 The only route to the upstream MakeMePPL on an Apple Silicon host is to run x86_64 Windows, and x86_64 cannot be virtualised there. QEMU's TCG interpreter runs it instead:
@@ -131,7 +161,7 @@ What it costs, and what that makes it: the VM runs about an order of magnitude s
 
 ## What none of this does
 
-- Nothing writes to kernel memory — not through `kd` (the allowlist) and not through a driver of ours.
+- Nothing writes to kernel memory except the protection byte of a process TDC started itself, through `KdSessions.ask_fixed` (0x31, then the byte read before), and never through the console's allowlist or a driver of ours.
 - Nothing here changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's, switched only by `scripts/set-workbench-mode.ps1` in the guest and `make workbench-prep` on the host (see [Drivers](drivers.md#switching-to-the-workbench-posture)): the probe and the installers name the step and take it never.
 - No MCP tool reaches any of it: an agent does not drive a kernel debugger.
 - Minifilters and callbacks are read, never touched.

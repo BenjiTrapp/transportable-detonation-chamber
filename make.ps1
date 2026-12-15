@@ -26,7 +26,7 @@ param(
         'up','halt','destroy','reload','provision','provision-webui',
         'deploy','deploy-app','restart','deploy-restart','open','logs',
         'ssh','rdp','status','services','alerts','test','unit-test','docs',
-        'site','site-serve','submit','loldrivers','workbench-prep','symbols','workbench-vm','sysmon-config',
+        'site','site-serve','submit','loldrivers','workbench-prep','symbols','workbench-vm','sysmon-config','ppl-spike',
         'clean','clean-all'
     )]
     [string]$Target = 'help',
@@ -594,6 +594,8 @@ switch ($Target) {
             Copy-Item 'webui\dashboards.py' -Destination 'C:\DetonationChamberUI\dashboards.py' -ToSession $s -Force
             Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\win_procs.py' -Destination 'C:\DetonationChamberUI\win_procs.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_kd.py' -Destination 'C:\DetonationChamberUI\ppl_kd.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_helper.py' -Destination 'C:\DetonationChamberUI\ppl_helper.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force
@@ -700,6 +702,8 @@ switch ($Target) {
             Copy-Item 'webui\dashboards.py' -Destination 'C:\DetonationChamberUI\dashboards.py' -ToSession $s -Force
             Copy-Item 'webui\run_trees.py' -Destination 'C:\DetonationChamberUI\run_trees.py' -ToSession $s -Force
             Copy-Item 'webui\win_procs.py' -Destination 'C:\DetonationChamberUI\win_procs.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_kd.py' -Destination 'C:\DetonationChamberUI\ppl_kd.py' -ToSession $s -Force
+            Copy-Item 'webui\ppl_helper.py' -Destination 'C:\DetonationChamberUI\ppl_helper.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_sessions.py' -Destination 'C:\DetonationChamberUI\rizin_sessions.py' -ToSession $s -Force
             Copy-Item 'webui\rizin_emulation.py' -Destination 'C:\DetonationChamberUI\rizin_emulation.py' -ToSession $s -Force
             Copy-Item 'webui\tool_updates.py' -Destination 'C:\DetonationChamberUI\tool_updates.py' -ToSession $s -Force
@@ -769,6 +773,22 @@ switch ($Target) {
 
     # The TDC post-processing of the Sysmon config for a VM that runs already:
     # install-sysmon.ps1 -ConfigOnly rewrites the config and applies it with sysmon -c.
+    'ppl-spike' {
+        Write-Host "[ppl-spike] Running the PPL spike on the VM at $VMIp (about 11 minutes)..." -ForegroundColor Cyan
+        $s = Get-VMSession
+        try {
+            Invoke-Command -Session $s -ScriptBlock { New-Item -ItemType Directory -Path 'C:\tdc\scripts' -Force | Out-Null }
+            Copy-Item 'scripts\spike-ppl-kd.py' -Destination 'C:\tdc\scripts\spike-ppl-kd.py' -ToSession $s -Force
+            $code = Invoke-Command -Session $s -ScriptBlock {
+                & 'C:\DetonationChamberUI\venv\Scripts\python.exe' 'C:\tdc\scripts\spike-ppl-kd.py' | Out-Host
+                $LASTEXITCODE
+            }
+        } finally {
+            Remove-PSSession $s
+        }
+        if ($code -ne 0) { Write-Host "[ppl-spike] no verdict (exit $code)" -ForegroundColor Red; exit 1 }
+        Write-Host "[ppl-spike] The result is in C:\tools\kd\ppl-spike.json" -ForegroundColor Green
+    }
     'sysmon-config' {
         Write-Host "[sysmon-config] Applying the Sysmon config on the VM at $VMIp..." -ForegroundColor Cyan
         $s = Get-VMSession

@@ -93,6 +93,9 @@ def tdc(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "SYMBOL_DIR", str(tmp_path / "kd" / "symbols"))
     monkeypatch.setattr(m, "KD_EXE", None)
     monkeypatch.setattr(m, "_kd_sessions", None)
+    # the inside session of a test is its own: none left open by an earlier one, none written to C:\tools\ppl
+    monkeypatch.setattr(m, "_ppl_session", None)
+    monkeypatch.setattr(m, "PPL_SESSION_FILE", str(tmp_path / "ppl" / "session.json"))
     monkeypatch.setattr(m, "_kd_signature_cache", (0.0, None, None))
     m._alerts_body_cache["entry"] = None
     # the syscall baselines, NTSleuth and the hook allowlist are files of the test's own; no symbol server is asked

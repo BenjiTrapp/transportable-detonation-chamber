@@ -132,6 +132,7 @@ help:
 	@echo "    make open            Open Web UI in browser"
 	@echo "    make logs            Show recent Web UI logs"
 	@echo "    make sysmon-config   Re-apply the Sysmon config in the running VM (sysmon -c, no reinstall)"
+	@echo "    make ppl-spike       Measure in the VM whether a PPL grant through kd carries (workbench posture)"
 	@echo "    make geoip           Refresh the offline IP-to-country/ASN index (needs internet; adds a blob to git history, refresh rarely)"
 	@echo "    make loldrivers      Fetch the DRIVERS tab's catalog + driver blocklist into prebuilt/loldrivers (needs internet)"
 	@echo "    make workbench-prep  The host's step before the workbench posture (UTM: steps by hand; Hyper-V: make.ps1)"
@@ -396,6 +397,8 @@ deploy:
 		vagrant upload webui/dashboards.py C:\\DetonationChamberUI\\dashboards.py; \
 		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/win_procs.py C:\\DetonationChamberUI\\win_procs.py; \
+		vagrant upload webui/ppl_kd.py C:\\DetonationChamberUI\\ppl_kd.py; \
+		vagrant upload webui/ppl_helper.py C:\\DetonationChamberUI\\ppl_helper.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \
@@ -487,6 +490,8 @@ deploy-app:
 		vagrant upload webui/dashboards.py C:\\DetonationChamberUI\\dashboards.py; \
 		vagrant upload webui/run_trees.py C:\\DetonationChamberUI\\run_trees.py; \
 		vagrant upload webui/win_procs.py C:\\DetonationChamberUI\\win_procs.py; \
+		vagrant upload webui/ppl_kd.py C:\\DetonationChamberUI\\ppl_kd.py; \
+		vagrant upload webui/ppl_helper.py C:\\DetonationChamberUI\\ppl_helper.py; \
 		vagrant upload webui/rizin_sessions.py C:\\DetonationChamberUI\\rizin_sessions.py; \
 		vagrant upload webui/rizin_emulation.py C:\\DetonationChamberUI\\rizin_emulation.py; \
 		vagrant upload webui/tool_updates.py C:\\DetonationChamberUI\\tool_updates.py; \
@@ -545,6 +550,16 @@ logs:
 # connections, the web UI's own queries left out of ProcessCreate) for a VM that
 # runs already: install-sysmon.ps1 -ConfigOnly rewrites the config in place and
 # applies it with sysmon -c, without reinstalling Sysmon or provisioning again.
+.PHONY: ppl-spike
+ppl-spike:  ## Run the PPL spike in the VM (workbench posture; see docs/kernel-views.md)
+	@mode=$$( $(DETECT_MODE) ); echo "[ppl-spike] mode=$$mode"; \
+	if [ "$$mode" = "utm" ]; then \
+		$(UTM_DEPLOY) --action ppl-spike; \
+	else \
+		vagrant upload scripts/spike-ppl-kd.py C:\\tdc\\scripts\\spike-ppl-kd.py && \
+		vagrant winrm -c "& C:\\DetonationChamberUI\\venv\\Scripts\\python.exe C:\\tdc\\scripts\\spike-ppl-kd.py; exit \$$LASTEXITCODE"; \
+	fi
+
 .PHONY: sysmon-config
 sysmon-config:
 	@mode=$$( $(DETECT_MODE) ); echo "[sysmon-config] mode=$$mode"; \

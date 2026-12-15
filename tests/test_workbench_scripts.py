@@ -177,13 +177,16 @@ def test_the_script_parses():
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def _run(tmp_path, args, secure_boot="0", bcdedit_fail_on=None, blocklist="1", services="0"):
+def _run(tmp_path, args, secure_boot="0", bcdedit_fail_on=None, blocklist="1", services="0", firmware="UEFI",
+         sb_variable="defined"):
     """Run the script in pwsh with stand-ins for every command that touches the box.
 
     Functions win over cmdlets and programs, so these stand in for the real ones. Each writer appends its call to
     calls.log; the registry and CIM answers are the test's own. `secure_boot` is "0", "1", "missing" (no key) or
     "unreadable" (denied); `blocklist` is "0", "1" or "missing"; `services` is the SecurityServicesRunning ids, joined
-    by commas, or "" for none."""
+    by commas, or "" for none. `firmware` is what $env:firmware_type says ("UEFI", "Legacy", "" for unset);
+    `sb_variable` what Confirm-SecureBootUEFI does: "defined" (answers), "undefined" (the firmware has no SecureBoot
+    variable, 0xC0000100) or "denied"."""
     log = tmp_path / "calls.log"
     log.write_text("", encoding="utf-8")
     fail = bcdedit_fail_on or ""
@@ -204,6 +207,12 @@ function Get-ItemProperty {{
         return [pscustomobject]@{{ VulnerableDriverBlocklistEnable = [int]'{blocklist}' }}
     }}
     throw "unexpected read of $Path"
+}}
+$env:firmware_type = '{firmware}'
+function Confirm-SecureBootUEFI {{
+    if ('{sb_variable}' -eq 'undefined') {{ throw [System.InvalidOperationException]::new('Variable is currently undefined: 0xC0000100') }}
+    if ('{sb_variable}' -eq 'denied') {{ throw [System.UnauthorizedAccessException]::new('Access was denied: 0xC0000022') }}
+    return $false
 }}
 function Get-CimInstance {{ [pscustomobject]@{{ SecurityServicesRunning = @('{services}' -split ',' | Where-Object {{ $_ -ne '' }} | ForEach-Object {{ [int]$_ }}) }} }}
 function bcdedit {{
@@ -785,3 +794,32 @@ def test_make_ps1_runs_the_virtualbox_prep_through_vboxmanage(tmp_path, version,
     assert "Acting on the VirtualBox VM DetonationChamber" in out
     if not expected:
         assert "Enable Secure Boot" in out
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+def test_a_firmware_without_secure_boot_is_off(tmp_path):
+    """Measured on the UTM box on 2026-12-15 with the TPM off: UTM boots edk2-aarch64-code.fd, Windows writes no
+    SecureBoot\\State key, and Confirm-SecureBootUEFI answers 0xC0000100 (the variable is not defined). That is not
+    an unread switch but a firmware that has no Secure Boot: off, and -On goes ahead."""
+    proc, calls = _run(tmp_path, "-Status", secure_boot="missing", sb_variable="undefined")
+    line = [l for l in proc.stdout.splitlines() if l.startswith("Secure Boot (UEFISecureBootEnabled):")][0]
+    assert line.split("):", 1)[1].strip().startswith("off"), line
+    assert "no Secure Boot" in line
+    proc, calls = _run(tmp_path, "-On", secure_boot="missing", sb_variable="undefined")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls[:3] == ["bcdedit /set testsigning on", "bcdedit /debug on", "bcdedit /dbgsettings local"]
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+@pytest.mark.parametrize("firmware,sb_variable", [("UEFI", "defined"), ("UEFI", "denied"), ("Legacy", "undefined"),
+                                                  ("", "undefined")])
+def test_a_missing_key_is_off_only_on_uefi_without_the_variable(tmp_path, firmware, sb_variable):
+    proc, calls = _run(tmp_path, "-On", secure_boot="missing", firmware=firmware, sb_variable=sb_variable)
+    assert proc.returncode == 1 and calls == [], proc.stdout
+    assert "no UEFI Secure Boot state" in proc.stdout
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed")
+def test_an_unreadable_key_stays_unread_whatever_the_firmware_says(tmp_path):
+    proc, calls = _run(tmp_path, "-On", secure_boot="unreadable", sb_variable="undefined")
+    assert proc.returncode == 1 and calls == []

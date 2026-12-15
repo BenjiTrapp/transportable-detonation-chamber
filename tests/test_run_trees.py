@@ -129,7 +129,7 @@ def test_the_run_results_are_ignored_and_deployed():
         "make.ps1 deploy": ps1[ps1.index("'deploy' {"):ps1.index("'deploy-app' {")],
         "make.ps1 deploy-app": ps1[ps1.index("'deploy-app' {"):ps1.index("'restart' {")],
     }
-    for module in ("run_trees.py", "win_procs.py"):
+    for module in ("run_trees.py", "win_procs.py", "ppl_kd.py", "ppl_helper.py"):
         assert f'"webui/{module}": r"C:\\DetonationChamberUI\\{module}"' in utm, module
         for where, text in places.items():
             wanted = (f"vagrant upload webui/{module} C:\\\\DetonationChamberUI\\\\{module}"
