@@ -78,3 +78,19 @@ def test_the_route_reads_no_other_architecture_s_directory(pplbox, client):
     out = client.get("/api/ppl/status").get_json()["artifact"]
     assert out["state"] == "unsupported_arch", "an x64 artifact is not this box's"
     assert all(entry["present"] is False for entry in out["files"])
+
+
+def test_the_status_says_how_a_grant_would_go_and_whether_it_is_ready(pplbox, tdc, client, monkeypatch, tmp_path):
+    spike = tmp_path / "ppl-spike.json"
+    monkeypatch.setattr(tdc, "PPL_SPIKE_FILE", str(spike))
+    monkeypatch.setattr(tdc, "_posture", lambda: {"stance": "workbench", "secure_boot": False, "testsigning": True,
+                                                  "hvci": False, "makemeppl": False, "kernel_debug": True})
+    out = client.get("/api/ppl/status").get_json()
+    assert out["grant"]["via"] == "kd" and out["grant"]["ready"] is False and "make ppl-spike" in out["grant"]["reason"]
+    spike.write_text('{"verdict": "B", "build": 26300, "steps": []}')
+    out = client.get("/api/ppl/status").get_json()
+    assert out["grant"] == {"via": "kd", "ready": True, "reason": None} and out["closed"] == []
+    spike.write_text('{"verdict": null, "partial": true, "steps": []}')
+    assert client.get("/api/ppl/status").get_json()["grant"]["ready"] is False
+    spike.write_text("not json")
+    assert client.get("/api/ppl/status").get_json()["grant"]["ready"] is False

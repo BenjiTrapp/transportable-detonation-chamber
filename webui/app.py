@@ -20495,6 +20495,11 @@ def _edr_resolve(definitions, snapshot, records, records_error):
     return out, reason
 
 
+def _edr_closed():
+    artifact, posture = _ppl_artifact()
+    return edr_agents.closed_sections(posture, artifact, _ppl_grant_route(artifact, posture))
+
+
 def _edr_dossier(definition):
     """Everything the tab says about one agent, with what each sentence rests on."""
     snapshot = _edr_snapshot()
@@ -20502,7 +20507,7 @@ def _edr_dossier(definition):
     [(definition, parts)], reason = _edr_resolve([definition], snapshot, records, records_error)
     return {"agent": definition, "parts": parts, "summary": edr_agents.summary(parts),
             "hooks": edr_agents.hooks(definition, _edr_measurements()),
-            "closed": edr_agents.closed_sections(_posture(), _ppl_artifact()[0]),
+            "closed": _edr_closed(),
             "read_at": snapshot.get("read_at"), "sources": _edr_sources(snapshot, records_error),
             "signature_error": reason}
 
@@ -20635,6 +20640,8 @@ def api_edr_agent_delete(agent_id):
 
 KD_DIR = r"C:\tools\kd"
 KD_PROBE_FILE = KD_DIR + r"\probe.json"
+# What `make ppl-spike` measured on this box (scripts/spike-ppl-kd.py)
+PPL_SPIKE_FILE = KD_DIR + r"\ppl-spike.json"
 # Where `make symbols` lands: the deploy paths carry the repo's prebuilt\ into the VM, and the
 # store goes with it. `C:\tools\kd\symbols` is read as well, so a box that copied it there by
 # hand works too - the first of the two that has a store.json wins.
@@ -20939,11 +20946,32 @@ def api_ppl_status():
     test-signed driver could start at all).
     """
     artifact, posture = _ppl_artifact()
-    closed = edr_agents.closed_sections(posture, artifact)
+    grant = _ppl_grant_route(artifact, posture)
+    closed = edr_agents.closed_sections(posture, artifact, grant)
     return jsonify({"artifact": artifact,
                     "posture": {field: posture.get(field)
                                 for field in ("secure_boot", "testsigning", "hvci", "makemeppl")},
+                    "grant": grant,
                     "closed": closed["inside"]})
+
+
+def _ppl_spike():
+    """What the spike measured on this box, or None: no file, a file that is not JSON, or one off Windows that
+    is not a test's own (C:\tools\kd\ppl-spike.json would be a file of that literal name here)."""
+    if os.name != "nt" and PPL_SPIKE_FILE == KD_DIR + r"\ppl-spike.json":
+        return None
+    try:
+        with open(PPL_SPIKE_FILE, "r", encoding="utf-8") as handle:
+            spike = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return spike if isinstance(spike, dict) else None
+
+
+def _ppl_grant_route(artifact=None, posture=None):
+    if artifact is None or posture is None:
+        artifact, posture = _ppl_artifact()
+    return ppl_grant.grant_route(artifact, posture, _ppl_spike())
 
 
 # --- Own dashboards (Dashboard tab) -------------------------------------
