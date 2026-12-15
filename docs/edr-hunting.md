@@ -140,9 +140,9 @@ A dossier has five fixed sections and one folded one.
 
 Only **stored measurements** are read, and only `modules` is matched. Nothing here measures a process now. And *none names this agent* is a result, not a gap: Defender typically hooks next to nothing in user mode (that is not measured here).
 
-**INSIDE** (memory, modules, a dump of the protected process) and **KERNEL** (callbacks, the dispatch table of the driver, from a kernel debugger) are **closed**, each with its reasons and no button, because a control that does nothing without the prerequisites costs the trust in everything else on the page. What they need:
+**INSIDE** (memory, modules, a dump of the protected process) and **KERNEL** (callbacks, the dispatch table of the driver, from a kernel debugger) are **closed** until their prerequisites are there, each with its reasons and no button, because a control that does nothing without the prerequisites costs the trust in everything else on the page. What they need:
 
-- INSIDE needs PPL, granted through a MakeMePPL artifact (`prebuilt/makemeppl/<arch>/` on the host). None is installed on this box.
+- INSIDE needs PPL. A complete MakeMePPL artifact (`prebuilt/makemeppl/<arch>/` on the host) grants it; without one, on the arm64 box, the local kernel debugger does, once `make ppl-spike` measured on this box that it carries (verdict `B`, see [Kernel views](kernel-views.md#the-ppl-spike-a-grant-through-kd-on-arm64)). Either way only in the workbench posture. Then INSIDE is no longer closed: it offers **Open inside view** for each running process of the agent. TDC starts a helper of its own suspended, raises it to PPL-Antimalware, resumes it and asks it: the session shows how it was granted and when it ends (at most five minutes), the modules of the protected process and the hooks the syscall measurement finds in its `ntdll.dll`, and **Dump** writes a full-memory minidump to `C:\tools\ppl\dumps\`. **Close**, choosing another agent, the end of the five minutes and a restart of the web UI each clear the grant again. No MCP tool reaches any of it.
 - KERNEL needs a local kernel debugger, which needs Secure Boot off.
 - Both views are closed whatever the posture is. **Secure Boot** on only *adds a reason*: it refuses test signing and `bcdedit /debug on`. The reason comes from the posture of the box, and where Secure Boot could not be read the reason says *that*.
 
@@ -223,7 +223,7 @@ and answers `{"agent": {…}}`, the definition as stored. The errors:
 - **A path you name is *running* only when a process runs that exact image**, and otherwise *present*. On Windows, a path with no file at it is *expected, not found*; off Windows the tab does not look for `C:\` paths at all, and the part stays *present*.
 - **HOOKS reads stored measurements.** With no SCAN of the SYSCALLS tab behind it, it has nothing to say, and says that.
 - **BEHAVIOUR needs Sysmon.** It shows what Sysmon's log holds of the PID; a process that started before Sysmon, or that Sysmon's configuration does not watch, shows less.
-- **INSIDE and KERNEL are closed.** INSIDE needs a MakeMePPL artifact that is not installed on this box, and KERNEL needs a local kernel debugger, which needs Secure Boot off.
+- **INSIDE opens only when a grant is ready**: in the workbench posture, with a MakeMePPL artifact or, on arm64, after a spike that said `B`. KERNEL needs a local kernel debugger, which needs Secure Boot off.
 - Reading the processes, services and minifilters is **Windows only**.
 
 **Next:** [Kernel views](kernel-views.md)

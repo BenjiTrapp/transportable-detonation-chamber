@@ -34535,6 +34535,10 @@ let edrState = {
     // What of the MakeMePPL artifact this box has, read once per refresh: INSIDE says what it
     // waits for, and the reason comes from the server rather than from a sentence here.
     ppl: null,
+    // How a grant would go on this box (/api/ppl/status `grant`): INSIDE opens only when it is ready
+    pplGrant: null,
+    // The one inside session: {session, via, expires_at, pid, view, error}, or null
+    inside: null,
 };
 
 async function edrApi(url, options) {
@@ -34843,6 +34847,111 @@ function edrInsideHtml(closed, artifact) {
         + (files ? `<ul class="edr-reasons">${files}</ul>` : '') + why + '</div>';
 }
 
+// INSIDE when a grant is ready (`grant.ready` of /api/ppl/status): a button per running process of the
+// agent, and once a session is open, how it was granted, when it ends, the modules of the protected
+// process and the hooks the syscall measurement found in it. Every name and path comes off the box.
+function edrInsideOpenHtml(grant, dossier, inside) {
+    const way = grant && grant.via === 'makemeppl' ? 'MakeMePPL' : 'kd';
+    const open = inside && typeof inside === 'object' && inside.session ? inside : null;
+    const error = inside && typeof inside.error === 'string' && inside.error
+        ? `<p class="edr-muted">${escapeHtml(inside.error)}</p>` : '';
+    if (!open) {
+        const processes = (dossier && Array.isArray(dossier.parts) ? dossier.parts : [])
+            .filter(part => part && part.kind === 'process' && Number.isInteger(part.pid));
+        const rows = processes.map(part =>
+            `<li><code>${escapeHtml(String(part.name || '?'))}</code> <span class="edr-muted">PID ${escapeHtml(String(part.pid))}</span> `
+            + `<button type="button" class="btn btn-sm" onclick="edrInsideOpen(${jsArg(part.pid)})">Open inside view</button></li>`).join('');
+        return `<div class="edr-inside" data-view="inside"><p class="edr-muted">PPL is granted through ${escapeHtml(way)}: `
+            + `TDC raises a helper of its own for at most five minutes and clears it again.</p>${error}`
+            + (rows ? `<ul class="edr-reasons">${rows}</ul>` : '<p class="edr-muted">No process of this agent is running.</p>')
+            + '</div>';
+    }
+    const ends = Number.isFinite(open.expires_at)
+        ? new Date(open.expires_at * 1000).toLocaleTimeString('en-GB', { hour12: false }) : 'unknown';
+    const view = open.view && typeof open.view === 'object' ? open.view : null;
+    const modules = view && Array.isArray(view.modules) ? view.modules : [];
+    const moduleRows = modules.map(m =>
+        `<li><code>${escapeHtml(String(m && m.name || '?'))}</code> <span class="edr-muted">`
+        + `${escapeHtml(Number.isFinite(m && m.base) ? '0x' + m.base.toString(16) : '')} ${escapeHtml(String(m && m.path || ''))}</span></li>`).join('');
+    const measurement = view && view.measurement && typeof view.measurement === 'object' ? view.measurement : null;
+    const deviations = measurement && Array.isArray(measurement.deviations) ? measurement.deviations : [];
+    const hookRows = deviations.map(d =>
+        `<li><code>${escapeHtml(String(d && d.name || '?'))}</code> <span class="edr-muted">${escapeHtml(String(d && d.state || ''))}`
+        + `${d && d.target_owner ? ' → ' + escapeHtml(String(d.target_owner)) : ''}</span></li>`).join('');
+    const hooks = !view ? '<p class="edr-muted">Reading the process…</p>'
+        : measurement ? (hookRows ? `<ul class="edr-reasons">${hookRows}</ul>`
+            : `<p class="edr-muted">No stub of ntdll.dll deviates${measurement.partial ? ' (the measurement is partial)' : ''}.</p>`)
+            : '<p class="edr-muted">No syscall measurement.</p>';
+    return `<div class="edr-inside" data-view="inside">`
+        + `<p class="edr-closed-said">PID ${escapeHtml(String(open.pid ?? '?'))}, granted through ${escapeHtml(way)}, `
+        + `session ends at ${escapeHtml(ends)}.</p>${error}`
+        + `<div class="edr-form-actions"><button type="button" class="btn btn-sm" onclick="edrInsideDump()">Dump</button> `
+        + `<button type="button" class="btn btn-sm" onclick="edrInsideClose()">Close</button></div>`
+        + `<p class="edr-fact-name">Modules</p>${moduleRows ? `<ul class="edr-reasons">${moduleRows}</ul>` : '<p class="edr-muted">None read.</p>'}`
+        + `<p class="edr-fact-name">Hooks in ntdll.dll</p>${hooks}</div>`;
+}
+
+function edrRenderInside() {
+    const host = document.getElementById('edr-inside');
+    if (host && edrState.dossier) host.innerHTML = edrInsideOpenHtml(edrState.pplGrant, edrState.dossier, edrState.inside);
+}
+
+// Open the one inside session for a process of the agent that is open, then read it.
+async function edrInsideOpen(pid) {
+    const agent = edrState.selected;
+    const r = await edrApi('/api/ppl/inside', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                               body: JSON.stringify({ agent, pid: Number(pid) }) });
+    if (!r.ok || !r.data.session) {
+        const closed = Array.isArray(r.data.closed) ? ' ' + r.data.closed.join(' ') : '';
+        edrState.inside = { session: null, error: edrErrorText(r) + closed };
+        edrRenderInside();
+        return false;
+    }
+    edrState.inside = { session: r.data.session, via: r.data.via, expires_at: r.data.expires_at, pid: Number(pid),
+                        agent, view: null, error: '' };
+    edrRenderInside();
+    return edrInsideRead();
+}
+
+async function edrInsideRead() {
+    const held = edrState.inside;
+    if (!held || !held.session) return false;
+    const r = await edrApi(`/api/ppl/inside/${encodeURIComponent(held.session)}`);
+    if (edrState.inside !== held) return false;
+    if (r.status === 404) {
+        edrState.inside = { session: null, error: 'The inside session has ended.' };
+    } else if (r.ok) {
+        held.view = r.data;
+        held.error = '';
+    } else {
+        held.error = edrErrorText(r);
+    }
+    edrRenderInside();
+    return r.ok;
+}
+
+async function edrInsideDump() {
+    const held = edrState.inside;
+    if (!held || !held.session) return false;
+    const r = await edrApi(`/api/ppl/inside/${encodeURIComponent(held.session)}/dump`, { method: 'POST' });
+    if (r.ok) showToast(`Dump written: ${r.data.path} (${r.data.size} bytes)`, 'success');
+    else held.error = edrErrorText(r);
+    edrRenderInside();
+    return r.ok;
+}
+
+// Close the session: the server clears the grant and ends the helper.
+async function edrInsideClose() {
+    const held = edrState.inside;
+    edrState.inside = null;
+    if (held && held.session) {
+        const r = await edrApi(`/api/ppl/inside/${encodeURIComponent(held.session)}`, { method: 'DELETE' });
+        if (!r.ok && r.status !== 404) edrState.inside = { session: null, error: edrErrorText(r) };
+    }
+    edrRenderInside();
+    return true;
+}
+
 function edrClosedHtml(closed, view) {
     const reasons = closed && typeof closed === 'object' ? closed : {};
     return (view ? [view] : ['inside', 'kernel']).map(name => {
@@ -34987,7 +35096,9 @@ function edrRenderDossier() {
         // the callback questions of this agent stand under the reasons. INSIDE needs PPL and
         // stays closed, so it never grows a control.
         if (view === 'inside') {
-            host.innerHTML = edrInsideHtml((dossier.closed || {}).inside, edrState.ppl);
+            host.innerHTML = edrState.pplGrant && edrState.pplGrant.ready
+                ? edrInsideOpenHtml(edrState.pplGrant, dossier, edrState.inside)
+                : edrInsideHtml((dossier.closed || {}).inside, edrState.ppl);
             continue;
         }
         // KERNEL belongs to the KERNEL VIEWS block: it owns the state, the questions and the
@@ -35041,6 +35152,9 @@ async function edrOpen(id) {
         edrState.behaviour = null;
         edrState.behaviourPid = '';
         edrState.behaviourError = '';
+        // a session belongs to the agent it was opened for: another agent closes it
+        if (edrState.inside && edrState.inside.session) await edrInsideClose();
+        edrState.inside = null;
     }
     edrRender();
     const r = await edrApi(`/api/edr/agents/${encodeURIComponent(key)}`);
@@ -35077,6 +35191,8 @@ async function edrRefresh() {
 async function edrLoadPpl() {
     const answer = await edrApi('/api/ppl/status');
     edrState.ppl = answer.ok && answer.data && typeof answer.data === 'object' ? answer.data.artifact : null;
+    edrState.pplGrant = answer.ok && answer.data && answer.data.grant && typeof answer.data.grant === 'object'
+        ? answer.data.grant : null;
     return true;
 }
 
