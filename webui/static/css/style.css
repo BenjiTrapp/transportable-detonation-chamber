@@ -14730,9 +14730,14 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-posture-chip[data-stance="unread"] .drivers-posture-word {
     color: inherit;
 }
-/* DASHBOARD: the posture card over the tiles, coloured as the banner of DRIVERS is */
+/* DASHBOARD: the posture card over the tiles, coloured as the banner of DRIVERS is, in the margins of the tiles */
+.dashboard-posture-slot {
+    padding: 16px 20px 0;
+}
+.dashboard-posture-slot:empty {
+    display: none;
+}
 .dashboard-posture {
-    margin-bottom: 14px;
     padding: 10px 14px;
     font-size: 12px;
     color: var(--text-secondary);

@@ -364,3 +364,11 @@ def test_the_card_takes_its_colours_from_the_posture_variables():
     assert '.dashboard-posture[data-stance="workbench"]' in rules
     assert "--severity-critical" in rules['.dashboard-posture[data-stance="workbench"]']
     assert "--drivers-posture-capable" in rules['.dashboard-posture[data-stance="capable"]']
+
+
+def test_the_card_stands_in_the_same_margins_as_the_tiles_under_it():
+    rules = _rules(STYLE_CSS)
+    stats = re.search(r"padding:\s*16px 20px", rules[".dashboard-stats"])
+    assert stats, rules[".dashboard-stats"]
+    assert re.search(r"padding:\s*16px 20px 0", rules[".dashboard-posture-slot"])
+    assert "margin-bottom" not in rules[".dashboard-posture"]
