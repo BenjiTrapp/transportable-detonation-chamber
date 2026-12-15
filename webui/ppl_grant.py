@@ -370,6 +370,10 @@ class GrantSession:
     def expired(self):
         return self.started_at is not None and self._now() - self.started_at >= self.limit
 
+    def busy(self):
+        """Whether the helper is answering a question now (a dump of a protected process takes minutes)."""
+        return self._lock.locked()
+
     def _ask(self, line):
         if self._helper is None or self.expired():
             raise RuntimeError("the inside session is closed or has expired")

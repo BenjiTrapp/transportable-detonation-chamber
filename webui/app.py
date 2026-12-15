@@ -21069,14 +21069,20 @@ def _ppl_held(sid):
 
 
 def _ppl_reap():
-    """Close the open session once it has expired."""
+    """Close the open session once it has expired and is not answering: a dump of MsMpEng took 16 minutes on the
+    box, and a session closed under it lost its helper with the grant still on. A clear that fails keeps the
+    session, says so, and is tried again on the next round (and the web UI's start clears it as well)."""
     global _ppl_session
     with _ppl_lock:
         held = _ppl_session
-        if held is None or not held[1].expired():
-            return
-        _ppl_session = None
-    held[1].close()
+    if held is None or not held[1].expired() or held[1].busy():
+        return
+    if not held[1].close():
+        print(f"[ppl] the inside session {held[0]} has expired but could not be cleared: tried again in a moment")
+        return
+    with _ppl_lock:
+        if _ppl_session is held:
+            _ppl_session = None
 
 
 def _ppl_reaper():

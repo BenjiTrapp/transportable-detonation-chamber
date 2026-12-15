@@ -180,3 +180,12 @@ def test_kd_is_not_ready_and_says_why(posture, spike, why):
 def test_an_artifact_outside_the_workbench_posture_is_not_ready():
     route = ppl_grant.grant_route(READY_ARTIFACT, {"stance": "capable"}, None)
     assert route["via"] == "makemeppl" and route["ready"] is False and "workbench" in route["reason"]
+
+
+def test_a_session_is_busy_while_the_helper_answers(tmp_path):
+    session, helper, _, _, _ = _session(tmp_path)
+    session.open()
+    seen = []
+    helper.read_line = lambda: (seen.append(session.busy()), '{"view": "arm64"}')[1]
+    assert session.reader().view() == "arm64"
+    assert seen == [True] and session.busy() is False

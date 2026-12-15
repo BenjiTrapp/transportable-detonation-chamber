@@ -28,6 +28,9 @@ class FakeSession:
     def expired(self):
         return self.is_expired
 
+    def busy(self):
+        return False
+
     def reader(self):
         return "reader"
 
@@ -171,3 +174,30 @@ def test_the_view_without_a_syscall_baseline_has_its_modules_and_says_why_there_
     view = tdc._ppl_inside_view(Session())
     assert view["modules"][0]["name"] == "ntdll.dll" and view["measurement"] is None
     assert "no syscall baseline" in view["measurement_error"]
+
+
+def test_the_reaper_waits_for_a_question_that_is_being_answered(inside, tdc, client):
+    """Measured on the box: a dump of MsMpEng (749 MB) took 16 minutes, and the reaper closed the session in the
+    middle of it at five. A session is not reaped while the helper is answering."""
+    _open(client)
+    session = inside["made"][0][0]
+    session.is_expired = True
+    session.busy = lambda: True
+    tdc._ppl_reap()
+    assert session.closed == 0
+    session.busy = lambda: False
+    tdc._ppl_reap()
+    assert session.closed == 1
+
+
+def test_a_session_whose_clear_failed_is_kept_logged_and_tried_again(inside, tdc, client, capsys):
+    sid = _open(client).get_json()["session"]
+    session = inside["made"][0][0]
+    session.is_expired = True
+    results = iter([False, True])
+    session.close = lambda: (setattr(session, "closed", session.closed + 1), next(results))[1]
+    tdc._ppl_reap()
+    assert session.closed == 1 and "could not be cleared" in capsys.readouterr().out
+    assert client.get(f"/api/ppl/inside/{sid}").status_code == 200, "it is still the one session"
+    tdc._ppl_reap()
+    assert session.closed == 2 and client.get(f"/api/ppl/inside/{sid}").status_code == 404
