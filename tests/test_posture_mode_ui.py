@@ -82,7 +82,10 @@ def test_the_dashboard_has_a_slot_for_the_card_above_its_tiles():
 
 
 def test_the_dashboard_refresh_reads_the_card():
-    assert "refreshDashboardPosture(" in _function_source("refreshDashboard")
+    refresh = _function_source("refreshDashboard")
+    # measured on the VM: right after a boot /api/status waits for services that are still starting, and a card
+    # asked after it stood empty for half a minute
+    assert 0 <= refresh.index("refreshDashboardPosture(") < refresh.index("fetch('/api/status')")
     reader = _function_source("refreshDashboardPosture")
     for route in ("/api/posture", "/api/ppl/status", "/api/kd/status", "/api/posture/mode"):
         assert "'%s'" % route in reader, route

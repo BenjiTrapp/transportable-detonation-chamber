@@ -571,6 +571,9 @@ async function refreshAll() {
 }
 
 async function refreshDashboard(opts) {
+    // The posture card reads its own four answers, not after /api/status (which waits for services that are still
+    // starting after a boot), and waits instead while the box restarts
+    refreshDashboardPosture();
     try {
         const [statusResp, rustinelResp] = await Promise.all([
             fetch('/api/status'),
@@ -595,8 +598,6 @@ async function refreshDashboard(opts) {
         // a box restarting into another posture is unreachable on purpose: the posture card says so
         if (!postureModeState.restarting) showToast('error', 'Dashboard unreachable', e.message || 'Connection to server lost', 6000);
     }
-    // The posture card reads its own four answers, and waits instead while the box restarts
-    refreshDashboardPosture();
     // The Refresh button of the header passes {panels: true}: on an own page it
     // computes its tiles again, one after the other. The 10 s poll calls this
     // without it, so nothing on a dashboard recomputes by itself.
