@@ -201,3 +201,23 @@ def test_a_session_whose_clear_failed_is_kept_logged_and_tried_again(inside, tdc
     assert client.get(f"/api/ppl/inside/{sid}").status_code == 200, "it is still the one session"
     tdc._ppl_reap()
     assert session.closed == 2 and client.get(f"/api/ppl/inside/{sid}").status_code == 404
+
+
+def test_a_busy_answer_names_the_open_session_so_a_page_can_take_it_up(inside, client):
+    """Measured on the box: a second click while the first grant ran (about 4 s through kd) got the 409, and the
+    page lost the session the first click had opened - every click after it got the same 409, and nothing closed
+    it before the reaper did. The 409 names the session: its id, agent, process, way and end."""
+    sid = _open(client).get_json()["session"]
+    busy = _open(client).get_json()
+    assert busy["busy"] is True
+    assert busy["session"] == {"session": sid, "agent": "defender", "pid": 4224, "via": "kd", "expires_at": 1300.0}
+
+
+def test_the_status_names_the_open_session_and_none_without_one(inside, client, tdc, monkeypatch):
+    monkeypatch.setattr(tdc, "_ppl_artifact", lambda: ({"state": "unsupported_arch"}, dict(inside["posture"])))
+    assert client.get("/api/ppl/status").get_json()["session"] is None
+    sid = _open(client).get_json()["session"]
+    status = client.get("/api/ppl/status").get_json()
+    assert status["session"] == {"session": sid, "agent": "defender", "pid": 4224, "via": "kd", "expires_at": 1300.0}
+    client.delete(f"/api/ppl/inside/{sid}")
+    assert client.get("/api/ppl/status").get_json()["session"] is None

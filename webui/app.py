@@ -21102,7 +21102,9 @@ def api_ppl_status():
     artifact, posture = _ppl_artifact()
     grant = _ppl_grant_route(artifact, posture)
     closed = edr_agents.closed_sections(posture, artifact, grant)
-    return jsonify({"artifact": artifact,
+    with _ppl_lock:
+        held = _ppl_session
+    return jsonify({"artifact": artifact, "session": _ppl_session_said(held),
                     "posture": {field: posture.get(field)
                                 for field in ("secure_boot", "testsigning", "hvci", "makemeppl")},
                     "grant": grant,
@@ -21117,7 +21119,7 @@ PPL_SESSION_FILE = PPL_DIR + r"\session.json"
 PPL_DUMP_DIR = PPL_DIR + r"\dumps"
 PPL_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppl_helper.py")
 _ppl_lock = threading.Lock()
-_ppl_session = None              # (sid, session, via, agent) of the one open session, or None
+_ppl_session = None              # (sid, session, via, agent, expires_at) of the one open session, or None
 
 
 def _ppl_agent_process(agent_id, pid):
@@ -21209,6 +21211,16 @@ def _ppl_inside_view(session):
     return answer
 
 
+def _ppl_session_said(held):
+    """The open session as a page needs it to show and close it, also one it did not open (a reload, a second
+    click whose 409 came after the first one's session): its id, agent, process, way and end. None without one."""
+    if held is None:
+        return None
+    sid, session, via, agent = held[:4]
+    return {"session": sid, "agent": agent, "pid": session.target, "via": via,
+            "expires_at": held[4] if len(held) > 4 else None}
+
+
 def _ppl_held(sid):
     with _ppl_lock:
         held = _ppl_session
@@ -21281,14 +21293,15 @@ def api_ppl_inside_open():
                                  "on this box only the local kernel debugger is", "via": grant.get("via")}), 501
     with _ppl_lock:
         if _ppl_session is not None:
-            return jsonify({"error": "an inside session is open; close it first", "busy": True}), 409
+            return jsonify({"error": "an inside session is open; close it first", "busy": True,
+                            "session": _ppl_session_said(_ppl_session)}), 409
         session = _ppl_new_session(pid, grant["via"])
         try:
             opened = session.open()
         except ppl_grant.GrantRefused as exc:
             return jsonify({"error": f"the grant was refused: {exc}"}), 409
         sid = uuid.uuid4().hex[:12]
-        _ppl_session = (sid, session, grant["via"], agent)
+        _ppl_session = (sid, session, grant["via"], agent, opened.get("expires_at"))
     return jsonify({"session": sid, "via": grant["via"], "expires_at": opened["expires_at"]})
 
 

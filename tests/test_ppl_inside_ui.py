@@ -106,3 +106,74 @@ def test_a_view_without_a_measurement_says_why():
               "view": {"modules": [], "measurement": None, "measurement_error": "no syscall baseline for <build>"}}
     html = _html(READY, inside)
     assert "No syscall measurement: no syscall baseline for &lt;build&gt;" in html
+
+
+OPEN = {"session": "s9", "agent": "defender", "pid": 4224, "via": "kd", "expires_at": 1797300000}
+
+
+@needs_node
+def test_a_second_click_while_the_grant_runs_sends_nothing_and_says_it_opens():
+    """Measured on the box: the grant through kd takes about 4 s, the button stayed as it was, and a second click
+    sent a second open."""
+    out = _run_async(r"""
+        Object.assign(edrState, { selected: 'defender', dossier: %s, pplGrant: { via: 'kd', ready: true } });
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        const posts = [];
+        globalThis.fetch = async (url, options) => {
+            if (options && options.method === 'POST') {
+                posts.push(url);
+                await gate;
+                return { ok: true, status: 200, json: async () => ({ session: 's1', via: 'kd', expires_at: 1797300000 }) };
+            }
+            return { ok: true, status: 200, json: async () => (%s) };
+        };
+        const first = edrInsideOpen(4224);
+        await Promise.resolve();
+        const during = els['edr-inside'].innerHTML;
+        const pending = edrInsideOpen(5120);
+        release();
+        const second = await pending;
+        await first;
+        out({ posts, during, second, inside: edrState.inside && edrState.inside.session });
+    """ % (json.dumps(DOSSIER), json.dumps(VIEW)), PRELUDE)
+    assert out["posts"] == ["/api/ppl/inside"], out["posts"]
+    assert out["second"] is False and out["inside"] == "s1"
+    assert "Opening" in out["during"] and " disabled" in out["during"]
+
+
+@needs_node
+def test_a_busy_answer_takes_up_the_session_the_server_holds():
+    out = _run_async(r"""
+        Object.assign(edrState, { selected: 'defender', dossier: %s, pplGrant: { via: 'kd', ready: true }, inside: null });
+        answer('POST /api/ppl/inside', 409, { error: 'an inside session is open; close it first', busy: true, session: %s });
+        answer('GET /api/ppl/inside/s9', 200, %s);
+        await edrInsideOpen(5120);
+        out({ inside: edrState.inside, html: els['edr-inside'].innerHTML });
+    """ % (json.dumps(DOSSIER), json.dumps(OPEN), json.dumps(VIEW)), PRELUDE)
+    assert out["inside"]["session"] == "s9" and out["inside"]["pid"] == 4224
+    assert "Close" in out["html"] and "NtOpenProcess" in out["html"]
+
+
+@needs_node
+def test_a_session_of_another_agent_is_said_and_not_taken_up():
+    other = dict(OPEN, agent="acme")
+    out = _run_async(r"""
+        Object.assign(edrState, { selected: 'defender', dossier: %s, pplGrant: { via: 'kd', ready: true }, inside: null });
+        answer('POST /api/ppl/inside', 409, { error: 'an inside session is open; close it first', busy: true, session: %s });
+        await edrInsideOpen(5120);
+        out({ inside: edrState.inside, html: els['edr-inside'].innerHTML });
+    """ % (json.dumps(DOSSIER), json.dumps(other)), PRELUDE)
+    assert out["inside"]["session"] is None and "acme" in out["inside"]["error"]
+
+
+@needs_node
+def test_a_page_that_did_not_open_the_session_takes_it_up_from_the_status():
+    """A reload, or another tab: /api/ppl/status names the open session, and the page shows it with Close."""
+    out = _run_async(r"""
+        Object.assign(edrState, { selected: 'defender', dossier: %s, inside: null });
+        answer('/api/ppl/status', 200, { artifact: null, grant: { via: 'kd', ready: true }, session: %s });
+        await edrLoadPpl();
+        out({ inside: edrState.inside });
+    """ % (json.dumps(DOSSIER), json.dumps(OPEN)), PRELUDE)
+    assert out["inside"]["session"] == "s9" and out["inside"]["pid"] == 4224
