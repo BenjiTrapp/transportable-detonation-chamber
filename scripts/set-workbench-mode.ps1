@@ -1,7 +1,9 @@
 # set-workbench-mode.ps1
 # Puts the box into the workbench posture, and takes it out again. This script and `make workbench-prep` on the host
-# are the only things that change the posture: no button of the web UI, no route and no MCP tool writes bcdedit, the
-# registry or the firmware.
+# are the only things that change the posture. The one button of the web UI that switches it, on the DASHBOARD, runs
+# this script (POST /api/posture/mode: -On or -Off, with -Reboot) only after its warning was accepted, and is refused
+# while a submission, a network session or an INSIDE session runs. No MCP tool reaches it, and nothing of the web UI
+# writes bcdedit, the registry or the firmware itself; Secure Boot and the TPM stay the host's step.
 #
 # Usage (as Administrator):
 #   set-workbench-mode.ps1 -Status              what the box is set to now (also what a run with no switch does)

@@ -279,7 +279,7 @@ def test_the_assets_moved_on():
         assert version >= minimum, f"{asset} was changed and kept its ?v="
     # theme-layout.css is not this tab's: the narrow layout of #tab-drivers lives in
     # style.css, so bumping it would re-download a large sheet that did not change
-    assert "theme-layout.css?v=14" in html, "theme-layout.css was bumped without changing"
+    assert "theme-layout.css?v=15" in html, "theme-layout.css was bumped without changing"
 
 
 def test_the_lists_of_the_tests_cover_the_whole_block():

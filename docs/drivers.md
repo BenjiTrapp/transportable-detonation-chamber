@@ -291,9 +291,9 @@ the acknowledgement; a LitterBox dynamic run started from its tab does the same.
 
 ## Switching to the workbench posture
 
-Switching the box is deliberate and happens outside the web UI. No button, no
-route and no MCP tool writes `bcdedit`, the registry or the firmware; the only
-two ways are
+Switching the box is deliberate. Nothing of the web UI writes `bcdedit`, the
+registry or the firmware itself, and no MCP tool switches the posture; the only
+two things that change it are
 
 - **`scripts/set-workbench-mode.ps1`**, run as Administrator in the guest
   (`C:\tdc\scripts\`, put there by `make deploy`): `-Status` prints what the
@@ -309,8 +309,31 @@ two ways are
 - **`make workbench-prep`** on the host, the step before it: the one that turns
   Secure Boot off.
 
-The order is: snapshot, `make workbench-prep`, `-Status`, `-On -Reboot`, then
-look at the banner. On UTM the BitLocker check comes before the snapshot, while
+**The posture card of the DASHBOARD** runs the first of them for you, behind a
+warning and a lock. It shows the stance the box stands in
+(`workbench`, `capable`, `detonation` or `unread`), its six switches, and
+what works right now and what does not: PPL through kd
+(`/api/ppl/status`), the KERNEL views (the kd probe of `/api/kd/status`, which
+only opens kd while kernel debugging is on), test-signed drivers, and whether a
+submission needs `acknowledge_posture`. Its button goes to the other mode:
+out of the workbench posture with `-Off`, into it with `-On`. A press opens
+exactly one warning. It names, relative to the current mode, the switches that
+change (test signing, kernel debugging, the driver blocklist), what then stops
+and starts working, that the box restarts and open sessions end, and that
+Secure Boot and the TPM are the host's step and stay untouched: after `-Off` a
+box whose TPM is off stands in the **capable** posture until the TPM 2.0
+device is switched back on in UTM, and `-On` is disabled, with its reason,
+while Secure Boot is on or unread. Only an accepted warning sends
+`POST /api/posture/mode`, which runs
+`C:\tdc\scripts\set-workbench-mode.ps1 -On|-Off -Reboot` (the web UI's task
+runs as SYSTEM). The card then says *restarting*, waits until another run of
+the web UI answers, and shows the new state. The route is refused with `409`
+and its reason while a submission, a network session or an INSIDE session
+(PPL) runs, keeps the Host and Origin rules of every route, and refuses the
+MCP server with `403`: no MCP tool switches the posture.
+
+The order is: snapshot, `make workbench-prep`, `-Status`, `-On -Reboot` (or the
+button of the DASHBOARD), then look at the banner. On UTM the BitLocker check comes before the snapshot, while
 the guest still runs (the steps below). `-Off` does not need Secure Boot to be off.
 
 **The snapshot comes first.** The posture is switched in the machine that holds

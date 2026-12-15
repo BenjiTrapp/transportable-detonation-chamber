@@ -335,6 +335,35 @@ def _uncount_scan_request(exc=None):
         _scan_finished()
 
 
+# Submissions under way: an online one runs inside its request, so the request is counted while it runs. The
+# switch of the posture is refused while one is (`_posture_mode_busy`).
+_submits_in_flight = 0
+_submits_in_flight_lock = threading.Lock()
+
+
+def _submits_running():
+    with _submits_in_flight_lock:
+        return _submits_in_flight
+
+
+@app.before_request
+def _count_submit_request():
+    global _submits_in_flight
+    if request.method == "POST" and request.path == "/api/submit":
+        with _submits_in_flight_lock:
+            _submits_in_flight += 1
+        g._submit_counted = True
+    return None
+
+
+@app.teardown_request
+def _uncount_submit_request(exc=None):
+    global _submits_in_flight
+    if g.pop("_submit_counted", False):
+        with _submits_in_flight_lock:
+            _submits_in_flight = max(0, _submits_in_flight - 1)
+
+
 @app.after_request
 def _security_headers(resp):
     # No framing (clickjacking), no MIME sniffing of served samples/JSON, and
@@ -19873,6 +19902,118 @@ def api_posture():
     except Exception as exc:
         answer["ppl"] = {"via": None, "ready": False, "reason": f"the grant's way could not be read: {exc}"}
     return jsonify(answer)
+
+
+# --- switching the posture: the button of the DASHBOARD -----------------------------------------------------------
+# The posture changes by a press on the DASHBOARD after its one warning was accepted, and never while a detonation is
+# under way: the route runs set-workbench-mode.ps1 -On|-Off -Reboot in the guest (the web UI's task runs as SYSTEM)
+# and nothing else. Secure Boot and the TPM stay the host's step, and no MCP tool reaches the route.
+POSTURE_MODE_SCRIPT = r"C:\tdc\scripts\set-workbench-mode.ps1"
+POSTURE_MODE_TIMEOUT = 120          # the script writes three boot options and a registry value, then restarts
+_WEBUI_INSTANCE = uuid.uuid4().hex  # a restarted web UI is another instance: the dashboard waits for one
+_posture_switching = None           # {"mode", "at"} once the script ran and the box restarts
+_posture_switch_lock = threading.Lock()
+_POSTURE_MODE_FLAGS = {"on": "-On", "off": "-Off"}
+
+
+def _posture_mode_unavailable():
+    """Why this box cannot run the script, or None."""
+    if os.name != "nt":
+        return "the posture is switched in the Windows guest only"
+    if not os.path.isfile(POSTURE_MODE_SCRIPT):
+        return f"{POSTURE_MODE_SCRIPT} is not on this box (make deploy puts it there)"
+    return None
+
+
+def _posture_mode_busy():
+    """Why the posture cannot be switched now, or None: the restart would cut off a detonation under way."""
+    said = "The posture cannot be switched while %s: the restart would end it. Wait for it to end, or end it."
+    if _submits_running():
+        return said % "a submission runs"
+    pending = _net_submission
+    if isinstance(pending, dict) and pending.get("phase") == "pending":
+        return said % "an isolated submission runs"
+    if _net_session_under_way():
+        return said % "a network session runs"
+    if _ppl_session is not None:
+        return said % "an INSIDE session (PPL) is open"
+    return None
+
+
+def _posture_mode_run(mode):
+    """(exit code, output) of set-workbench-mode.ps1 -On|-Off -Reboot. On success it has asked Windows to restart."""
+    done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-File", POSTURE_MODE_SCRIPT, _POSTURE_MODE_FLAGS[mode], "-Reboot"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=POSTURE_MODE_TIMEOUT)
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _posture_mode_answer():
+    posture = _posture()
+    target = driver_posture.mode_target(posture)
+    with _posture_switch_lock:
+        switching = dict(_posture_switching) if _posture_switching else None
+    return driver_posture.mode_plan(posture, target) | {
+        "target": target, "busy": _posture_mode_busy(), "switching": switching,
+        "unavailable": _posture_mode_unavailable(), "instance": _WEBUI_INSTANCE}
+
+
+@app.route("/api/posture/mode")
+def api_posture_mode():
+    """Where the button of the DASHBOARD goes (`target`: "off" out of the workbench stance, else "on"), what it
+    changes (`changes`, `after`), and why it cannot be pressed now (`refused`, `busy`, `switching`, `unavailable`).
+    `instance` names this run of the web UI: after a restart another one answers."""
+    return jsonify(_posture_mode_answer())
+
+
+@app.route("/api/posture/mode", methods=["POST"])
+def api_posture_mode_switch():
+    """Switch the posture: `{"mode": "on"|"off", "accepted": true}` runs set-workbench-mode.ps1 -On|-Off -Reboot
+    and answers 202 before the box restarts. 400 without a mode or without the accepted warning, 403 for the MCP
+    server, 409 while a submission, a network session or an INSIDE session runs, while the box already restarts,
+    and for -On while Secure Boot is on or unread; 501 where the script cannot run, 500 when it failed."""
+    global _posture_switching
+    if request.headers.get("X-TDC-Client") == "mcp":
+        return jsonify({"error": "the posture is switched on the DASHBOARD of the web UI, never by an MCP tool"}), 403
+    data = request.get_json(silent=True)
+    mode = data.get("mode") if isinstance(data, dict) else None
+    if mode not in _POSTURE_MODE_FLAGS:
+        return jsonify({"error": "mode is 'on' (the workbench posture) or 'off'"}), 400
+    if data.get("accepted") is not True:
+        return jsonify({"error": "the warning was not accepted: send accepted true once it was read"}), 400
+    with _posture_switch_lock:
+        if _posture_switching is not None:
+            return jsonify({"error": "the box is already restarting into the switched posture",
+                            "switching": dict(_posture_switching)}), 409
+        unavailable = _posture_mode_unavailable()
+        if unavailable:
+            return jsonify({"error": unavailable}), 501
+        busy = _posture_mode_busy()
+        if busy:
+            return jsonify({"error": busy, "busy": True}), 409
+        plan = driver_posture.mode_plan(_posture(), mode)
+        if plan["refused"]:
+            return jsonify({"error": plan["refused"], "refused": True}), 409
+        _posture_switching = {"mode": mode, "at": _driver_stamp()}
+    flag = _POSTURE_MODE_FLAGS[mode]
+    try:
+        code, output = _posture_mode_run(mode)
+    except Exception as exc:        # noqa: BLE001 - a run that could not be made is said, and nothing restarts
+        code, output = None, f"{type(exc).__name__}: {exc}"
+    if code != 0:
+        with _posture_switch_lock:
+            _posture_switching = None
+        return jsonify({"error": f"set-workbench-mode.ps1 {flag} -Reboot failed (exit {code}); the box does not "
+                                 "restart, and what the output names as changed stays changed",
+                        "output": output}), 500
+    try:
+        _logs.add("drivers", _log_now(), f"posture switch: set-workbench-mode.ps1 {flag} -Reboot ran, the box restarts",
+                  {"finding": "posture_switched", "mode": mode, "after": plan["after"],
+                   "changes": ", ".join(c["switch"] for c in plan["changes"])})
+    except Exception:               # an event that cannot be stored must not hide the restart under way
+        _log_logger.debug("a posture switch could not be logged", exc_info=True)
+    return jsonify({"restarting": True, "mode": mode, "after": plan["after"], "output": output}), 202
 
 
 @app.route("/api/drivers")

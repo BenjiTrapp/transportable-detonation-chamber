@@ -82,6 +82,8 @@ globalThis._alertsChartInert = () => {};
 // Enough of the other layers: the tab bar, the service cards and the toasts
 globalThis.updateTabOverflow = () => {};
 globalThis.renderDashboard = () => {};
+// the posture card reads its own answers (test_posture_mode_ui.py)
+globalThis.refreshDashboardPosture = async () => {};
 globalThis.updateServiceStatus = () => {};
 globalThis.releaseDashboardCounts = () => {};
 globalThis.viewToggleHtml = () => '';
@@ -207,7 +209,8 @@ def test_the_pages_and_the_own_page_sit_in_the_dashboard_tab():
     # The children of .dashboard-body are the ones tests/test_charts.py pins
     body = find(tab, lambda e: cls(e, "dashboard-body"))[0]
     assert [c["attrs"].get("id") or c["attrs"].get("class") for c in body["children"]] == \
-        ["dashboard-stats", "dashboard-charts", "dashboard-grid", "tool-updates", "dashboard-activity"]
+        ["dashboard-posture", "dashboard-stats", "dashboard-charts", "dashboard-grid", "tool-updates",
+         "dashboard-activity"]
     own = find(tab, lambda e: cls(e, "dashboard-own"))[0]
     assert "hidden" in own["attrs"], "the own page stands open over SERVICES"
     ids = {n["attrs"]["id"] for n in find(tab, lambda e: "id" in e["attrs"])}

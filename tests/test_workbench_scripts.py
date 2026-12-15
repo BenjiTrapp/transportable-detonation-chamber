@@ -1,7 +1,9 @@
 """scripts/set-workbench-mode.ps1: the one place in the guest that changes the posture of the box.
 
-Nothing in the web UI writes bcdedit, the registry or the firmware; this script is how the box is put into the
-workbench posture (test signing, kernel debugging, the driver blocklist off) and taken out of it again. What is
+Nothing in the web UI writes bcdedit, the registry or the firmware itself; this script is how the box is put into the
+workbench posture (test signing, kernel debugging, the driver blocklist off) and taken out of it again - by hand, or
+by the posture button of the DASHBOARD, whose route runs it with -On or -Off and -Reboot after the warning was
+accepted and refuses while a detonation runs (tests/test_posture_mode.py). No MCP tool reaches it. What is
 testable off Windows is tested: where the writing commands stand, that Secure Boot is refused before the first of
 them, that no bcdedit output is parsed, that the script reaches the VM, and, through pwsh with stub commands, what a
 run does and does not call.
