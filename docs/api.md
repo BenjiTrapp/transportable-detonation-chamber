@@ -174,7 +174,11 @@ What the inside view of a protected process waits for. **Nothing of it works on 
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/ppl/status` | `artifact` (the architecture, the directory `prebuilt/makemeppl/<arch>/`, the three expected files each with `present`, a `state` of `ready`, `incomplete`, `absent` or `unsupported_arch`, whether the driver is `loaded` - `null` where nobody could read it, which is not `false` - the `build` and whether the artifact knows it, and the `reason`), `posture` (`secure_boot`, `testsigning`, `hvci`, `makemeppl`) and `closed`, the sentences the INSIDE panel shows |
+| GET | `/api/ppl/status` | `artifact` (the architecture, the directory `prebuilt/makemeppl/<arch>/`, the three expected files each with `present`, a `state` of `ready`, `incomplete`, `absent` or `unsupported_arch`, whether the driver is `loaded` - `null` where nobody could read it, which is not `false` - the `build` and whether the artifact knows it, and the `reason`), `posture` (`secure_boot`, `testsigning`, `hvci`, `makemeppl`) `grant` (`via`: `makemeppl` for a complete artifact, else `kd`, the local kernel debugger; `ready`: only in the workbench posture, and for `kd` only after `make ppl-spike` said `B`; `reason` when it is not) and `closed`, the sentences the INSIDE panel shows (none when `grant.ready`) |
+| POST | `/api/ppl/inside` | Open the one inside session: `{agent, pid}`, a running process of that agent of EDR HUNTING. TDC starts its helper suspended, raises it to PPL-Antimalware (`grant.via`), resumes it and keeps it at most 300 s. 200 `{session, via, expires_at}`; 400 for a body or a process that is not one of the agent's; 409 outside the workbench posture (`stance`), when no grant is ready (`closed`), while a session is open (`busy`) or when the grant was refused (`error`, nothing written). The web UI's only: no MCP tool reaches it |
+| GET | `/api/ppl/inside/<session>` | `modules` of the protected process and `measurement`, the syscall measurement of its `ntdll.dll` (as the SYSCALLS tab measures), read through the raised helper. 404 for a session that is not open |
+| POST | `/api/ppl/inside/<session>/dump` | A full-memory minidump of the protected process under `C:\tools\ppl\dumps\`: `{path, size}` |
+| DELETE | `/api/ppl/inside/<session>` | Clear the grant, then end the helper: `{cleared}`. A session nobody closes is closed when it expires, and one a web UI left open when it died is cleared at its next start |
 
 ### Kernel debugger
 

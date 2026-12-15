@@ -20955,8 +20955,212 @@ def api_ppl_status():
                     "closed": closed["inside"]})
 
 
+# --- One inside session (EDR HUNTING > INSIDE) --------------------------------------------------
+# One raised helper at a time, for one process of an agent, at most ppl_grant.SESSION_LIMIT seconds, and only
+# in the workbench posture. The routes are the web UI's: no MCP tool names them (docs/kernel-views.md).
+PPL_DIR = r"C:\tools\ppl"
+PPL_SESSION_FILE = PPL_DIR + r"\session.json"
+PPL_DUMP_DIR = PPL_DIR + r"\dumps"
+PPL_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppl_helper.py")
+_ppl_lock = threading.Lock()
+_ppl_session = None              # (sid, session, via, agent) of the one open session, or None
+
+
+def _ppl_agent_process(agent_id, pid):
+    """Whether `pid` is a running process of the agent `agent_id`, as its dossier finds it."""
+    agents, _ = _edr_agents_all()
+    definition = next((a for a in agents if a["id"] == agent_id), None)
+    if definition is None:
+        return False
+    parts = _edr_dossier(definition)["parts"]
+    return any(p.get("kind") == "process" and str(p.get("pid")) == str(pid) for p in parts)
+
+
+class _PplKdGrant:
+    """A KdGrant on the one local kd session: the console's when one is open, else one of its own for the
+    grant or the clear, closed again after it."""
+
+    def _run(self, work):
+        manager = _kd_manager()
+        held = manager.describe()["session"]
+        sid = held or manager.open()["session"]
+        try:
+            return work(ppl_grant.KdGrant(lambda command: manager.ask_fixed(sid, command)))
+        finally:
+            if not held:
+                manager.close(sid)
+
+    def grant(self, pid, image):
+        return self._run(lambda grant: grant.grant(pid, image))
+
+    def clear(self, token, image=ppl_grant.HELPER_IMAGE):
+        return self._run(lambda grant: grant.clear(token, image))
+
+
+class _PplHelperProcess:
+    """`ppl_helper.py` for one protected process, started suspended with pipes (Windows only)."""
+
+    CREATE_SUSPENDED = 0x00000004
+
+    def __init__(self, target, view, build):
+        # the base interpreter, not the venv's launcher, which would start the real python.exe as a child
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(PPL_HELPER))
+        self.popen = subprocess.Popen([python, PPL_HELPER, "--pid", str(target), "--view", str(view),
+                                       "--build", str(build)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True, creationflags=self.CREATE_SUSPENDED, env=env)
+        self.pid = self.popen.pid
+
+    def write_line(self, line):
+        self.popen.stdin.write(line + "\n")
+        self.popen.stdin.flush()
+
+    def read_line(self):
+        return self.popen.stdout.readline()
+
+    def resume(self):
+        import ctypes
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        status = ntdll.NtResumeProcess(ctypes.c_void_p(int(self.popen._handle)))
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed: {status:#x}")
+
+    def kill(self):
+        if self.popen.poll() is None:
+            self.popen.kill()
+            self.popen.wait(timeout=10)
+
+
+def _ppl_new_session(target, via):
+    """The GrantSession of `via` for the protected process `target`."""
+    if via != "kd":
+        raise _SyscallRouteError("a grant through MakeMePPL is not wired here yet: only kd is", 501)
+    view, _ = _syscall_target(target)
+    build = _current_os_build()
+    return ppl_grant.GrantSession(target, _PplKdGrant(), lambda pid: _PplHelperProcess(pid, view, build),
+                                  PPL_SESSION_FILE)
+
+
+def _ppl_inside_view(session):
+    """What INSIDE shows of the process behind `session`: its modules and the syscall measurement of ntdll."""
+    reader = session.reader()
+    view, baseline = _syscall_target(session.target)
+    build = _current_os_build()
+    measurement = syscall_scan.measure(baseline, reader, view, build, ("ntdll.dll",), _get_hook_allowlist())
+    return {"modules": reader.modules(), "measurement": measurement}
+
+
+def _ppl_held(sid):
+    with _ppl_lock:
+        held = _ppl_session
+    return held if held is not None and held[0] == sid else None
+
+
+def _ppl_reap():
+    """Close the open session once it has expired."""
+    global _ppl_session
+    with _ppl_lock:
+        held = _ppl_session
+        if held is None or not held[1].expired():
+            return
+        _ppl_session = None
+    held[1].close()
+
+
+def _ppl_reaper():
+    while True:
+        time.sleep(15)
+        try:
+            _ppl_reap()
+        except Exception as exc:
+            print(f"[ppl] the reaper could not close an expired inside session: {exc}")
+
+
+def _ppl_clear_left_open():
+    """At start: the grant of a session a web UI that died left open, cleared, and its helper ended."""
+    if os.name != "nt":
+        return
+    import signal
+    try:
+        done = ppl_grant.clear_left_open(PPL_SESSION_FILE, _PplKdGrant(),
+                                         end=lambda pid: os.kill(int(pid), signal.SIGTERM))
+    except Exception as exc:
+        print(f"[ppl] the inside session left open could not be cleared: {exc}")
+        return
+    if done is False:
+        print(f"[ppl] the inside session left open in {PPL_SESSION_FILE} could not be cleared: its helper stays PPL")
+
+
+@app.route("/api/ppl/inside", methods=["POST"])
+def api_ppl_inside_open():
+    """Open the one inside session for a process of an agent: `{agent, pid}` -> `{session, via, expires_at}`."""
+    global _ppl_session
+    body = request.get_json(silent=True) or {}
+    agent, pid = body.get("agent"), body.get("pid")
+    if not isinstance(agent, str) or not _EDR_ID_RE.fullmatch(agent) or isinstance(pid, bool) \
+            or not isinstance(pid, int) or pid <= 0:
+        return jsonify({"error": "an inside session needs `agent` (its id) and `pid` (a number)"}), 400
+    posture = _posture()
+    if posture.get("stance") != "workbench":
+        return jsonify({"error": "PPL is granted only in the workbench posture (set-workbench-mode.ps1 -On)",
+                        "stance": posture.get("stance")}), 409
+    artifact, _ = _ppl_artifact()
+    grant = _ppl_grant_route(artifact, posture)
+    if not grant.get("ready"):
+        return jsonify({"error": "no grant is ready on this box",
+                        "closed": edr_agents.closed_sections(posture, artifact, grant)["inside"]}), 409
+    if not _ppl_agent_process(agent, pid):
+        return jsonify({"error": f"process {pid} is not a running process of the agent `{agent}`"}), 400
+    with _ppl_lock:
+        if _ppl_session is not None:
+            return jsonify({"error": "an inside session is open; close it first", "busy": True}), 409
+        session = _ppl_new_session(pid, grant["via"])
+        try:
+            opened = session.open()
+        except ppl_grant.GrantRefused as exc:
+            return jsonify({"error": f"the grant was refused: {exc}"}), 409
+        sid = uuid.uuid4().hex[:12]
+        _ppl_session = (sid, session, grant["via"], agent)
+    return jsonify({"session": sid, "via": grant["via"], "expires_at": opened["expires_at"]})
+
+
+@app.route("/api/ppl/inside/<sid>", methods=["GET"])
+def api_ppl_inside_read(sid):
+    held = _ppl_held(sid)
+    if held is None:
+        return jsonify({"error": f"no inside session `{sid}`"}), 404
+    try:
+        return jsonify(_ppl_inside_view(held[1]))
+    except (OSError, RuntimeError, syscall_scan.ScanRefused) as exc:
+        return jsonify({"error": f"the inside view could not be read: {exc}"}), 502
+
+
+@app.route("/api/ppl/inside/<sid>/dump", methods=["POST"])
+def api_ppl_inside_dump(sid):
+    held = _ppl_held(sid)
+    if held is None:
+        return jsonify({"error": f"no inside session `{sid}`"}), 404
+    path = PPL_DUMP_DIR + "\\" + f"{held[3]}-{held[1].target}-{time.strftime('%Y%m%d-%H%M%S')}.dmp"
+    try:
+        return jsonify(held[1].dump(path))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return jsonify({"error": f"the dump could not be written: {exc}"}), 502
+
+
+@app.route("/api/ppl/inside/<sid>", methods=["DELETE"])
+def api_ppl_inside_close(sid):
+    global _ppl_session
+    with _ppl_lock:
+        held = _ppl_session
+        if held is None or held[0] != sid:
+            return jsonify({"error": f"no inside session `{sid}`"}), 404
+        _ppl_session = None
+    return jsonify({"cleared": bool(held[1].close())})
+
+
 def _ppl_spike():
-    """What the spike measured on this box, or None: no file, a file that is not JSON, or one off Windows that
+    r"""What the spike measured on this box, or None: no file, a file that is not JSON, or one off Windows that
     is not a test's own (C:\tools\kd\ppl-spike.json would be a file of that literal name here)."""
     if os.name != "nt" and PPL_SPIKE_FILE == KD_DIR + r"\ppl-spike.json":
         return None
@@ -21120,6 +21324,8 @@ if __name__ == "__main__":
     print(f"    Agent API:       {DETONATOR_AGENT_API}")
     print(f"    LitterBox:       {LITTERBOX_API}")
     _fw_keep_call_log()
+    _ppl_clear_left_open()
+    threading.Thread(target=_ppl_reaper, daemon=True, name="ppl-reaper").start()
     _run_trees_resume()
 
     # 0.0.0.0 keeps the UI reachable from the host over the VM network; set
