@@ -21041,7 +21041,8 @@ class _PplHelperProcess:
 
 def _ppl_new_session(target, via):
     """The GrantSession of `via` for the protected process `target`."""
-    view, _ = _syscall_target(target)
+    # the view of the process for the helper, not a baseline: that one is the measurement's (_ppl_inside_view)
+    view = _syscall_view_for_pid(target) or binary_graph.host_arch()
     build = _current_os_build()
     return ppl_grant.GrantSession(target, _PplKdGrant(), lambda pid: _PplHelperProcess(pid, view, build),
                                   PPL_SESSION_FILE)
@@ -21050,10 +21051,15 @@ def _ppl_new_session(target, via):
 def _ppl_inside_view(session):
     """What INSIDE shows of the process behind `session`: its modules and the syscall measurement of ntdll."""
     reader = session.reader()
-    view, baseline = _syscall_target(session.target)
+    answer = {"modules": reader.modules(), "measurement": None, "measurement_error": None}
+    try:
+        view, baseline = _syscall_target(session.target)
+    except _SyscallRouteError as exc:
+        answer["measurement_error"] = str(exc)
+        return answer
     build = _current_os_build()
-    measurement = syscall_scan.measure(baseline, reader, view, build, ("ntdll.dll",), _get_hook_allowlist())
-    return {"modules": reader.modules(), "measurement": measurement}
+    answer["measurement"] = syscall_scan.measure(baseline, reader, view, build, ("ntdll.dll",), _get_hook_allowlist())
+    return answer
 
 
 def _ppl_held(sid):

@@ -149,3 +149,25 @@ def test_a_makemeppl_grant_is_501_until_it_is_wired(inside, client):
     inside["grant"] = {"via": "makemeppl", "ready": True, "reason": None}
     answer = _open(client)
     assert answer.status_code == 501 and inside["made"] == []
+
+
+def test_the_view_without_a_syscall_baseline_has_its_modules_and_says_why_there_is_no_measurement(tdc, monkeypatch):
+    """Measured on the box: build 26300.10251 had no NTSleuth baseline yet, and the session did not even open.
+    The baseline is the measurement's, not the session's."""
+    class Reader:
+        def modules(self):
+            return [{"name": "ntdll.dll", "base": 1, "size": 1, "path": "x"}]
+
+    class Session:
+        target = 4224
+
+        def reader(self):
+            return Reader()
+
+    def no_baseline(pid):
+        raise tdc._SyscallRouteError("no syscall baseline for build 26300.10251, view arm64")
+
+    monkeypatch.setattr(tdc, "_syscall_target", no_baseline)
+    view = tdc._ppl_inside_view(Session())
+    assert view["modules"][0]["name"] == "ntdll.dll" and view["measurement"] is None
+    assert "no syscall baseline" in view["measurement_error"]

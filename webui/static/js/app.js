@@ -34881,7 +34881,7 @@ function edrInsideOpenHtml(grant, dossier, inside) {
     const hooks = !view ? '<p class="edr-muted">Reading the process…</p>'
         : measurement ? (hookRows ? `<ul class="edr-reasons">${hookRows}</ul>`
             : `<p class="edr-muted">No stub of ntdll.dll deviates${measurement.partial ? ' (the measurement is partial)' : ''}.</p>`)
-            : '<p class="edr-muted">No syscall measurement.</p>';
+            : `<p class="edr-muted">No syscall measurement${view.measurement_error ? ': ' + escapeHtml(String(view.measurement_error)) : '.'}</p>`;
     return `<div class="edr-inside" data-view="inside">`
         + `<p class="edr-closed-said">PID ${escapeHtml(String(open.pid ?? '?'))}, granted through ${escapeHtml(way)}, `
         + `session ends at ${escapeHtml(ends)}.</p>${error}`

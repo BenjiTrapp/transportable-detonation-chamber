@@ -98,3 +98,11 @@ def test_choosing_another_agent_closes_the_session():
         out({ calls: calls.map(c => [(c[1] && c[1].method) || 'GET', c[0]]), inside: edrState.inside });
     """ % (json.dumps(DOSSIER), json.dumps(dict(DOSSIER, agent={"id": "acme"}))), PRELUDE)
     assert ["DELETE", "/api/ppl/inside/s1"] in out["calls"] and out["inside"] is None
+
+
+@needs_node
+def test_a_view_without_a_measurement_says_why():
+    inside = {"session": "s1", "via": "kd", "expires_at": 1797300000, "pid": 4224,
+              "view": {"modules": [], "measurement": None, "measurement_error": "no syscall baseline for <build>"}}
+    html = _html(READY, inside)
+    assert "No syscall measurement: no syscall baseline for &lt;build&gt;" in html
