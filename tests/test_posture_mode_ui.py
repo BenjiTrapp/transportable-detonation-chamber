@@ -54,7 +54,7 @@ def _view(posture, mode, ppl=PPL_READY, kd=KD_REFUSED, **extra):
                  "error": ""}, **extra)
 
 
-CONSTS = "\n".join(_const_source(name) for name in ("POSTURE_MODE_POLL_MS", "POSTURE_MODE_SLOW_S"))
+CONSTS = "\n".join(_const_source(name) for name in ("POSTURE_MODE_POLL_MS", "POSTURE_MODE_ASK_MS", "POSTURE_MODE_SLOW_S"))
 
 
 def _card(view):
@@ -372,3 +372,31 @@ def test_the_card_stands_in_the_same_margins_as_the_tiles_under_it():
     assert stats, rules[".dashboard-stats"]
     assert re.search(r"padding:\s*16px 20px 0", rules[".dashboard-posture-slot"])
     assert "margin-bottom" not in rules[".dashboard-posture"]
+
+
+@needs_node
+def test_the_clock_of_the_restart_runs_while_the_box_does_not_answer():
+    """Measured on the VM: the card stood at 0:00 while the request to the box that was down hung. Each tick shows
+    its time before it asks, and a question is given up after a few seconds."""
+    prelude = r"""
+    let now = 1000;
+    Date.now = () => now;
+    const ticks = [];
+    globalThis.setTimeout = (fn, ms) => { ticks.push(fn); return ticks.length; };
+    const asked = [];
+    globalThis.fetch = (url, options) => { asked.push(options || {}); return new Promise(() => {}); };
+    const shown = [];
+    let postureModeState = { restarting: { mode: 'off', since: 1000, elapsed: 0, instance: 'one' } };
+    globalThis.renderDashboardPosture = () => shown.push(postureModeState.restarting.elapsed);
+    globalThis.refreshDashboardPosture = async () => {};
+    globalThis.showToast = () => {};
+    """
+    script = """
+    postureModeWaitBack();
+    now = 1000 + 47000;
+    ticks.shift()();
+    setImmediate(() => out({ shown, signal: asked.length === 1 && !!asked[0].signal }));
+    """
+    r = _run_node(FUNCTIONS + ["postureModeWaitBack", "postureModeJson"], script, prelude + CONSTS)
+    assert r["shown"] == [47], r
+    assert r["signal"] is True

@@ -33356,6 +33356,7 @@ function binaryGraphMetricGo(id) {
 // another instance of the web UI before it says what the box is now.
 let postureModeState = { posture: null, ppl: null, kd: null, mode: null, restarting: null, error: '' };
 const POSTURE_MODE_POLL_MS = 5000;
+const POSTURE_MODE_ASK_MS = 4000;     // how long one question to a box that may be down waits
 const POSTURE_MODE_SLOW_S = 600;     // after this long the card says the box is not back yet, and goes on waiting
 
 // A switch's position in its own words (on, off, loaded, not loaded), or "not read"
@@ -33504,7 +33505,8 @@ function renderDashboardPosture() {
 
 async function postureModeJson(url) {
     try {
-        const resp = await fetch(url, { cache: 'no-store' });
+        // a box that is down does not answer at all: the question is given up, and asked again at the next tick
+        const resp = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(POSTURE_MODE_ASK_MS) });
         if (!resp.ok) return { ok: false, data: null, error: `${url} answered ${resp.status}` };
         return { ok: true, data: await resp.json(), error: '' };
     } catch (e) {
@@ -33560,6 +33562,7 @@ function postureModeWaitBack() {
         const r = postureModeState.restarting;
         if (!r) return;
         r.elapsed = Math.round((Date.now() - r.since) / 1000);
+        renderDashboardPosture();
         const answer = await postureModeJson('/api/posture/mode');
         if (answer.ok && postureModeIsBack(r, answer.data)) {
             postureModeState.restarting = null;
@@ -33568,7 +33571,6 @@ function postureModeWaitBack() {
             showToast('info', 'The box is back', `It stands in the ${stance} posture now.`, 8000);
             return;
         }
-        renderDashboardPosture();
         setTimeout(tick, POSTURE_MODE_POLL_MS);
     };
     setTimeout(tick, POSTURE_MODE_POLL_MS);
