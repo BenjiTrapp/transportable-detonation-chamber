@@ -34969,8 +34969,11 @@ let edrState = {
     ppl: null,
     // How a grant would go on this box (/api/ppl/status `grant`): INSIDE opens only when it is ready
     pplGrant: null,
-    // The one inside session: {session, via, expires_at, pid, view, error}, or null
+    // The one inside session: {session, via, expires_at, pid, view, error}, {session: null, opening: pid} while
+    // its grant runs, or null
     inside: null,
+    // The session the server holds (/api/ppl/status `session`), which this page may not have opened
+    pplSession: null,
 };
 
 async function edrApi(url, options) {
@@ -35290,11 +35293,16 @@ function edrInsideOpenHtml(grant, dossier, inside) {
     if (!open) {
         const processes = (dossier && Array.isArray(dossier.parts) ? dossier.parts : [])
             .filter(part => part && part.kind === 'process' && Number.isInteger(part.pid));
+        // while a grant runs (some seconds through kd) every button waits: a second open would only get a 409
+        const opening = inside && Number.isInteger(inside.opening) ? inside.opening : null;
         const rows = processes.map(part =>
             `<li><code>${escapeHtml(String(part.name || '?'))}</code> <span class="edr-muted">PID ${escapeHtml(String(part.pid))}</span> `
-            + `<button type="button" class="btn btn-sm" onclick="edrInsideOpen(${jsArg(part.pid)})">Open inside view</button></li>`).join('');
+            + `<button type="button" class="btn btn-sm" onclick="edrInsideOpen(${jsArg(part.pid)})"${opening !== null ? ' disabled' : ''}>`
+            + `${opening === part.pid ? 'Opening\u2026' : 'Open inside view'}</button></li>`).join('');
+        const waiting = opening !== null
+            ? `<p class="edr-muted">Granting PPL through ${escapeHtml(way)} to a helper for PID ${escapeHtml(String(opening))}: this takes a few seconds.</p>` : '';
         return `<div class="edr-inside" data-view="inside"><p class="edr-muted">PPL is granted through ${escapeHtml(way)}: `
-            + `TDC raises a helper of its own for at most five minutes and clears it again.</p>${error}`
+            + `TDC raises a helper of its own for at most five minutes and clears it again.</p>${error}${waiting}`
             + (rows ? `<ul class="edr-reasons">${rows}</ul>` : '<p class="edr-muted">No process of this agent is running.</p>')
             + '</div>';
     }
@@ -35331,11 +35339,20 @@ function edrRenderInside() {
 // Open the one inside session for a process of the agent that is open, then read it.
 async function edrInsideOpen(pid) {
     const agent = edrState.selected;
+    // one open at a time, and none while a session is held: measured on the box, a second click while the grant
+    // ran got the 409 and the page lost the session the first click had opened
+    if (edrState.inside && (edrState.inside.session || Number.isInteger(edrState.inside.opening))) return false;
+    edrState.inside = { session: null, opening: Number(pid), error: '' };
+    edrRenderInside();
     const r = await edrApi('/api/ppl/inside', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                body: JSON.stringify({ agent, pid: Number(pid) }) });
+    edrState.inside = null;
+    if (r.status === 409 && r.data.busy && edrInsideTakeUp(r.data.session)) return edrInsideRead();
     if (!r.ok || !r.data.session) {
         const closed = Array.isArray(r.data.closed) ? ' ' + r.data.closed.join(' ') : '';
-        edrState.inside = { session: null, error: edrErrorText(r) + closed };
+        const held = r.data.session && typeof r.data.session === 'object' ? r.data.session : null;
+        const whose = held ? ` (it is the session of the agent ${String(held.agent)}, PID ${String(held.pid)})` : '';
+        edrState.inside = { session: null, error: edrErrorText(r) + whose + closed };
         edrRenderInside();
         return false;
     }
@@ -35343,6 +35360,19 @@ async function edrInsideOpen(pid) {
                         agent, view: null, error: '' };
     edrRenderInside();
     return edrInsideRead();
+}
+
+// The session the server holds (`session` of /api/ppl/status, or of a busy 409), shown on a page that did not open
+// it - a reload, another tab, a click whose answer came after another one's - so that it can be read and closed.
+// Only one of the chosen agent, and only while this page holds none and opens none.
+function edrInsideTakeUp(held) {
+    if (!held || typeof held !== 'object' || typeof held.session !== 'string' || !held.session) return false;
+    if (held.agent !== edrState.selected) return false;
+    if (edrState.inside && (edrState.inside.session || Number.isInteger(edrState.inside.opening))) return false;
+    edrState.inside = { session: held.session, via: held.via, expires_at: held.expires_at,
+                        pid: Number(held.pid), agent: held.agent, view: null, error: '' };
+    edrRenderInside();
+    return true;
 }
 
 async function edrInsideRead() {
@@ -35615,6 +35645,8 @@ async function edrRefresh() {
     }
     edrRender();
     if (edrState.selected) await edrOpen(edrState.selected);
+    edrInsideTakeUp(edrState.pplSession);
+    if (edrState.inside && edrState.inside.session && !edrState.inside.view) await edrInsideRead();
     return answers.every(Boolean);
 }
 
@@ -35625,6 +35657,9 @@ async function edrLoadPpl() {
     edrState.ppl = answer.ok && answer.data && typeof answer.data === 'object' ? answer.data.artifact : null;
     edrState.pplGrant = answer.ok && answer.data && answer.data.grant && typeof answer.data.grant === 'object'
         ? answer.data.grant : null;
+    edrState.pplSession = answer.ok && answer.data && answer.data.session && typeof answer.data.session === 'object'
+        ? answer.data.session : null;
+    edrInsideTakeUp(edrState.pplSession);
     return true;
 }
 
