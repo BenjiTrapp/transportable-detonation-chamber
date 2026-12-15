@@ -46,7 +46,11 @@ def test_the_minimap_keeps_the_graphs_shape_and_stays_small():
     assert wide["w"] <= m["maxW"] and wide["h"] <= m["maxH"], wide
     assert abs(wide["w"] / wide["h"] - 2) < 0.02, "the graph's shape"
     assert abs(wide["scale"] - wide["w"] / 1000) < 1e-9
-    assert r["tall"]["h"] <= m["maxH"] and abs(r["tall"]["h"] / r["tall"]["w"] - 10) < 0.2
+    tall = r["tall"]
+    assert tall["h"] <= m["maxH"] and abs(tall["h"] / (200 * tall["scale"]) - 10) < 1e-6, "the graph's shape"
+    assert tall["w"] == m["minW"] and abs(tall["ox"] - (m["minW"] - 200 * tall["scale"]) / 2) < 1e-9, \
+        "a narrow graph lies in the middle of a minimap wide enough to hit"
+    assert wide["ox"] == 0 and wide["oy"] == 0
     assert r["tiny"]["scale"] <= 1, "a small graph is not drawn larger than it is"
     assert r["narrowView"]["w"] <= 400 * m["share"] + 1e-9, "the minimap covers only a share of the view"
     assert r["small"] is None, "no minimap in a view too small for one"
@@ -72,6 +76,25 @@ def test_the_frame_is_the_part_in_sight_and_a_point_of_it_moves_the_view_there()
     assert abs(e["w"] - 250 * s) < 1e-6 and abs(e["h"] - 300 * s) < 1e-6, e
     assert r["moved"]["scale"] == 2, "the zoom stays"
     assert abs(r["centre"][0] - 700) < 1e-6 and abs(r["centre"][1] - 250) < 1e-6, r["centre"]
+
+
+@needs_node
+def test_frame_and_point_count_from_where_a_narrow_graph_lies_in_the_minimap():
+    r = _run(r"""
+        const out = v => console.log(JSON.stringify(v));
+        const tall = { width: 200, height: 2000, boxes: [], edges: [] };
+        const map = rizinGraphMinimapSize(tall, 800, 600);
+        const view = { scale: 1, x: 300, y: 0 };          // graph px -300..500 × 0..600 in sight
+        const frame = rizinGraphMinimapFrame(view, tall, 800, 600, map);
+        const moved = rizinGraphMinimapView({ scale: 1, x: 300, y: 0 }, tall, 800, 600, map, map.ox + 100 * map.scale, 1000 * map.scale);
+        const seen = rizinGraphVisible(moved, 800, 600);
+        out({ map, frame, centreY: seen.y + seen.h / 2 });
+    """, _rizin_prelude())
+    m, f = r["map"], r["frame"]
+    assert m["ox"] > 0 and abs(f["x"] - (m["ox"] - 300 * m["scale"])) < 1e-9, "the frame counts from the graph's place"
+    assert abs(f["w"] - 800 * m["scale"]) < 1e-9, "beside a narrow graph the frame is cut at the minimap's edges only"
+    assert f["y"] == 0 and m["oy"] == 0 and abs(f["h"] - 600 * m["scale"]) < 1e-9, f
+    assert abs(r["centreY"] - 1000) < 1e-6
 
 
 SETUP = r"""
