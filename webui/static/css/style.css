@@ -11292,6 +11292,25 @@ body.maintenance-active #app {
     flex: none;
     color: var(--text-secondary);
 }
+/* The sections of a warning (the posture switch: what stops and starts working, Secure Boot and TPM) */
+.tdc-confirm-dialog:has(.tdc-confirm-section) {
+    overflow-y: auto;
+}
+.tdc-confirm-section-title {
+    margin: 12px 18px 0;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+.tdc-confirm-section {
+    margin: 4px 18px 0;
+    padding-left: 18px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
 .tdc-confirm-list .tdc-confirm-more {
     justify-content: center;
     color: var(--text-muted);
@@ -14710,6 +14729,97 @@ button.logs-trunc:hover { color: var(--accent-orange); text-decoration: underlin
 .drivers-posture-chip[data-stance="capable"] .drivers-posture-word,
 .drivers-posture-chip[data-stance="unread"] .drivers-posture-word {
     color: inherit;
+}
+/* DASHBOARD: the posture card over the tiles, coloured as the banner of DRIVERS is, in the margins of the tiles */
+.dashboard-posture-slot {
+    padding: 16px 20px 0;
+}
+.dashboard-posture-slot:empty {
+    display: none;
+}
+.dashboard-posture {
+    padding: 10px 14px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-card);
+    border: 1px solid var(--border-primary);
+    border-left: 3px solid var(--text-dim);
+    border-radius: var(--radius);
+}
+.dashboard-posture[data-stance="detonation"] {
+    border-left-color: var(--drivers-state-blocked);
+}
+.dashboard-posture[data-stance="unread"],
+.dashboard-posture[data-stance="restarting"] {
+    border-left-color: var(--severity-medium);
+}
+.dashboard-posture[data-stance="capable"] {
+    border-left-color: var(--drivers-posture-capable);
+    background: rgba(var(--drivers-posture-capable-rgb), 0.08);
+}
+.dashboard-posture[data-stance="workbench"] {
+    border-left-color: var(--severity-critical);
+    background: rgba(var(--severity-critical-rgb), 0.08);
+}
+.dashboard-posture-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+    justify-content: space-between;
+}
+.dashboard-posture-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--text-muted);
+}
+.dashboard-posture-stance {
+    font-family: var(--font-mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+.dashboard-posture[data-stance="workbench"] .dashboard-posture-stance {
+    color: var(--severity-critical);
+}
+.dashboard-posture[data-stance="capable"] .dashboard-posture-stance {
+    color: var(--drivers-posture-capable);
+}
+.dashboard-posture[data-stance="unread"] .dashboard-posture-stance {
+    color: var(--severity-medium);
+}
+.dashboard-posture-said {
+    margin-top: 4px;
+    font-weight: 600;
+}
+.dashboard-posture-works {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 4px 18px;
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+}
+.dashboard-posture-works li::before {
+    content: "\25CB  ";
+    color: var(--text-dim);
+}
+.dashboard-posture-works li[data-ok="true"]::before {
+    content: "\25CF  ";
+    color: var(--accent-cyan);
+}
+.dashboard-posture-work {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+.dashboard-posture-work-said {
+    color: var(--text-muted);
+}
+.dashboard-posture-reason {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--severity-medium);
 }
 .drivers-run,
 .drivers-notice {

@@ -570,8 +570,8 @@ def tdc_posture() -> str:
     until acknowledged), 'unread' (such a switch could not be read), 'capable' (Secure Boot, HVCI or the driver
     blocklist is off: a switch that only loosens what may load stands away from a detonation chamber, a sample
     sees nothing; with Secure Boot on the workbench posture cannot be switched on yet) or 'detonation'. A switch
-    nothing could read is 'not read' with the reason, never 'off'. This only reads; no tool changes the posture - that is a
-    script run in the guest and a make target on the host.
+    nothing could read is 'not read' with the reason, never 'off'. This only reads; no tool changes the posture - that is the
+    button of the web UI's DASHBOARD behind its warning, a script run in the guest and a make target on the host.
     """
     r = _get("/api/posture")
     if not isinstance(r, dict):

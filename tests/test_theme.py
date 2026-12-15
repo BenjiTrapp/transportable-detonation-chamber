@@ -1637,7 +1637,7 @@ def test_topbar_clock_runs_with_the_dashboard_clock():
     r = _run_node(["refreshDashboard"], r"""
         globalThis.state = {};
         globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
-        for (const f of ['updateServiceStatus', 'renderDashboard', 'showToast']) globalThis[f] = () => {};
+        for (const f of ['updateServiceStatus', 'renderDashboard', 'showToast', 'refreshDashboardPosture']) globalThis[f] = () => {};
         refreshDashboard().then(() => console.log(JSON.stringify(
             ['dashboard-time', 'topbar-time'].map(id => document.getElementById(id).textContent))));
     """, _switch_prelude())

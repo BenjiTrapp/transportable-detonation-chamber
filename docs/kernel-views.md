@@ -162,7 +162,7 @@ What it costs, and what that makes it: the VM runs about an order of magnitude s
 ## What none of this does
 
 - Nothing writes to kernel memory except the protection byte of a process TDC started itself, through `KdSessions.ask_fixed` (0x31, then the byte read before), and never through the console's allowlist or a driver of ours.
-- Nothing here changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's, switched only by `scripts/set-workbench-mode.ps1` in the guest and `make workbench-prep` on the host (see [Drivers](drivers.md#switching-to-the-workbench-posture)): the probe and the installers name the step and take it never.
+- Nothing of the KERNEL views changes the posture of a box. `bcdedit`, test signing and the firmware are the operator's, switched only by `scripts/set-workbench-mode.ps1` in the guest - by hand, or by the posture button of the DASHBOARD after its warning was accepted and never while a detonation runs - and `make workbench-prep` on the host (see [Drivers](drivers.md#switching-to-the-workbench-posture)): the probe and the installers name the step and take it never, and no MCP tool switches it.
 - No MCP tool reaches any of it: an agent does not drive a kernel debugger.
 - Minifilters and callbacks are read, never touched.
 

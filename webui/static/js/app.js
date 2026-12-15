@@ -571,6 +571,9 @@ async function refreshAll() {
 }
 
 async function refreshDashboard(opts) {
+    // The posture card reads its own four answers, not after /api/status (which waits for services that are still
+    // starting after a boot), and waits instead while the box restarts
+    refreshDashboardPosture();
     try {
         const [statusResp, rustinelResp] = await Promise.all([
             fetch('/api/status'),
@@ -592,7 +595,8 @@ async function refreshDashboard(opts) {
         const topbarTime = document.getElementById('topbar-time');      // the same clock in the top bar
         if (topbarTime) topbarTime.textContent = updated;
     } catch (e) {
-        showToast('error', 'Dashboard unreachable', e.message || 'Connection to server lost', 6000);
+        // a box restarting into another posture is unreachable on purpose: the posture card says so
+        if (!postureModeState.restarting) showToast('error', 'Dashboard unreachable', e.message || 'Connection to server lost', 6000);
     }
     // The Refresh button of the header passes {panels: true}: on an own page it
     // computes its tiles again, one after the other. The 10 s poll calls this
@@ -658,7 +662,7 @@ async function _refreshAlertsOnce() {
             showToast('error', 'Alert fetch failed', `Server error ${resp.status}`, 5000);
         }
     } catch (e) {
-        showToast('error', 'Alerts unreachable', e.message || 'Connection lost', 6000);
+        if (!postureModeState.restarting) showToast('error', 'Alerts unreachable', e.message || 'Connection lost', 6000);
     }
 }
 
@@ -9204,12 +9208,13 @@ async function checkUpdates() {
 }
 
 // A themed confirmation dialog; resolves true on confirm, false on cancel, Esc or a click on the backdrop.
-// options: {title, message, items = [{name, from, to}], confirmLabel, cancelLabel, danger}
+// options: {title, message, items = [{name, from, to}], sections = [{title, lines}], confirmLabel, cancelLabel, danger}
 let tdcConfirmClose = null;
 
 function tdcConfirm(options) {
     const opts = options || {};
     const items = Array.isArray(opts.items) ? opts.items : [];
+    const sections = Array.isArray(opts.sections) ? opts.sections : [];
     const maxItems = 12;
     if (tdcConfirmClose) tdcConfirmClose(false);
     return new Promise(resolve => {
@@ -9254,6 +9259,14 @@ function tdcConfirm(options) {
                 list.appendChild(make('li', 'tdc-confirm-more', `+ ${items.length - maxItems} more`));
             }
             dialog.appendChild(list);
+        }
+        for (const section of sections) {
+            dialog.appendChild(make('div', 'tdc-confirm-section-title', String(section.title || '')));
+            const lines = make('ul', 'tdc-confirm-section');
+            for (const line of Array.isArray(section.lines) ? section.lines : []) {
+                lines.appendChild(make('li', 'tdc-confirm-section-line', String(line)));
+            }
+            dialog.appendChild(lines);
         }
         const actions = make('div', 'tdc-confirm-actions');
         const cancel = make('button', 'btn tdc-confirm-cancel', String(opts.cancelLabel || 'Cancel'));
@@ -33329,6 +33342,239 @@ function binaryGraphMetricGo(id) {
     if (second) second.value = '';
     binaryGraphOnQuery();
     return binaryGraphRun();
+}
+
+// =============================================
+// DASHBOARD: the posture of the box, and the button that switches it
+// =============================================
+// The card over the tiles says which posture the box stands in (/api/posture), its six switches, and what
+// works right now and what does not: PPL through kd (/api/ppl/status `grant`), the KERNEL views (the kd probe
+// of /api/kd/status, which only opens kd while kernel debugging is on) and whether a submission needs
+// acknowledge_posture. Its button switches to the other mode (/api/posture/mode `target`): it opens exactly
+// one warning, and only an accepted one posts. The route runs set-workbench-mode.ps1 -On|-Off -Reboot in the
+// guest and refuses with 409 while a submission, a network session or an INSIDE session runs; Secure Boot and
+// the TPM are the host's step and stay untouched. While the box restarts the card says so and waits for
+// another instance of the web UI before it says what the box is now.
+let postureModeState = { posture: null, ppl: null, kd: null, mode: null, restarting: null, error: '' };
+const POSTURE_MODE_POLL_MS = 5000;
+const POSTURE_MODE_ASK_MS = 4000;     // how long one question to a box that may be down waits
+const POSTURE_MODE_SLOW_S = 600;     // after this long the card says the box is not back yet, and goes on waiting
+
+// A switch's position in its own words (on, off, loaded, not loaded), or "not read"
+function postureModeWord(name, value) {
+    const known = DRIVER_POSTURE.find(switchOf => switchOf.key === name);
+    if (typeof value !== 'boolean') return 'not read';
+    return known ? known.words[value ? 0 : 1] : (value ? 'on' : 'off');
+}
+
+// What works on the box right now, and why not where it does not
+function dashboardPostureWorks(view) {
+    const v = view && typeof view === 'object' ? view : {};
+    const posture = v.posture && typeof v.posture === 'object' ? v.posture : {};
+    const grant = v.ppl && v.ppl.grant && typeof v.ppl.grant === 'object' ? v.ppl.grant : null;
+    const probe = v.kd && v.kd.probe && typeof v.kd.probe === 'object' ? v.kd.probe : null;
+    const workbench = driverPostureStance(posture) === 'workbench';
+    const kdOn = posture.kernel_debug === true;
+    const kernelOk = kdOn && !!probe && probe.verdict === 'works';
+    const kernelSaid = kernelOk ? 'local kd works'
+        : !kdOn ? 'kernel debugging is off'
+        : probe ? `the kd probe says ${probe.verdict}${probe.reason ? `: ${probe.reason}` : ''}`
+        : 'the kd probe could not be read';
+    const driversOk = posture.testsigning === true && posture.secure_boot === false;
+    return [
+        { key: 'ppl', label: 'PPL through kd', ok: !!(grant && grant.ready),
+          said: grant ? (grant.ready ? `ready (INSIDE of EDR HUNTING, through ${grant.via === 'makemeppl' ? 'MakeMePPL' : 'kd'})`
+              : String(grant.reason || 'not ready')) : 'the grant could not be read' },
+        { key: 'kernel', label: 'KERNEL views', ok: kernelOk, said: kernelSaid },
+        { key: 'drivers', label: 'Test-signed drivers', ok: driversOk,
+          said: driversOk ? 'can load' : 'do not load: test signing is off or Secure Boot is not off' },
+        { key: 'submit', label: 'Submissions', ok: !workbench,
+          said: workbench ? 'need acknowledge_posture: a sample sees the workbench switches'
+              : 'run without acknowledge_posture' },
+    ];
+}
+
+// Why the button cannot be pressed now, or '' when it can
+function postureModeBlocked(mode) {
+    const m = mode && typeof mode === 'object' ? mode : null;
+    if (!m) return 'what a switch would change could not be read';
+    if (m.switching) return 'the box is already restarting';
+    return String(m.unavailable || m.busy || m.refused || '');
+}
+
+// Whether the web UI answering now is another one than the one that ran the switch
+function postureModeIsBack(before, answer) {
+    return !!(before && answer && typeof answer.instance === 'string' && answer.instance
+        && answer.instance !== before.instance);
+}
+
+function postureModeClock(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function dashboardPostureHtml(view) {
+    const v = view && typeof view === 'object' ? view : {};
+    if (v.restarting) {
+        const r = v.restarting;
+        const slow = Number(r.elapsed) >= POSTURE_MODE_SLOW_S
+            ? ' The box has not come back after ten minutes; look at it in UTM.' : '';
+        return '<div class="dashboard-posture" data-stance="restarting" role="status">'
+            + '<div class="dashboard-posture-title">BOX POSTURE</div>'
+            + `<div class="dashboard-posture-said">Restarting the box ${r.mode === 'on' ? 'into the workbench posture' : 'to leave the workbench posture'}: `
+            + `waiting until the web UI is back (${escapeHtml(postureModeClock(r.elapsed))}).${escapeHtml(slow)}</div></div>`;
+    }
+    if (!v.posture || typeof v.posture !== 'object') {
+        return '<div class="dashboard-posture" data-stance="unread">'
+            + '<div class="dashboard-posture-title">BOX POSTURE</div>'
+            + `<div class="dashboard-posture-said">The posture of this box could not be read${v.error ? `: ${escapeHtml(v.error)}` : '.'}</div></div>`;
+    }
+    const stance = driverPostureStance(v.posture);
+    const chips = driverPostureChips(v.posture).map(chip =>
+        `<span class="drivers-posture-chip" data-stance="${cssToken(chip.stance)}" title="${escapeHtml(chip.detail)}">`
+        + `<span class="drivers-posture-name">${escapeHtml(chip.label)}</span>`
+        + `<span class="drivers-posture-word">${escapeHtml(chip.word)}</span></span>`).join('');
+    const works = dashboardPostureWorks(v).map(w =>
+        `<li data-ok="${w.ok ? 'true' : 'false'}"><span class="dashboard-posture-work">${escapeHtml(w.label)}</span> `
+        + `<span class="dashboard-posture-work-said">${escapeHtml(w.said)}</span></li>`).join('');
+    const mode = v.mode && typeof v.mode === 'object' ? v.mode : null;
+    const target = mode && mode.target === 'off' ? 'off' : 'on';
+    const blocked = postureModeBlocked(mode);
+    const label = target === 'off' ? 'Leave the workbench posture\u2026' : 'Switch to the workbench posture\u2026';
+    const button = `<button type="button" class="btn btn-sm dashboard-posture-switch" id="dashboard-posture-switch" `
+        + `onclick="postureModeSwitch()"${blocked ? ` disabled title="${escapeHtml(blocked)}"` : ''}>${escapeHtml(label)}</button>`;
+    const reason = blocked ? `<div class="dashboard-posture-reason">${escapeHtml(blocked)}</div>` : '';
+    return `<div class="dashboard-posture" data-stance="${cssToken(stance)}">`
+        + '<div class="dashboard-posture-head"><div>'
+        + '<div class="dashboard-posture-title">BOX POSTURE</div>'
+        + `<div class="dashboard-posture-stance">${escapeHtml(stance)}</div></div>${button}</div>`
+        + `<div class="drivers-posture-chips">${chips}</div>`
+        + `<ul class="dashboard-posture-works">${works}</ul>${reason}</div>`;
+}
+
+// The one warning of a press, as tdcConfirm takes it: the switches that change, what then stops and starts
+// working (relative to what works now), the restart, and Secure Boot and the TPM as the host's step
+function postureModeWarning(view) {
+    const v = view && typeof view === 'object' ? view : {};
+    const mode = v.mode && typeof v.mode === 'object' ? v.mode : {};
+    const off = mode.mode === 'off';
+    const posture = v.posture && typeof v.posture === 'object' ? v.posture : {};
+    const changes = Array.isArray(mode.changes) ? mode.changes : [];
+    const now = {};
+    dashboardPostureWorks(v).forEach(w => { now[w.key] = w.ok; });
+    // what each works out to once the box is back: Off closes the kd views, On opens them where kd answers
+    const after = off ? { ppl: false, kernel: false, drivers: false, submit: true }
+        : { ppl: true, kernel: true, drivers: true, submit: false };
+    const said = {
+        ppl: off ? 'PPL through kd: INSIDE of EDR HUNTING can no longer open a protected process'
+            : 'PPL through kd: INSIDE of EDR HUNTING can open a protected process once a grant is ready',
+        kernel: off ? 'The KERNEL views: local kernel debugging is off'
+            : 'The KERNEL views, where the kd probe measures that local kd works',
+        drivers: off ? 'Test-signed drivers no longer load' : 'Test-signed drivers can load',
+        submit: off ? 'Submissions without acknowledge_posture: a sample sees neither test signing nor a kernel debugger'
+            : 'Submissions without acknowledge_posture: a sample sees test signing and the kernel debugger, so Detonate asks first',
+    };
+    const keys = ['ppl', 'kernel', 'drivers', 'submit'];
+    const stops = keys.filter(k => now[k] && !after[k]).map(k => said[k]);
+    const starts = keys.filter(k => !now[k] && after[k]).map(k => said[k]);
+    const secureBoot = off
+        ? (posture.secure_boot === false
+            ? 'Secure Boot and the TPM are the host\'s step and stay untouched: the box stands in the capable posture '
+              + 'until the TPM 2.0 device is switched back on in UTM.'
+            : 'Secure Boot and the TPM are the host\'s step and stay untouched.')
+        : 'Secure Boot and the TPM are the host\'s step and stay untouched: Secure Boot is off, so test signing can start.';
+    return {
+        title: off ? 'Leave the workbench posture and restart the box?' : 'Switch to the workbench posture and restart the box?',
+        message: 'The box restarts as soon as you accept: open sessions end (network sessions, INSIDE, the KERNEL '
+            + 'console), and the web UI is gone until Windows is back.',
+        items: changes.map(c => ({ name: String(c.label || c.switch || ''), from: postureModeWord(c.switch, c.now),
+                                   to: postureModeWord(c.switch, c.after) })),
+        sections: [
+            { title: 'Stops working', lines: stops.length ? stops : ['Nothing that works now'] },
+            { title: 'Starts working', lines: starts.length ? starts : ['Nothing that does not work now'] },
+            { title: 'Secure Boot and TPM', lines: [secureBoot] },
+        ],
+        confirmLabel: 'Switch and restart',
+        danger: true,
+    };
+}
+
+function renderDashboardPosture() {
+    const slot = document.getElementById('dashboard-posture');
+    if (slot) slot.innerHTML = dashboardPostureHtml(postureModeState);
+}
+
+async function postureModeJson(url) {
+    try {
+        // a box that is down does not answer at all: the question is given up, and asked again at the next tick
+        const resp = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(POSTURE_MODE_ASK_MS) });
+        if (!resp.ok) return { ok: false, data: null, error: `${url} answered ${resp.status}` };
+        return { ok: true, data: await resp.json(), error: '' };
+    } catch (e) {
+        return { ok: false, data: null, error: e && e.message ? e.message : 'Connection lost' };
+    }
+}
+
+// The four answers of the card; while the box restarts it waits instead (postureModeWaitBack)
+async function refreshDashboardPosture() {
+    if (postureModeState.restarting) return;
+    const [posture, ppl, kd, mode] = await Promise.all([
+        postureModeJson('/api/posture'), postureModeJson('/api/ppl/status'),
+        postureModeJson('/api/kd/status'), postureModeJson('/api/posture/mode'),
+    ]);
+    if (postureModeState.restarting) return;
+    postureModeState.posture = posture.data;
+    postureModeState.error = posture.error;
+    postureModeState.ppl = ppl.data;
+    postureModeState.kd = kd.data;
+    postureModeState.mode = mode.data;
+    renderDashboardPosture();
+}
+
+async function postureModeSwitch() {
+    const mode = postureModeState.mode;
+    if (!mode || postureModeBlocked(mode)) return;
+    const accepted = await tdcConfirm(postureModeWarning(postureModeState));
+    if (!accepted) return;
+    let resp = null;
+    let data = {};
+    try {
+        resp = await fetch('/api/posture/mode', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: mode.mode, accepted: true }),
+        });
+        try { data = await resp.json(); } catch { data = {}; }
+    } catch (e) {
+        resp = null;        // the restart may cut the answer off: the box is waited for all the same
+    }
+    if (resp && resp.status !== 202) {
+        showToast('error', 'The posture was not switched', String((data && data.error) || `The server answered ${resp.status}.`), 8000);
+        await refreshDashboardPosture();
+        return;
+    }
+    postureModeState.restarting = { mode: mode.mode, since: Date.now(), elapsed: 0, instance: mode.instance };
+    renderDashboardPosture();
+    postureModeWaitBack();
+}
+
+// Asks /api/posture/mode until another instance of the web UI answers, then reads the card again
+function postureModeWaitBack() {
+    const tick = async () => {
+        const r = postureModeState.restarting;
+        if (!r) return;
+        r.elapsed = Math.round((Date.now() - r.since) / 1000);
+        renderDashboardPosture();
+        const answer = await postureModeJson('/api/posture/mode');
+        if (answer.ok && postureModeIsBack(r, answer.data)) {
+            postureModeState.restarting = null;
+            await refreshDashboardPosture();
+            const stance = driverPostureStance(postureModeState.posture);
+            showToast('info', 'The box is back', `It stands in the ${stance} posture now.`, 8000);
+            return;
+        }
+        setTimeout(tick, POSTURE_MODE_POLL_MS);
+    };
+    setTimeout(tick, POSTURE_MODE_POLL_MS);
 }
 
 // =============================================

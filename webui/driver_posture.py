@@ -105,3 +105,40 @@ def refusal(posture, passthrough=False):
     return (f"This box stands in the workbench posture: {means}. "
             "A sample detonated now sees this and behaves differently. "
             "Send acknowledge_posture to detonate anyway; " + _KEPT[bool(passthrough)])
+
+
+# What scripts/set-workbench-mode.ps1 writes: the value each of its three switches takes for -On and for -Off.
+# Secure Boot is the host's step (the TPM 2.0 device of the VM in UTM), and HVCI and MakeMePPL are no switch of it.
+MODE_SWITCHES = {
+    "on": {"testsigning": True, "kernel_debug": True, "blocklist": False},
+    "off": {"testsigning": False, "kernel_debug": False, "blocklist": True},
+}
+
+_MODE_SECURE_BOOT = {
+    True: "Secure Boot is on, and it will not start a kernel with test signing. Switching it off is the host's "
+          "step: shut the VM down and switch its TPM 2.0 device off in UTM (make workbench-prep says how); this "
+          "button does not take it.",
+    None: "Secure Boot could not be read, and an unread switch is never taken for off. Switching it off is the "
+          "host's step (the TPM 2.0 device in UTM, see make workbench-prep); this button does not take it.",
+}
+
+
+def mode_target(posture):
+    """Where the button goes from `posture`: "off" out of the workbench stance, "on" from every other one."""
+    return "off" if stance(posture)["stance"] == "workbench" else "on"
+
+
+def mode_plan(posture, mode):
+    """What `set-workbench-mode.ps1 -On|-Off` would do to the box in `posture`: `changes`, the switches of
+    MODE_SWITCHES that are not on that value yet, each with its value `now` (None where nothing read it) and
+    `after`; `after`, the stance the box comes back in, Secure Boot and the others left as they are; `refused`,
+    why it is not run (only -On, while Secure Boot is on or unread, as the script refuses it), else None."""
+    if mode not in MODE_SWITCHES:
+        raise ValueError(f"a mode is 'on' or 'off', not {mode!r}")
+    values = MODE_SWITCHES[mode]
+    changes = [{"switch": name, "label": SWITCHES[name]["label"], "now": _value(posture, name), "after": value}
+               for name, value in values.items() if _value(posture, name) is not value]
+    after = stance({name: _value(posture, name) for name in SWITCHES} | values)["stance"]
+    secure_boot = _value(posture, "secure_boot")
+    refused = _MODE_SECURE_BOOT[secure_boot] if mode == "on" and secure_boot is not False else None
+    return {"mode": mode, "changes": changes, "after": after, "refused": refused}
